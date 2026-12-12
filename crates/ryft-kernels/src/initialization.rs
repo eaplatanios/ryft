@@ -348,10 +348,10 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
         // case, the carry coordinate is zero and every parameter carried along that axis starts empty. In the later
         // case, every parameter carried along that axis starts complete. Every analysis requires every write-only
         // parameter to end complete, and the coverage of an entering root never shrinks during a body, because writes
-        // only add coverage and branch joins intersect states that each contain the entering coverage. By induction
-        // along each chain, the step at `k = 0` leaves its window complete, and every step at `k > 0` enters with the
-        // window that its predecessor left complete, which is the later case. Masked windows reload the valid elements
-        // that their predecessor published and keep zero padding, so their tiles are deterministic too.
+        // only add coverage and branch joins retain the coverage common to both paths. By induction along each chain,
+        // the step at `k = 0` leaves its window complete, and every step at `k > 0` enters with the window that its
+        // predecessor left complete, which is the later case. Masked windows reload the valid elements that their
+        // predecessor published and keep zero padding, so their tiles are deterministic too.
         //
         // Every combination of cases occurs at some grid point, and because every carry axis has an extent of at least
         // 2, a launch with grid points has at most as many cases as grid points. Each case is one body analysis, so
@@ -398,7 +398,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 .map(|(axis, _)| ValueId::new(self.id(), self.input_ids()[call.parameters().len() + axis]))
                 .collect();
 
-            let mut states = BTreeMap::new();
+            let mut initialized_ranges_by_root = BTreeMap::new();
             let mut addressing_by_root = BTreeMap::new();
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
@@ -411,19 +411,25 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                     InitializedRanges::full(addressing.element_count())
                 };
 
-                states.insert(root, initialized);
+                initialized_ranges_by_root.insert(root, initialized);
                 addressing_by_root.insert(root, addressing);
             }
 
-            let mut initialization =
-                Initialization::new(&references, &extensions, states, addressing_by_root, zero_coordinates, true);
+            let mut initialization = Initialization::new(
+                &references,
+                &extensions,
+                initialized_ranges_by_root,
+                addressing_by_root,
+                zero_coordinates,
+                true,
+            );
             initialization.analyze_region(self, &ReferenceBindings::new())?;
 
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
                 let count = initialization.addressing_by_root[&root].element_count();
                 if declaration.access() == KernelParameterAccess::WriteOnly
-                    && !initialization.states[&root].covers(&(0..count))
+                    && !initialization.initialized_ranges_by_root[&root].covers(&(0..count))
                 {
                     return Err(KernelInitializationError::IncompleteBody { parameter });
                 }
@@ -675,7 +681,7 @@ struct Initialization<'o> {
     extensions: &'o BTreeMap<InstructionId, ExtensionDeclaration>,
 
     /// Logical elements known to be initialized for each live root.
-    states: BTreeMap<ReferenceRoot, InitializedRanges>,
+    initialized_ranges_by_root: BTreeMap<ReferenceRoot, InitializedRanges>,
 
     /// Checked static storage addressing used to interpret canonical selections for each reference root.
     addressing_by_root: BTreeMap<ReferenceRoot, ArrayAddressing>,
@@ -702,12 +708,12 @@ struct Initialization<'o> {
 }
 
 impl<'o> Initialization<'o> {
-    /// Creates an initialization pass over `references` and `extensions` with initial `states` and `addressing_by_root`.
+    /// Creates a pass over `references` and `extensions` with the initial coverage and addressing of each root.
     #[inline]
     fn new(
         references: &'o KernelReferenceSummary,
         extensions: &'o BTreeMap<InstructionId, ExtensionDeclaration>,
-        states: BTreeMap<ReferenceRoot, InitializedRanges>,
+        initialized_ranges_by_root: BTreeMap<ReferenceRoot, InitializedRanges>,
         addressing_by_root: BTreeMap<ReferenceRoot, ArrayAddressing>,
         zero_coordinates: BTreeSet<ValueId>,
         check_coverage: bool,
@@ -715,7 +721,7 @@ impl<'o> Initialization<'o> {
         Self {
             references,
             extensions,
-            states,
+            initialized_ranges_by_root,
             addressing_by_root,
             unmasked_accesses: Vec::new(),
             pending_copies: BTreeMap::new(),
@@ -824,7 +830,8 @@ impl<'o> Initialization<'o> {
                         let r#type = region.atoms()[instruction.outputs()[0].index()].r#type();
                         let ArrayIrType::Reference(r#type) = r#type.as_ref() else { unreachable!() };
                         let addressing = ArrayAddressing::new(r#type.referent().clone())?;
-                        self.states.insert(root, InitializedRanges::full(addressing.element_count()));
+                        self.initialized_ranges_by_root
+                            .insert(root, InitializedRanges::full(addressing.element_count()));
                         self.addressing_by_root.insert(root, addressing);
                     }
 
@@ -833,7 +840,7 @@ impl<'o> Initialization<'o> {
                 KernelOperation::Call(_) => unreachable!("validated by validate_kernel_structure"),
                 KernelOperation::Scratch(operation) => {
                     let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
-                    self.states.insert(root, InitializedRanges::default());
+                    self.initialized_ranges_by_root.insert(root, InitializedRanges::default());
                     self.addressing_by_root.insert(root, ArrayAddressing::new(operation.referent().clone())?);
                 }
                 KernelOperation::TileLoad(_) => {
@@ -872,7 +879,7 @@ impl<'o> Initialization<'o> {
                     self.pending_copies
                         .insert(token, PendingCopy { accesses: reservations, protocol: None, committed: false });
                     self.addressing_by_root.insert(token, ArrayAddressing::new(ArrayType::scalar(DataType::Token))?);
-                    self.states.insert(token, InitializedRanges::full(1));
+                    self.initialized_ranges_by_root.insert(token, InitializedRanges::full(1));
                 }
                 KernelOperation::Wait(_) => {
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
@@ -894,7 +901,7 @@ impl<'o> Initialization<'o> {
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
                     let original = analysis.root_of(value).unwrap();
                     let root = bindings.get(&original).copied().unwrap_or(original);
-                    self.states.get(&root).unwrap();
+                    self.initialized_ranges_by_root.get(&root).unwrap();
                 }
                 KernelOperation::Extension(_) => {
                     self.analyze_extension(region, instruction_id, bindings)?;
@@ -945,25 +952,25 @@ impl<'o> Initialization<'o> {
                 // Treat entering roots as initialized and forget the coordinates that ruled out this branch.
                 // Local allocations still start with their usual coverage. Discard the branch's writes and window
                 // requirements before returning to the path that actually executes.
-                let saved_states = take(&mut self.states);
+                let saved_ranges = take(&mut self.initialized_ranges_by_root);
                 let saved_zero_coordinates = take(&mut self.zero_coordinates);
                 let saved_unmasked_count = self.unmasked_accesses.len();
 
-                for &root in saved_states.keys() {
+                for &root in saved_ranges.keys() {
                     let count = self.addressing_by_root[&root].element_count();
-                    self.states.insert(root, InitializedRanges::full(count));
+                    self.initialized_ranges_by_root.insert(root, InitializedRanges::full(count));
                 }
 
                 self.analyze_region(branch, branch_bindings)?;
-                self.states = saved_states;
+                self.initialized_ranges_by_root = saved_ranges;
                 self.zero_coordinates = saved_zero_coordinates;
                 self.unmasked_accesses.truncate(saved_unmasked_count);
             } else {
                 // Only an unknown predicate needs a second copy of the entering coverage.
-                let entering = (taken.is_none() && position == 0).then(|| self.states.clone());
+                let entering = (taken.is_none() && position == 0).then(|| self.initialized_ranges_by_root.clone());
                 self.analyze_region(branch, branch_bindings)?;
                 if let Some(entering) = entering {
-                    first_branch = Some(replace(&mut self.states, entering));
+                    first_branch = Some(replace(&mut self.initialized_ranges_by_root, entering));
                 }
             }
 
@@ -975,10 +982,10 @@ impl<'o> Initialization<'o> {
             // A root absent from the other branch contributes no definite coverage.
             let empty = InitializedRanges::default();
             for (root, ranges) in &mut first {
-                ranges.intersect(self.states.get(root).unwrap_or(&empty));
+                ranges.intersect(self.initialized_ranges_by_root.get(root).unwrap_or(&empty));
             }
 
-            self.states = first;
+            self.initialized_ranges_by_root = first;
         }
 
         Ok(())
@@ -1025,11 +1032,11 @@ impl<'o> Initialization<'o> {
 
         let saved_values = replace(&mut self.value_bindings, condition_values);
         self.analyze_region(condition_region, &bindings[0])?;
-        let condition_state = self.states.clone();
+        let condition_ranges = self.initialized_ranges_by_root.clone();
         self.value_bindings = body_values;
         self.analyze_region(body_region, &bindings[1])?;
         self.value_bindings = saved_values;
-        self.states = condition_state;
+        self.initialized_ranges_by_root = condition_ranges;
 
         Ok(())
     }
@@ -1075,7 +1082,7 @@ impl<'o> Initialization<'o> {
                     );
                 }
                 self.addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
-                self.states.insert(root, InitializedRanges::default());
+                self.initialized_ranges_by_root.insert(root, InitializedRanges::default());
             }
             KernelExtensionMemorySemantics::Commit { completion_input_index: input_index, protocol }
             | KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, protocol } => {
@@ -1094,7 +1101,7 @@ impl<'o> Initialization<'o> {
                     });
                 }
                 self.validate_unreserved_root(root, instruction_id)?;
-                self.states.remove(&root);
+                self.initialized_ranges_by_root.remove(&root);
             }
         }
         Ok(())
@@ -1154,7 +1161,7 @@ impl<'o> Initialization<'o> {
                     self.validate_access_against_reservations(root, &(0..count), access.mode(), instruction_id)?;
                 }
 
-                if self.check_coverage && !writes_only && !self.states[&root].covers(&(0..count)) {
+                if self.check_coverage && !writes_only && !self.initialized_ranges_by_root[&root].covers(&(0..count)) {
                     return Err(KernelInitializationError::UnknownSelection {
                         instruction: instruction_id,
                         input_index: access.input_index(),
@@ -1257,7 +1264,7 @@ impl<'o> Initialization<'o> {
 
             let mut validate_range = |range: Range<usize>| {
                 self.validate_access_against_reservations(root, &range, access.mode(), instruction_id)?;
-                if self.check_coverage && !writes_only && !self.states[&root].covers(&range) {
+                if self.check_coverage && !writes_only && !self.initialized_ranges_by_root[&root].covers(&range) {
                     return Err(KernelInitializationError::UninitializedRead { instruction: instruction_id, root });
                 }
                 if establishes_write {
@@ -1291,11 +1298,11 @@ impl<'o> Initialization<'o> {
         }
 
         for (root, range) in writes {
-            self.states.get_mut(&root).unwrap().insert(range);
+            self.initialized_ranges_by_root.get_mut(&root).unwrap().insert(range);
         }
 
         for root in consumed_roots {
-            self.states.remove(&root);
+            self.initialized_ranges_by_root.remove(&root);
         }
 
         Ok(())
@@ -1330,7 +1337,7 @@ impl<'o> Initialization<'o> {
         }
 
         let pending = entry.remove();
-        self.states.remove(&token);
+        self.initialized_ranges_by_root.remove(&token);
 
         if !self.check_coverage {
             return Ok(());
@@ -1348,9 +1355,9 @@ impl<'o> Initialization<'o> {
             let addressing = &self.addressing_by_root[&root];
 
             // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
-            let state = self.states.get_mut(&root).unwrap();
+            let initialized_ranges = self.initialized_ranges_by_root.get_mut(&root).unwrap();
             for range in addressing.logical_element_ranges(&axes)? {
-                state.insert(range);
+                initialized_ranges.insert(range);
             }
         }
 
@@ -1527,7 +1534,7 @@ impl<'o> Initialization<'o> {
     ) -> (ReferenceRoot, Option<Vec<ArraySliceAxis>>) {
         let original = self.references.analysis().analysis().root_of(value).unwrap();
         let root = bindings.get(&original).copied().unwrap_or(original);
-        self.states.get(&root).unwrap();
+        self.initialized_ranges_by_root.get(&root).unwrap();
         let axes = self
             .references
             .path(instruction_id, input_index)
@@ -1814,23 +1821,21 @@ impl WindowOrder {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Structural checks on kernel regions used by the initialization analysis.
 trait RegionRefKernelStructureExtension {
     /// Kernel extension used by the operations in this region.
     type Extension: KernelExtension;
 
-    /// Validates this region and its descendants before checking the launch, even if the grid is empty or
-    /// needs specialization. Returns the extension declarations shared by all initialization cases.
-    /// Completion protocols are checked with the actual aliases and masks of each attachment.
+    /// Validates this region and its descendants before checking the launch, even if the grid is empty or needs
+    /// specialization. Returns the extension declarations shared by all initialization cases. Completion protocols
+    /// are checked with the actual aliases and masks of each attachment.
     fn validate_kernel_structure(
         self,
         references: &KernelReferenceSummary,
     ) -> Result<BTreeMap<InstructionId, ExtensionDeclaration>, KernelInitializationError>;
 
-    /// Checks operation support, loop bounds, and extension declarations in instruction order. Visits a shared
-    /// region at its first attachment and records each extension instruction once in `extensions`.
+    /// Checks operation support, loop bounds, and extension declarations in instruction order. Visits a shared region
+    /// at its first attachment and records each extension instruction once in `extensions`.
     fn validate_kernel_instructions(
         self,
         visited: &mut BTreeSet<RegionId>,
@@ -1838,9 +1843,9 @@ trait RegionRefKernelStructureExtension {
     ) -> Result<(), KernelInitializationError>;
 
     /// Checks that the extension at `instruction_id` has no attached regions and that its
-    /// [`KernelExtension::memory_semantics`] agree with its reference effects, aliases, and allocation types.
-    /// Commit and wait operations require a scalar completion token. Returns the validated semantics and
-    /// the accesses in declaration order.
+    /// [`KernelExtension::memory_semantics`] agree with its reference effects, aliases, and allocation types. Commit
+    /// and wait operations require a scalar completion token. Returns the validated semantics and the accesses in
+    /// declaration order.
     ///
     /// # Errors
     ///
@@ -1853,9 +1858,9 @@ trait RegionRefKernelStructureExtension {
         operation: &Self::Extension,
     ) -> Result<ExtensionDeclaration, KernelInitializationError>;
 
-    /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`]
-    /// if no such input can be proved. Cache the result relative to the region so that shared branches can
-    /// reuse it even when their callers pass different arguments.
+    /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`] if no
+    /// such input can be proved. Cache the result relative to the region so that shared branches can reuse it even when
+    /// their callers pass different arguments.
     fn forwarded_input_index(
         self,
         atom: AtomId,
@@ -1877,19 +1882,25 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
 
         // A shared region can receive two different roots at one call site and the same root twice at another.
         // Starting at the entry also lets a statically false mask suppress a conflicting access in a nested region.
-        let mut states = BTreeMap::new();
+        let mut initialized_ranges_by_root = BTreeMap::new();
         let mut addressing_by_root = BTreeMap::new();
         for (input_index, &input) in self.input_ids().iter().enumerate() {
             let r#type = self.atoms()[input.index()].r#type();
             if let ArrayIrType::Reference(reference) = r#type.as_ref() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index };
-                states.insert(root, InitializedRanges::default());
+                initialized_ranges_by_root.insert(root, InitializedRanges::default());
                 addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
             }
         }
 
-        let mut initialization =
-            Initialization::new(references, &extensions, states, addressing_by_root, BTreeSet::new(), false);
+        let mut initialization = Initialization::new(
+            references,
+            &extensions,
+            initialized_ranges_by_root,
+            addressing_by_root,
+            BTreeSet::new(),
+            false,
+        );
         initialization.analyze_region(self, &ReferenceBindings::new())?;
 
         Ok(extensions)
@@ -1950,15 +1961,18 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         operation: &Self::Extension,
     ) -> Result<ExtensionDeclaration, KernelInitializationError> {
         let instruction = &self.instructions()[instruction_id.index()];
-        let invalid = |message: &str| KernelInitializationError::InvalidExtension {
-            instruction: instruction_id,
-            message: message.to_owned(),
-        };
+
         if !instruction.regions().is_empty() {
-            return Err(invalid("nested extension regions are unsupported"));
+            return Err(KernelInitializationError::InvalidExtension {
+                instruction: instruction_id,
+                message: "nested extension regions are unsupported".to_owned(),
+            });
         }
 
-        let semantics = operation.memory_semantics().map_err(|error| invalid(&error.to_string()))?;
+        let semantics = operation.memory_semantics().map_err(|error| KernelInitializationError::InvalidExtension {
+            instruction: instruction_id,
+            message: error.to_string(),
+        })?;
         let effects = operation.effects();
         let mut allocations = effects.allocation_output_indices();
         let accesses = effects.reference_accesses().collect::<Vec<_>>();
@@ -1978,46 +1992,64 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         match semantics {
             KernelExtensionMemorySemantics::Synchronous => {
                 if allocations.next().is_some() || accesses.iter().any(|(_, mode)| mode.is_consuming()) {
-                    return Err(invalid("synchronous operations cannot allocate or consume references"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "synchronous operations cannot allocate or consume references".to_owned(),
+                    });
                 }
 
                 for (output, input_index) in aliases {
-                    let Some(&input) = instruction.inputs().get(input_index) else {
-                        return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
-                    };
-
                     let output_type = self.atoms()[output.index()].r#type();
-                    let input_type = self.atoms()[input.index()].r#type();
-                    let (ArrayIrType::Reference(output_reference), ArrayIrType::Reference(input_reference)) =
-                        (output_type.as_ref(), input_type.as_ref())
+                    let input_type =
+                        instruction.inputs().get(input_index).map(|input| self.atoms()[input.index()].r#type());
+                    let (ArrayIrType::Reference(output_reference), Some(ArrayIrType::Reference(input_reference))) =
+                        (output_type.as_ref(), input_type.as_deref())
                     else {
-                        return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
+                        return Err(KernelInitializationError::InvalidExtension {
+                            instruction: instruction_id,
+                            message: "synchronous reference aliases must pair reference inputs and outputs".to_owned(),
+                        });
                     };
 
                     let output = output_reference.referent();
                     let input = input_reference.referent();
                     if output.data_type() == DataType::Token || input.data_type() == DataType::Token {
-                        return Err(invalid("synchronous operations cannot alias token references"));
+                        return Err(KernelInitializationError::InvalidExtension {
+                            instruction: instruction_id,
+                            message: "synchronous operations cannot alias token references".to_owned(),
+                        });
                     }
 
                     if output.data_type() == DataType::Zero || input.data_type() == DataType::Zero {
-                        return Err(invalid("synchronous extensions require physical non-token reference aliases"));
+                        return Err(KernelInitializationError::InvalidExtension {
+                            instruction: instruction_id,
+                            message: "synchronous extensions require physical non-token reference aliases".to_owned(),
+                        });
                     }
 
                     if output.shape() != input.shape() {
-                        return Err(invalid("synchronous reference aliases must preserve the referent shape"));
+                        return Err(KernelInitializationError::InvalidExtension {
+                            instruction: instruction_id,
+                            message: "synchronous reference aliases must preserve the referent shape".to_owned(),
+                        });
                     }
                 }
             }
             KernelExtensionMemorySemantics::Allocation { output_index }
             | KernelExtensionMemorySemantics::Asynchronous { completion_output_index: output_index, .. } => {
                 if !allocations.eq([output_index]) || aliases.next().is_some() {
-                    return Err(invalid("classification requires exactly its declared allocation and no aliases"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "classification requires exactly its declared allocation and no aliases".to_owned(),
+                    });
                 }
 
                 let asynchronous = matches!(semantics, KernelExtensionMemorySemantics::Asynchronous { .. });
                 if (!asynchronous && !accesses.is_empty()) || accesses.iter().any(|(_, mode)| mode.is_consuming()) {
-                    return Err(invalid("allocation accesses do not match its initialization contract"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "allocation accesses do not match its initialization contract".to_owned(),
+                    });
                 }
 
                 // The core reference analysis checked that every allocation names a reference output.
@@ -2026,11 +2058,17 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                 let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
                 let referent = reference.referent();
                 if asynchronous && referent != &ArrayType::scalar(DataType::Token) {
-                    return Err(invalid("completion allocation must reference a scalar token"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "completion allocation must reference a scalar token".to_owned(),
+                    });
                 }
 
                 if !asynchronous && matches!(referent.data_type(), DataType::Token | DataType::Zero) {
-                    return Err(invalid("ordinary extension allocations require a physical non-token referent"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "ordinary extension allocations require a physical non-token referent".to_owned(),
+                    });
                 }
 
                 ArrayAddressing::new(referent.clone())?;
@@ -2040,14 +2078,20 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                     || accesses != [(input_index, ReferenceAccessMode::Read)]
                     || aliases.next().is_some()
                 {
-                    return Err(invalid("commit must read exactly its declared completion reference"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "commit must read exactly its declared completion reference".to_owned(),
+                    });
                 }
 
                 if operation
                     .reference_access_descriptor(input_index)
                     .is_none_or(|descriptor| !descriptor.transforms().is_empty())
                 {
-                    return Err(invalid("commit completion access cannot apply reference transforms"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "commit completion access cannot apply reference transforms".to_owned(),
+                    });
                 }
 
                 validate_completion_input(instruction.inputs()[input_index])?;
@@ -2058,7 +2102,10 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                     || accesses != [(input_index, ReferenceAccessMode::Consume)]
                     || aliases.next().is_some()
                 {
-                    return Err(invalid("wait or release must consume exactly its declared reference"));
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "wait or release must consume exactly its declared reference".to_owned(),
+                    });
                 }
 
                 if matches!(semantics, KernelExtensionMemorySemantics::Wait { .. }) {
@@ -2122,6 +2169,7 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         };
 
         forwarded_inputs.insert(value, index);
+
         Ok(index)
     }
 }
@@ -2133,6 +2181,7 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AXIS_INDEX_OPERATION_NAME, AddOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex,
         AxisIndexOperation, BroadcastOperation, COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME,

@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-kernels.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-kernels.svg"
+)]
+
 //! Portable kernels independent of any backend, which express a computation over blocks of arrays as an ordinary Ryft
 //! program that runs once per point of a logical grid.
 //!
@@ -58,14 +65,14 @@
 //!
 //! let vector = ArrayType::new_static(DataType::F32, [2]);
 //! let definition = add::definition(&vector, &vector).unwrap();
-//! let verified = definition.verify(1).unwrap();
+//! let verified = definition.verify().unwrap();
 //! assert_eq!(verified.definition().semantic_key().unwrap(), definition.semantic_key().unwrap());
 //! ```
 //!
 //! The [`kernel`](ryft_macros::kernel) macro replaces the annotated function with a callable of the same name and a
 //! module that contains a `definition` function. The callable takes values of any [`KernelCall`] type. It interprets
 //! concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
-//! [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
+//! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
 //! tracers in `ryft-xla`, where the compilation options of the XLA session select the compiler adapter that compiles
 //! the kernel). Zero-input kernels can also be staged explicitly through [`call_kernel_in`]. The `definition` function
@@ -212,10 +219,13 @@
 //! # Qualification and Execution Bounds
 //!
 //! [`KernelDefinition::verify`] and host interpretation both check the body and launch through
-//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`]. The `maximum_programs` argument limits
-//! grid enumeration and the number of carry axis cases, and is independent of kernel identity. After
-//! prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes its mapping
-//! and each grid coordinate supplies at most one block axis, or when the parameter is not write-only, its mapping
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`]. The default verification budget is
+//! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`]. Use [`KernelDefinition::verify_with_limit`] to set a different
+//! `maximum_programs` for one verification. It limits grid enumeration and the number of carry axis cases, and is
+//! independent of kernel identity.
+//!
+//! After prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes
+//! its mapping and each grid coordinate supplies at most one block axis, or if it is not write-only, its mapping
 //! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead
 //! instructions), and its non-atomic mutations leave at most one varying grid axis unseparated, which must then be
 //! sequential. For example, diagonal element starts `(i, i)` with blocks of one element yield
@@ -229,7 +239,7 @@
 //!
 //! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`](ryft_macros::kernel)
 //! callable uses for host arrays and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a
-//! [`KernelCallOperation`] uses with [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], replays every grid point
+//! [`KernelCallOperation`] uses with [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`], replays every grid point
 //! without a step limit, because kernel bodies admit only bounded loops. [`KernelDefinition::interpret_with_options`]
 //! and [`KernelDefinition::interpret_with_trace`] cap the number of grid points before qualification, whether or not a
 //! parameter is enumerated, and optionally cap the replay steps (i.e., operation bindings and region entries) of the
@@ -292,10 +302,12 @@ pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
 };
-pub use initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
+pub use initialization::{
+    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
+};
 pub use interpretation::{
-    DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,
-    KernelInterpretationError, KernelTraceAccess, KernelTraceEntry,
+    DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions, KernelInterpretationError, KernelTraceAccess,
+    KernelTraceEntry,
 };
 pub use mappings::{BlockMapping, BlockMappingError, BlockWindow, BoundaryPolicy};
 pub use memory::{

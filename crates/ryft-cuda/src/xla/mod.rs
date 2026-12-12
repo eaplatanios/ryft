@@ -1575,7 +1575,7 @@ mod tests {
         let adapter = CudaKernelCustomCallAdapter::from_parameters("ryft.test.ready", parameters.clone());
         assert_eq!(adapter.parameters(), parameters);
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let parameter_types = vec![
             CudaKernelParameterType::Scalar(CudaScalarType::I32),
             CudaKernelParameterType::Scalar(CudaScalarType::U32),
@@ -1639,7 +1639,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_from_custom_call() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
         let compiled = CompiledKernel::from_output(&verified, b"ready configuration", &artifact, &adapter).unwrap();
@@ -1670,8 +1670,8 @@ mod tests {
             references[0].write(&value)
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
-        let other = other.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
+        let other = other.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
         let raw = adapter.custom_call(&verified, &artifact).unwrap();
@@ -1763,7 +1763,7 @@ mod tests {
             .unwrap();
             let definition: KernelDefinition =
                 KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             let compiled = CompiledKernel::from_output(&verified, b"layout", &artifact, &adapter).unwrap();
             let operation = compiled.custom_call();
             assert_eq!(operation.input_layouts(), &[layout.clone(), layout.clone()]);
@@ -1866,7 +1866,7 @@ mod tests {
                 references[0].write(&value)
             })
             .unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             let raw = adapter.custom_call(&verified, &artifact).unwrap();
             assert_eq!(CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap().0, adapter);
             let rebuild = |outputs: Vec<ArrayType>| {
@@ -1906,7 +1906,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_from_custom_call_rejects_corruption() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let operation = CustomCallOperation::new("ryft.test.ready", vec![])
             .with_attribute("ryft.cuda.metadata", "{}")
             .with_attribute("ryft.cuda.image", vec![1u8])
@@ -1920,7 +1920,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_from_custom_call_rejects_invalid_envelope() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         let original = adapter.custom_call(&verified, &artifact([CudaKernelParameterType::DevicePointer])).unwrap();
         let rejection =
@@ -2061,7 +2061,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_with_row_major_layouts() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let original = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
         let adapter = original.clone().with_row_major_layouts(true);
@@ -2103,7 +2103,7 @@ mod tests {
             references[0].write(&value)
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]).with_assertions(true);
         assert!(adapter.assertions());
@@ -2128,7 +2128,7 @@ mod tests {
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.custom", [0]);
         assert_eq!(adapter.target_name(), "ryft.test.custom");
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let output = artifact([CudaKernelParameterType::DevicePointer]);
         for invalid_target in ["", "ryft.test\0bad"] {
             assert!(matches!(
@@ -2176,7 +2176,7 @@ mod tests {
             references[2].write(&references[1].read()?)
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [2, 0, 1]);
         assert_eq!(
             adapter.argument_bindings(&verified).unwrap(),
@@ -2235,7 +2235,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_custom_call() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         let compiled = CompiledKernel::from_output(&verified, b"identity", &artifact, &adapter).unwrap();
@@ -2291,7 +2291,7 @@ mod tests {
                 .unwrap();
             let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
             let definition = KernelDefinition::new(logical, body).unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             assert!(matches!(
                 adapter.custom_call(&verified, &output),
                 Err(KernelCallError::Invalid { message }) if message == expected,
@@ -2316,7 +2316,7 @@ mod tests {
         .unwrap();
         let boundary_assertion: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(boundary_assertion.body().effects().classes(), EffectClasses::NONE);
-        let verified = boundary_assertion.verify(2).unwrap();
+        let verified = boundary_assertion.verify().unwrap();
         assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
         assert!(matches!(
             adapter.custom_call(&verified, &output),
@@ -2334,7 +2334,7 @@ mod tests {
             whole_array_parameter(ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly).unwrap();
         let boolean_call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![boolean_declaration]).unwrap();
         let boolean_definition: KernelDefinition = KernelDefinition::trace(boolean_call, |_| Ok(())).unwrap();
-        let boolean_verified = boolean_definition.verify(1).unwrap();
+        let boolean_verified = boolean_definition.verify().unwrap();
         let boolean_operation = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0])
             .custom_call(&boolean_verified, &artifact([CudaKernelParameterType::DevicePointer]))
             .unwrap();
@@ -2349,7 +2349,7 @@ mod tests {
             let declaration = whole_array_parameter(array, KernelParameterAccess::ReadOnly).unwrap();
             let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![declaration]).unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             let artifact = artifact([CudaKernelParameterType::DevicePointer]);
             let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
             assert!(matches!(
@@ -2374,7 +2374,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         assert!(matches!(
             adapter.custom_call(&verified, &artifact([CudaKernelParameterType::DevicePointer])),
@@ -2386,7 +2386,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_custom_call_rejects_physical_mapping() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let pointer = artifact([CudaKernelParameterType::DevicePointer]);
         let invalid = CudaKernelCustomCallAdapter::new("ryft.test.ready", [1]);
         assert!(matches!(
@@ -2597,7 +2597,7 @@ mod tests {
             CudaKernelAbi::new("ryft.kernel.pointer", 1, vec![CudaKernelParameterType::DevicePointer]).unwrap(),
         )
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let raw = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0])
             .custom_call(&verified, &artifact)
             .unwrap();
@@ -2714,7 +2714,7 @@ mod tests {
     #[test]
     fn test_cuda_envelope_decode_rejects_mismatched_image_before_and_after_valid_image() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let operation = adapter.custom_call(&verified, &artifact).unwrap();
@@ -2749,7 +2749,7 @@ mod tests {
     #[test]
     fn test_cuda_envelope_large_image_and_transport_limits() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         let small = artifact([CudaKernelParameterType::DevicePointer]);
         let valid_envelope = envelope(&adapter.custom_call(&verified, &small).unwrap());
@@ -2787,7 +2787,7 @@ mod tests {
     #[test]
     fn test_cuda_envelope_validate_frame() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]).with_assertions(true);
         let operation = adapter.custom_call(&verified, &artifact([CudaKernelParameterType::DevicePointer])).unwrap();
         let envelope = envelope(&operation);
@@ -3034,7 +3034,7 @@ mod tests {
             .runtime_extensions(RuntimeExtensions::new().with_provider(provider)?)
             .build()?;
         let kernel = definition();
-        let verified = kernel.verify(1).unwrap();
+        let verified = kernel.verify().unwrap();
         let raw = CudaKernelCustomCallAdapter::new(target, [0])
             .custom_call(&verified, &artifact([CudaKernelParameterType::DevicePointer]))?;
         // Omit `with_input_output_alias` so XLA allocates distinct input and output buffers for a `ReadWrite` binding.
@@ -3081,7 +3081,7 @@ mod tests {
         )?;
         let session = Session::builder().client(client).build()?;
         let kernel = definition();
-        let verified = kernel.verify(1).unwrap();
+        let verified = kernel.verify().unwrap();
         let raw = CudaKernelCustomCallAdapter::new(target, [0])
             .custom_call(&verified, &artifact([CudaKernelParameterType::DevicePointer]))?;
         let input =

@@ -1,4 +1,10 @@
 #![allow(clippy::missing_safety_doc)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-pjrt.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-pjrt.svg"
+)]
 
 use std::borrow::Cow;
 use std::collections::HashMap;

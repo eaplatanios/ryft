@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-xla.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-xla.svg"
+)]
+
 //! XLA backend of `ryft`, which stages `ryft-core` programs, lowers them to StableHLO and Shardy MLIR, and compiles
 //! and executes them through PJRT.
 //!

@@ -1650,7 +1650,7 @@ mod gpu {
     #[test]
     fn test_attention_wgmma_module() {
         let definition = attention_definition(DataType::F16, 64, 64, 16);
-        let kernel = definition.verify(1024).unwrap();
+        let kernel = definition.verify().unwrap();
         let context = ryft_mlir::Context::new();
         let target = Target::new(9, 0)
             .unwrap()
@@ -1851,7 +1851,7 @@ mod cutile {
             case.name,
             hex::encode(Sha256::digest(case.definition.semantic_key().unwrap()))
         );
-        let verified = case.definition.verify(1024).unwrap();
+        let verified = case.definition.verify_with_limit(1024).unwrap();
         let output = verified.compile(&compiler, &target, &options, &schedule).unwrap();
         let binding =
             KernelCompilerBinding::new(compiler, target, options, schedule, CuTileCustomCallAdapter, 1024).unwrap();
@@ -2535,7 +2535,7 @@ mod cutile {
             references[0].write(&input)
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/tileiras"));
         let result = compiler.admit(
             &verified,
@@ -2553,7 +2553,7 @@ mod cutile {
     #[test]
     fn test_highest_precision_admission() {
         let case = highest_precision_case();
-        let verified = case.definition.verify(1).unwrap();
+        let verified = case.definition.verify().unwrap();
         let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/tileiras"));
         let result = compiler.admit(
             &verified,
@@ -2587,7 +2587,7 @@ mod cutile {
         let mut cases = typed_cases();
         cases.push(masked_matmul_case(precision_case()));
         for case in cases {
-            let verified = case.definition.verify(1024).unwrap();
+            let verified = case.definition.verify().unwrap();
             verified
                 .compile(&compiler, &target, &CuTileOptions::default(), &KernelSchedule::default())
                 .unwrap_or_else(|error| panic!("cuTile compilation of {} failed: {error}", case.name));
@@ -2677,7 +2677,7 @@ mod tuning {
         let mut runner = SessionKernelTuningRunner::new(
             &session,
             CompilationOptions::new(mesh.clone()),
-            &case.definition.verify(1024).unwrap(),
+            &case.definition.verify_with_limit(1024).unwrap(),
             compiler.clone(),
             target.clone(),
             options.clone(),
@@ -3141,7 +3141,7 @@ mod triton {
     fn test_cuda_and_rocm_embed_read_write_alias() {
         let vector = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector_sum_in_place::definition(&vector, &vector, &vector).unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let ptx = indoc! {r#"
             .version 7.0
             .target sm_80
@@ -3315,7 +3315,7 @@ mod triton {
         for (architecture, definition) in
             [("gfx908", &vector), ("gfx90a", &vector), ("gfx942", &vector), ("gfx942", &dot)]
         {
-            let verified = definition.verify(1024).unwrap();
+            let verified = definition.verify().unwrap();
             let output = verified
                 .compile(
                     &compiler,
@@ -3339,7 +3339,7 @@ mod triton {
     #[test]
     fn test_unsupported_scratch() {
         let case = async_copy_case(&[67]);
-        let verified = case.definition.verify(1024).unwrap();
+        let verified = case.definition.verify().unwrap();
         let compiler = Compiler::new();
         assert!(matches!(
             compiler.admit(
@@ -3356,7 +3356,7 @@ mod triton {
     #[test]
     fn test_highest_precision_admission() {
         let case = highest_precision_case();
-        let verified = case.definition.verify(1024).unwrap();
+        let verified = case.definition.verify().unwrap();
         match Compiler::new().admit(
             &verified,
             &Target::Cuda { major: 12, minor: 1 },
@@ -3540,7 +3540,7 @@ mod adapters {
             gather_block::definition(&ArrayType::new_static(DataType::F32, [512]), &ArrayType::scalar(DataType::I32))
                 .unwrap();
         assert!(matches!(
-            definition.verify(1024),
+            definition.verify(),
             Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" }),
         ));
 
@@ -3633,7 +3633,7 @@ mod adapters {
         let actual = definitions()
             .iter()
             .map(|(name, definition)| {
-                let kernel = definition.verify(1024).unwrap();
+                let kernel = definition.verify().unwrap();
                 (*name, [mosaic(&kernel), triton(&kernel), cutile(&kernel)])
             })
             .collect::<Vec<_>>();

@@ -425,7 +425,7 @@ mod tests {
     fn test_lowering_nvfp4() {
         let context = Context::new();
         let definition = definition(true, false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let module = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -466,7 +466,7 @@ mod tests {
     fn test_lowering_nvfp4_sparse() {
         let context = Context::new();
         let definition = definition(true, true);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let source = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -505,7 +505,7 @@ mod tests {
         let context = Context::new();
         for sparse in [false, true] {
             let definition = definition(false, sparse);
-            let kernel = definition.verify(1).unwrap();
+            let kernel = definition.verify().unwrap();
             let source = Compiler
                 .module(
                     &context,

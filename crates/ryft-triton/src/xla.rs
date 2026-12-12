@@ -351,10 +351,10 @@ mod tests {
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let verified = definition.verify(1024).unwrap();
+        let verified = definition.verify().unwrap();
         let changed_type = ArrayType::new_static(DataType::F32, [257]);
         let changed = vector::definition(&changed_type, &changed_type).unwrap();
-        let changed = changed.verify(1024).unwrap();
+        let changed = changed.verify().unwrap();
         for (target, expected_target) in [
             (Target::Cuda { major: 12, minor: 1 }, CUDA_KERNEL_CUSTOM_CALL_TARGET),
             (Target::Rocm { architecture: "gfx942".into() }, ROCM_KERNEL_CUSTOM_CALL_TARGET),
@@ -436,7 +436,7 @@ mod tests {
         let tuner = KernelTuner::new(Some(Arc::new(DiskCache::open(directory.path()).unwrap())));
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let kernel = definition.verify(1024).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::Cuda { major: 12, minor: 1 };
         let facts = KernelExecutionFacts::new(
             "CUDA",

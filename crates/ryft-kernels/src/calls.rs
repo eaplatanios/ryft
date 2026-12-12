@@ -82,7 +82,7 @@ use ryft_core::{
 
 use crate::authoring::validate_kernel_call;
 use crate::grids::{Grid, GridError, SerializedGridAxis};
-use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::serialization::KernelSerializationError;
@@ -388,7 +388,7 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 ///   - The grid retains an unspecialized dynamic extent, or an empty grid accompanies a non-empty write-only output.
 ///   - A parameter's [`BlockMapping`] cannot prove from the grid extents, the mapping output bounds, and the full
 ///     array shape that [`BlockMapping::evaluate`] succeeds for every grid point.
-///   - Static qualification may run out of [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], the budget that
+///   - Static qualification may run out of [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`], the budget that
 ///     staging verifies with, because the grid has more points than that and qualifying a parameter enumerates them,
 ///     or because the launch has more carry cases than that. The call alone decides this, so every read-write parameter
 ///     counts as one that the body writes non-atomically, and a call may declare the assertion although the
@@ -998,7 +998,7 @@ impl KernelCallOperation {
         if has_dynamic_grid
             || has_uncovered_empty_launch
             || has_partial_windows
-            || (!is_verified && self.may_exceed_qualification_limit(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS))
+            || (!is_verified && self.may_exceed_qualification_limit(DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS))
         {
             classes.union(EffectClasses::single(EffectClass::OrderedAssertion))
         } else {
@@ -3610,7 +3610,7 @@ mod tests {
             )
             .unwrap()
         };
-        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         let programs = maximum + 1;
         let unwritten = shifted(programs, KernelParameterAccess::WriteOnly);
         assert_eq!(unwritten.parameters()[0].mapping().tiling_axes(), None);
@@ -4149,7 +4149,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_partial_evaluation_qualification_limit() {
         // The offset prevents a tiling proof, so qualification must enumerate more than the default budget allows.
-        let programs = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS + 1;
+        let programs = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS + 1;
         let call = mapped_call(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
             vec![(
@@ -4169,11 +4169,11 @@ mod tests {
         let specialized = definition.specialize_prefetch(std::slice::from_ref(&one)).unwrap();
         let limit = KernelInitializationError::QualificationLimit {
             programs,
-            maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+            maximum: DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
         };
-        assert_eq!(specialized.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(), limit);
+        assert_eq!(specialized.verify().unwrap_err(), limit);
         assert_eq!(
-            specialized.verify(programs).unwrap_err(),
+            specialized.verify_with_limit(programs).unwrap_err(),
             KernelInitializationError::IncompleteBody { parameter: 0 },
         );
 

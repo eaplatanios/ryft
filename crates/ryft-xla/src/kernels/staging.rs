@@ -40,10 +40,10 @@ use ryft_core::{
     Value, ZeroOperation,
 };
 use ryft_kernels::{
-    DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelBatch, KernelCall, KernelCallFamily, KernelCallOperation,
-    KernelCompiler, KernelDefinition, KernelError, KernelExtension as PortableKernelExtension,
-    KernelExtensionMemorySemantics, KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule,
-    KernelTransformError, NoKernelExtension, validate_kernel_call,
+    KernelBatch, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
+    KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
+    KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
+    NoKernelExtension, validate_kernel_call,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -821,7 +821,7 @@ where
     // for a qualification that the call alone cannot predict to finish, which verifying the definition discharges.
     let mut effects = definition.effects();
     if effects.classes().contains(EffectClass::OrderedAssertion) {
-        match definition.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
+        match definition.verify() {
             Ok(verified) => effects = verified.effects(),
             Err(error) if error.is_deferrable() => {}
             Err(error) => return Err(ProgramError::custom(error)),
@@ -1186,7 +1186,7 @@ impl KernelCompilerBinding {
                 .map_operations(|operation| operation.clone().map_extension(Extension::try_from))
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
-            let verified = definition.verify(maximum_programs)?;
+            let verified = definition.verify_with_limit(maximum_programs)?;
             let output = CompiledKernel::compile_with_configuration(
                 &verified,
                 &compiler,
@@ -2267,9 +2267,10 @@ mod tests {
         StagedFunction, StagedProgram, StagingContext, TransferToMemoryOperation, WhileOperation,
     };
     use ryft_kernels::{
-        BlockMapping, BoundaryPolicy, Grid, GridAxis, KERNEL_CALL_OPERATION_NAME, KernelCallContext,
-        KernelCompilationError, KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow,
-        TileLoadOperation, VerifiedKernel, call_kernel_in, mapped_call, scratch, whole_array_parameter,
+        BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
+        KERNEL_CALL_OPERATION_NAME, KernelCallContext, KernelCompilationError, KernelInitializationError,
+        KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel, call_kernel_in,
+        mapped_call, scratch, whole_array_parameter,
     };
     use sha2::{Digest, Sha256};
 
@@ -5828,7 +5829,7 @@ mod tests {
     fn test_stage_kernel_with_fallback_qualification_assertion() {
         // The call cannot prove that overlapping windows are safe until verification sees that the body never
         // writes them. A reversed copy has no affine proof, so its assertion survives beyond the verification budget.
-        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         let stage = |programs: usize, is_reversed: bool, reads_scratch: bool| {
             let vector = ArrayType::new_static(DataType::F32, [programs + 1]);
             let (block_extent, start) = if is_reversed {
@@ -6516,7 +6517,7 @@ mod tests {
             "}
             .trim_end(),
         );
-        let verified = portable.verify(1).unwrap();
+        let verified = portable.verify().unwrap();
         let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
             &Compiler,
             &FixtureTarget::Available,

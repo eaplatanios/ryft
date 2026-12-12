@@ -222,12 +222,12 @@ impl KernelAotBundle {
 
     /// Compiles a capture-free portable kernel using ordinary XLA staging, caching, analysis, and persistence.
     ///
-    /// [`KernelDefinition::verify`] requires a static grid and specialized scalar prefetch inputs. Verification, effect
-    /// validation, source serialization, and input sharding validation precede compiler invocation. `options` must
-    /// select a kernel compiler or inherit one from `session` and cannot enable profile-guided optimization. Kernels
-    /// with only write-only parameters need no inputs. Unsupported source codecs or PJRT serialization return explicit
-    /// errors without selecting a fallback. `maximum_programs` bounds source verification. The adapter's own deadlines
-    /// still apply to native compilation.
+    /// [`KernelDefinition::verify_with_limit`] requires a static grid and specialized scalar prefetch inputs.
+    /// Verification, effect validation, source serialization, and input sharding validation precede compilation.
+    /// `options` must select a kernel compiler or inherit one from `session` and cannot enable profile-guided
+    /// optimization. Kernels with only write-only parameters need no inputs. Unsupported source codecs or PJRT
+    /// serialization return explicit errors without selecting a fallback. `maximum_programs` bounds source
+    /// verification. The adapter's own deadlines still apply to native compilation.
     ///
     /// # Errors
     ///
@@ -242,7 +242,7 @@ impl KernelAotBundle {
         options: CompilationOptions,
         maximum_programs: usize,
     ) -> Result<Self, KernelAotError> {
-        let verified = definition.verify(maximum_programs)?;
+        let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
         validate_kernel_effects(&effects)?;
         if options.profile_guided_optimization().is_some() {
@@ -365,7 +365,7 @@ impl KernelAotBundle {
         }
         let manifest: Manifest = serde_json::from_slice(sections[0])?;
         let definition: KernelDefinition = serde_json::from_slice(sections[1])?;
-        let verified = definition.verify(maximum_programs)?;
+        let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
         validate_kernel_effects(&effects)?;
         let semantic_digest = Self::semantic_digest(&definition)?;
@@ -873,7 +873,7 @@ pub(super) mod tests {
 
     /// Packages a verified definition with opaque bytes. Only fixtures that replace the executable can load it.
     fn bundle(definition: KernelDefinition) -> KernelAotBundle {
-        let verified = definition.verify(2).unwrap();
+        let verified = definition.verify().unwrap();
         let configuration = binding(1).configuration().to_vec();
         let report = report_for(&definition, &configuration);
         KernelAotBundle {

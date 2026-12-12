@@ -79,7 +79,7 @@
 //!   - [`KernelDefinition::interpret`] bounds the work of [launch qualification](crate::initialization), including
 //!     grid enumeration and analysis of first and later cases for carried windows. Replay has no step limit.
 //!     Ordinary [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` uses the same path with
-//!     [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`].
+//!     [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`].
 //!   - [`KernelDefinition::interpret_with_options`] applies the grid point limit, optional step limit, and numerical
 //!     checks of [`KernelDebugOptions`] without recording a trace. Exceeding the grid point limit produces
 //!     [`KernelInterpretationError::ProgramLimit`] before qualification, even for a grid that needs no enumeration.
@@ -133,8 +133,8 @@ use ryft_core::{
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelParameter};
 use crate::initialization::{
-    KernelInitializationError, RegionRefKernelInitializationExtension, is_unsupported_portable_operation,
-    slice_axes_overlap,
+    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
+    is_unsupported_portable_operation, slice_axes_overlap,
 };
 use crate::mappings::BoundaryPolicy;
 use crate::memory::{KernelMemoryError, MaskedStoreOperation, WINDOW_MASK_OPERATION_NAME};
@@ -234,15 +234,6 @@ pub enum KernelInterpretationError {
 /// semantic identity.
 pub const DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS: usize = 1_000_000;
 
-/// Default qualification budget for [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` and
-/// [`KernelCall`](crate::authoring::KernelCall) on host arrays. Staging, batching, and partial evaluation use the
-/// same budget when deciding whether a call can fail qualification. [`KernelDefinition::interpret`] and
-/// [`KernelDefinition::verify`] accept an explicit budget.
-///
-/// [`KernelDebugOptions`] also uses this default as a hard cap on the number of grid points. The limit affects
-/// neither the kernel's semantic identity nor its device launch limits.
-pub const DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS: usize = 10_000;
-
 /// Debugging choices that affect only host interpretation through [`KernelDefinition::interpret_with_options`],
 /// [`KernelDefinition::interpret_with_trace`], [`KernelDefinition::interpret_interleavings`], and
 /// [`KernelDefinition::interpret_random_interleavings`]. Mandatory bounds, race, and initialization validation cannot
@@ -270,12 +261,12 @@ pub struct KernelDebugOptions {
 }
 
 impl KernelDebugOptions {
-    /// Limits replay to [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] grid points and
+    /// Limits replay to [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] grid points and
     /// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS`] steps. Numerical checks and trace filtering are disabled.
     #[inline]
     pub const fn new() -> Self {
         Self {
-            maximum_programs: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+            maximum_programs: DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
             maximum_steps: Some(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS),
             nan_checks: false,
             infinity_checks: false,
@@ -286,7 +277,7 @@ impl KernelDebugOptions {
     /// Returns these options with `maximum_programs` as the maximum logical grid size admitted before qualification
     /// or storage allocation. A launch with more grid points fails with [`KernelInterpretationError::ProgramLimit`],
     /// even when qualification would not enumerate them. The default is
-    /// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`].
+    /// [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`].
     #[inline]
     pub const fn with_maximum_programs(mut self, maximum_programs: usize) -> Self {
         self.maximum_programs = maximum_programs;
@@ -1085,7 +1076,7 @@ where
             let definition = KernelDefinition::<Extension>::new(self.clone(), driver.region(0)?.to_program())
                 .map_err(ProgramError::custom)?;
             return definition
-                .interpret(arrays, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS)
+                .interpret(arrays, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS)
                 .map(|outputs| outputs.into_iter().map(ArrayIrValue::Array).collect());
         }
 
@@ -1097,7 +1088,7 @@ where
             context,
             &driver,
             inputs,
-            &KernelExecutionOptions::new(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS),
+            &KernelExecutionOptions::new(DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS),
         )
     }
 }
@@ -5463,7 +5454,7 @@ mod tests {
         assert_eq!(
             options,
             KernelDebugOptions {
-                maximum_programs: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+                maximum_programs: DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
                 maximum_steps: Some(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS),
                 nan_checks: false,
                 infinity_checks: false,
@@ -5525,7 +5516,7 @@ mod tests {
 
     #[test]
     fn test_kernel_debug_options_maximum_programs() {
-        assert_eq!(KernelDebugOptions::new().maximum_programs(), DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS);
+        assert_eq!(KernelDebugOptions::new().maximum_programs(), DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS);
         assert_eq!(KernelDebugOptions::new().with_maximum_programs(0).maximum_programs(), 0);
     }
 

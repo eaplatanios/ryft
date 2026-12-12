@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn test_compiler_module() {
         let definition = scalar_definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let context = Context::new();
         let module = Compiler
             .module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn test_compiler_admit() {
         let definition = scalar_definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
         Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(matches!(
@@ -643,7 +643,7 @@ mod tests {
         let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));
         assert_invalid_wgmma(Compiler.admit(&verified, &blackwell, &wgmma, &KernelSchedule::default()));
         let unsupported = sqrt_definition();
-        let verified = unsupported.verify(1).unwrap();
+        let verified = unsupported.verify().unwrap();
         assert_unsupported_sqrt(Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()));
     }
 
@@ -654,7 +654,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let (options, schedule) = (Options::default(), KernelSchedule::default());
         let definition = copy_definition(ArrayType::scalar(DataType::I16));
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
                 if owner == "ryft_mosaic::kernels::gpu"
@@ -662,14 +662,14 @@ mod tests {
                                      f32, and f64 array elements"
                     && capability == "Mosaic GPU lowering"));
         let definition = copy_definition(ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: false }));
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
                 if owner == "ryft_mosaic::kernels::gpu"
                     && requested == "requires device-resident arrays"
                     && capability == "Mosaic GPU lowering"));
         let definition = scalar_definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));
         assert_invalid_wgmma(Compiler.admit(&verified, &blackwell, &wgmma, &schedule));
     }
@@ -819,7 +819,7 @@ mod tests {
     #[test]
     fn test_compiler_compile() {
         let definition = scalar_definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
         let output = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
@@ -843,7 +843,7 @@ mod tests {
         // failure like admission does.
         let target = Target::new(9, 0).unwrap();
         let definition = scalar_definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let schedule = KernelSchedule::default().with_maximum_scratch_bytes(15);
         assert!(matches!(
             Compiler.compile(&verified, &target, &Options::default(), &schedule),
@@ -857,7 +857,7 @@ mod tests {
         assert_invalid_wgmma(Compiler.compile(&verified, &blackwell, &wgmma, &KernelSchedule::default()));
         assert_invalid_wgmma(verified.compile(&Compiler, &blackwell, &wgmma, &KernelSchedule::default()));
         let unsupported = sqrt_definition();
-        let verified = unsupported.verify(1).unwrap();
+        let verified = unsupported.verify().unwrap();
         assert_unsupported_sqrt(Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()));
         assert_unsupported_sqrt(verified.compile(&Compiler, &target, &Options::default(), &KernelSchedule::default()));
     }
@@ -882,7 +882,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let output = Compiler
             .compile(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();

@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-checkpoints.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-checkpoints.svg"
+)]
+
 //! Checkpoints for Ryft parameter structures.
 //!
 //! By default the crate depends on `ryft-core` only among the Ryft crates and works with host

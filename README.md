@@ -1,7 +1,11 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logos/ryft-dark.svg">
-    <img src="assets/logos/ryft.svg" alt="Ryft" width="288">
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-dark.svg">
+    <img
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft.svg"
+      alt="Ryft" width="288">
   </picture>
 </h1>
 

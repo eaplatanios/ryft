@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -285,7 +285,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_boundary() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
@@ -313,7 +313,7 @@ mod tests {
         })
         .unwrap();
         let output = other
-            .verify(1)
+            .verify()
             .unwrap()
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();

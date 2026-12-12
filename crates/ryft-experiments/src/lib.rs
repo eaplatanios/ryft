@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-experiments.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-experiments.svg"
+)]
+
 //! End-to-end experiments that combine the models of `ryft-models` and the optimizers of `ryft-optimizers` with the
 //! XLA backend of `ryft-xla`.
 //!

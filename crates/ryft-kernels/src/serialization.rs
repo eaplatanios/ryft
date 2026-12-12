@@ -301,8 +301,7 @@ mod tests {
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelParameter};
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
-    use crate::initialization::KernelInitializationError;
-    use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+    use crate::initialization::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError};
     use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
     use crate::memory::{
         AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation,
@@ -1309,7 +1308,7 @@ mod tests {
         assert_ne!(decoded.semantic_key().unwrap(), checked.semantic_key().unwrap());
 
         // Decoding accepts the in-bounds store. Launch qualification still requires the entire output to be written.
-        assert_eq!(decoded.verify(1).unwrap_err(), KernelInitializationError::IncompleteBody { parameter: 1 });
+        assert_eq!(decoded.verify().unwrap_err(), KernelInitializationError::IncompleteBody { parameter: 1 });
     }
 
     #[test]
@@ -2287,7 +2286,7 @@ mod tests {
         for literal in [bf16_array, f8_array, i4_array] {
             let definition = literal_definition(literal.clone());
             let decoded = roundtrip(&definition);
-            let output = decoded.interpret(vec![], DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap();
+            let output = decoded.interpret(vec![], DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS).unwrap();
             assert_eq!(output.len(), 1);
             assert_eq!(output[0].r#type(), literal.r#type());
             assert_eq!(output[0].logical_bytes(), literal.logical_bytes());
@@ -2302,7 +2301,7 @@ mod tests {
         let decoded = roundtrip(&definition);
         let expected = Array::matrix(2, 3, vec![30f32, 36., 42., 66., 81., 96.]).unwrap();
         assert_eq!(
-            decoded.interpret(vec![left, right], DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS),
+            decoded.interpret(vec![left, right], DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS),
             Ok(vec![expected]),
         );
         assert_eq!(decoded.body().regions().len(), definition.body().regions().len());

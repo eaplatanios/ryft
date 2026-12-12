@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-optimizers.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-optimizers.svg"
+)]
+
 //! Composable gradient-based optimizers over [`Parameterized`] structures, in the style of
 //! [Optax](https://optax.readthedocs.io/).
 //!

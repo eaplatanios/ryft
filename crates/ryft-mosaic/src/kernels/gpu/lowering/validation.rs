@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn test_plan_new() {
         let definition = definition();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let plan =
             Plan::new(&kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(plan.argument_types, vec![ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn test_plan_new_tma_resources() {
         let definition = tma_definition(1);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let options = Options::default().with_tma(true);
         let plan = Plan::new(&kernel, &Target::new(12, 1).unwrap(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(plan.tma_copies.len(), 1);
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn test_plan_new_tma_parameter_limit() {
         let definition = tma_definition(32);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         assert!(matches!(
             Plan::new(&kernel, &Target::new(12, 1).unwrap(), &Options::default().with_tma(true),
                 &KernelSchedule::default()),
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn test_plan_new_tmem_resources() {
         let definition = tmem_definition(&[256, 256]);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
@@ -759,7 +759,7 @@ mod tests {
             Err(Error::SharedMemory { required: 32, maximum: 31 }),
         ));
         let definition = tmem_definition(&[512, 32]);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         assert!(matches!(
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
@@ -770,7 +770,7 @@ mod tests {
     #[test]
     fn test_plan_new_tmem_cluster_membership() {
         let definition = tmem_definition(&[32]);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let target =
             Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
         assert!(matches!(
@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn test_plan_new_tmem_scale_copy() {
         let definition = scale_definition(DataType::F8E8M0FNU, true, true);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
@@ -798,7 +798,7 @@ mod tests {
         let definition = scale_definition(DataType::F8E8M0FNU, false, true);
         let region = RegionId::new(0);
         assert_eq!(
-            definition.verify(1).map(|_| ()),
+            definition.verify().map(|_| ()),
             Err(KernelInitializationError::IncompatibleCompletion {
                 instruction: InstructionId::new(region, 3),
                 token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 2), output_index: 0 },
@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn test_plan_new_tmem_signed_scale_storage() {
         let definition = scale_definition(DataType::F8E4M3FN, true, true);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(plan.shared_memory_bytes, 1408);
@@ -833,7 +833,7 @@ mod tests {
         // The scales are written and never released. An allocation that nothing accesses is dead work, which a
         // definition does not hold.
         let definition = scale_definition(DataType::F8E8M0FNU, true, false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         assert!(matches!(
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()),
@@ -851,7 +851,7 @@ mod tests {
         .unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let plan =
             Plan::new(&kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(plan.grid_extents, vec![2, 0]);
@@ -889,7 +889,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let kernel = definition.verify(1).unwrap();
+            let kernel = definition.verify().unwrap();
             let target = Target::new(9, 0).unwrap();
             let schedule = KernelSchedule::default();
             Plan::new(&kernel, &target, &Options::default().with_maximum_instructions(required), &schedule).unwrap();

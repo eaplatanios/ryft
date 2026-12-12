@@ -696,7 +696,7 @@ mod tests {
             })
             .unwrap()
         };
-        let verify = |definition: &KernelDefinition<GpuOperation>| definition.verify(1).map(|_| ());
+        let verify = |definition: &KernelDefinition<GpuOperation>| definition.verify().map(|_| ());
         let region = RegionId::new(0);
         let incompatible = |instruction, token| KernelInitializationError::IncompatibleCompletion {
             instruction: InstructionId::new(region, instruction),

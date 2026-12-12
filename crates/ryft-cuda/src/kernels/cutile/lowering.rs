@@ -2596,10 +2596,9 @@ mod tests {
         .unwrap()
     }
 
-    /// Lowers `definition`, whose grid has at most `maximum_programs` programs, on `sm_121` with default options and
-    /// schedule.
-    fn lowered(definition: &KernelDefinition, maximum_programs: usize) -> TileIr {
-        let kernel = definition.verify(maximum_programs).unwrap();
+    /// Verifies and lowers `definition` on `sm_121` with the default options and schedule.
+    fn lowered(definition: &KernelDefinition) -> TileIr {
+        let kernel = definition.verify().unwrap();
         lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default()).unwrap()
     }
 
@@ -2644,7 +2643,7 @@ mod tests {
 
     /// Returns the operation and reason of the admission failure of `definition` on `sm_121`.
     fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         match lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default()) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
@@ -2766,7 +2765,7 @@ mod tests {
     fn array_body_on(operation: ArrayOperation<Array>, types: &[ArrayType], target: Target) -> Result<String, Error> {
         let output = operation.infer_output_types(types, &[]).unwrap().remove(0);
         let definition = fragment_definition(&operation, types, &output).unwrap();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let lowered = lower(&kernel, target, &Options::default(), &KernelSchedule::default())?;
         Ok(slice_body(lowered.text(), output.rank()))
     }
@@ -2806,7 +2805,7 @@ mod tests {
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, scalar], None).unwrap();
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let lowered = lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default())?;
         Ok(slice_body(lowered.text(), 0))
     }
@@ -2904,15 +2903,15 @@ mod tests {
     #[test]
     fn test_tile_ir_bytecode() {
         let definition = scalar_copy(vec![], false);
-        let bytecode = lowered(&definition, 1).bytecode().to_vec();
+        let bytecode = lowered(&definition).bytecode().to_vec();
         assert_eq!(&bytecode[..8], &[0x7f, b'T', b'i', b'l', b'e', b'I', b'R', 0x00]);
-        assert_eq!(bytecode, lowered(&definition, 1).bytecode());
-        assert_ne!(bytecode, lowered(&scalar_copy(vec![], true), 1).bytecode());
+        assert_eq!(bytecode, lowered(&definition).bytecode());
+        assert_ne!(bytecode, lowered(&scalar_copy(vec![], true)).bytecode());
     }
 
     #[test]
     fn test_tile_ir_grid() {
-        assert_eq!(lowered(&scalar_copy(vec![], false), 1).grid(), [1, 1, 1]);
+        assert_eq!(lowered(&scalar_copy(vec![], false)).grid(), [1, 1, 1]);
         let axes = vec![GridAxis::parallel(2usize), GridAxis::sequential(5usize), GridAxis::parallel(3usize)];
         let r#type = ArrayType::new_static(DataType::F32, [2, 3]);
         let window = ParameterWindow::BlockIndices {
@@ -2927,19 +2926,19 @@ mod tests {
         let operation = mapped_call(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
-        assert_eq!(lowered(&definition, 30).grid(), [6, 1, 1]);
+        assert_eq!(lowered(&definition).grid(), [6, 1, 1]);
     }
 
     #[test]
     fn test_tile_ir_parameters() {
-        let lowered = lowered(&scalar_copy(vec![], false), 1);
+        let lowered = lowered(&scalar_copy(vec![], false));
         let parameters = vec![Parameter::from_type(&ArrayType::scalar(DataType::F32)).unwrap(); 2];
         assert_eq!(lowered.parameters(), parameters);
     }
 
     #[test]
     fn test_tile_ir_into_parameters() {
-        let lowered = lowered(&scalar_copy(vec![], false), 1);
+        let lowered = lowered(&scalar_copy(vec![], false));
         let parameters = vec![Parameter::from_type(&ArrayType::scalar(DataType::F32)).unwrap(); 2];
         assert_eq!(lowered.into_parameters(), parameters);
     }
@@ -2947,7 +2946,7 @@ mod tests {
     #[test]
     fn test_tile_ir_text() {
         let definition = scalar_copy(vec![], false);
-        let lowered = lowered(&definition, 1);
+        let lowered = lowered(&definition);
         assert_eq!(
             lowered.text(),
             indoc! {"
@@ -2997,7 +2996,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
@@ -3208,7 +3207,7 @@ mod tests {
     fn test_lower_memory_ordering() {
         // The second load waits for the first store, and the second store waits for the join of both.
         assert_eq!(
-            lowered(&scalar_copy(vec![], true), 1).text(),
+            lowered(&scalar_copy(vec![], true)).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -3270,7 +3269,7 @@ mod tests {
         let input = Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 6), Ok(vec![input]));
         assert_eq!(
-            lowered(&definition, 6).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
@@ -3413,7 +3412,7 @@ mod tests {
     #[test]
     fn test_lower_options_and_target_capabilities() {
         let empty_definition = empty_grid_kernel(vec![]);
-        let empty = empty_definition.verify(1).unwrap();
+        let empty = empty_definition.verify().unwrap();
         let options = Options::default().with_worker_warps(Some(8)).unwrap().with_occupancy(Some(2)).unwrap();
         let hinted = lower(&empty, default_target(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(
@@ -3486,8 +3485,8 @@ mod tests {
               }
             }
         "};
-        assert_eq!(lowered(&scalar_copy(vec![GridAxis::parallel(0usize)], true), 1).text(), expected);
-        assert_eq!(lowered(&scalar_copy(vec![GridAxis::sequential(0usize)], true), 1).text(), expected);
+        assert_eq!(lowered(&scalar_copy(vec![GridAxis::parallel(0usize)], true)).text(), expected);
+        assert_eq!(lowered(&scalar_copy(vec![GridAxis::sequential(0usize)], true)).text(), expected);
     }
 
     #[test]
@@ -3527,7 +3526,7 @@ mod tests {
         let product = Array::matrix(2, 2, vec![7f32, 10.0, 19.0, 22.0]).unwrap();
         assert_eq!(definition.interpret(vec![left, right], 2), Ok(vec![product]));
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
@@ -3909,7 +3908,7 @@ mod tests {
         let input = Array::vector(vec![3i32, 7]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![input]));
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i32>>, \
@@ -3984,7 +3983,7 @@ mod tests {
     #[test]
     fn test_lower_scratch_budget() {
         let definition = scalar_copy(vec![], false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         assert!(matches!(
             lower(
                 &kernel,
@@ -4007,7 +4006,7 @@ mod tests {
             KernelDefinition::trace(unspecialized_call, |(references, _)| references[0].write(&references[0].read()?))
                 .unwrap();
         assert_eq!(
-            unspecialized.verify(1).unwrap_err(),
+            unspecialized.verify().unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
 
@@ -4029,7 +4028,7 @@ mod tests {
         )
         .unwrap();
         let boundary_assertion = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
-        let verified = boundary_assertion.verify(2).unwrap();
+        let verified = boundary_assertion.verify().unwrap();
         assert!(matches!(
             lower(&verified, default_target(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "kernel_call", reason })
@@ -4040,7 +4039,7 @@ mod tests {
     #[test]
     fn test_lower_signature_budget() {
         let definition = scalar_copy(vec![], false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let options = Options::default().with_maximum_instructions(1).unwrap();
         assert!(matches!(
             lower(&kernel, default_target(), &options, &KernelSchedule::default()),
@@ -4051,7 +4050,7 @@ mod tests {
     #[test]
     fn test_lower_batched_folded_transforms() {
         let definition = scalar_copy(vec![], false).batched(2, &[Some(0), Some(0)], 2).unwrap();
-        let lowered = lowered(&definition, 2);
+        let lowered = lowered(&definition);
         assert_eq!(lowered.grid(), [2, 1, 1]);
         assert_eq!(
             lowered.parameters(),
@@ -4077,7 +4076,7 @@ mod tests {
         .unwrap();
         let definition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -4104,7 +4103,7 @@ mod tests {
             vec![GridAxis::parallel(0usize)],
             vec![GridAxis::sequential(0usize)],
         ] {
-            assert_eq!(lowered(&empty_grid_kernel(axes), 1).text(), empty);
+            assert_eq!(lowered(&empty_grid_kernel(axes)).text(), empty);
         }
         assert_eq!(
             rejection(&empty_grid_kernel(vec![GridAxis::sequential(2usize); 17])),
@@ -4121,7 +4120,7 @@ mod tests {
         let slice = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 4, 1)] };
         let definition = tile_load_definition(BoundaryPolicy::Masked, 2, vec![slice; 205]);
         // Every slice clips its limit once, so the module grows linearly with the number of slices.
-        let text = lowered(&definition, 1).text().to_owned();
+        let text = lowered(&definition).text().to_owned();
         assert_eq!(text.lines().filter(|line| line.contains(" = mini ")).count(), 205);
     }
 
@@ -4206,7 +4205,7 @@ mod tests {
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 3], vec![]).unwrap()).unwrap();
         assert_eq!(
-            slice_body(lowered(&definition, 1).text(), 0),
+            slice_body(lowered(&definition).text(), 0),
             indoc! {"
                 %0 = constant <i64: 2000000000> : tile<i64>
                 %1 = constant <i64: 2000000005> : tile<i64>
@@ -4261,7 +4260,7 @@ mod tests {
             .unwrap();
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
-        assert_eq!(slice_body(lowered(&definition, 1).text(), 0), "%0 = constant <i64: 5> : tile<i64>\n");
+        assert_eq!(slice_body(lowered(&definition).text(), 0), "%0 = constant <i64: 5> : tile<i64>\n");
     }
 
     #[test]
@@ -4289,10 +4288,7 @@ mod tests {
         };
         let unbounded = DimensionBounds::unbounded();
         let u32_definition = define(DataType::U32, unbounded);
-        assert_eq!(
-            slice_body(lowered(&u32_definition, 1).text(), 0),
-            "%1 = exti %0 unsigned : tile<i32> -> tile<i64>\n",
-        );
+        assert_eq!(slice_body(lowered(&u32_definition).text(), 0), "%1 = exti %0 unsigned : tile<i32> -> tile<i64>\n");
         let disjoint = DimensionBounds::at_least(i32::MAX as usize + 1);
         let reason = "checked dimension decoding requires a qualified failure path";
         for (data_type, bounds) in [(DataType::I32, unbounded), (DataType::U64, unbounded)] {
@@ -4318,7 +4314,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -4356,7 +4352,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -4408,7 +4404,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -4504,7 +4500,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -4627,7 +4623,7 @@ mod tests {
                 accumulate(context, &references[0], &update, BoundaryPolicy::InBounds)
             })
             .unwrap();
-            assert_eq!(lowered(&definition, 1).text(), expected_text);
+            assert_eq!(lowered(&definition).text(), expected_text);
         }
     }
 
@@ -4666,7 +4662,7 @@ mod tests {
             assert_eq!(definition.interpret(inputs, 1), Ok(vec![expected.clone(), expected]));
         }
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i1>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -4863,7 +4859,7 @@ mod tests {
             assert_eq!(definition.interpret(inputs, 1), Ok(vec![Array::scalar(expected).unwrap()]));
         }
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i1>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i32>>, \
@@ -4970,7 +4966,7 @@ mod tests {
         let definition =
             KernelDefinition::new(call, entry.build(vec![], vec![Placeholder; 3], vec![]).unwrap()).unwrap();
         assert_eq!(
-            lowered(&definition, 8).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i1>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i64>>, \
@@ -5146,7 +5142,7 @@ mod tests {
         let expected = Array::vector(vec![15f32, 24.0, 1.0, -3.0]).unwrap();
         assert_eq!(definition.interpret(vec![scale, offset, initial], 1), Ok(vec![expected]));
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -5387,7 +5383,7 @@ mod tests {
         let entry = entry.build(vec![], vec![Placeholder], vec![]).unwrap();
         let definition = KernelDefinition::new(call, entry).unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i1>>, %1: tile<i32>, %2: tile<i32>) {
@@ -5599,7 +5595,7 @@ mod tests {
         // for the element beyond the source view.
         let definition = tile_load_definition(BoundaryPolicy::Masked, 3, vec![]);
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -5685,16 +5681,16 @@ mod tests {
     fn test_lower_tile_load_boundaries() {
         // An in-bounds load whose start bounds prove a wholly valid window lowers like the masked load of that window.
         assert_eq!(
-            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 2, vec![]), 1).text(),
-            lowered(&tile_load_definition(BoundaryPolicy::Masked, 2, vec![]), 1).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 2, vec![])).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::Masked, 2, vec![])).text(),
         );
 
         // Bounds apply to the selected view of extent 3 rather than to the whole source, so the window at element 2 of
         // that view is rejected even though it lies inside the source.
         let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
         assert_eq!(
-            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 1, slice()), 1).text(),
-            lowered(&tile_load_definition(BoundaryPolicy::Masked, 1, slice()), 1).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 1, slice())).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::Masked, 1, slice())).text(),
         );
         assert_eq!(
             rejection(&tile_load_definition(BoundaryPolicy::InBounds, 2, slice())),
@@ -5703,7 +5699,7 @@ mod tests {
 
         // A masked window that starts beyond the view consists entirely of padding.
         assert_eq!(
-            lowered(&tile_load_definition(BoundaryPolicy::Masked, 4, vec![]), 1).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::Masked, 4, vec![])).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -5894,7 +5890,7 @@ mod tests {
         let in_bounds_reason =
             "in-bounds tile stores require start bounds that prove the window lies inside the destination view";
         assert_eq!(
-            lowered(&tile_store_definition(BoundaryPolicy::Masked, 3, vec![]), 1).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::Masked, 3, vec![])).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -5938,13 +5934,13 @@ mod tests {
             "},
         );
         assert_eq!(
-            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 2, vec![]), 1).text(),
-            lowered(&tile_store_definition(BoundaryPolicy::Masked, 2, vec![]), 1).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 2, vec![])).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::Masked, 2, vec![])).text(),
         );
         let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
         assert_eq!(
-            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 1, slice()), 1).text(),
-            lowered(&tile_store_definition(BoundaryPolicy::Masked, 1, slice()), 1).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 1, slice())).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::Masked, 1, slice())).text(),
         );
         assert_eq!(
             rejection(&tile_store_definition(BoundaryPolicy::InBounds, 3, vec![])),
@@ -5977,7 +5973,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -6088,7 +6084,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -6175,7 +6171,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
@@ -6298,7 +6294,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i1>>, \
@@ -6394,7 +6390,7 @@ mod tests {
         let atomic_definition =
             KernelDefinition::new(atomic_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         assert_eq!(
-            lowered(&atomic_definition, 1).text(),
+            lowered(&atomic_definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<i64>>, %1: tile<i32>, %2: tile<i32>) {
@@ -6458,7 +6454,7 @@ mod tests {
         let masked_definition =
             KernelDefinition::new(masked_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         assert_eq!(
-            lowered(&masked_definition, 1).text(),
+            lowered(&masked_definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>) {
@@ -6520,7 +6516,7 @@ mod tests {
             .unwrap();
         let bf16_definition =
             KernelDefinition::new(bf16_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        let bf16_kernel = bf16_definition.verify(1).unwrap();
+        let bf16_kernel = bf16_definition.verify().unwrap();
         assert_eq!(
             lower(&bf16_kernel, Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap()
@@ -6565,7 +6561,7 @@ mod tests {
             .unwrap();
         let bf16_masked_definition =
             KernelDefinition::new(bf16_masked_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        let bf16_masked_kernel = bf16_masked_definition.verify(1).unwrap();
+        let bf16_masked_kernel = bf16_masked_definition.verify().unwrap();
         assert!(matches!(
             lower(&bf16_masked_kernel, Target::new(8, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "masked_atomic_add_update", reason })
@@ -6620,7 +6616,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            lowered(&definition, 2).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i1>>, \
@@ -6713,7 +6709,7 @@ mod tests {
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap()
         };
         let scalar_mask = build_mask(ArrayType::scalar(DataType::F32), ArrayType::scalar(DataType::Boolean), vec![]);
-        assert_eq!(slice_body(lowered(&scalar_mask, 1).text(), 0), "%0 = constant <i1: 1> : tile<i1>\n");
+        assert_eq!(slice_body(lowered(&scalar_mask).text(), 0), "%0 = constant <i1: 1> : tile<i1>\n");
 
         let indexed_mask = build_mask(
             ArrayType::new_static(DataType::F32, [4]),
@@ -6721,7 +6717,7 @@ mod tests {
             vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(2) }],
         );
         assert_eq!(
-            slice_body(lowered(&indexed_mask, 1).text(), 0),
+            slice_body(lowered(&indexed_mask).text(), 0),
             indoc! {"
                 %0 = constant <i64: 0> : tile<i64>
                 %1 = constant <i64: 2> : tile<i64>
@@ -6739,7 +6735,7 @@ mod tests {
             vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }],
         );
         assert_eq!(
-            slice_body(lowered(&sliced_mask, 1).text(), 1),
+            slice_body(lowered(&sliced_mask).text(), 1),
             indoc! {"
                 %0 = constant <i64: 0> : tile<i64>
                 %1 = constant <i64: 1> : tile<i64>
@@ -6774,7 +6770,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            slice_body(lowered(&sliced_then_indexed_mask, 1).text(), 0),
+            slice_body(lowered(&sliced_then_indexed_mask).text(), 0),
             indoc! {"
                 %0 = constant <i64: 0> : tile<i64>
                 %1 = constant <i64: 1> : tile<i64>
@@ -7097,7 +7093,7 @@ mod tests {
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
         assert_eq!(
-            lowered(&definition, 1).text(),
+            lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
@@ -7517,7 +7513,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            slice_body(lowered(&single_emission, 1).text(), 0),
+            slice_body(lowered(&single_emission).text(), 0),
             indoc! {"
                 %2 = addf %0, %1 : tile<f32>
                 %3 = cmpf not_equal unordered %2, %2 : tile<f32> -> tile<i1>
@@ -8019,7 +8015,7 @@ mod tests {
         .unwrap();
         assert!(
             lower(
-                &large_not.verify(1).unwrap(),
+                &large_not.verify().unwrap(),
                 Target::new(12, 1).unwrap(),
                 &Options::default().with_maximum_instructions(16).unwrap(),
                 &KernelSchedule::default(),
@@ -9130,7 +9126,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            slice_body(lowered(&transpose_then_reshape, 1).text(), 1),
+            slice_body(lowered(&transpose_then_reshape).text(), 1),
             indoc! {"
                 %1 = permute %0 [1, 0] : tile<2x2xf32> -> tile<2x2xf32>
                 %2 = reshape %1 : tile<2x2xf32> -> tile<4xf32>

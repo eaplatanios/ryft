@@ -1,7 +1,11 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mosaic-wordmark-dark.svg">
-    <img src="../../assets/logos/ryft-mosaic-wordmark.svg" alt="ryft-mosaic" width="467">
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-mosaic-wordmark-dark.svg">
+    <img
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-mosaic-wordmark.svg"
+      alt="ryft-mosaic" width="467">
   </picture>
 </h1>
 
@@ -36,7 +40,7 @@ native alignment. The XLA integration checks exact compute capability, pinned CU
 argument layout; the native compilation provider validates the installed PTX assembler and driver. The source
 configuration key includes the pinned XLA/JAX revisions and Mosaic serialization versions.
 
-Call `definition.verify(maximum_programs)` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect
+Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect
 verified MLIR, or compile it to obtain binary source and its exact hash. XLA execution is configured separately
 through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla` feature enables together with the
 `GpuOperation` conversions for `ryft_xla` staging. Macro-authored vector addition, reduction and tiled matrix

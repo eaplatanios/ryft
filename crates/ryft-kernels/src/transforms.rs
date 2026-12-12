@@ -38,7 +38,7 @@
 //!     that input, which only an explicit sharing request through [`KernelDefinition::batched`] may waive.
 //!
 //! The batched call and body are rebuilt through their canonical constructors. [`KernelDefinition::batched`] and
-//! [`KernelDefinition::batched_inputs`] call [`KernelDefinition::verify`] on the result. Their unverified
+//! [`KernelDefinition::batched_inputs`] call [`KernelDefinition::verify_with_limit`] on the result. Their unverified
 //! counterparts leave qualification to the caller so that staging can apply its usual [`validate_kernel_call`] policy.
 //!
 //! # Composition with Ordinary Batching
@@ -155,7 +155,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         maximum_programs: usize,
     ) -> Result<Self, KernelTransformError> {
         let definition = self.batched_unverified(batch_size, axes)?;
-        definition.verify(maximum_programs)?;
+        definition.verify_with_limit(maximum_programs)?;
         Ok(definition)
     }
 
@@ -267,7 +267,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Write-only results acquire a leading batch axis, and read-write results retain the axis of their input. Unlike
     /// the explicit axes of [`KernelDefinition::batched`], the derived axes never share a read-write input that the
     /// body mutates, so such an input must already carry a batch axis whenever a batch is formed. With entirely
-    /// replicated inputs, the definition is checked with [`Self::verify`] and returned unchanged together with
+    /// replicated inputs, [`Self::verify_with_limit`] checks the definition, which is returned unchanged with
     /// replicated result axes. Kernel batching adds a grid axis whose extent is the batch size. This axis requires
     /// a static extent because the launch has no sealed program boundary to transport a dynamic one. Every batch
     /// item uses the same statically shaped block windows.
@@ -291,7 +291,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// [`KernelTransformError::Unsupported`] when a mapped input has a dynamic batch extent or has a batch extent that
     /// differs from that of another input, or when a batch is formed and a read-write parameter that the body mutates
     /// receives a replicated input, and otherwise the errors of [`KernelDefinition::batched`] and
-    /// [`Self::verify`].
+    /// [`Self::verify_with_limit`].
     #[inline]
     pub fn batched_inputs<V: Value<Type = ArrayIrType>>(
         &self,
@@ -299,7 +299,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         maximum_programs: usize,
     ) -> Result<(Self, Vec<Option<usize>>), KernelTransformError> {
         let (definition, axes) = self.batched_inputs_unverified(inputs, None)?;
-        definition.verify(maximum_programs)?;
+        definition.verify_with_limit(maximum_programs)?;
         Ok((definition, axes))
     }
 
@@ -1030,7 +1030,8 @@ mod tests {
         scratch, tile_load, tile_store, whole_array_parameter, zeros,
     };
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
-    use crate::interpretation::{DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelDebugOptions};
+    use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
+    use crate::interpretation::KernelDebugOptions;
     use crate::mappings::BoundaryPolicy;
     use crate::memory::{
         AsyncCopyOperation, MaskedLoadOperation, MaskedStoreOperation, WAIT_OPERATION_NAME, WaitOperation,
@@ -2236,20 +2237,20 @@ mod tests {
     fn test_kernel_definition_batched_unverified() {
         // The original launch fits the staging budget. Adding a second item defers the executable proof to a
         // consumer with a larger budget and keeps the ordered assertion on the call.
-        let programs = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS / 2 + 1;
+        let programs = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS / 2 + 1;
         let definition = reversed_copy_definition(programs);
         assert!(!definition.operation().effects().classes().contains(EffectClass::OrderedAssertion));
         assert_eq!(
-            definition.batched(2, &[Some(0)], DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).map(|_| ()),
+            definition.batched(2, &[Some(0)], DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS).map(|_| ()),
             Err(KernelTransformError::Initialization(KernelInitializationError::QualificationLimit {
                 programs: 2 * programs,
-                maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+                maximum: DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
             })),
         );
         let batched = definition.batched_unverified(2, &[Some(0)]).unwrap();
         assert!(batched.operation().effects().classes().contains(EffectClass::OrderedAssertion));
         assert_eq!(validate_kernel_call(&batched), Ok(()));
-        assert_eq!(batched.verify(2 * programs).map(|_| ()), Ok(()));
+        assert_eq!(batched.verify_with_limit(2 * programs).map(|_| ()), Ok(()));
     }
 
     #[test]
@@ -2435,7 +2436,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         let (unverified, axes) = definition.batched_inputs_unverified::<TestValue>(&[], Some(2)).unwrap();
         assert_eq!(axes, vec![Some(0)]);
-        assert_eq!(unverified.verify(2).unwrap_err(), KernelInitializationError::IncompleteBody { parameter: 0 });
+        assert_eq!(unverified.verify().unwrap_err(), KernelInitializationError::IncompleteBody { parameter: 0 });
     }
 
     #[test]
@@ -3007,7 +3008,7 @@ mod tests {
     #[test]
     fn test_kernel_operation_batch_mapped_qualification_budget() {
         // The new grid axis doubles the number of points that qualification must enumerate.
-        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS / 2;
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS / 2;
         for (programs, deferred) in [(maximum, false), (maximum + 1, true)] {
             let last = programs - 1;
             let definition = reversed_copy_definition(programs);
@@ -3051,7 +3052,7 @@ mod tests {
     #[test]
     fn test_kernel_operation_batch_replicated_qualification_budget() {
         // A positive replicated batch keeps the original grid and defers qualification at the original limit.
-        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         for (programs, deferred) in [(maximum, false), (maximum + 1, true)] {
             let last = programs - 1;
             let definition = reversed_copy_definition(programs);

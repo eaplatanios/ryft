@@ -1,7 +1,11 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-kernels-wordmark-dark.svg">
-    <img src="../../assets/logos/ryft-kernels-wordmark.svg" alt="ryft-kernels" width="472">
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-kernels-wordmark-dark.svg">
+    <img
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-kernels-wordmark.svg"
+      alt="ryft-kernels" width="472">
   </picture>
 </h1>
 
@@ -107,8 +111,12 @@ because their writes never overlap.
 
 - **On the host**, the [interpreter](src/interpretation.rs) runs the body once per grid point and returns the output
   arrays. Use `KernelDefinition::interpret_with_trace` to inspect the operations and memory accesses at each grid point.
-- **For a device**, call `definition.verify(maximum_programs)` to get a `VerifiedKernel`. Its `compile` method uses
+- **For a device**, call `definition.verify()` to get a `VerifiedKernel`. Its `compile` method uses
   a [`KernelCompiler`](src/compilation.rs) to check target support and compile the kernel for that device.
+
+Ryft can check many tiled kernels without visiting every grid point. If verification needs to examine more points
+than the default budget allows, it returns `KernelInitializationError::QualificationLimit`. Use
+`definition.verify_with_limit(maximum_programs)` to choose a different budget.
 
 With [`ryft-xla`](../ryft-xla/src/kernels), calling `square_samples` on a traced value records the kernel call in the
 surrounding program. The XLA session selects the compiler adapter when it prepares that program for execution.

@@ -978,7 +978,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
                 .unwrap()
@@ -1189,7 +1189,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
                 .unwrap()

@@ -1,7 +1,11 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mlir-wordmark-dark.svg">
-    <img src="../../assets/logos/ryft-mlir-wordmark.svg" alt="ryft-mlir" width="364">
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-mlir-wordmark-dark.svg">
+    <img
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-mlir-wordmark.svg"
+      alt="ryft-mlir" width="364">
   </picture>
 </h1>
 

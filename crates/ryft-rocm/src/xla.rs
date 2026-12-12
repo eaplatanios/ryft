@@ -655,7 +655,7 @@ mod tests {
     fn test_rocm_kernel_custom_call_adapter_from_custom_call() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let vector_definition = vector::definition(&r#type, &r#type).unwrap();
-        let verified = vector_definition.verify(1).unwrap();
+        let verified = vector_definition.verify().unwrap();
         let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
         let artifact = artifact();
         let operation = adapter.custom_call(&verified, &artifact).unwrap();
@@ -678,7 +678,7 @@ mod tests {
                 if message == "incomplete or mistyped kernel identity annotations",
         ));
         let other = definition();
-        let other_verified = other.verify(1).unwrap();
+        let other_verified = other.verify().unwrap();
         assert!(matches!(
             RocmKernelCustomCallAdapter::from_custom_call(&other_verified, compiled.custom_call()),
             Err(KernelCallError::Invalid { message })
@@ -743,7 +743,7 @@ mod tests {
     fn test_rocm_kernel_custom_call_adapter_custom_call() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let operation = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
             .custom_call(&verified, &artifact())
             .unwrap();
@@ -776,7 +776,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let operation = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
             .custom_call(&verified, &artifact())
             .unwrap();
@@ -797,7 +797,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         assert!(matches!(
             RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
                 .custom_call(&verified, &artifact()),
@@ -814,7 +814,7 @@ mod tests {
             .with_launch_dimensions(RocmKernelLaunchDimensions::new([2, 1, 1], [256, 1, 1], 0).unwrap())
             .unwrap();
         assert!(matches!(RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
-            .custom_call(&definition.verify(1).unwrap(), &artifact),
+            .custom_call(&definition.verify().unwrap(), &artifact),
             Err(KernelCallError::Invalid { message })
                 if message == "rocm artifact grid differs from the verified parallel grid"));
     }
@@ -837,7 +837,7 @@ mod tests {
                 .unwrap();
             let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
             let definition = KernelDefinition::new(logical, body).unwrap();
-            let verified = definition.verify(1).unwrap();
+            let verified = definition.verify().unwrap();
             let result = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
                 .custom_call(&verified, &artifact());
             assert!(matches!(result,
@@ -862,7 +862,7 @@ mod tests {
         .unwrap();
         let boundary_assertion: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(boundary_assertion.body().effects().classes(), EffectClasses::NONE);
-        let verified = boundary_assertion.verify(2).unwrap();
+        let verified = boundary_assertion.verify().unwrap();
         assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
         assert!(matches!(
             RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
@@ -874,7 +874,7 @@ mod tests {
     #[test]
     fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_aliases() {
         let definition = definition();
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
         assert!(matches!(adapter.custom_call(&verified, &artifact()), Err(KernelCallError::Invalid { message })
             if message == "rocm custom call adapter requires specialized prefetch and no read-write aliases"));

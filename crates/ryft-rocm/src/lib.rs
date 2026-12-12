@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-rocm.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-rocm.svg"
+)]
+
 //! Concrete HIP HSACO loading and asynchronous kernel submission.
 //!
 //! The caller owns device allocations, streams and execution completion. The launcher retains loaded modules and

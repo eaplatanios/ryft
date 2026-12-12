@@ -764,7 +764,7 @@ mod tests {
         let compiler = Compiler::new().with_cancellation(cancellation);
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let kernel = definition.verify(1024).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::Cuda { major: 12, minor: 1 };
         assert!(matches!(
             compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()),
@@ -829,7 +829,7 @@ mod tests {
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
         let definition = matrix::definition(&r#type, &r#type).unwrap();
-        let verified = definition.verify(1024).unwrap();
+        let verified = definition.verify().unwrap();
         assert!(matches!(
             compiler.admit(
                 &verified,
@@ -864,7 +864,7 @@ mod tests {
             local.operation().input_types(),
             vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [3, 2]))],
         );
-        let verified = local.verify(16).unwrap();
+        let verified = local.verify().unwrap();
         let admission = Compiler::new().admit(
             &verified,
             &Target::Cuda { major: 12, minor: 1 },
@@ -888,7 +888,7 @@ mod tests {
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [0]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let verified = definition.verify(1024).unwrap();
+        let verified = definition.verify().unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default();
         for target in [Target::Cuda { major: 12, minor: 1 }, Target::Rocm { architecture: "gfx942".into() }] {
@@ -923,7 +923,7 @@ mod tests {
             )
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
-            let verified = definition.verify(1024).unwrap();
+            let verified = definition.verify().unwrap();
             assert!(Compiler::validate_boundary(&verified, &Target::Cuda { major: 12, minor: 1 }).is_ok());
             if count == 64 {
                 assert!(Compiler::validate_boundary(&verified, &target).is_ok());
@@ -954,7 +954,7 @@ mod tests {
         let compiler = Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()).unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let kernel = definition.verify(1024).unwrap();
+        let kernel = definition.verify().unwrap();
         assert!(matches!(compiler.compile(&kernel, &Target::Cuda { major: 12, minor: 1 },
             &Options::default(), &KernelSchedule::default()),
             Err(KernelCompilationError::Compiler(Error::Invalid { message }))
@@ -970,7 +970,7 @@ mod tests {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let original = definition.body().to_string();
-        let kernel = definition.verify(1024).unwrap();
+        let kernel = definition.verify().unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default();
         for target in [
@@ -1022,7 +1022,7 @@ mod tests {
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let kernel = definition.verify(1024).unwrap();
+        let kernel = definition.verify().unwrap();
         let target = Target::Cuda { major: 12, minor: 1 };
         let schedule = KernelSchedule::default();
         // One element per thread keeps this fixture's diagnostics focused on output validation.

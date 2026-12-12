@@ -43,7 +43,9 @@ use thiserror::Error;
 use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
 
 use crate::calls::KernelDefinition;
-use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
+use crate::initialization::{
+    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
+};
 use crate::operations::{KernelExtension, NoKernelExtension};
 
 /// Compiler admission and invocation failures, distinct from invalid core semantics. Rejections distinguish unsupported
@@ -165,6 +167,20 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// reference accesses, initialization, bounds, and full output coverage. Overlapping mutable windows require
     /// grid ordering or exclusively atomic accumulation.
     ///
+    /// Uses [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as the verification budget. A larger grid can still
+    /// pass when its windows can be checked without enumeration. Use [`Self::verify_with_limit`] to set the budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelInitializationError::QualificationLimit`] if verification exceeds the default budget and
+    /// propagates all other errors from [`Self::verify_with_limit`].
+    #[inline]
+    pub fn verify(&self) -> Result<VerifiedKernel<'_, Extension>, KernelInitializationError> {
+        self.verify_with_limit(DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS)
+    }
+
+    /// Performs the same checks as [`Self::verify`] with an explicit verification budget.
+    ///
     /// [Launch qualification](crate::initialization#launch-qualification) can prove separable tilings and certain
     /// affine mappings without enumerating the grid. Other mappings require one check per grid point. Sequential
     /// axes that carry a window may also require separate body checks for the first and later steps. These two
@@ -181,13 +197,16 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Propagates the [`KernelInitializationError`] returned by
     /// [`RegionRefKernelInitializationExtension::validate_kernel_initialization`].
     #[inline]
-    pub fn verify(&self, maximum_programs: usize) -> Result<VerifiedKernel<'_, Extension>, KernelInitializationError> {
+    pub fn verify_with_limit(
+        &self,
+        maximum_programs: usize,
+    ) -> Result<VerifiedKernel<'_, Extension>, KernelInitializationError> {
         self.body().entry_region_ref().validate_kernel_initialization(self.operation(), maximum_programs)?;
         Ok(VerifiedKernel { definition: self })
     }
 }
 
-/// Immutable borrow of a definition that passed [`KernelDefinition::verify`].
+/// Immutable borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`].
 ///
 /// The borrow prevents replacing its body or call metadata while an adapter holds this proof. Semantic rewrites
 /// require a new definition and a new validation. This is a core proof only, so compiler admission must still check
@@ -774,7 +793,6 @@ mod tests {
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation};
     use crate::grids::{Grid, GridAxis};
-    use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
     use crate::mappings::BoundaryPolicy;
     use crate::validation::KernelParameterAccess;
 
@@ -1060,12 +1078,12 @@ mod tests {
     #[test]
     fn test_kernel_definition_verify() {
         let definition = copy_definition();
-        let verified = definition.verify(0).unwrap();
+        let verified = definition.verify().unwrap();
         assert_eq!(verified.effects(), definition.effects());
 
         // The same signature permits a body with a missing write until initialization is checked.
         let incomplete: KernelDefinition = KernelDefinition::trace(definition.operation().clone(), |_| Ok(())).unwrap();
-        let error = incomplete.verify(0).unwrap_err();
+        let error = incomplete.verify().unwrap_err();
         assert_eq!(error, KernelInitializationError::IncompleteBody { parameter: 1 });
         assert_eq!(error.to_string(), "kernel body does not definitely initialize write-only parameter 1");
     }
@@ -1077,17 +1095,33 @@ mod tests {
                 .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(
-            definition.verify(1).unwrap_err(),
+            definition.verify().unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
         let specialized = definition.specialize_prefetch(&[Array::scalar(2i32).unwrap()]).unwrap();
-        assert_eq!(specialized.verify(0).unwrap().effects(), EffectsSummary::PURE);
+        assert_eq!(specialized.verify().unwrap().effects(), EffectsSummary::PURE);
+    }
+
+    #[test]
+    fn test_kernel_definition_verify_with_limit() {
+        // A single body check is allowed even at zero when the windows need no enumeration.
+        let copy = copy_definition();
+        assert_eq!(copy.verify_with_limit(0).unwrap().effects(), copy.effects());
+
+        // The nonlinear mapping requires checking both grid points.
+        let definition = checked_definition();
+        assert_eq!(
+            definition.verify_with_limit(1).unwrap_err(),
+            KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 },
+        );
+        let verified = definition.verify_with_limit(2).unwrap();
+        assert!(ptr::eq(verified.definition(), &definition));
     }
 
     #[test]
     fn test_verified_kernel_definition() {
         let definition = copy_definition();
-        let verified = definition.verify(0).unwrap();
+        let verified = definition.verify().unwrap();
         let copied = verified;
         assert!(ptr::eq(verified.definition(), &definition));
         assert!(ptr::eq(copied.definition(), &definition));
@@ -1097,16 +1131,16 @@ mod tests {
     #[test]
     fn test_verified_kernel_boundary_effects() {
         let copy = copy_definition();
-        assert_eq!(copy.verify(0).unwrap().boundary_effects(), EffectClasses::NONE);
+        assert_eq!(copy.verify().unwrap().boundary_effects(), EffectClasses::NONE);
         let checked = checked_definition();
-        let verified = checked.verify(2).unwrap();
+        let verified = checked.verify().unwrap();
         assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
     }
 
     #[test]
     fn test_verified_kernel_effects() {
         let definition = checked_definition();
-        let verified = definition.verify(2).unwrap();
+        let verified = definition.verify().unwrap();
         let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
         let state = EffectClasses::single(EffectClass::OrderedState);
         assert_eq!(verified.effects().classes(), assertion.union(state));
@@ -1118,7 +1152,7 @@ mod tests {
     fn test_verified_kernel_effects_discharges_qualification_limit() {
         // Reversing the windows requires enumeration, even for a read-only input. Staging retains an assertion
         // until verification with a larger budget can rule out a qualification failure.
-        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         let programs = maximum + 1;
         let call = mapped_call(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
@@ -1143,10 +1177,10 @@ mod tests {
         let state = EffectClasses::single(EffectClass::OrderedState);
         assert_eq!(definition.effects().classes(), assertion.union(state));
         assert_eq!(
-            definition.verify(maximum).unwrap_err(),
+            definition.verify().unwrap_err(),
             KernelInitializationError::QualificationLimit { programs, maximum },
         );
-        let verified = definition.verify(programs).unwrap();
+        let verified = definition.verify_with_limit(programs).unwrap();
         assert_eq!(verified.boundary_effects(), EffectClasses::NONE);
         assert_eq!(verified.effects().classes(), state);
         assert_eq!(verified.effects(), definition.body().effects());
@@ -1215,7 +1249,7 @@ mod tests {
         }
 
         let definition = copy_definition();
-        let verified = definition.verify(0).unwrap();
+        let verified = definition.verify().unwrap();
         let compiler = SinglePassCompiler::default();
         assert_eq!(
             verified.compile(&compiler, &true, &9, &SCHEDULE),
@@ -1232,7 +1266,7 @@ mod tests {
     #[test]
     fn test_kernel_compiler_admit() {
         let definition = copy_definition();
-        let verified = definition.verify(0).unwrap();
+        let verified = definition.verify().unwrap();
         let compiler = Compiler::default();
         assert_eq!(compiler.admit(&verified, &true, &1, &SCHEDULE), Ok(()));
         assert_eq!(
@@ -1258,7 +1292,7 @@ mod tests {
     #[test]
     fn test_kernel_compiler_compile() {
         let definition = copy_definition();
-        let verified = definition.verify(0).unwrap();
+        let verified = definition.verify().unwrap();
         let compiler = Compiler::default();
         compiler.admit(&verified, &true, &1, &SCHEDULE).unwrap();
         assert_eq!(
@@ -1271,7 +1305,7 @@ mod tests {
     #[test]
     fn test_kernel_compiler_admit_and_compile() {
         let definition = copy_definition();
-        let verified = definition.verify(0).unwrap();
+        let verified = definition.verify().unwrap();
         let compiler = Compiler::default();
         assert_eq!(
             compiler.admit_and_compile(&verified, &true, &1, &SCHEDULE),

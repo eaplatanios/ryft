@@ -930,7 +930,7 @@ pub(crate) mod tests {
     /// Restores a structurally valid cuTile output for artifact and adapter tests.
     pub(crate) fn fixture_output() -> (KernelDefinition, CompiledKernel) {
         let definition = definition(false);
-        let verified = definition.verify(1).unwrap();
+        let verified = definition.verify().unwrap();
         let output = fixture_output_for(&verified);
         (definition, output)
     }
@@ -1329,7 +1329,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_manifest() {
         let definition = definition(false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let encoded = serde_json::to_vec(&manifest(&kernel, &bytes)).unwrap();
         let output = CompiledKernel::from_manifest(&kernel, &encoded, bytes.clone()).unwrap();
@@ -1366,7 +1366,7 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let mut metadata = manifest(&kernel, &bytes);
         metadata.parameters = vec![Parameter { data_type: "int32".into(), shape: vec![1], strides: vec![1] }];
@@ -1393,7 +1393,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_manifest_rejects_mismatch() {
         let base = definition(false);
-        let kernel = base.verify(1).unwrap();
+        let kernel = base.verify().unwrap();
         let bytes = cubin();
         for (field, replacement, expected) in [
             (
@@ -1485,7 +1485,7 @@ pub(crate) mod tests {
         ));
 
         let different = definition(true);
-        let different = different.verify(1).unwrap();
+        let different = different.verify().unwrap();
         assert!(matches!(
             CompiledKernel::from_manifest(&different, &valid_manifest, bytes),
             Err(Error::Artifact { message }) if message == "manifest does not match the canonical kernel identity",
@@ -1496,9 +1496,9 @@ pub(crate) mod tests {
     fn test_compiled_kernel_from_manifest_rejects_inadmissible_kernel() {
         // Multi-pass emulated dot presets are rejected by admission, and restoration must enforce the same check.
         let default = dot_definition(DotOperation::matmul());
-        let default = default.verify(1).unwrap();
+        let default = default.verify().unwrap();
         let definition = dot_definition(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32_X3));
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let mut metadata = manifest(&default, &bytes);
         metadata.semantic_digest = hex::encode(Sha256::digest(definition.semantic_key().unwrap()));
@@ -1516,7 +1516,7 @@ pub(crate) mod tests {
         // The current lowering admits this kernel, but the manifest records bytecode that it does not emit (e.g., the
         // bytecode of an earlier lowering).
         let definition = definition(false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let mut metadata = manifest(&kernel, &bytes);
         metadata.source_sha256 = hex::encode(Sha256::digest("TileIR"));
@@ -1542,7 +1542,7 @@ pub(crate) mod tests {
         // Configurations recorded without `lowering_sha256` are malformed, and configurations from another lowering
         // digest fail artifact validation.
         let definition = definition(false);
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let mut metadata = manifest(&kernel, &bytes);
         let mut configuration = serde_json::from_slice::<serde_json::Value>(&metadata.configuration_key).unwrap();
@@ -1620,7 +1620,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_manifest() {
         let (definition, output) = fixture_output();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let expected = serde_json::to_vec(&manifest(&kernel, &cubin())).unwrap();
         assert_eq!(output.manifest(), expected);
     }
@@ -1844,13 +1844,13 @@ pub(crate) mod tests {
             let grid = Grid::new(vec![GridAxis::parallel(65_536usize), GridAxis::parallel(65_536usize), zero]).unwrap();
             let operation = KernelCallOperation::new(grid, vec![]).unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
-            let kernel = definition.verify(1).unwrap();
+            let kernel = definition.verify().unwrap();
             assert_eq!(launch_grid(&kernel).unwrap(), [1, 1, 1]);
         }
         let oversized = Grid::new(vec![GridAxis::parallel(65_536usize), GridAxis::parallel(32_768usize)]).unwrap();
         let operation = KernelCallOperation::new(oversized, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         assert!(matches!(
             launch_grid(&kernel),
             Err(Error::Unsupported { operation: "kernel_call", reason })

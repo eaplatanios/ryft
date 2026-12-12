@@ -703,7 +703,7 @@ mod tests {
             references[input_count].write(&value)
         })
         .unwrap();
-        let kernel = definition.verify(1).unwrap();
+        let kernel = definition.verify().unwrap();
         let context = MlirContext::new();
         let module = Compiler
             .module(&context, &kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())

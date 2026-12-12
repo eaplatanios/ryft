@@ -1,3 +1,10 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-cuda.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
+        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-cuda.svg"
+)]
+
 //! Producer-neutral CUDA cubin, fatbin, and PTX artifact loading and kernel launch support.
 //!
 //! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
