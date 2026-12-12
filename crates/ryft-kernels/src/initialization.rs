@@ -1047,265 +1047,6 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Resolves a reference input to its canonical allocation and the root coordinate slice axes that its path selects,
-    /// which are [`None`] when the path has a dynamic or otherwise unsupported transform. Such a selection may select
-    /// any element of its root.
-    fn reference_selection(
-        &self,
-        instruction_id: InstructionId,
-        input_index: usize,
-        value: ValueId,
-        bindings: &ReferenceBindings,
-    ) -> (ReferenceRoot, Option<Vec<ArraySliceAxis>>) {
-        let original = self.references.analysis().analysis().root_of(value).unwrap();
-        let root = bindings.get(&original).copied().unwrap_or(original);
-        self.states.get(&root).unwrap();
-        let axes = self
-            .references
-            .path(instruction_id, input_index)
-            .unwrap()
-            .root_slice_axes(self.addressing_by_root[&root].r#type());
-        (root, axes)
-    }
-
-    /// Rejects asynchronous reservations of one instruction whose views of the same root overlap unless both are reads.
-    fn validate_disjoint_reservations(
-        &self,
-        instruction_id: InstructionId,
-        reservations: &[(ReferenceRoot, Option<Vec<ArraySliceAxis>>, ReferenceAccessMode)],
-    ) -> Result<(), KernelInitializationError> {
-        for (first_index, (first_root, first_axes, first_mode)) in reservations.iter().enumerate() {
-            for (second_root, second_axes, second_mode) in &reservations[first_index + 1..] {
-                if first_root != second_root
-                    || (*first_mode == ReferenceAccessMode::Read && *second_mode == ReferenceAccessMode::Read)
-                {
-                    continue;
-                }
-
-                // An unknown selection can touch any element of its root. It cannot overlap an empty view,
-                // and two unknown selections cannot overlap if their shared root has no elements.
-                let overlap = match (first_axes, second_axes) {
-                    (Some(first), Some(second)) => slice_axes_overlap(first, second),
-                    (Some(axes), None) | (None, Some(axes)) => axes.iter().all(|axis| axis.size() != 0),
-                    (None, None) => self.addressing_by_root[first_root].element_count() != 0,
-                };
-                if overlap {
-                    return Err(KernelInitializationError::OverlappingCopy { instruction: instruction_id });
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Rejects ending `root` while a pending copy reserves any view of it, including an empty one, because the wait of
-    /// that copy publishes its writes into the root.
-    fn validate_unreserved_root(
-        &self,
-        root: ReferenceRoot,
-        instruction_id: InstructionId,
-    ) -> Result<(), KernelInitializationError> {
-        if let Some((&token, _)) = self
-            .pending_copies
-            .iter()
-            .find(|(_, pending)| pending.accesses.iter().any(|(reserved, _, _)| *reserved == root))
-        {
-            return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
-        }
-        Ok(())
-    }
-
-    /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views.
-    /// A reservation whose selection is not statically known reserves its whole root.
-    fn validate_access_against_reservations(
-        &self,
-        root: ReferenceRoot,
-        range: &Range<usize>,
-        mode: ReferenceAccessMode,
-        instruction_id: InstructionId,
-    ) -> Result<(), KernelInitializationError> {
-        let addressing = &self.addressing_by_root[&root];
-        for (&token, copy) in &self.pending_copies {
-            for (reserved_root, axes, reserved_mode) in &copy.accesses {
-                if *reserved_root != root
-                    || (*reserved_mode == ReferenceAccessMode::Read && mode == ReferenceAccessMode::Read)
-                {
-                    continue;
-                }
-
-                let overlap = match axes {
-                    Some(axes) => addressing
-                        .logical_element_ranges(axes)?
-                        .any(|reserved| range.start < reserved.end && reserved.start < range.end),
-                    None => !range.is_empty(),
-                };
-                if overlap {
-                    return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Resolves `mask` in `region`, including values forwarded across enclosing conditions and loop-invariant carries,
-    /// to its logical boolean representation when it is statically constructed from boolean constants, `zero`, `one`,
-    /// scalar `broadcast`, and logical `not` operations.
-    fn known_boolean_mask<Extension: KernelExtension>(
-        &self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        mask: AtomId,
-    ) -> Result<Option<KnownBooleanMask>, KernelInitializationError> {
-        let mask = ValueId::new(region.id(), mask);
-        let resolved = self.value_bindings.get(&mask).copied().unwrap_or(mask);
-        let target_region = region.with_id(resolved.region())?;
-        let atom = resolved.atom();
-        if let Atom::Constant(ArrayIrValue::Array(array)) = &target_region.atoms()[atom.index()] {
-            return if array.r#type().data_type() == DataType::Boolean {
-                Ok(Some(KnownBooleanMask::Elements(array.elements::<bool>()?)))
-            } else {
-                Ok(None)
-            };
-        }
-
-        let Some(instruction) = target_region.instructions().iter().find(|instruction| instruction.outputs() == [atom])
-        else {
-            return Ok(None);
-        };
-        let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
-            return Ok(None);
-        };
-
-        match operation {
-            ArrayOperation::Zero(zero) if zero.r#type().data_type() == DataType::Boolean => {
-                ArrayAddressing::new(zero.r#type().clone())?;
-                Ok(Some(KnownBooleanMask::Uniform(false)))
-            }
-            ArrayOperation::One(one) if one.r#type().data_type() == DataType::Boolean => {
-                ArrayAddressing::new(one.r#type().clone())?;
-                Ok(Some(KnownBooleanMask::Uniform(true)))
-            }
-            ArrayOperation::Constant(constant) if constant.value().r#type().data_type() == DataType::Boolean => {
-                Ok(Some(KnownBooleanMask::Elements(constant.value().elements::<bool>()?)))
-            }
-            ArrayOperation::Not(_) => {
-                let [input] = *instruction.inputs() else {
-                    return Ok(None);
-                };
-                Ok(self.known_boolean_mask(target_region, input)?.map(|mask| match mask {
-                    KnownBooleanMask::Uniform(value) => KnownBooleanMask::Uniform(!value),
-                    KnownBooleanMask::Elements(elements) => {
-                        KnownBooleanMask::Elements(elements.into_iter().map(|value| !value).collect())
-                    }
-                }))
-            }
-            ArrayOperation::Broadcast(broadcast) if broadcast.output_type().data_type() == DataType::Boolean => {
-                let [input] = *instruction.inputs() else {
-                    return Ok(None);
-                };
-
-                let is_scalar = matches!(
-                    target_region.atoms()[input.index()].r#type().as_ref(),
-                    ArrayIrType::Array(r#type) if r#type.rank() == 0 && r#type.data_type() == DataType::Boolean,
-                );
-
-                if !is_scalar {
-                    return Ok(None);
-                }
-
-                let Some(mask) = self.known_boolean_mask(target_region, input)? else {
-                    return Ok(None);
-                };
-
-                let scalar = match mask {
-                    KnownBooleanMask::Uniform(scalar) => scalar,
-                    KnownBooleanMask::Elements(elements) => {
-                        let [scalar] = elements.as_slice() else {
-                            return Ok(None);
-                        };
-                        *scalar
-                    }
-                };
-
-                ArrayAddressing::new(broadcast.output_type().clone())?;
-
-                Ok(Some(KnownBooleanMask::Uniform(scalar)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Returns the value of `predicate` when it resolves, including through forwarded region inputs and logical `not`,
-    /// to a dimension comparison between a grid coordinate that is zero in this analysis case and a dimension constant,
-    /// and [`None`] for every other predicate.
-    fn known_coordinate_predicate<Extension: KernelExtension>(
-        &self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        predicate: AtomId,
-    ) -> Option<bool> {
-        let predicate = ValueId::new(region.id(), predicate);
-        let resolved = self.value_bindings.get(&predicate).copied().unwrap_or(predicate);
-        let target_region = region.with_id(resolved.region()).unwrap();
-        let instruction =
-            target_region.instructions().iter().find(|instruction| instruction.outputs() == [resolved.atom()])?;
-        match instruction.operation() {
-            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Not(_))) => {
-                let [input] = *instruction.inputs() else {
-                    return None;
-                };
-                self.known_coordinate_predicate(target_region, input).map(|value| !value)
-            }
-            KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
-                let [left, right] = *instruction.inputs() else {
-                    return None;
-                };
-
-                // Resolve each operand once, before testing either orientation of the comparison.
-                let [left, right] = [left, right].map(|atom| {
-                    let value = ValueId::new(target_region.id(), atom);
-                    self.value_bindings.get(&value).copied().unwrap_or(value)
-                });
-
-                let constant = |resolved: ValueId| {
-                    let constant_region = region.with_id(resolved.region()).unwrap();
-                    if let Atom::Constant(ArrayIrValue::Dimension(value)) =
-                        &constant_region.atoms()[resolved.atom().index()]
-                    {
-                        return Some(value.extent());
-                    }
-                    let producer = constant_region
-                        .instructions()
-                        .iter()
-                        .find(|instruction| instruction.outputs() == [resolved.atom()])?;
-                    match producer.operation() {
-                        KernelOperation::Portable(ArrayIrOperation::Dimension(DimensionOperation::Constant(
-                            constant,
-                        ))) => Some(constant.value().extent()),
-                        _ => None,
-                    }
-                };
-
-                let (left, right) = if self.zero_coordinates.contains(&left) {
-                    (0, constant(right)?)
-                } else if self.zero_coordinates.contains(&right) {
-                    (constant(left)?, 0)
-                } else {
-                    return None;
-                };
-
-                Some(match operation.direction() {
-                    ComparisonDirection::Equal => left == right,
-                    ComparisonDirection::NotEqual => left != right,
-                    ComparisonDirection::LessThan => left < right,
-                    ComparisonDirection::LessThanOrEqual => left <= right,
-                    ComparisonDirection::GreaterThan => left > right,
-                    ComparisonDirection::GreaterThanOrEqual => left >= right,
-                })
-            }
-            _ => None,
-        }
-    }
-
     /// Applies extension timing to canonical reference effects without redefining access windows.
     /// [`RegionRefKernelStructureExtension::validate_kernel_structure`] validated the declarations before
     /// the first analysis case.
@@ -1369,62 +1110,6 @@ impl<'o> Initialization<'o> {
                 self.states.remove(&root);
             }
         }
-        Ok(())
-    }
-
-    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for
-    /// the portable wait), to the pending copy of `token` named by the completion input `value` of instruction
-    /// `instruction_id`. Both must follow the protocol of the producer, which is checked before anything changes.
-    /// A commit only records that it observed the token. A wait retires the token and its reservations and publishes
-    /// the deferred writes of the copy, where a write whose selection is not statically known may select any element,
-    /// so it establishes no coverage.
-    fn complete_copy(
-        &mut self,
-        instruction_id: InstructionId,
-        value: ValueId,
-        token: ReferenceRoot,
-        protocol: Option<KernelExtensionCompletionProtocol>,
-        commit: bool,
-    ) -> Result<(), KernelInitializationError> {
-        let Entry::Occupied(mut entry) = self.pending_copies.entry(token) else {
-            return Err(KernelInitializationError::InvalidCopyToken { value });
-        };
-
-        let pending = entry.get();
-        if !is_completion_compatible(pending.protocol, pending.committed, protocol, commit) {
-            return Err(KernelInitializationError::IncompatibleCompletion { instruction: instruction_id, token });
-        }
-
-        if commit {
-            entry.get_mut().committed = true;
-            return Ok(());
-        }
-
-        let pending = entry.remove();
-        self.states.remove(&token);
-
-        if !self.check_coverage {
-            return Ok(());
-        }
-
-        for (root, axes, mode) in pending.accesses {
-            if mode == ReferenceAccessMode::Read {
-                continue;
-            }
-
-            let Some(axes) = axes else {
-                continue;
-            };
-
-            let addressing = &self.addressing_by_root[&root];
-
-            // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
-            let state = self.states.get_mut(&root).unwrap();
-            for range in addressing.logical_element_ranges(&axes)? {
-                insert(state, range);
-            }
-        }
-
         Ok(())
     }
 
@@ -1624,6 +1309,321 @@ impl<'o> Initialization<'o> {
 
         for root in consumed_roots {
             self.states.remove(&root);
+        }
+
+        Ok(())
+    }
+
+    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for
+    /// the portable wait), to the pending copy of `token` named by the completion input `value` of instruction
+    /// `instruction_id`. Both must follow the protocol of the producer, which is checked before anything changes.
+    /// A commit only records that it observed the token. A wait retires the token and its reservations and publishes
+    /// the deferred writes of the copy, where a write whose selection is not statically known may select any element,
+    /// so it establishes no coverage.
+    fn complete_copy(
+        &mut self,
+        instruction_id: InstructionId,
+        value: ValueId,
+        token: ReferenceRoot,
+        protocol: Option<KernelExtensionCompletionProtocol>,
+        commit: bool,
+    ) -> Result<(), KernelInitializationError> {
+        let Entry::Occupied(mut entry) = self.pending_copies.entry(token) else {
+            return Err(KernelInitializationError::InvalidCopyToken { value });
+        };
+
+        let pending = entry.get();
+        if !is_completion_compatible(pending.protocol, pending.committed, protocol, commit) {
+            return Err(KernelInitializationError::IncompatibleCompletion { instruction: instruction_id, token });
+        }
+
+        if commit {
+            entry.get_mut().committed = true;
+            return Ok(());
+        }
+
+        let pending = entry.remove();
+        self.states.remove(&token);
+
+        if !self.check_coverage {
+            return Ok(());
+        }
+
+        for (root, axes, mode) in pending.accesses {
+            if mode == ReferenceAccessMode::Read {
+                continue;
+            }
+
+            let Some(axes) = axes else {
+                continue;
+            };
+
+            let addressing = &self.addressing_by_root[&root];
+
+            // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
+            let state = self.states.get_mut(&root).unwrap();
+            for range in addressing.logical_element_ranges(&axes)? {
+                insert(state, range);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns the value of `predicate` when it resolves, including through forwarded region inputs and logical `not`,
+    /// to a dimension comparison between a grid coordinate that is zero in this analysis case and a dimension constant,
+    /// and [`None`] for every other predicate.
+    fn known_coordinate_predicate<Extension: KernelExtension>(
+        &self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        predicate: AtomId,
+    ) -> Option<bool> {
+        let predicate = ValueId::new(region.id(), predicate);
+        let resolved = self.value_bindings.get(&predicate).copied().unwrap_or(predicate);
+        let target_region = region.with_id(resolved.region()).unwrap();
+        let instruction =
+            target_region.instructions().iter().find(|instruction| instruction.outputs() == [resolved.atom()])?;
+        match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Not(_))) => {
+                let [input] = *instruction.inputs() else {
+                    return None;
+                };
+                self.known_coordinate_predicate(target_region, input).map(|value| !value)
+            }
+            KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
+                let [left, right] = *instruction.inputs() else {
+                    return None;
+                };
+
+                // Resolve each operand once, before testing either orientation of the comparison.
+                let [left, right] = [left, right].map(|atom| {
+                    let value = ValueId::new(target_region.id(), atom);
+                    self.value_bindings.get(&value).copied().unwrap_or(value)
+                });
+
+                let constant = |resolved: ValueId| {
+                    let constant_region = region.with_id(resolved.region()).unwrap();
+                    if let Atom::Constant(ArrayIrValue::Dimension(value)) =
+                        &constant_region.atoms()[resolved.atom().index()]
+                    {
+                        return Some(value.extent());
+                    }
+                    let producer = constant_region
+                        .instructions()
+                        .iter()
+                        .find(|instruction| instruction.outputs() == [resolved.atom()])?;
+                    match producer.operation() {
+                        KernelOperation::Portable(ArrayIrOperation::Dimension(DimensionOperation::Constant(
+                            constant,
+                        ))) => Some(constant.value().extent()),
+                        _ => None,
+                    }
+                };
+
+                let (left, right) = if self.zero_coordinates.contains(&left) {
+                    (0, constant(right)?)
+                } else if self.zero_coordinates.contains(&right) {
+                    (constant(left)?, 0)
+                } else {
+                    return None;
+                };
+
+                Some(match operation.direction() {
+                    ComparisonDirection::Equal => left == right,
+                    ComparisonDirection::NotEqual => left != right,
+                    ComparisonDirection::LessThan => left < right,
+                    ComparisonDirection::LessThanOrEqual => left <= right,
+                    ComparisonDirection::GreaterThan => left > right,
+                    ComparisonDirection::GreaterThanOrEqual => left >= right,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves `mask` in `region`, including values forwarded across enclosing conditions and loop-invariant carries,
+    /// to its logical boolean representation when it is statically constructed from boolean constants, `zero`, `one`,
+    /// scalar `broadcast`, and logical `not` operations.
+    fn known_boolean_mask<Extension: KernelExtension>(
+        &self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        mask: AtomId,
+    ) -> Result<Option<KnownBooleanMask>, KernelInitializationError> {
+        let mask = ValueId::new(region.id(), mask);
+        let resolved = self.value_bindings.get(&mask).copied().unwrap_or(mask);
+        let target_region = region.with_id(resolved.region())?;
+        let atom = resolved.atom();
+        if let Atom::Constant(ArrayIrValue::Array(array)) = &target_region.atoms()[atom.index()] {
+            return if array.r#type().data_type() == DataType::Boolean {
+                Ok(Some(KnownBooleanMask::Elements(array.elements::<bool>()?)))
+            } else {
+                Ok(None)
+            };
+        }
+
+        let Some(instruction) = target_region.instructions().iter().find(|instruction| instruction.outputs() == [atom])
+        else {
+            return Ok(None);
+        };
+        let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
+            return Ok(None);
+        };
+
+        match operation {
+            ArrayOperation::Zero(zero) if zero.r#type().data_type() == DataType::Boolean => {
+                ArrayAddressing::new(zero.r#type().clone())?;
+                Ok(Some(KnownBooleanMask::Uniform(false)))
+            }
+            ArrayOperation::One(one) if one.r#type().data_type() == DataType::Boolean => {
+                ArrayAddressing::new(one.r#type().clone())?;
+                Ok(Some(KnownBooleanMask::Uniform(true)))
+            }
+            ArrayOperation::Constant(constant) if constant.value().r#type().data_type() == DataType::Boolean => {
+                Ok(Some(KnownBooleanMask::Elements(constant.value().elements::<bool>()?)))
+            }
+            ArrayOperation::Not(_) => {
+                let [input] = *instruction.inputs() else {
+                    return Ok(None);
+                };
+                Ok(self.known_boolean_mask(target_region, input)?.map(|mask| match mask {
+                    KnownBooleanMask::Uniform(value) => KnownBooleanMask::Uniform(!value),
+                    KnownBooleanMask::Elements(elements) => {
+                        KnownBooleanMask::Elements(elements.into_iter().map(|value| !value).collect())
+                    }
+                }))
+            }
+            ArrayOperation::Broadcast(broadcast) if broadcast.output_type().data_type() == DataType::Boolean => {
+                let [input] = *instruction.inputs() else {
+                    return Ok(None);
+                };
+
+                let is_scalar = matches!(
+                    target_region.atoms()[input.index()].r#type().as_ref(),
+                    ArrayIrType::Array(r#type) if r#type.rank() == 0 && r#type.data_type() == DataType::Boolean,
+                );
+
+                if !is_scalar {
+                    return Ok(None);
+                }
+
+                let Some(mask) = self.known_boolean_mask(target_region, input)? else {
+                    return Ok(None);
+                };
+
+                let scalar = match mask {
+                    KnownBooleanMask::Uniform(scalar) => scalar,
+                    KnownBooleanMask::Elements(elements) => {
+                        let [scalar] = elements.as_slice() else {
+                            return Ok(None);
+                        };
+                        *scalar
+                    }
+                };
+
+                ArrayAddressing::new(broadcast.output_type().clone())?;
+
+                Ok(Some(KnownBooleanMask::Uniform(scalar)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Resolves a reference input to its canonical allocation and the root coordinate slice axes that its path selects,
+    /// which are [`None`] when the path has a dynamic or otherwise unsupported transform. Such a selection may select
+    /// any element of its root.
+    fn reference_selection(
+        &self,
+        instruction_id: InstructionId,
+        input_index: usize,
+        value: ValueId,
+        bindings: &ReferenceBindings,
+    ) -> (ReferenceRoot, Option<Vec<ArraySliceAxis>>) {
+        let original = self.references.analysis().analysis().root_of(value).unwrap();
+        let root = bindings.get(&original).copied().unwrap_or(original);
+        self.states.get(&root).unwrap();
+        let axes = self
+            .references
+            .path(instruction_id, input_index)
+            .unwrap()
+            .root_slice_axes(self.addressing_by_root[&root].r#type());
+        (root, axes)
+    }
+
+    /// Rejects asynchronous reservations of one instruction whose views of the same root overlap unless both are reads.
+    fn validate_disjoint_reservations(
+        &self,
+        instruction_id: InstructionId,
+        reservations: &[(ReferenceRoot, Option<Vec<ArraySliceAxis>>, ReferenceAccessMode)],
+    ) -> Result<(), KernelInitializationError> {
+        for (first_index, (first_root, first_axes, first_mode)) in reservations.iter().enumerate() {
+            for (second_root, second_axes, second_mode) in &reservations[first_index + 1..] {
+                if first_root != second_root
+                    || (*first_mode == ReferenceAccessMode::Read && *second_mode == ReferenceAccessMode::Read)
+                {
+                    continue;
+                }
+
+                // An unknown selection can touch any element of its root. It cannot overlap an empty view,
+                // and two unknown selections cannot overlap if their shared root has no elements.
+                let overlap = match (first_axes, second_axes) {
+                    (Some(first), Some(second)) => slice_axes_overlap(first, second),
+                    (Some(axes), None) | (None, Some(axes)) => axes.iter().all(|axis| axis.size() != 0),
+                    (None, None) => self.addressing_by_root[first_root].element_count() != 0,
+                };
+                if overlap {
+                    return Err(KernelInitializationError::OverlappingCopy { instruction: instruction_id });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rejects ending `root` while a pending copy reserves any view of it, including an empty one, because the wait of
+    /// that copy publishes its writes into the root.
+    fn validate_unreserved_root(
+        &self,
+        root: ReferenceRoot,
+        instruction_id: InstructionId,
+    ) -> Result<(), KernelInitializationError> {
+        if let Some((&token, _)) = self
+            .pending_copies
+            .iter()
+            .find(|(_, pending)| pending.accesses.iter().any(|(reserved, _, _)| *reserved == root))
+        {
+            return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
+        }
+        Ok(())
+    }
+
+    /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views.
+    /// A reservation whose selection is not statically known reserves its whole root.
+    fn validate_access_against_reservations(
+        &self,
+        root: ReferenceRoot,
+        range: &Range<usize>,
+        mode: ReferenceAccessMode,
+        instruction_id: InstructionId,
+    ) -> Result<(), KernelInitializationError> {
+        let addressing = &self.addressing_by_root[&root];
+        for (&token, copy) in &self.pending_copies {
+            for (reserved_root, axes, reserved_mode) in &copy.accesses {
+                if *reserved_root != root
+                    || (*reserved_mode == ReferenceAccessMode::Read && mode == ReferenceAccessMode::Read)
+                {
+                    continue;
+                }
+
+                let overlap = match axes {
+                    Some(axes) => addressing
+                        .logical_element_ranges(axes)?
+                        .any(|reserved| range.start < reserved.end && reserved.start < range.end),
+                    None => !range.is_empty(),
+                };
+                if overlap {
+                    return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
+                }
+            }
         }
 
         Ok(())
