@@ -159,16 +159,14 @@ impl KernelSchedule {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Verifies the body and static launch before compiler admission and returns a [`VerifiedKernel`] that borrows
-    /// this definition. Specialize dynamic grid extents and scalar prefetch values first. Verification checks
-    /// reference accesses, initialization, bounds, and full output coverage. Overlapping mutable windows require
-    /// grid ordering or exclusively atomic accumulation.
+    /// this definition. Specialize dynamic grid extents and scalar prefetch values first. Verification checks reference
+    /// accesses, initialization, bounds, and full output coverage. Overlapping mutable windows require grid ordering or
+    /// exclusively atomic accumulation.
     ///
-    /// Uses [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as the verification budget. A larger grid can still
-    /// pass when its windows can be checked without enumeration. Use [`Self::verify_with_limit`] to set the budget.
+    /// Uses [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as the verification budget. A larger grid can still pass
+    /// when its windows can be checked without enumeration. Use [`Self::verify_with_limit`] to set the budget.
     ///
     /// # Errors
     ///
@@ -182,10 +180,10 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Performs the same checks as [`Self::verify`] with an explicit verification budget.
     ///
     /// [Launch qualification](crate::initialization#launch-qualification) can prove separable tilings and certain
-    /// affine mappings without enumerating the grid. Other mappings require one check per grid point. Sequential
-    /// axes that carry a window may also require separate body checks for the first and later steps. These two
-    /// checks each have their own limit of `maximum_programs`. A single body check is always permitted, even at zero.
-    /// The limit affects verification only and contributes to neither the semantic key nor the compiler configuration.
+    /// affine mappings without enumerating the grid. Other mappings require one check per grid point. Sequential axes
+    /// that carry a window may also require separate body checks for the first and later steps. These two checks each
+    /// have their own limit of `maximum_programs`. A single body check is always permitted, even at zero. The limit
+    /// affects verification only and contributes to neither the semantic key nor the compiler configuration.
     ///
     /// # Parameters
     ///
@@ -206,42 +204,44 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
-/// Immutable borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`].
-///
-/// The borrow prevents replacing its body or call metadata while an adapter holds this proof. Semantic rewrites
-/// require a new definition and a new validation. This is a core proof only, so compiler admission must still check
-/// the exact target and options before artifact lookup or compilation. No hardware capability is implied.
+/// Immutable kernel borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`].
+/// The borrow prevents replacing its body or call metadata while an adapter holds this proof. Semantic rewrites require
+/// a new definition and a new validation. This is a core proof only, so compiler admission must still check the exact
+/// target and options before artifact lookup or compilation. No hardware capability is implied.
 #[derive(Debug)]
 pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
-    /// Definition covered by this proof.
+    /// Underlying [`KernelDefinition`].
     definition: &'o KernelDefinition<Extension>,
 }
 
 impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension> {
-    /// Returns the exact immutable definition covered by this verification.
-    #[inline]
+    /// Returns the exact immutable definition covered by this [`VerifiedKernel`].
     pub const fn definition(&self) -> &'o KernelDefinition<Extension> {
         self.definition
     }
 
-    /// Returns the observable effects of the verified call boundary, excluding its body.
+    /// Returns the effect classes of the verified [`KernelCallOperation`](crate::KernelCallOperation) itself,
+    /// excluding the effects of its body. These classes cover the effects of the mapping programs and any grid
+    /// or window checks that can still fail after verification.
     ///
-    /// Successful qualification discharges the assertion for exceeding the staging budget. The call retains the
-    /// effects of its mapping programs and any window checks that its types do not prove total. An adapter replacing
-    /// the call must preserve those checks or reject the call, independently of any assertion in the body.
+    /// Use this function to check whether a compiler adapter can preserve the call's effects independently of
+    /// the body. For example, an adapter that cannot enforce a required window check must reject the call even
+    /// if it supports assertions in the body. Use [`Self::effects`] for the complete kernel.
     #[inline]
-    pub fn boundary_effects(&self) -> EffectClasses {
+    pub fn call_effect_classes(&self) -> EffectClasses {
         self.definition.operation().effect_classes(true)
     }
 
-    /// Returns the effects of one application of the verified definition, combining [`Self::boundary_effects`] with
-    /// all effects of the body. A consumer replacing the verified call (e.g., a backend that builds a custom call)
-    /// uses this summary in place of [`KernelDefinition::effects`]. Only the assertion for exceeding the staging
-    /// budget can disappear. In particular, verification preserves assertions in the body and the distinction
-    /// between local reference state and explicitly declared state.
+    /// Returns the [`EffectsSummary`] for one application of this verified kernel. It combines the effect classes
+    /// returned by [`Self::call_effect_classes`] with all effects of the body, including its assertions, and
+    /// distinguishes local reference state from explicitly declared state.
+    ///
+    /// Use this summary in place of [`KernelDefinition::effects`] when deciding whether to eliminate, replace, or
+    /// reorder a verified kernel call. Verification removes only the assertion that the call declares when
+    /// qualification might exceed the staging budget.
     #[inline]
     pub fn effects(&self) -> EffectsSummary {
-        Effects::explicit(self.boundary_effects()).summary().union(self.definition.body().effects())
+        Effects::explicit(self.call_effect_classes()).summary().union(self.definition.body().effects())
     }
 
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
@@ -274,12 +274,17 @@ impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Exte
     }
 }
 
-/// Capability implemented by a concrete kernel compiler adapter.
+// TODO(eaplatanios): Review from here onwards.
+
+/// A compiler adapter that checks whether it supports a [`VerifiedKernel`] and compiles it for a specific target.
 ///
-/// Implementations are trusted compiler code. Admission checks the entire verified operation family, including exact
-/// extension semantics, and must run before artifact lookup. Compilation never chooses another compiler implicitly.
-/// Associated outputs may be ready platform artifacts or versioned deferred compiler input, and neither requires an
-/// envelope that XLA owns. Runtime buffers, pointers, streams, and outer execution fences are outside this capability.
+/// Implementations are trusted compiler code. Before looking up a cached artifact, callers must invoke
+/// [`Self::admit`] to check that the adapter supports every operation in the kernel, including the exact semantics
+/// of any extensions. Compilation never falls back to another compiler implicitly.
+///
+/// Each adapter defines its own [`Self::Output`] format. It can return a platform artifact ready to load or versioned
+/// input for a later compilation step. The execution integration manages runtime buffers, pointers, streams, and
+/// synchronization with other work.
 pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
     /// Normalized target facts that the adapter owns, including required architecture and compiler compatibility.
     type Target;
@@ -1129,12 +1134,12 @@ mod tests {
     }
 
     #[test]
-    fn test_verified_kernel_boundary_effects() {
+    fn test_verified_kernel_call_effect_classes() {
         let copy = copy_definition();
-        assert_eq!(copy.verify().unwrap().boundary_effects(), EffectClasses::NONE);
+        assert_eq!(copy.verify().unwrap().call_effect_classes(), EffectClasses::NONE);
         let checked = checked_definition();
         let verified = checked.verify().unwrap();
-        assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
+        assert_eq!(verified.call_effect_classes(), EffectClasses::single(EffectClass::OrderedAssertion));
     }
 
     #[test]
@@ -1181,7 +1186,7 @@ mod tests {
             KernelInitializationError::QualificationLimit { programs, maximum },
         );
         let verified = definition.verify_with_limit(programs).unwrap();
-        assert_eq!(verified.boundary_effects(), EffectClasses::NONE);
+        assert_eq!(verified.call_effect_classes(), EffectClasses::NONE);
         assert_eq!(verified.effects().classes(), state);
         assert_eq!(verified.effects(), definition.body().effects());
     }
