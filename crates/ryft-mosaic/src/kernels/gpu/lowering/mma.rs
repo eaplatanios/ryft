@@ -378,8 +378,7 @@ mod tests {
 
     use ryft_core::{ArrayIrOperation, ArrayOperation, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, VerifiedKernel,
-        whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, whole_array_parameter,
     };
     use ryft_mlir::{Context, Operation, Value, WalkOrder, WalkResult};
 
@@ -492,7 +491,7 @@ mod tests {
             .unwrap();
             let context = Context::new();
             let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-            let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+            let kernel = definition.verify(1).unwrap();
             let module = Compiler
                 .module(
                     &context,
@@ -611,7 +610,7 @@ mod tests {
         .unwrap();
         let context = Context::new();
         let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let module = Compiler
             .module(&context, &kernel, &target, &Options::default().with_mma(Mma::Wgmma), &KernelSchedule::default())
             .unwrap();

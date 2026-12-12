@@ -38,7 +38,7 @@
 //!     that input, which only an explicit sharing request through [`KernelDefinition::batched`] may waive.
 //!
 //! The batched call and body are rebuilt through their canonical constructors. [`KernelDefinition::batched`] and
-//! [`KernelDefinition::batched_inputs`] qualify the result with a new [`VerifiedKernel`] proof. Their unverified
+//! [`KernelDefinition::batched_inputs`] call [`KernelDefinition::verify`] on the result. Their unverified
 //! counterparts leave qualification to the caller so that staging can apply its usual [`validate_kernel_call`] policy.
 //!
 //! # Composition with Ordinary Batching
@@ -73,7 +73,6 @@ use ryft_core::{
 
 use crate::authoring::validate_kernel_call;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
-use crate::compilation::VerifiedKernel;
 use crate::grids::{Grid, GridAxis};
 use crate::initialization::KernelInitializationError;
 use crate::mappings::BlockMapping;
@@ -156,7 +155,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         maximum_programs: usize,
     ) -> Result<Self, KernelTransformError> {
         let definition = self.batched_unverified(batch_size, axes)?;
-        VerifiedKernel::new(&definition, maximum_programs)?;
+        definition.verify(maximum_programs)?;
         Ok(definition)
     }
 
@@ -268,7 +267,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Write-only results acquire a leading batch axis, and read-write results retain the axis of their input. Unlike
     /// the explicit axes of [`KernelDefinition::batched`], the derived axes never share a read-write input that the
     /// body mutates, so such an input must already carry a batch axis whenever a batch is formed. With entirely
-    /// replicated inputs, the definition is qualified with [`VerifiedKernel`] and returned unchanged together with
+    /// replicated inputs, the definition is checked with [`Self::verify`] and returned unchanged together with
     /// replicated result axes. Kernel batching adds a grid axis whose extent is the batch size. This axis requires
     /// a static extent because the launch has no sealed program boundary to transport a dynamic one. Every batch
     /// item uses the same statically shaped block windows.
@@ -292,7 +291,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// [`KernelTransformError::Unsupported`] when a mapped input has a dynamic batch extent or has a batch extent that
     /// differs from that of another input, or when a batch is formed and a read-write parameter that the body mutates
     /// receives a replicated input, and otherwise the errors of [`KernelDefinition::batched`] and
-    /// [`VerifiedKernel::new`].
+    /// [`Self::verify`].
     #[inline]
     pub fn batched_inputs<V: Value<Type = ArrayIrType>>(
         &self,
@@ -300,7 +299,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         maximum_programs: usize,
     ) -> Result<(Self, Vec<Option<usize>>), KernelTransformError> {
         let (definition, axes) = self.batched_inputs_unverified(inputs, None)?;
-        VerifiedKernel::new(&definition, maximum_programs)?;
+        definition.verify(maximum_programs)?;
         Ok((definition, axes))
     }
 
@@ -2250,7 +2249,7 @@ mod tests {
         let batched = definition.batched_unverified(2, &[Some(0)]).unwrap();
         assert!(batched.operation().effects().classes().contains(EffectClass::OrderedAssertion));
         assert_eq!(validate_kernel_call(&batched), Ok(()));
-        assert_eq!(VerifiedKernel::new(&batched, 2 * programs).map(|_| ()), Ok(()));
+        assert_eq!(batched.verify(2 * programs).map(|_| ()), Ok(()));
     }
 
     #[test]
@@ -2436,10 +2435,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         let (unverified, axes) = definition.batched_inputs_unverified::<TestValue>(&[], Some(2)).unwrap();
         assert_eq!(axes, vec![Some(0)]);
-        assert!(matches!(
-            VerifiedKernel::new(&unverified, 2),
-            Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
-        ));
+        assert_eq!(unverified.verify(2).unwrap_err(), KernelInitializationError::IncompleteBody { parameter: 0 });
     }
 
     #[test]

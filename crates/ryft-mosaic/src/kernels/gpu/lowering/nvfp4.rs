@@ -365,7 +365,7 @@ mod tests {
     use ryft_core::{ArrayType, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess, KernelSchedule,
-        VerifiedKernel, whole_array_parameter,
+        whole_array_parameter,
     };
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_pass_manager;
     use ryft_mlir::{Context, DialectHandle, WalkOrder, WalkResult};
@@ -425,7 +425,7 @@ mod tests {
     fn test_lowering_nvfp4() {
         let context = Context::new();
         let definition = definition(true, false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let module = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -466,7 +466,7 @@ mod tests {
     fn test_lowering_nvfp4_sparse() {
         let context = Context::new();
         let definition = definition(true, true);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let source = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -505,7 +505,7 @@ mod tests {
         let context = Context::new();
         for sparse in [false, true] {
             let definition = definition(false, sparse);
-            let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+            let kernel = definition.verify(1).unwrap();
             let source = Compiler
                 .module(
                     &context,

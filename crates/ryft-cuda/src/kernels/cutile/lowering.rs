@@ -2599,7 +2599,7 @@ mod tests {
     /// Lowers `definition`, whose grid has at most `maximum_programs` programs, on `sm_121` with default options and
     /// schedule.
     fn lowered(definition: &KernelDefinition, maximum_programs: usize) -> TileIr {
-        let kernel = VerifiedKernel::new(definition, maximum_programs).unwrap();
+        let kernel = definition.verify(maximum_programs).unwrap();
         lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default()).unwrap()
     }
 
@@ -2644,7 +2644,7 @@ mod tests {
 
     /// Returns the operation and reason of the admission failure of `definition` on `sm_121`.
     fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
-        let kernel = VerifiedKernel::new(definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         match lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default()) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
@@ -2766,7 +2766,7 @@ mod tests {
     fn array_body_on(operation: ArrayOperation<Array>, types: &[ArrayType], target: Target) -> Result<String, Error> {
         let output = operation.infer_output_types(types, &[]).unwrap().remove(0);
         let definition = fragment_definition(&operation, types, &output).unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let lowered = lower(&kernel, target, &Options::default(), &KernelSchedule::default())?;
         Ok(slice_body(lowered.text(), output.rank()))
     }
@@ -2806,7 +2806,7 @@ mod tests {
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, scalar], None).unwrap();
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let lowered = lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default())?;
         Ok(slice_body(lowered.text(), 0))
     }
@@ -3413,7 +3413,7 @@ mod tests {
     #[test]
     fn test_lower_options_and_target_capabilities() {
         let empty_definition = empty_grid_kernel(vec![]);
-        let empty = VerifiedKernel::new(&empty_definition, 1).unwrap();
+        let empty = empty_definition.verify(1).unwrap();
         let options = Options::default().with_worker_warps(Some(8)).unwrap().with_occupancy(Some(2)).unwrap();
         let hinted = lower(&empty, default_target(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(
@@ -3984,7 +3984,7 @@ mod tests {
     #[test]
     fn test_lower_scratch_budget() {
         let definition = scalar_copy(vec![], false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         assert!(matches!(
             lower(
                 &kernel,
@@ -4007,7 +4007,7 @@ mod tests {
             KernelDefinition::trace(unspecialized_call, |(references, _)| references[0].write(&references[0].read()?))
                 .unwrap();
         assert_eq!(
-            VerifiedKernel::new(&unspecialized, 1).unwrap_err(),
+            unspecialized.verify(1).unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
 
@@ -4029,7 +4029,7 @@ mod tests {
         )
         .unwrap();
         let boundary_assertion = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
-        let verified = VerifiedKernel::new(&boundary_assertion, 2).unwrap();
+        let verified = boundary_assertion.verify(2).unwrap();
         assert!(matches!(
             lower(&verified, default_target(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "kernel_call", reason })
@@ -4040,7 +4040,7 @@ mod tests {
     #[test]
     fn test_lower_signature_budget() {
         let definition = scalar_copy(vec![], false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let options = Options::default().with_maximum_instructions(1).unwrap();
         assert!(matches!(
             lower(&kernel, default_target(), &options, &KernelSchedule::default()),
@@ -6520,7 +6520,7 @@ mod tests {
             .unwrap();
         let bf16_definition =
             KernelDefinition::new(bf16_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        let bf16_kernel = VerifiedKernel::new(&bf16_definition, 1).unwrap();
+        let bf16_kernel = bf16_definition.verify(1).unwrap();
         assert_eq!(
             lower(&bf16_kernel, Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap()
@@ -6565,7 +6565,7 @@ mod tests {
             .unwrap();
         let bf16_masked_definition =
             KernelDefinition::new(bf16_masked_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        let bf16_masked_kernel = VerifiedKernel::new(&bf16_masked_definition, 1).unwrap();
+        let bf16_masked_kernel = bf16_masked_definition.verify(1).unwrap();
         assert!(matches!(
             lower(&bf16_masked_kernel, Target::new(8, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "masked_atomic_add_update", reason })
@@ -8019,7 +8019,7 @@ mod tests {
         .unwrap();
         assert!(
             lower(
-                &VerifiedKernel::new(&large_not, 1).unwrap(),
+                &large_not.verify(1).unwrap(),
                 Target::new(12, 1).unwrap(),
                 &Options::default().with_maximum_instructions(16).unwrap(),
                 &KernelSchedule::default(),

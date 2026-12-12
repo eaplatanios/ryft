@@ -237,7 +237,7 @@ pub const DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS: usize = 1_000_000;
 /// Default qualification budget for [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` and
 /// [`KernelCall`](crate::authoring::KernelCall) on host arrays. Staging, batching, and partial evaluation use the
 /// same budget when deciding whether a call can fail qualification. [`KernelDefinition::interpret`] and
-/// [`VerifiedKernel::new`](crate::compilation::VerifiedKernel::new) accept an explicit budget.
+/// [`KernelDefinition::verify`] accept an explicit budget.
 ///
 /// [`KernelDebugOptions`] also uses this default as a hard cap on the number of grid points. The limit affects
 /// neither the kernel's semantic identity nor its device launch limits.

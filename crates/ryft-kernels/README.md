@@ -107,8 +107,8 @@ because their writes never overlap.
 
 - **On the host**, the [interpreter](src/interpretation.rs) runs the body once per grid point and returns the output
   arrays. Use `KernelDefinition::interpret_with_trace` to inspect the operations and memory accesses at each grid point.
-- **For a device**, a compiler adapter implements [`KernelCompiler`](src/compilation.rs). It takes a `VerifiedKernel`,
-  checks whether the target supports it, and compiles it for that device.
+- **For a device**, call `definition.verify(maximum_programs)` to get a `VerifiedKernel`. Its `compile` method uses
+  a [`KernelCompiler`](src/compilation.rs) to check target support and compile the kernel for that device.
 
 With [`ryft-xla`](../ryft-xla/src/kernels), calling `square_samples` on a traced value records the kernel call in the
 surrounding program. The XLA session selects the compiler adapter when it prepares that program for execution.

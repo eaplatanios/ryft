@@ -60,7 +60,6 @@ use ryft_core::{
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
-use crate::compilation::VerifiedKernel;
 use crate::grids::{Grid, GridAxis};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::initialization::KernelInitializationError;
@@ -104,8 +103,8 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Arr
     }
 }
 
-/// Validates `definition` with [`VerifiedKernel::new`] and [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] before a
-/// call of it is staged into a program. [`KernelCallOperation::effects`] describes a qualified definition and declares
+/// Calls [`KernelDefinition::verify`] with [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] before staging a kernel
+/// call into a program. [`KernelCallOperation::effects`] describes a qualified definition and declares
 /// an assertion only for the launches that cannot be decided before they run, so a definition that fails static
 /// qualification (e.g., a write-only output that its body never writes) must be rejected here. Otherwise
 /// simplification could delete an unused call together with its failure. Every [`KernelCallFamily`] implementation
@@ -121,13 +120,13 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Arr
 ///
 /// # Errors
 ///
-/// Returns every other [`KernelInitializationError`] of [`VerifiedKernel::new`], and a
+/// Returns every other [`KernelInitializationError`] of [`KernelDefinition::verify`], and a
 /// [`KernelInitializationError::UnsupportedLaunch`] or [`KernelInitializationError::QualificationLimit`] of a call
 /// whose effects declare no assertion.
 pub fn validate_kernel_call<Extension: KernelExtension>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<(), KernelInitializationError> {
-    match VerifiedKernel::new(definition, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
+    match definition.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
         Ok(_) => Ok(()),
         // The effects of the call predict undecidable launches and qualification overruns from the call alone. Should
         // the two ever disagree, the call is rejected instead of becoming one that simplification may delete together
@@ -215,7 +214,7 @@ pub fn call_kernel_in<C: KernelCallContext>(
 /// [`KernelDefinition`].
 ///
 /// Host arrays are interpreted through [`KernelDefinition::interpret`] with
-/// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as the qualification budget (refer to [`VerifiedKernel::new`]).
+/// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as the qualification budget (see [`KernelDefinition::verify`]).
 /// Grid points are otherwise not capped, and replay has no step limit because kernel bodies admit only bounded loops.
 pub trait KernelCall: Clone + Typed<Type = ArrayType> {
     /// Invokes or stages one portable definition with its ordinary array inputs and results.
@@ -2519,7 +2518,7 @@ mod tests {
     fn test_validate_kernel_call_dynamic_grid() {
         let dynamic = filled_output_definition(dynamic_output_call());
         assert_eq!(
-            VerifiedKernel::new(&dynamic, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
+            dynamic.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" },
         );
         assert_eq!(validate_kernel_call(&dynamic), Ok(()));
@@ -2547,7 +2546,7 @@ mod tests {
             &Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)),
         );
         assert_eq!(
-            VerifiedKernel::new(&prefetched, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
+            prefetched.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
         assert_eq!(validate_kernel_call(&prefetched), Ok(()));
@@ -2591,7 +2590,7 @@ mod tests {
         let programs = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS + 1;
         let enumerated = reversed_output_definition(programs);
         assert_eq!(
-            VerifiedKernel::new(&enumerated, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
+            enumerated.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
             KernelInitializationError::QualificationLimit {
                 programs,
                 maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
@@ -2601,7 +2600,7 @@ mod tests {
 
         // Increasing the consumer's budget exposes the failure that the staged assertion protects.
         assert_eq!(
-            VerifiedKernel::new(&enumerated, programs).unwrap_err(),
+            enumerated.verify(programs).unwrap_err(),
             KernelInitializationError::IncompleteBody { parameter: 0 },
         );
     }

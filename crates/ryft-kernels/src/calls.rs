@@ -31,7 +31,7 @@
 //! [`RegionRefKernelValidationExtension::validate_kernel_body`] with its own access declarations, even when several
 //! calls share the same body.
 //!
-//! [`VerifiedKernel`](crate::VerifiedKernel) additionally checks initialization, bounds, complete output coverage,
+//! [`KernelDefinition::verify`] additionally checks initialization, bounds, complete output coverage,
 //! and whether concurrent grid points may access overlapping windows. This step rejects surviving nested kernel calls,
 //! which the execution backends do not support. [Interpretation](crate::interpretation) performs the same checks before
 //! it replays a body.
@@ -1403,10 +1403,9 @@ where
 }
 
 /// Immutable simplified body and its validated logical call boundary. Rewrites produce a new [`FlatProgram`] and must
-/// construct a new definition so reference validation cannot remain attached to changed semantics. This boundary
-/// validation does not yet grant execution, because initialization, output coverage, and parallel races are checked by
-/// the kernel execution verifier (i.e., [`VerifiedKernel`](crate::compilation::VerifiedKernel)). The body remains an
-/// ordinary Ryft program, with no adapter dependencies.
+/// construct a new definition so reference validation cannot remain attached to changed semantics. Before execution,
+/// [`Self::verify`] checks initialization, output coverage, bounds, and parallel races. The body remains an ordinary
+/// Ryft program, with no adapter dependencies.
 #[derive(Clone, Debug)]
 pub struct KernelDefinition<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
     /// Full logical call metadata.
@@ -1704,7 +1703,6 @@ mod tests {
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
-    use crate::compilation::VerifiedKernel;
     use crate::grids::GridAxis;
     use crate::initialization::KernelInitializationError;
     use crate::memory::{ScratchOperation, WindowMaskOperation};
@@ -4173,12 +4171,9 @@ mod tests {
             programs,
             maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
         };
+        assert_eq!(specialized.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(), limit);
         assert_eq!(
-            VerifiedKernel::new(&specialized, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).unwrap_err(),
-            limit,
-        );
-        assert_eq!(
-            VerifiedKernel::new(&specialized, programs).unwrap_err(),
+            specialized.verify(programs).unwrap_err(),
             KernelInitializationError::IncompleteBody { parameter: 0 },
         );
 

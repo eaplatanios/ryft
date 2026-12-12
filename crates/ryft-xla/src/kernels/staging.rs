@@ -43,7 +43,7 @@ use ryft_kernels::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelBatch, KernelCall, KernelCallFamily, KernelCallOperation,
     KernelCompiler, KernelDefinition, KernelError, KernelExtension as PortableKernelExtension,
     KernelExtensionMemorySemantics, KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule,
-    KernelTransformError, NoKernelExtension, VerifiedKernel, validate_kernel_call,
+    KernelTransformError, NoKernelExtension, validate_kernel_call,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -768,13 +768,13 @@ where
 /// again over their types and must give the outputs of the call. The fallback and its derivative rules must be free
 /// of references and effects. The native call cannot have observable effects beyond its confined local reference state,
 /// which [`KernelDefinition::effects`] summarizes together with the assertions of its mappings and scalar prefetch
-/// conversions. The assertion that a call declares only because its qualification may exceed the staging budget does
-/// not count when the definition is verified within that budget (refer to [`VerifiedKernel::effects`]), and it is
-/// retained when that qualification is inconclusive, whereas a definition that fails it is rejected with the error of
-/// that failure. State that the body declares explicitly (e.g., through an external call) is observable and is
-/// rejected, as it is at the compiled custom call boundary. Existing canonical JVP construction derives the fallback
-/// rule, so reverse mode uses the same primitive transpose machinery and rematerialization can recompute only the
-/// explicitly selected pure derivative computation.
+/// conversions. If [`KernelDefinition::verify`] succeeds within the staging budget,
+/// [`VerifiedKernel::effects`](ryft_kernels::VerifiedKernel::effects) excludes the assertion that the call declares
+/// solely because qualification may exceed that budget. Inconclusive verification retains the assertion. A failed
+/// check rejects the definition with the corresponding error. State that the body declares explicitly (e.g., through
+/// an external call) is observable and is rejected, as it is at the compiled custom call boundary.
+/// Existing canonical JVP construction derives the fallback rule, so reverse mode uses the same primitive transpose
+/// machinery and rematerialization can recompute only the explicitly selected pure derivative computation.
 ///
 /// # Errors
 ///
@@ -821,7 +821,7 @@ where
     // for a qualification that the call alone cannot predict to finish, which verifying the definition discharges.
     let mut effects = definition.effects();
     if effects.classes().contains(EffectClass::OrderedAssertion) {
-        match VerifiedKernel::new(definition, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
+        match definition.verify(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
             Ok(verified) => effects = verified.effects(),
             Err(error) if error.is_deferrable() => {}
             Err(error) => return Err(ProgramError::custom(error)),
@@ -1186,7 +1186,7 @@ impl KernelCompilerBinding {
                 .map_operations(|operation| operation.clone().map_extension(Extension::try_from))
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
-            let verified = VerifiedKernel::new(&definition, maximum_programs)?;
+            let verified = definition.verify(maximum_programs)?;
             let output = CompiledKernel::compile_with_configuration(
                 &verified,
                 &compiler,
@@ -2269,7 +2269,7 @@ mod tests {
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, Grid, GridAxis, KERNEL_CALL_OPERATION_NAME, KernelCallContext,
         KernelCompilationError, KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow,
-        TileLoadOperation, call_kernel_in, mapped_call, scratch, whole_array_parameter,
+        TileLoadOperation, VerifiedKernel, call_kernel_in, mapped_call, scratch, whole_array_parameter,
     };
     use sha2::{Digest, Sha256};
 
@@ -6516,7 +6516,7 @@ mod tests {
             "}
             .trim_end(),
         );
-        let verified = VerifiedKernel::new(&portable, 1).unwrap();
+        let verified = portable.verify(1).unwrap();
         let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
             &Compiler,
             &FixtureTarget::Available,

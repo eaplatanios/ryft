@@ -1757,7 +1757,7 @@ mod tests {
 
     /// Lowers `definition`, checks that its module serializes, and returns the rendering of that module.
     fn lowered_module(definition: &KernelDefinition) -> String {
-        let verified = VerifiedKernel::new(definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -1768,7 +1768,7 @@ mod tests {
 
     /// Returns the operation and reason of the admission failure of `definition`.
     fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
-        let verified = VerifiedKernel::new(definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         match validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
@@ -1916,7 +1916,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![Array::scalar(7i32).unwrap()], 1), Ok(vec![Array::scalar(7i32).unwrap()]));
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, arguments, slots, shared) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -1963,7 +1963,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2002,7 +2002,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let indexed_verified = VerifiedKernel::new(&indexed_definition, 1).unwrap();
+        let indexed_verified = indexed_definition.verify(1).unwrap();
         let (lowered, _, _, _) = super::module(
             &context,
             &indexed_verified,
@@ -2044,7 +2044,7 @@ mod tests {
         })
         .unwrap();
         let batched = unbatched.batched(1, &[Some(0), Some(0)], 1).unwrap();
-        let batched_verified = VerifiedKernel::new(&batched, 1).unwrap();
+        let batched_verified = batched.verify(1).unwrap();
         let (batched_module, _, _, _) = super::module(
             &context,
             &batched_verified,
@@ -2061,7 +2061,7 @@ mod tests {
         let grid = Grid::new(vec![GridAxis::new(Dimension::Static(4), GridExecution::Parallel)]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
-        let verified = VerifiedKernel::new(&definition, 4).unwrap();
+        let verified = definition.verify(4).unwrap();
         let context = Context::new();
         let (module, _, _, _) = module(
             &context,
@@ -2205,7 +2205,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![3i32, 4, 5, 6]).unwrap()], 1),
             Ok(vec![Array::vector(vec![3i32, -1, 5, -1]).unwrap()])
         );
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, slots, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2239,7 +2239,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 2), Ok(vec![Array::vector(vec![5i32, 7, 5]).unwrap()]));
-        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2317,7 +2317,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3, 4]).unwrap()], 2),
             Ok(vec![Array::vector(vec![4i32, 6]).unwrap()]),
         );
-        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2383,7 +2383,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3]).unwrap()], 1),
             Ok(vec![Array::vector(vec![3i32, 4, 5]).unwrap()]),
         );
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2440,7 +2440,7 @@ mod tests {
             definition.interpret(vec![Array::scalar(7i64).unwrap()], 1),
             Ok(vec![Array::scalar(10i64).unwrap()])
         );
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2479,7 +2479,7 @@ mod tests {
             definition.interpret(vec![Array::scalar(7i64).unwrap()], 1),
             Ok(vec![Array::scalar(11i64).unwrap()])
         );
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -2505,7 +2505,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         assert!(
             matches!(validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "sqrt", reason })
@@ -2530,7 +2530,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         assert!(
             matches!(validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "assert", reason }) if reason == "runtime assertions require native failure propagation")
@@ -2577,7 +2577,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             let error =
                 validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                     .err()
@@ -2622,7 +2622,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             assert!(matches!(
                 validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
                 Err(Error::Unsupported { operation: "async_copy", reason })
@@ -2655,7 +2655,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let partial_index_verified = VerifiedKernel::new(&partial_index_definition, 1).unwrap();
+        let partial_index_verified = partial_index_definition.verify(1).unwrap();
         assert!(matches!(
             validate(
                 &partial_index_verified,
@@ -2687,7 +2687,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         assert!(matches!(
             validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "async_copy", reason })
@@ -2715,7 +2715,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
-        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         assert!(matches!(
             validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "dimension_sub", reason })
@@ -2759,7 +2759,7 @@ mod tests {
                 references[0].write(&references[0].read()?)
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 2).unwrap();
+            let verified = definition.verify(2).unwrap();
             assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
             assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion,);
             assert!(matches!(
@@ -2787,7 +2787,7 @@ mod tests {
             accumulate(context, &references[0], &update, BoundaryPolicy::InBounds)
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         assert!(matches!(
             validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "reference_add_update", reason })
@@ -2803,7 +2803,7 @@ mod tests {
             let grid = Grid::new(vec![GridAxis::new(Dimension::Static(extent), GridExecution::Sequential)]).unwrap();
             let definition: KernelDefinition =
                 KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
-            let verified = VerifiedKernel::new(&definition, 2).unwrap();
+            let verified = definition.verify(2).unwrap();
             let context = Context::new();
             let (module, arguments, slots, shared) = module(
                 &context,
@@ -3009,7 +3009,7 @@ mod tests {
             definition.interpret(vec![Array::scalar(false).unwrap(), Array::scalar(7i64).unwrap()], 1),
             Ok(vec![Array::scalar(7i64).unwrap()])
         );
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -3104,7 +3104,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             let context = Context::new();
             let (module, _, _, _) = module(
                 &context,
@@ -3217,7 +3217,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 2).unwrap();
+            let verified = definition.verify(2).unwrap();
             let context = Context::new();
             if replace_coordinate {
                 assert!(matches!(
@@ -3263,7 +3263,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let context = Context::new();
         let (module, _, _, _) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())

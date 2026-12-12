@@ -61,14 +61,14 @@ as ordinary in-process XLA compilation has no such isolation. Unsupported portab
 compilation, and native failures retain bounded diagnostics.
 
 ```rust,ignore
-use ryft_kernels::{KernelSchedule, VerifiedKernel};
+use ryft_kernels::KernelSchedule;
 use ryft_triton::kernels::{Compiler, Options, Target};
 
 let compiler = Compiler::new();
 let target = Target::Cuda { major: 12, minor: 1 };
 let options = Options::default();
 let schedule = KernelSchedule::default();
-let verified = VerifiedKernel::new(&definition, 1024)?;
+let verified = definition.verify(1024)?;
 let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
 ```
 

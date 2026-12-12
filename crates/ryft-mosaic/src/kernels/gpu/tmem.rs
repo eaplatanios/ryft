@@ -451,7 +451,7 @@ mod tests {
     use ryft_core::{Context, InstructionId, ReferenceRead, ReferenceRoot, RegionId};
     use ryft_kernels::{
         AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelOperation,
-        KernelParameterAccess, ScratchOperation, VerifiedKernel, WaitOperation, whole_array_parameter,
+        KernelParameterAccess, ScratchOperation, WaitOperation, whole_array_parameter,
     };
 
     use crate::kernels::gpu::GpuOperation;
@@ -696,7 +696,7 @@ mod tests {
             })
             .unwrap()
         };
-        let verify = |definition: &KernelDefinition<GpuOperation>| VerifiedKernel::new(definition, 1).map(|_| ());
+        let verify = |definition: &KernelDefinition<GpuOperation>| definition.verify(1).map(|_| ());
         let region = RegionId::new(0);
         let incompatible = |instruction, token| KernelInitializationError::IncompatibleCompletion {
             instruction: InstructionId::new(region, instruction),

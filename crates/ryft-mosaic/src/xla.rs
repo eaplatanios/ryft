@@ -166,7 +166,7 @@ mod tests {
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, NoKernelExtension,
-        VerifiedKernel, whole_array_parameter,
+        whole_array_parameter,
     };
     use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
 
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -285,7 +285,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_boundary() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
@@ -312,7 +312,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let output = VerifiedKernel::new(&other, 1)
+        let output = other
+            .verify(1)
             .unwrap()
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();

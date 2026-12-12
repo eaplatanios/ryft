@@ -2126,7 +2126,7 @@ mod tests {
     /// Lowers `definition` and returns its complete native module.
     fn lowered_module(definition: &KernelDefinition) -> String {
         let context = Context::new();
-        let verified = VerifiedKernel::new(definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         lower(&context, &verified, &Options::default(), &KernelSchedule::default())
             .unwrap()
             .module
@@ -2428,7 +2428,7 @@ mod tests {
     /// Returns the operation and reason of the admission failure of `definition`.
     fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
         let context = Context::new();
-        let verified = VerifiedKernel::new(definition, 1024).unwrap();
+        let verified = definition.verify(1024).unwrap();
         match lower(&context, &verified, &Options::default(), &KernelSchedule::default()) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
@@ -2649,7 +2649,7 @@ mod tests {
         let context = Context::new();
         let r#type = ArrayType::new_static(DataType::F32, [1003]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let verified = VerifiedKernel::new(&definition, 1024).unwrap();
+        let verified = definition.verify(1024).unwrap();
         let first = lower(&context, &verified, &Options::default(), &KernelSchedule::default()).unwrap();
         let second = lower(&context, &verified, &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(first.grid, [4, 1, 1]);
@@ -2662,26 +2662,18 @@ mod tests {
         let context = Context::new();
         let r#type = ArrayType::new_static(DataType::F32, [0]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let lowered = lower(
-            &context,
-            &VerifiedKernel::new(&definition, 1024).unwrap(),
-            &Options::default(),
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let lowered =
+            lower(&context, &definition.verify(1024).unwrap(), &Options::default(), &KernelSchedule::default())
+                .unwrap();
         assert_eq!(lowered.grid, [1, 1, 1]);
         let r#type = ArrayType::new_static(DataType::F32, [1003]);
         let definition = vector::definition(&r#type, &r#type)
             .unwrap()
             .batched(2, &[Some(0), Some(0), Some(0)], 1024)
             .unwrap();
-        let lowered = lower(
-            &context,
-            &VerifiedKernel::new(&definition, 1024).unwrap(),
-            &Options::default(),
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let lowered =
+            lower(&context, &definition.verify(1024).unwrap(), &Options::default(), &KernelSchedule::default())
+                .unwrap();
         assert_eq!(lowered.grid, [8, 1, 1]);
         assert_eq!(lowered.parameter_types, vec![ArrayType::new_static(DataType::F32, [2, 1003]); 3]);
     }
@@ -2691,13 +2683,9 @@ mod tests {
         let context = Context::new();
         let r#type = ArrayType::new_static(DataType::F32, [70_000]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
-        let lowered = lower(
-            &context,
-            &VerifiedKernel::new(&definition, 1024).unwrap(),
-            &Options::default(),
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let lowered =
+            lower(&context, &definition.verify(1024).unwrap(), &Options::default(), &KernelSchedule::default())
+                .unwrap();
         assert_eq!(lowered.grid, [274, 1, 1]);
         assert_eq!(lowered.parameter_types, vec![r#type; 3]);
     }
@@ -2706,26 +2694,18 @@ mod tests {
     fn test_lower_reduction_and_matrix() {
         let context = Context::new();
         let definition = sum::definition(&ArrayType::new_static(DataType::F32, [257])).unwrap();
-        let lowered = lower(
-            &context,
-            &VerifiedKernel::new(&definition, 1024).unwrap(),
-            &Options::default(),
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let lowered =
+            lower(&context, &definition.verify(1024).unwrap(), &Options::default(), &KernelSchedule::default())
+                .unwrap();
         assert_eq!(lowered.grid, [1, 1, 1]);
         let definition = matrix::definition(
             &ArrayType::new_static(DataType::F32, [33, 35]),
             &ArrayType::new_static(DataType::F32, [35, 34]),
         )
         .unwrap();
-        let lowered = lower(
-            &context,
-            &VerifiedKernel::new(&definition, 1024).unwrap(),
-            &Options::default(),
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let lowered =
+            lower(&context, &definition.verify(1024).unwrap(), &Options::default(), &KernelSchedule::default())
+                .unwrap();
         assert_eq!(lowered.grid, [4, 1, 1]);
     }
 
@@ -2736,7 +2716,7 @@ mod tests {
         let (definition, inputs) = dot_definition(DotOperation::matmul());
         assert_eq!(definition.interpret(inputs.clone(), 1), Ok(vec![inputs[0].clone()]));
         let context = Context::new();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default()).unwrap();
         let mut dots = Vec::new();
         lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
@@ -2785,13 +2765,8 @@ mod tests {
     fn test_lower_condition_write_bound() {
         let context = Context::new();
         let definition = condition_write_definition();
-        let lowered = lower(
-            &context,
-            &VerifiedKernel::new(&definition, 1).unwrap(),
-            &Options::default(),
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let lowered =
+            lower(&context, &definition.verify(1).unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(lowered.parameter_types, vec![ArrayType::scalar(DataType::F32)]);
         let function = lowered.module.body().unwrap().operations().unwrap().next().unwrap().unwrap();
         let body = function.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
@@ -4449,7 +4424,7 @@ mod tests {
     #[test]
     fn test_lower_read_written_slice() {
         let definition = read_written_slice::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let ordering = validate_memory_ordering(&verified).unwrap();
         assert!(ordering.promotions.is_empty());
         assert_eq!(ordering.barriers_before.len(), 1);
@@ -4473,7 +4448,7 @@ mod tests {
             return;
         }
         let definition = read_written_slice::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let compiler = Compiler::new();
         let options = Options::default();
         for stages in [1, 2, 3] {
@@ -4598,7 +4573,7 @@ mod tests {
                 references[0].write(&references[0].read()?)
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 2).unwrap();
+            let verified = definition.verify(2).unwrap();
             assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
             assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion,);
             assert_eq!(
@@ -5883,7 +5858,7 @@ mod tests {
                 .unwrap();
             let body = builder.build(vec![], vec![Placeholder; 3], vec![]).unwrap();
             let definition = KernelDefinition::new(call, body).unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             lower(&context, &verified, &Options::default(), &KernelSchedule::default())
                 .unwrap()
                 .module

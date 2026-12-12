@@ -908,7 +908,7 @@ mod tests {
         use ryft_core::{Context as CoreContext, ReferenceRead, ReferenceWrite};
         use ryft_kernels::{
             Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess, KernelSchedule,
-            VerifiedKernel, whole_array_parameter,
+            whole_array_parameter,
         };
         use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
 
@@ -978,7 +978,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
                 .unwrap()
@@ -1046,7 +1046,7 @@ mod tests {
         };
         use ryft_kernels::{
             Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess, KernelSchedule,
-            VerifiedKernel, whole_array_parameter,
+            whole_array_parameter,
         };
         use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
 
@@ -1189,7 +1189,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
                 .unwrap()

@@ -791,8 +791,8 @@ impl SessionKernelTuningRunner {
         })
     }
 
-    /// Overrides the qualification budget forwarded to [`VerifiedKernel::new`] when selecting each candidate.
-    /// This limit affects verification only, so it leaves the request identity unchanged.
+    /// Overrides the budget for [`KernelDefinition::verify`](ryft_kernels::KernelDefinition::verify) during candidate
+    /// selection. This limit affects verification only, so it leaves the request identity unchanged.
     #[inline]
     pub fn with_maximum_programs(mut self, maximum_programs: usize) -> Self {
         self.state.maximum_programs = maximum_programs;
@@ -1513,7 +1513,7 @@ mod tests {
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(), |_| Ok(()))
                 .unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         KernelTuningRequest::new(
             &kernel,
             &Compiler::default(),
@@ -1956,7 +1956,7 @@ mod tests {
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(), |_| Ok(()))
                 .unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let facts = KernelExecutionFacts::new(
             "fixture",
             "1",
@@ -2352,7 +2352,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let compiled_schedules = Arc::new(Mutex::new(Vec::new()));
         let runner = session_runner(
             &session,
@@ -2389,7 +2389,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let candidates = vec![session_candidates()[0]];
         let budget = KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap();
         let runner =
@@ -2459,7 +2459,7 @@ mod tests {
                 .unwrap();
             let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
             let effectful_definition = KernelDefinition::new(logical, body).unwrap();
-            let effectful_kernel = VerifiedKernel::new(&effectful_definition, 1).unwrap();
+            let effectful_kernel = effectful_definition.verify(1).unwrap();
             assert!(matches!(
                 runner(&session, CompilationOptions::new(mesh.clone()), &effectful_kernel, b"unsupported-effect"),
                 Err(KernelTuningError::KernelCall(KernelCallError::UnsupportedEffect { effect: actual }))
@@ -2483,7 +2483,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let vector_kernel = VerifiedKernel::new(&vector_definition, 16).unwrap();
+        let vector_kernel = vector_definition.verify(16).unwrap();
         register_noop_handler(two_device_client);
         for axis_type in [MeshAxisType::Auto, MeshAxisType::Explicit, MeshAxisType::Manual] {
             let two_device_mesh = DeviceMesh::new(
@@ -2591,7 +2591,7 @@ mod tests {
         .unwrap();
 
         for definition in [unused, discharged, empty_result] {
-            let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+            let kernel = definition.verify(16).unwrap();
             assert!(matches!(
                 session_runner(
                     &session,
@@ -2615,7 +2615,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let identity = |options: CompilationOptions| {
             session_runner(
                 &session,
@@ -2691,7 +2691,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let runner = session_runner(
             &session,
             CompilationOptions::new(mesh),
@@ -2722,7 +2722,7 @@ mod tests {
             .unwrap();
         let tuner = KernelTuner::for_session(&session);
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let runner = || {
             session_runner(
                 &session,
@@ -2780,7 +2780,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let runner = session_runner(
             &session,
             CompilationOptions::new(mesh),
@@ -2813,7 +2813,7 @@ mod tests {
         // A kernel with `ReadOnly`, `ReadWrite`, and `WriteOnly` parameters compiles every candidate schedule once,
         // reuses its undonated default seed inputs across trials, and persists the result.
         let mixed_definition = mixed_kernel_definition();
-        let mixed_kernel = VerifiedKernel::new(&mixed_definition, 16).unwrap();
+        let mixed_kernel = mixed_definition.verify(16).unwrap();
         let compiled_schedules = Arc::new(Mutex::new(Vec::new()));
         let mut mixed_runner = session_runner(
             &session,
@@ -2847,7 +2847,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let write_only_kernel = VerifiedKernel::new(&write_only_definition, 16).unwrap();
+        let write_only_kernel = write_only_definition.verify(16).unwrap();
         let mut write_only_runner = session_runner(
             &session,
             CompilationOptions::new(mesh),
@@ -2927,7 +2927,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut runner = SessionKernelTuningRunner::new(
             &session,
@@ -2958,7 +2958,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let tuner = KernelTuner::new(None);
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
 
         // Interior mutable compiler and adapter configurations that change after request construction are caught by
         // comparing the binding configuration with the request, before anything is compiled.
@@ -3000,7 +3000,7 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let compiled_schedules = Arc::new(Mutex::new(Vec::new()));
         let mut runner = session_runner(
             &session,
@@ -3080,7 +3080,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
 
         // PJRT rejects the unknown compilation option, so a cancellation instead of a compilation failure shows that
@@ -3159,7 +3159,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let mut runner = SessionKernelTuningRunner::new(
             &session,
             CompilationOptions::new(mesh),
@@ -3188,7 +3188,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let tuner = KernelTuner::new(None);
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
         let runner = |session: &Session, environment: &[u8]| {
             session_runner(
                 session,
@@ -3323,7 +3323,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let tuner = KernelTuner::new(None);
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
 
         // A failed generator remains installed so the next tuning run retries the same seed workload.
         let retry_attempts = Arc::new(AtomicUsize::new(0));
@@ -3367,7 +3367,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let tuner = KernelTuner::new(None);
         let definition = mixed_kernel_definition();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let kernel = definition.verify(16).unwrap();
 
         // Seed generation uses the entire time budget, so no candidate can start compilation.
         let entered = Arc::new(AtomicBool::new(false));

@@ -829,10 +829,11 @@ impl ProfileGuidedProgram {
     ///
     /// # Errors
     ///
-    /// Rejects reentrant dispatch from a managed callback and returns [`ExecutionError::ExecutableClientMismatch`] for
-    /// a foreign client. Both checks precede any profiling or cross-process agreement. Execution errors propagate to
-    /// the caller. A process that cannot read a pending collective decision or recover a committed profile returns an
-    /// error before execution and retries on its next call unless local replacement compilation failed
+    /// Rejects reentrant dispatch from a managed callback and returns
+    /// [`ExecutionError::ExecutableClientMismatch`](crate::ExecutionError::ExecutableClientMismatch) for a foreign client.
+    /// Both checks precede any profiling or cross-process agreement. Execution errors propagate to the caller.
+    /// A process that cannot read a pending collective decision or recover a committed profile returns an error
+    /// before execution and retries on its next call unless local replacement compilation failed
     /// deterministically. A call of a program that spans several processes which passes its checkpoint and then fails
     /// before PJRT accepts its submission (e.g., on inputs that the program rejects) stops the agreement, so all
     /// processes keep their baseline executable. A call that fails after that (e.g., while its outputs are

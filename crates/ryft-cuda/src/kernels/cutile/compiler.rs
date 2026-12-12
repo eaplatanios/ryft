@@ -1040,7 +1040,7 @@ mod tests {
 
         // Recorded configurations cannot admit or compile new kernels.
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         assert!(matches!(
             restored.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Compiler(Error::Invalid { message }))
@@ -1405,7 +1405,7 @@ mod tests {
         let cancellation = Arc::new(AtomicBool::new(false));
         let compiler = Compiler::new(&tileiras).with_cancellation(cancellation.clone());
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let target = Target::new(12, 1).unwrap();
         compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
 
@@ -1422,7 +1422,7 @@ mod tests {
     fn test_compiler_admission_errors() {
         let (_guard, directory) = directory();
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let target = Target::new(12, 1).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default();
@@ -1579,7 +1579,7 @@ printf 'compiled fixture'"#,
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::default();
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let cubin = cubin();
         fs::write(directory.join("fixture.cubin"), &cubin).unwrap();
         let options = Options::default()
@@ -1629,7 +1629,7 @@ printf 'compiled fixture'"#,
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::default();
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         for (files, diagnostic, exact) in [
             ("", "returned invalid output: invalid cuTile artifact: cannot open `kernel.cubin`: ", false),
             (
@@ -1665,7 +1665,7 @@ printf 'compiled fixture'"#,
         let compiler = Compiler::new(toolchain(&directory, TEST_TILEIRAS_VERSION, "printf started\n/bin/sleep 30"));
         let target = Target::new(12, 1).unwrap();
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         // The version probes have the whole process deadline and the compilation has the shorter one.
         let options = Options::default().with_timeouts(Duration::from_millis(50), Duration::from_secs(20)).unwrap();
         let start = Instant::now();
@@ -1688,7 +1688,7 @@ printf 'compiled fixture'"#,
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::default();
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let mut padded = cubin();
         padded.resize(256, 0);
         fs::write(directory.join("fixture.cubin"), &padded).unwrap();
@@ -1716,7 +1716,7 @@ printf 'compiled fixture'"#,
         let options = Options::default();
         let schedule = KernelSchedule::default();
         let definition = definition(false);
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         fs::write(directory.join("fixture.cubin"), cubin()).unwrap();
 
         let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();

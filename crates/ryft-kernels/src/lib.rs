@@ -32,15 +32,14 @@
 //! [`KernelDefinition::trace`], which traces a closure over the body inputs of an explicitly constructed
 //! [`KernelCallOperation`]. Both paths construct a [`KernelDefinition`] after checking the traced body
 //! against the declared parameter accesses with [`RegionRefKernelValidationExtension::validate_kernel_body`].
-//! [`VerifiedKernel::new`] then verifies that the definition initializes every result completely, accesses
-//! only valid windows, and has no conflicting writes. A definition can be interpreted on the host through
-//! [`KernelDefinition::interpret`], which performs the same verification first, or compiled by passing its
-//! [`VerifiedKernel`] to [`VerifiedKernel::compile`] with a [`KernelCompiler`]. Compiler options never rewrite the
-//! definition, so different compilers can compile the same verified definition.
+//! [`KernelDefinition::verify`] checks that the definition initializes every result completely, accesses only valid
+//! windows, and has no conflicting writes. It returns a [`VerifiedKernel`] that borrows the definition. Call
+//! [`VerifiedKernel::compile`] with a [`KernelCompiler`] to compile it. Compiler options never rewrite the definition,
+//! so different compilers can compile the same verified definition. For host execution, [`KernelDefinition::interpret`]
+//! performs the same verification before running the kernel.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
-//! # use ryft_kernels::VerifiedKernel;
 //! # use ryft_macros::kernel;
 //!
 //! // This example depends on `ryft-kernels` directly rather than through the `ryft` facade and thus the `crate =`.
@@ -59,7 +58,7 @@
 //!
 //! let vector = ArrayType::new_static(DataType::F32, [2]);
 //! let definition = add::definition(&vector, &vector).unwrap();
-//! let verified = VerifiedKernel::new(&definition, 1).unwrap();
+//! let verified = definition.verify(1).unwrap();
 //! assert_eq!(verified.definition().semantic_key().unwrap(), definition.semantic_key().unwrap());
 //! ```
 //!
@@ -212,9 +211,9 @@
 //!
 //! # Qualification and Execution Bounds
 //!
-//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the body and launch before
-//! [`VerifiedKernel::new`] admits a definition. Host interpretation performs the same checks. The `maximum_programs`
-//! argument limits grid enumeration and the number of carry axis cases, and is independent of kernel identity. After
+//! [`KernelDefinition::verify`] and host interpretation both check the body and launch through
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`]. The `maximum_programs` argument limits
+//! grid enumeration and the number of carry axis cases, and is independent of kernel identity. After
 //! prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes its mapping
 //! and each grid coordinate supplies at most one block axis, or when the parameter is not write-only, its mapping
 //! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead

@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn test_cu_tile_custom_call_adapter_custom_call() {
         let (definition, output) = fixture_output();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
         assert_eq!(raw.effect_class(), None);
         assert_eq!(raw.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
@@ -197,7 +197,7 @@ mod tests {
                 references[0].write(&references[0].read()?)
             })
             .unwrap();
-        let mismatched_parameter = VerifiedKernel::new(&mismatched_parameter, 1).unwrap();
+        let mismatched_parameter = mismatched_parameter.verify(1).unwrap();
         assert!(matches!(
             CuTileCustomCallAdapter.custom_call(&mismatched_parameter, &output),
             Err(KernelCallError::Invalid { message })
@@ -219,7 +219,7 @@ mod tests {
             references[0].write(&value)
         })
         .unwrap();
-        let mismatched_body = VerifiedKernel::new(&mismatched_body, 1).unwrap();
+        let mismatched_body = mismatched_body.verify(1).unwrap();
         assert!(matches!(
             CuTileCustomCallAdapter.custom_call(&mismatched_body, &output),
             Err(KernelCallError::Invalid { message })
@@ -257,7 +257,7 @@ mod tests {
             references[1].write(&scalar)
         })
         .unwrap();
-        let dimension_verified = VerifiedKernel::new(&dimension_definition, 1).unwrap();
+        let dimension_verified = dimension_definition.verify(1).unwrap();
         let dimension_output = fixture_output_for(&dimension_verified);
         let dimension_raw = CuTileCustomCallAdapter.custom_call(&dimension_verified, &dimension_output).unwrap();
         assert_eq!(dimension_raw.effect_class(), Some(EffectClass::OrderedAssertion));
@@ -280,7 +280,7 @@ mod tests {
             KernelDefinition::trace(unspecialized_call, |(references, _)| references[0].write(&references[0].read()?))
                 .unwrap();
         assert_eq!(
-            VerifiedKernel::new(&unspecialized, 1).unwrap_err(),
+            unspecialized.verify(1).unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
     }

@@ -1063,7 +1063,7 @@ mod gpu {
         DimensionFromScalarOperation, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, ProgramError,
         ProjectedValue, Typed,
     };
-    use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
+    use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule};
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target};
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
@@ -1650,7 +1650,7 @@ mod gpu {
     #[test]
     fn test_attention_wgmma_module() {
         let definition = attention_definition(DataType::F16, 64, 64, 16);
-        let kernel = VerifiedKernel::new(&definition, 1024).unwrap();
+        let kernel = definition.verify(1024).unwrap();
         let context = ryft_mlir::Context::new();
         let target = Target::new(9, 0)
             .unwrap()
@@ -1753,7 +1753,7 @@ mod cutile {
     use ryft_cuda::xla::CuTileCustomCallAdapter;
     use ryft_kernels::{
         BoundaryPolicy, GridAxis, KernelCompilationError, KernelCompiler, KernelSchedule, MappingExpression,
-        MaskedLoadOperation, ParameterWindow, VerifiedKernel, mapped_call,
+        MaskedLoadOperation, ParameterWindow, mapped_call,
     };
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
@@ -1851,7 +1851,7 @@ mod cutile {
             case.name,
             hex::encode(Sha256::digest(case.definition.semantic_key().unwrap()))
         );
-        let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
+        let verified = case.definition.verify(1024).unwrap();
         let output = verified.compile(&compiler, &target, &options, &schedule).unwrap();
         let binding =
             KernelCompilerBinding::new(compiler, target, options, schedule, CuTileCustomCallAdapter, 1024).unwrap();
@@ -2535,7 +2535,7 @@ mod cutile {
             references[0].write(&input)
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/tileiras"));
         let result = compiler.admit(
             &verified,
@@ -2553,7 +2553,7 @@ mod cutile {
     #[test]
     fn test_highest_precision_admission() {
         let case = highest_precision_case();
-        let verified = VerifiedKernel::new(&case.definition, 1).unwrap();
+        let verified = case.definition.verify(1).unwrap();
         let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/tileiras"));
         let result = compiler.admit(
             &verified,
@@ -2587,7 +2587,7 @@ mod cutile {
         let mut cases = typed_cases();
         cases.push(masked_matmul_case(precision_case()));
         for case in cases {
-            let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
+            let verified = case.definition.verify(1024).unwrap();
             verified
                 .compile(&compiler, &target, &CuTileOptions::default(), &KernelSchedule::default())
                 .unwrap_or_else(|error| panic!("cuTile compilation of {} failed: {error}", case.name));
@@ -2629,7 +2629,7 @@ mod tuning {
         ArrayIrType, CompilationTracer, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
         StagedFunction as CoreStagedFunction,
     };
-    use ryft_kernels::{KernelCompiler, KernelSchedule, VerifiedKernel};
+    use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter, KernelTarget,
         KernelTuner, KernelTuningBudget, Session, SessionKernelTuningRunner, Value, stage_kernel,
@@ -2677,7 +2677,7 @@ mod tuning {
         let mut runner = SessionKernelTuningRunner::new(
             &session,
             CompilationOptions::new(mesh.clone()),
-            &VerifiedKernel::new(&case.definition, 1024).unwrap(),
+            &case.definition.verify(1024).unwrap(),
             compiler.clone(),
             target.clone(),
             options.clone(),
@@ -3113,7 +3113,7 @@ mod triton {
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
     use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
     use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
@@ -3141,7 +3141,7 @@ mod triton {
     fn test_cuda_and_rocm_embed_read_write_alias() {
         let vector = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector_sum_in_place::definition(&vector, &vector, &vector).unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let ptx = indoc! {r#"
             .version 7.0
             .target sm_80
@@ -3315,7 +3315,7 @@ mod triton {
         for (architecture, definition) in
             [("gfx908", &vector), ("gfx90a", &vector), ("gfx942", &vector), ("gfx942", &dot)]
         {
-            let verified = VerifiedKernel::new(definition, 1024).unwrap();
+            let verified = definition.verify(1024).unwrap();
             let output = verified
                 .compile(
                     &compiler,
@@ -3339,7 +3339,7 @@ mod triton {
     #[test]
     fn test_unsupported_scratch() {
         let case = async_copy_case(&[67]);
-        let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
+        let verified = case.definition.verify(1024).unwrap();
         let compiler = Compiler::new();
         assert!(matches!(
             compiler.admit(
@@ -3356,7 +3356,7 @@ mod triton {
     #[test]
     fn test_highest_precision_admission() {
         let case = highest_precision_case();
-        let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
+        let verified = case.definition.verify(1024).unwrap();
         match Compiler::new().admit(
             &verified,
             &Target::Cuda { major: 12, minor: 1 },
@@ -3540,7 +3540,7 @@ mod adapters {
             gather_block::definition(&ArrayType::new_static(DataType::F32, [512]), &ArrayType::scalar(DataType::I32))
                 .unwrap();
         assert!(matches!(
-            VerifiedKernel::new(&definition, 1024),
+            definition.verify(1024),
             Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" }),
         ));
 
@@ -3633,7 +3633,7 @@ mod adapters {
         let actual = definitions()
             .iter()
             .map(|(name, definition)| {
-                let kernel = VerifiedKernel::new(definition, 1024).unwrap();
+                let kernel = definition.verify(1024).unwrap();
                 (*name, [mosaic(&kernel), triton(&kernel), cutile(&kernel)])
             })
             .collect::<Vec<_>>();

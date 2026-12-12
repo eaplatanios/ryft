@@ -1295,7 +1295,7 @@ pub(crate) mod tests {
     /// Adapts a deferred copy for tests that consume the selected call or its retained definition.
     fn compiled_copy() -> CompiledKernel {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter).unwrap()
     }
 
@@ -1363,7 +1363,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_compiler() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let schedule = KernelSchedule::default();
         let compiler = DeferredCompiler::default();
         let first =
@@ -1392,7 +1392,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_compiler_configuration_change() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let compiler = DeferredCompiler { version: Cell::new(1), upgrade: Some(2) };
         let schedule = KernelSchedule::default();
         assert!(matches!(
@@ -1422,7 +1422,7 @@ pub(crate) mod tests {
         }
 
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let output = DeferredCopy { schema: 1 };
         let first = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
         let repeated = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
@@ -1458,7 +1458,7 @@ pub(crate) mod tests {
         }
 
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let adapter = ChangingAdapter(Cell::new(1));
         assert!(matches!(
             CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &adapter),
@@ -1476,7 +1476,7 @@ pub(crate) mod tests {
             })
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let compiled =
             CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
@@ -1496,7 +1496,7 @@ pub(crate) mod tests {
             .trim_end(),
         );
         let unknown = self::definition();
-        let unknown = VerifiedKernel::new(&unknown, 1).unwrap();
+        let unknown = unknown.verify(1).unwrap();
         let compiled =
             CompiledKernel::from_output(&unknown, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
@@ -1519,7 +1519,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_rejects_deferred_schema() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         assert!(matches!(
             CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 2 }, &DeferredAdapter),
             Err(KernelCallError::Invalid { message }) if message == "unsupported deferred copy schema `2`",
@@ -1536,7 +1536,7 @@ pub(crate) mod tests {
             references[1].write(&references[1].read()?)
         })
         .unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let reversed = CustomCallOperation::new("test.reversed", vec![scalar; 2])
             .with_input_output_alias(1, 1)
             .unwrap()
@@ -1549,7 +1549,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_rejects_changed_aliases() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let call = CustomCallOperation::new("test.changed", vec![ArrayType::scalar(DataType::I32)]);
         assert!(matches!(
             CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(call)),
@@ -1561,7 +1561,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_rejects_added_effects() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let call = DeferredAdapter.custom_call(&verified, &DeferredCopy { schema: 1 }).unwrap();
         let adapter = FixedAdapter(call.with_effect_class(EffectClass::OrderedIo));
         assert!(matches!(
@@ -1588,7 +1588,7 @@ pub(crate) mod tests {
                 .unwrap();
             let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
             let definition = KernelDefinition::new(logical, body).unwrap();
-            let verified = VerifiedKernel::new(&definition, 1).unwrap();
+            let verified = definition.verify(1).unwrap();
             assert!(matches!(
                 CompiledKernel::from_output(&verified, b"config", &DeferredCopy { schema: 1 }, &DeferredAdapter),
                 Err(KernelCallError::UnsupportedEffect { effect: actual }) if actual == effect,
@@ -1602,7 +1602,7 @@ pub(crate) mod tests {
         assert_eq!(definition.body().effects().classes(), EffectClasses::single(EffectClass::OrderedState));
         let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
         assert_eq!(definition.effects().classes(), assertion.union(EffectClasses::single(EffectClass::OrderedState)));
-        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         let output = DeferredCopy { schema: 1 };
         let call = DeferredAdapter.custom_call(&verified, &output).unwrap();
 
@@ -1694,7 +1694,7 @@ pub(crate) mod tests {
             })
             .unwrap();
             assert_eq!(definition.effects().classes().contains(EffectClass::OrderedAssertion), programs > maximum);
-            let verified = VerifiedKernel::new(&definition, programs).unwrap();
+            let verified = definition.verify(programs).unwrap();
             assert!(!verified.effects().classes().contains(EffectClass::OrderedAssertion));
             let adapter = FixtureAdapter::new("ryft.test.aot");
             let compiled = CompiledKernel::from_output(&verified, b"configuration", &(), &adapter).unwrap();
@@ -1703,7 +1703,7 @@ pub(crate) mod tests {
 
         // The assertion of a mapping that may fail at a launch is not discharged by verification.
         let definition = mapping_assertion_definition();
-        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         assert_eq!(verified.effects(), definition.effects());
         assert!(verified.effects().classes().contains(EffectClass::OrderedAssertion));
     }
@@ -1711,7 +1711,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_rejects_invalid_custom_calls() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let scalar = ArrayType::scalar(DataType::I32);
         let changed_output = CustomCallOperation::new("test.fixed", vec![ArrayType::scalar(DataType::F32)])
             .with_input_output_alias(0, 0)
@@ -1760,7 +1760,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_custom_call() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let compiled = CompiledKernel::from_output(
             &verified,
             b"fixture configuration",
@@ -1926,7 +1926,7 @@ pub(crate) mod tests {
     #[test]
     fn test_validate_custom_call_identity() {
         let definition = definition();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let verified = definition.verify(1).unwrap();
         let adapter_key = DeferredAdapter.configuration_key().unwrap();
 
         // Raw calls without annotations pass when no configuration is expected and fail when one is required.

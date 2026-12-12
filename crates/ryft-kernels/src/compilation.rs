@@ -6,12 +6,12 @@
 //!
 //! # Verification
 //!
-//! An adapter compiles only a [`VerifiedKernel`]. Its [constructor](VerifiedKernel::new) requires
-//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to accept the [`KernelDefinition`].
-//! This checks reference accesses, definite initialization, window bounds, full output coverage and races between grid
-//! points. A [`VerifiedKernel`] borrows its definition immutably. Its body and call metadata cannot change while an
-//! adapter holds it, and a semantic rewrite requires a new definition and verification. Support for a kernel on a
-//! particular compiler, target or device remains a separate check.
+//! An adapter compiles only a [`VerifiedKernel`]. [`KernelDefinition::verify`] calls
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to check reference accesses, definite
+//! initialization, window bounds, full output coverage and races between grid points. The returned [`VerifiedKernel`]
+//! borrows its definition immutably. Its body and call metadata cannot change while an adapter holds it, and a
+//! semantic rewrite requires a new definition and verification. Support for a kernel on a particular compiler,
+//! target or device remains a separate check.
 //!
 //! # Adapter Contract
 //!
@@ -159,21 +159,11 @@ impl KernelSchedule {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Borrowed immutable definition that passed the executable core verifier.
-///
-/// The borrow prevents replacing its body or call metadata while an adapter holds this proof. Semantic rewrites
-/// require a new definition and a new validation. This is a core proof only, so compiler admission must still check
-/// the exact target and options before artifact lookup or compilation. No hardware capability is implied.
-#[derive(Debug)]
-pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
-    /// Definition validated by the constructor and immutably borrowed for the lifetime of this proof.
-    definition: &'o KernelDefinition<Extension>,
-}
-
-impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
-    /// Verifies the body and static launch of `definition` before compiler admission. Specialize dynamic grid extents
-    /// and scalar prefetch values first. Verification checks reference accesses, initialization, bounds, and full
-    /// output coverage. Overlapping mutable windows require grid ordering or exclusively atomic accumulation.
+impl<Extension: KernelExtension> KernelDefinition<Extension> {
+    /// Verifies the body and static launch before compiler admission and returns a [`VerifiedKernel`] that borrows
+    /// this definition. Specialize dynamic grid extents and scalar prefetch values first. Verification checks
+    /// reference accesses, initialization, bounds, and full output coverage. Overlapping mutable windows require
+    /// grid ordering or exclusively atomic accumulation.
     ///
     /// [Launch qualification](crate::initialization#launch-qualification) can prove separable tilings and certain
     /// affine mappings without enumerating the grid. Other mappings require one check per grid point. Sequential
@@ -183,7 +173,6 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     ///
     /// # Parameters
     ///
-    ///   - `definition`: Immutable [`KernelDefinition`] whose body and launch metadata are verified.
     ///   - `maximum_programs`: Maximum number of grid points or carry axis case combinations that qualification may
     ///     enumerate before returning [`KernelInitializationError::QualificationLimit`].
     ///
@@ -191,16 +180,22 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     ///
     /// Propagates the [`KernelInitializationError`] returned by
     /// [`RegionRefKernelInitializationExtension::validate_kernel_initialization`].
-    pub fn new(
-        definition: &'o KernelDefinition<Extension>,
-        maximum_programs: usize,
-    ) -> Result<Self, KernelInitializationError> {
-        definition
-            .body()
-            .entry_region_ref()
-            .validate_kernel_initialization(definition.operation(), maximum_programs)?;
-        Ok(Self { definition })
+    #[inline]
+    pub fn verify(&self, maximum_programs: usize) -> Result<VerifiedKernel<'_, Extension>, KernelInitializationError> {
+        self.body().entry_region_ref().validate_kernel_initialization(self.operation(), maximum_programs)?;
+        Ok(VerifiedKernel { definition: self })
     }
+}
+
+/// Immutable borrow of a definition that passed [`KernelDefinition::verify`].
+///
+/// The borrow prevents replacing its body or call metadata while an adapter holds this proof. Semantic rewrites
+/// require a new definition and a new validation. This is a core proof only, so compiler admission must still check
+/// the exact target and options before artifact lookup or compilation. No hardware capability is implied.
+#[derive(Debug)]
+pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
+    /// Definition covered by this proof.
+    definition: &'o KernelDefinition<Extension>,
 }
 
 impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension> {
@@ -1063,36 +1058,36 @@ mod tests {
     }
 
     #[test]
-    fn test_verified_kernel_new() {
+    fn test_kernel_definition_verify() {
         let definition = copy_definition();
-        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let verified = definition.verify(0).unwrap();
         assert_eq!(verified.effects(), definition.effects());
 
         // The same signature permits a body with a missing write until initialization is checked.
         let incomplete: KernelDefinition = KernelDefinition::trace(definition.operation().clone(), |_| Ok(())).unwrap();
-        let error = VerifiedKernel::new(&incomplete, 0).unwrap_err();
+        let error = incomplete.verify(0).unwrap_err();
         assert_eq!(error, KernelInitializationError::IncompleteBody { parameter: 1 });
         assert_eq!(error.to_string(), "kernel body does not definitely initialize write-only parameter 1");
     }
 
     #[test]
-    fn test_verified_kernel_new_requires_specialization() {
+    fn test_kernel_definition_verify_requires_specialization() {
         let call =
             KernelCallOperation::new_with_prefetch(Grid::empty(), vec![], vec![ArrayType::scalar(DataType::I32)])
                 .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(
-            VerifiedKernel::new(&definition, 1).unwrap_err(),
+            definition.verify(1).unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
         let specialized = definition.specialize_prefetch(&[Array::scalar(2i32).unwrap()]).unwrap();
-        assert_eq!(VerifiedKernel::new(&specialized, 0).unwrap().effects(), EffectsSummary::PURE);
+        assert_eq!(specialized.verify(0).unwrap().effects(), EffectsSummary::PURE);
     }
 
     #[test]
     fn test_verified_kernel_definition() {
         let definition = copy_definition();
-        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let verified = definition.verify(0).unwrap();
         let copied = verified;
         assert!(ptr::eq(verified.definition(), &definition));
         assert!(ptr::eq(copied.definition(), &definition));
@@ -1102,18 +1097,16 @@ mod tests {
     #[test]
     fn test_verified_kernel_boundary_effects() {
         let copy = copy_definition();
-        assert_eq!(VerifiedKernel::new(&copy, 0).unwrap().boundary_effects(), EffectClasses::NONE);
+        assert_eq!(copy.verify(0).unwrap().boundary_effects(), EffectClasses::NONE);
         let checked = checked_definition();
-        assert_eq!(
-            VerifiedKernel::new(&checked, 2).unwrap().boundary_effects(),
-            EffectClasses::single(EffectClass::OrderedAssertion),
-        );
+        let verified = checked.verify(2).unwrap();
+        assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
     }
 
     #[test]
     fn test_verified_kernel_effects() {
         let definition = checked_definition();
-        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let verified = definition.verify(2).unwrap();
         let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
         let state = EffectClasses::single(EffectClass::OrderedState);
         assert_eq!(verified.effects().classes(), assertion.union(state));
@@ -1150,10 +1143,10 @@ mod tests {
         let state = EffectClasses::single(EffectClass::OrderedState);
         assert_eq!(definition.effects().classes(), assertion.union(state));
         assert_eq!(
-            VerifiedKernel::new(&definition, maximum).unwrap_err(),
+            definition.verify(maximum).unwrap_err(),
             KernelInitializationError::QualificationLimit { programs, maximum },
         );
-        let verified = VerifiedKernel::new(&definition, programs).unwrap();
+        let verified = definition.verify(programs).unwrap();
         assert_eq!(verified.boundary_effects(), EffectClasses::NONE);
         assert_eq!(verified.effects().classes(), state);
         assert_eq!(verified.effects(), definition.body().effects());
@@ -1222,7 +1215,7 @@ mod tests {
         }
 
         let definition = copy_definition();
-        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let verified = definition.verify(0).unwrap();
         let compiler = SinglePassCompiler::default();
         assert_eq!(
             verified.compile(&compiler, &true, &9, &SCHEDULE),
@@ -1239,7 +1232,7 @@ mod tests {
     #[test]
     fn test_kernel_compiler_admit() {
         let definition = copy_definition();
-        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let verified = definition.verify(0).unwrap();
         let compiler = Compiler::default();
         assert_eq!(compiler.admit(&verified, &true, &1, &SCHEDULE), Ok(()));
         assert_eq!(
@@ -1265,7 +1258,7 @@ mod tests {
     #[test]
     fn test_kernel_compiler_compile() {
         let definition = copy_definition();
-        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let verified = definition.verify(0).unwrap();
         let compiler = Compiler::default();
         compiler.admit(&verified, &true, &1, &SCHEDULE).unwrap();
         assert_eq!(
@@ -1278,7 +1271,7 @@ mod tests {
     #[test]
     fn test_kernel_compiler_admit_and_compile() {
         let definition = copy_definition();
-        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let verified = definition.verify(0).unwrap();
         let compiler = Compiler::default();
         assert_eq!(
             compiler.admit_and_compile(&verified, &true, &1, &SCHEDULE),

@@ -146,7 +146,7 @@ impl KernelDefinition {
     /// After checking the schema version, this function reconstructs the call, mappings, and body using one shared
     /// dimension identity table. [`Program::decode`] checks region edges and instruction signatures before
     /// [`KernelDefinition::new`] simplifies the body and validates its boundary and reference accesses. Launch
-    /// qualification remains the responsibility of [`VerifiedKernel::new`](crate::compilation::VerifiedKernel::new).
+    /// qualification remains the responsibility of [`Self::verify`].
     ///
     /// # Errors
     ///
@@ -299,7 +299,6 @@ mod tests {
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelParameter};
-    use crate::compilation::VerifiedKernel;
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
     use crate::initialization::KernelInitializationError;
@@ -1310,10 +1309,7 @@ mod tests {
         assert_ne!(decoded.semantic_key().unwrap(), checked.semantic_key().unwrap());
 
         // Decoding accepts the in-bounds store. Launch qualification still requires the entire output to be written.
-        assert_eq!(
-            VerifiedKernel::new(&decoded, 1).unwrap_err(),
-            KernelInitializationError::IncompleteBody { parameter: 1 },
-        );
+        assert_eq!(decoded.verify(1).unwrap_err(), KernelInitializationError::IncompleteBody { parameter: 1 });
     }
 
     #[test]

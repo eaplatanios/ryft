@@ -9,7 +9,7 @@
 //! # Entry Points
 //!
 //! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against
-//! the [`KernelCallOperation`] that launches it. [`VerifiedKernel::new`](crate::VerifiedKernel::new) requires
+//! the [`KernelCallOperation`] that launches it. [`KernelDefinition::verify`](crate::KernelDefinition::verify) requires
 //! this proof before compiler admission. [`KernelDefinition::interpret`](crate::KernelDefinition::interpret) and
 //! [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same
 //! checks and reuse the returned [`KernelReferenceSummary`] when they replay the body.
@@ -151,6 +151,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::once;
 use std::mem::{replace, take};
 use std::ops::Range;
 
@@ -159,12 +160,12 @@ use thiserror::Error;
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArraySliceAxis, ArrayType,
     Atom, AtomId, ComparisonDirection, DataType, Dimension, DimensionOperation, DimensionValue, Instruction,
-    InstructionId, Operation, ProgramError, ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect,
-    ReferenceRoot, ReferenceType, ReferenceViewOverlap, RegionId, RegionRef, Type, Typed, TypedProgram, ValueId,
+    InstructionId, Operation, ProgramError, ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot,
+    ReferenceType, ReferenceViewOverlap, RegionId, RegionRef, Type, Typed, TypedProgram, ValueId,
 };
 
 use crate::calls::{KernelCallOperation, KernelError, KernelParameter};
-use crate::grids::GridExecution;
+use crate::grids::{Grid, GridExecution};
 use crate::mappings::{BlockMapping, BlockMappingError, BlockWindow, BoundaryPolicy};
 use crate::memory::KernelMemoryError;
 use crate::operations::{
@@ -316,14 +317,14 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
         for (parameter, declaration) in call.parameters().iter().enumerate() {
             let summary = references.parameter(parameter).unwrap();
             let non_atomic_mutable = summary.is_mutated() && !summary.is_atomic_only();
-            let qualification = WindowQualification::new(call, &extents, declaration, non_atomic_mutable);
+            let qualification = WindowQualification::new(call.grid(), declaration, non_atomic_mutable);
             if points.len() > maximum_programs && matches!(qualification, WindowQualification::Enumerate) {
                 return Err(KernelInitializationError::QualificationLimit {
                     programs: points.len(),
                     maximum: maximum_programs,
                 });
             }
-            if let Some(axis) = qualification.carry_axis(declaration) {
+            if let Some(axis) = qualification.carry_axis(declaration.access()) {
                 carried_axes.insert(axis);
             }
             windows.push(qualification);
@@ -395,7 +396,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 let addressing = body_addressing[parameter].clone();
                 let count = addressing.element_count();
                 let empty = declaration.access() == KernelParameterAccess::WriteOnly
-                    && !windows[parameter].carry_axis(declaration).is_some_and(later);
+                    && !windows[parameter].carry_axis(declaration.access()).is_some_and(later);
 
                 // A fully initialized nonempty array is represented by a single interval covering all its elements.
                 #[allow(clippy::single_range_in_vec_init)]
@@ -406,13 +407,13 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
             let mut initialization =
                 Initialization::new(&references, &extensions, states, addressing_by_root, zero_coordinates, true);
-            initialization.analyze_region(self, &BTreeMap::new())?;
+            initialization.analyze_region(self, &ReferenceBindings::new())?;
 
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
                 let count = initialization.addressing_by_root[&root].element_count();
                 if declaration.access() == KernelParameterAccess::WriteOnly
-                    && !contains(&initialization.states[&root], &(0..count))
+                    && !covers_range(&initialization.states[&root], &(0..count))
                 {
                     return Err(KernelInitializationError::IncompleteBody { parameter });
                 }
@@ -502,7 +503,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 // than enumerating the grid and contributes nothing to the output coverage proof.
                 if declaration.access() == KernelParameterAccess::WriteOnly {
                     for range in addressing.logical_element_ranges(window.valid_axes())? {
-                        insert(&mut covered, range);
+                        insert_range(&mut covered, range);
                     }
                 }
 
@@ -516,7 +517,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             }
 
             if declaration.access() == KernelParameterAccess::WriteOnly
-                && !contains(&covered, &(0..addressing.element_count()))
+                && !covers_range(&covered, &(0..addressing.element_count()))
             {
                 return Err(KernelInitializationError::IncompleteOutput { parameter });
             }
@@ -559,12 +560,12 @@ impl KernelCallOperation {
         for declaration in self.parameters() {
             // Only the body can establish that a read-write parameter is untouched or updated exclusively by atomics.
             let non_atomic_mutable = declaration.access() == KernelParameterAccess::ReadWrite;
-            let qualification = WindowQualification::new(self, &extents, declaration, non_atomic_mutable);
+            let qualification = WindowQualification::new(self.grid(), declaration, non_atomic_mutable);
             if matches!(qualification, WindowQualification::Enumerate) {
                 return true;
             }
 
-            if let Some(axis) = qualification.carry_axis(declaration) {
+            if let Some(axis) = qualification.carry_axis(declaration.access()) {
                 carried_axes.insert(axis);
             }
         }
@@ -1017,16 +1018,18 @@ impl<'o> Initialization<'o> {
         // independently so that an attachment only sees the bindings of its own ancestors.
         let mut condition_values = self.value_bindings.clone();
         let mut body_values = self.value_bindings.clone();
-        let mut passthrough = BTreeMap::new();
+        let mut forwarded_inputs = BTreeMap::new();
         for (input_index, &caller_input) in instruction.inputs().iter().enumerate() {
             let body_input = body_region.input_ids()[input_index];
             let body_output = body_region.output_ids()[input_index];
-            let is_invariant = body_region.is_passthrough_atom(body_output, body_input, &mut passthrough)
-                || matches!(
-                    body_region.atoms()[body_input.index()].r#type().as_ref(),
-                    ArrayIrType::Dimension(r#type) if r#type.extent().is_some(),
-                )
-                || body_region.atoms()[body_input.index()].r#type().is_reference();
+            let input_type = body_region.atoms()[body_input.index()].r#type();
+
+            // A reference keeps its identity and a static dimension keeps its extent. Every other carry must
+            // return its own input unchanged, including through any nested control flow.
+            let is_invariant = body_output == body_input
+                || input_type.is_reference()
+                || matches!(input_type.as_ref(), ArrayIrType::Dimension(dimension) if dimension.extent().is_some())
+                || body_region.forwarded_input_index(body_output, &mut forwarded_inputs)? == Some(input_index);
             if is_invariant {
                 let argument = ValueId::new(region.id(), caller_input);
                 let origin = self.value_bindings.get(&argument).copied().unwrap_or(argument);
@@ -1167,7 +1170,7 @@ impl<'o> Initialization<'o> {
                     self.validate_access_against_reservations(root, &(0..count), access.mode(), instruction_id)?;
                 }
 
-                if self.check_coverage && !writes_only && !contains(&self.states[&root], &(0..count)) {
+                if self.check_coverage && !writes_only && !covers_range(&self.states[&root], &(0..count)) {
                     return Err(KernelInitializationError::UnknownSelection {
                         instruction: instruction_id,
                         input_index: access.input_index(),
@@ -1270,7 +1273,7 @@ impl<'o> Initialization<'o> {
 
             let mut validate_range = |range: Range<usize>| {
                 self.validate_access_against_reservations(root, &range, access.mode(), instruction_id)?;
-                if self.check_coverage && !writes_only && !contains(&self.states[&root], &range) {
+                if self.check_coverage && !writes_only && !covers_range(&self.states[&root], &range) {
                     return Err(KernelInitializationError::UninitializedRead { instruction: instruction_id, root });
                 }
                 if establishes_write {
@@ -1304,7 +1307,7 @@ impl<'o> Initialization<'o> {
         }
 
         for (root, range) in writes {
-            insert(self.states.get_mut(&root).unwrap(), range);
+            insert_range(self.states.get_mut(&root).unwrap(), range);
         }
 
         for root in consumed_roots {
@@ -1363,7 +1366,7 @@ impl<'o> Initialization<'o> {
             // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
             let state = self.states.get_mut(&root).unwrap();
             for range in addressing.logical_element_ranges(&axes)? {
-                insert(state, range);
+                insert_range(state, range);
             }
         }
 
@@ -1632,7 +1635,7 @@ impl<'o> Initialization<'o> {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Statically known boolean mask values, keeping uniform masks compact without materializing one boolean per element.
+/// Boolean mask known during initialization. A uniform mask needs only one value regardless of the view size.
 enum KnownBooleanMask {
     /// Every element of the mask has the same boolean value.
     Uniform(bool),
@@ -1641,10 +1644,10 @@ enum KnownBooleanMask {
     Elements(Vec<bool>),
 }
 
-/// Canonical accesses reserved until a completion token is consumed.
+/// Reference accesses reserved by an asynchronous copy until a wait consumes its completion token.
 struct PendingCopy {
-    /// Root, root coordinate slice axes, and declared access mode for each outstanding access. Slice axes are [`None`]
-    /// for a selection that is not statically known, which reserves its whole root.
+    /// Each access records its root, the slice axes in root coordinates, and the declared access mode.
+    /// [`None`] for the axes reserves the entire root because the selection is unknown.
     accesses: Vec<(ReferenceRoot, Option<Vec<ArraySliceAxis>>, ReferenceAccessMode)>,
 
     /// Completion protocol of the producer, which is [`None`] for a portable async copy.
@@ -1668,28 +1671,28 @@ enum WindowQualification {
 }
 
 impl WindowQualification {
-    /// Chooses the least expensive proof available for `declaration` given its possible non-atomic mutations.
-    fn new(
-        call: &KernelCallOperation,
-        extents: &[usize],
-        declaration: &KernelParameter,
-        non_atomic_mutable: bool,
-    ) -> Self {
+    /// Chooses how to check the windows of `declaration` on the static `grid`. Only non-atomic mutations
+    /// require a proof that overlapping windows execute in order.
+    fn new(grid: &Grid, declaration: &KernelParameter, non_atomic_mutable: bool) -> Self {
         let mapping = declaration.mapping();
-        let mut used = BTreeSet::new();
+        let mut used_axes = BTreeSet::new();
+
+        // Reusing a grid axis for two block axes can leave gaps between windows (e.g., a diagonal tiling).
         if let Some(axes) = mapping.tiling_axes()
-            && axes.into_iter().flatten().all(|axis| used.insert(axis))
+            && axes.into_iter().flatten().all(|axis| used_axes.insert(axis))
         {
-            return Self::Separable(WindowOrder::new(call, extents, |axis| used.contains(&axis)));
+            return Self::Separable(WindowOrder::new(grid, |axis| used_axes.contains(&axis)));
         }
 
         // Only a separable tiling proves full output coverage without enumerating the grid.
         if declaration.access() == KernelParameterAccess::WriteOnly {
             return Self::Enumerate;
         }
+
         let Some(axes) = mapping.affine_axes() else {
             return Self::Enumerate;
         };
+
         if !non_atomic_mutable
             || mapping.block_shape().contains(&0)
             || declaration.r#type().shape().dimensions().contains(&Dimension::Static(0))
@@ -1698,20 +1701,21 @@ impl WindowQualification {
         }
 
         // Two windows are disjoint when some block axis advances by at least its logical extent.
-        let order = WindowOrder::new(call, extents, |grid_axis| {
+        let order = WindowOrder::new(grid, |grid_axis| {
             axes.iter()
                 .zip(mapping.block_shape())
                 .any(|(axis, &extent)| axis.input() == Some(grid_axis) && axis.stride() >= extent)
         });
+
         match order {
+            WindowOrder::Disjoint | WindowOrder::Sequential(_) => Self::Affine,
             WindowOrder::Unordered => Self::Enumerate,
-            _ => Self::Affine,
         }
     }
 
     /// Returns the sequential axis along which a write-only parameter reuses its window.
-    fn carry_axis(self, declaration: &KernelParameter) -> Option<usize> {
-        match (self, declaration.access()) {
+    fn carry_axis(self, access: KernelParameterAccess) -> Option<usize> {
+        match (self, access) {
             (Self::Separable(WindowOrder::Sequential(axis)), KernelParameterAccess::WriteOnly) => Some(axis),
             _ => None,
         }
@@ -1734,15 +1738,19 @@ enum WindowOrder {
 impl WindowOrder {
     /// Classifies the varying grid axes along which `separates` cannot prove disjointness. Two such axes can
     /// move in opposite directions, leaving their points unordered even when both axes are sequential.
-    fn new(call: &KernelCallOperation, extents: &[usize], separates: impl Fn(usize) -> bool) -> Self {
-        let mut axes = extents.iter().enumerate().filter(|&(axis, &extent)| extent > 1 && !separates(axis));
-        let Some((axis, _)) = axes.next() else {
-            return Self::Disjoint;
-        };
-        if call.grid().axes()[axis].execution() == GridExecution::Sequential && axes.next().is_none() {
-            Self::Sequential(axis)
-        } else {
-            Self::Unordered
+    fn new(grid: &Grid, separates: impl Fn(usize) -> bool) -> Self {
+        let mut axes = grid
+            .axes()
+            .iter()
+            .enumerate()
+            .filter(|&(index, axis)| !matches!(axis.extent(), Dimension::Static(0 | 1)) && !separates(index));
+
+        match axes.next() {
+            None => Self::Disjoint,
+            Some((index, axis)) if axis.execution() == GridExecution::Sequential && axes.next().is_none() => {
+                Self::Sequential(index)
+            }
+            Some(_) => Self::Unordered,
         }
     }
 }
@@ -1752,13 +1760,21 @@ trait RegionRefKernelStructureExtension {
     /// Kernel extension used by the operations in this region.
     type Extension: KernelExtension;
 
-    /// Checks operation support, loop bounds, and extension declarations once per instruction in this
-    /// region and its descendants. Checks completion protocols for the actual aliases and masks of each
-    /// attachment, including on empty launches and before deferring a launch for specialization.
+    /// Validates this region and its descendants before checking the launch, even if the grid is empty or
+    /// needs specialization. Returns the extension declarations shared by all initialization cases.
+    /// Completion protocols are checked with the actual aliases and masks of each attachment.
     fn validate_kernel_structure(
         self,
         references: &KernelReferenceSummary,
     ) -> Result<BTreeMap<InstructionId, ExtensionDeclaration>, KernelInitializationError>;
+
+    /// Checks operation support, loop bounds, and extension declarations in instruction order. Visits a shared
+    /// region at its first attachment and records each extension instruction once in `extensions`.
+    fn validate_kernel_instructions(
+        self,
+        visited: &mut BTreeSet<RegionId>,
+        extensions: &mut BTreeMap<InstructionId, ExtensionDeclaration>,
+    ) -> Result<(), KernelInitializationError>;
 
     /// Checks that the extension at `instruction_id` has no attached regions and that its
     /// [`KernelExtension::memory_semantics`] agree with its reference effects, aliases, and allocation types.
@@ -1776,14 +1792,14 @@ trait RegionRefKernelStructureExtension {
         operation: &Self::Extension,
     ) -> Result<ExtensionDeclaration, KernelInitializationError>;
 
-    /// Returns whether `atom` always forwards `input` of this region. Cache each pair for the duration of
-    /// one loop analysis so shared branches are checked once per pair of values even across different paths.
-    fn is_passthrough_atom(
+    /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`]
+    /// if no such input can be proved. Cache the result relative to the region so that shared branches can
+    /// reuse it even when their callers pass different arguments.
+    fn forwarded_input_index(
         self,
         atom: AtomId,
-        input: AtomId,
-        passthrough: &mut BTreeMap<(ValueId, AtomId), bool>,
-    ) -> bool;
+        forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
+    ) -> Result<Option<usize>, ProgramError>;
 }
 
 impl<Extension: KernelExtension> RegionRefKernelStructureExtension
@@ -1795,56 +1811,8 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         self,
         references: &KernelReferenceSummary,
     ) -> Result<BTreeMap<InstructionId, ExtensionDeclaration>, KernelInitializationError> {
-        /// Checks instructions in program order, visiting each attached region at its first use.
-        fn visit<Extension: KernelExtension>(
-            region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-            visited: &mut BTreeSet<RegionId>,
-            extensions: &mut BTreeMap<InstructionId, ExtensionDeclaration>,
-        ) -> Result<(), KernelInitializationError> {
-            for (index, instruction) in region.instructions().iter().enumerate() {
-                let instruction_id = InstructionId::new(region.id(), index);
-                match instruction.operation() {
-                    KernelOperation::Portable(portable)
-                        if is_unsupported_portable_operation(portable)
-                            || (!instruction.regions().is_empty()
-                                && !matches!(
-                                    portable,
-                                    ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)
-                                )) =>
-                    {
-                        return Err(KernelInitializationError::UnsupportedOperation {
-                            operation: instruction.operation().name(),
-                            instruction: instruction_id,
-                        });
-                    }
-                    KernelOperation::Portable(ArrayIrOperation::While(operation))
-                        if operation.iteration_bound().is_none() =>
-                    {
-                        return Err(KernelInitializationError::UnboundedLoop { instruction: instruction_id });
-                    }
-                    KernelOperation::Call(_) => {
-                        return Err(KernelInitializationError::UnsupportedOperation {
-                            operation: instruction.operation().name(),
-                            instruction: instruction_id,
-                        });
-                    }
-                    KernelOperation::Extension(operation) => {
-                        let declaration = region.validate_extension_declarations(instruction_id, operation)?;
-                        extensions.insert(instruction_id, declaration);
-                    }
-                    _ => {}
-                }
-                for &nested in instruction.regions() {
-                    if visited.insert(nested) {
-                        visit(region.with_id(nested).unwrap(), visited, extensions)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-
         let mut extensions = BTreeMap::new();
-        visit(self, &mut BTreeSet::from([self.id()]), &mut extensions)?;
+        self.validate_kernel_instructions(&mut BTreeSet::from([self.id()]), &mut extensions)?;
 
         // A shared region can receive two different roots at one call site and the same root twice at another.
         // Starting at the entry also lets a statically false mask suppress a conflicting access in a nested region.
@@ -1858,10 +1826,61 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                 addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
             }
         }
+
         let mut initialization =
             Initialization::new(references, &extensions, states, addressing_by_root, BTreeSet::new(), false);
-        initialization.analyze_region(self, &BTreeMap::new())?;
+        initialization.analyze_region(self, &ReferenceBindings::new())?;
+
         Ok(extensions)
+    }
+
+    fn validate_kernel_instructions(
+        self,
+        visited: &mut BTreeSet<RegionId>,
+        extensions: &mut BTreeMap<InstructionId, ExtensionDeclaration>,
+    ) -> Result<(), KernelInitializationError> {
+        for (index, instruction) in self.instructions().iter().enumerate() {
+            let instruction_id = InstructionId::new(self.id(), index);
+            let unsupported = match instruction.operation() {
+                KernelOperation::Portable(operation) => {
+                    is_unsupported_portable_operation(operation)
+                        || (!instruction.regions().is_empty()
+                            && !matches!(operation, ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)))
+                }
+                KernelOperation::Call(_) => true,
+                _ => false,
+            };
+
+            if unsupported {
+                return Err(KernelInitializationError::UnsupportedOperation {
+                    operation: instruction.operation().name(),
+                    instruction: instruction_id,
+                });
+            }
+
+            match instruction.operation() {
+                KernelOperation::Portable(ArrayIrOperation::While(operation))
+                    if operation.iteration_bound().is_none() =>
+                {
+                    return Err(KernelInitializationError::UnboundedLoop { instruction: instruction_id });
+                }
+                KernelOperation::Extension(operation) => {
+                    let declaration = self.validate_extension_declarations(instruction_id, operation)?;
+                    extensions.insert(instruction_id, declaration);
+                }
+                _ => {}
+            }
+
+            // Check each attachment before the next instruction in the parent. A traversal over the entire
+            // closure leaves the order between regions unspecified and can report a later error first.
+            for &nested in instruction.regions() {
+                if visited.insert(nested) {
+                    self.with_id(nested)?.validate_kernel_instructions(visited, extensions)?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn validate_extension_declarations(
@@ -1880,23 +1899,11 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
 
         let semantics = operation.memory_semantics().map_err(|error| invalid(&error.to_string()))?;
         let effects = operation.effects();
-        let declarations = effects.reference_effects();
-        let allocations = declarations
-            .iter()
-            .filter_map(|effect| match effect {
-                ReferenceEffect::Allocate { output_index } => Some(*output_index),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let accesses = declarations
-            .iter()
-            .filter_map(|effect| match effect {
-                ReferenceEffect::Access { input_index, mode } => Some((*input_index, *mode)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let aliases = (0..instruction.outputs().len())
-            .any(|output_index| operation.reference_output_identity_input(output_index).is_some());
+        let mut allocations = effects.allocation_output_indices();
+        let accesses = effects.reference_accesses().collect::<Vec<_>>();
+        let mut aliases = instruction.outputs().iter().enumerate().filter_map(|(index, &output)| {
+            operation.reference_output_identity_input(index).map(|input_index| (output, input_index))
+        });
 
         let validate_completion_input = |input: AtomId| {
             let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
@@ -1909,16 +1916,15 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
 
         match semantics {
             KernelExtensionMemorySemantics::Synchronous => {
-                if !allocations.is_empty() || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume) {
+                if allocations.next().is_some() || accesses.iter().any(|(_, mode)| mode.is_consuming()) {
                     return Err(invalid("synchronous operations cannot allocate or consume references"));
                 }
-                for (output_index, &output) in instruction.outputs().iter().enumerate() {
-                    let Some(input_index) = operation.reference_output_identity_input(output_index) else {
-                        continue;
-                    };
+
+                for (output, input_index) in aliases {
                     let Some(&input) = instruction.inputs().get(input_index) else {
                         return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
                     };
+
                     let output_type = self.atoms()[output.index()].r#type();
                     let input_type = self.atoms()[input.index()].r#type();
                     let (ArrayIrType::Reference(output_reference), ArrayIrType::Reference(input_reference)) =
@@ -1926,61 +1932,74 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                     else {
                         return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
                     };
-                    if output_reference.referent().data_type() == DataType::Token
-                        || input_reference.referent().data_type() == DataType::Token
-                    {
+
+                    let output = output_reference.referent();
+                    let input = input_reference.referent();
+                    if output.data_type() == DataType::Token || input.data_type() == DataType::Token {
                         return Err(invalid("synchronous operations cannot alias token references"));
                     }
-                    if output_reference.referent().data_type() == DataType::Zero
-                        || input_reference.referent().data_type() == DataType::Zero
-                    {
+
+                    if output.data_type() == DataType::Zero || input.data_type() == DataType::Zero {
                         return Err(invalid("synchronous extensions require physical non-token reference aliases"));
                     }
-                    if output_reference.referent().shape() != input_reference.referent().shape() {
+
+                    if output.shape() != input.shape() {
                         return Err(invalid("synchronous reference aliases must preserve the referent shape"));
                     }
                 }
             }
             KernelExtensionMemorySemantics::Allocation { output_index }
             | KernelExtensionMemorySemantics::Asynchronous { completion_output_index: output_index, .. } => {
-                if allocations != [output_index] || aliases {
+                if !allocations.eq([output_index]) || aliases.next().is_some() {
                     return Err(invalid("classification requires exactly its declared allocation and no aliases"));
                 }
+
                 let asynchronous = matches!(semantics, KernelExtensionMemorySemantics::Asynchronous { .. });
-                if (!asynchronous && !accesses.is_empty())
-                    || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume)
-                {
+                if (!asynchronous && !accesses.is_empty()) || accesses.iter().any(|(_, mode)| mode.is_consuming()) {
                     return Err(invalid("allocation accesses do not match its initialization contract"));
                 }
+
+                // The core reference analysis checked that every allocation names a reference output.
                 let output = instruction.outputs()[output_index];
                 let r#type = self.atoms()[output.index()].r#type();
                 let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
-                let referent = reference.referent().clone();
-                if asynchronous && referent != ArrayType::scalar(DataType::Token) {
+                let referent = reference.referent();
+                if asynchronous && referent != &ArrayType::scalar(DataType::Token) {
                     return Err(invalid("completion allocation must reference a scalar token"));
                 }
+
                 if !asynchronous && matches!(referent.data_type(), DataType::Token | DataType::Zero) {
                     return Err(invalid("ordinary extension allocations require a physical non-token referent"));
                 }
-                ArrayAddressing::new(referent)?;
+
+                ArrayAddressing::new(referent.clone())?;
             }
             KernelExtensionMemorySemantics::Commit { completion_input_index: input_index, .. } => {
-                if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Read)] || aliases {
+                if allocations.next().is_some()
+                    || accesses != [(input_index, ReferenceAccessMode::Read)]
+                    || aliases.next().is_some()
+                {
                     return Err(invalid("commit must read exactly its declared completion reference"));
                 }
+
                 if operation
                     .reference_access_descriptor(input_index)
                     .is_none_or(|descriptor| !descriptor.transforms().is_empty())
                 {
                     return Err(invalid("commit completion access cannot apply reference transforms"));
                 }
+
                 validate_completion_input(instruction.inputs()[input_index])?;
             }
             KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, .. }
             | KernelExtensionMemorySemantics::Release { input_index } => {
-                if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Consume)] || aliases {
+                if allocations.next().is_some()
+                    || accesses != [(input_index, ReferenceAccessMode::Consume)]
+                    || aliases.next().is_some()
+                {
                     return Err(invalid("wait or release must consume exactly its declared reference"));
                 }
+
                 if matches!(semantics, KernelExtensionMemorySemantics::Wait { .. }) {
                     validate_completion_input(instruction.inputs()[input_index])?;
                 }
@@ -1990,63 +2009,82 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         Ok((semantics, accesses))
     }
 
-    fn is_passthrough_atom(
+    fn forwarded_input_index(
         self,
         atom: AtomId,
-        input: AtomId,
-        passthrough: &mut BTreeMap<(ValueId, AtomId), bool>,
-    ) -> bool {
-        if atom == input {
-            return true;
+        forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
+    ) -> Result<Option<usize>, ProgramError> {
+        let value = ValueId::new(self.id(), atom);
+        if let Some(&index) = forwarded_inputs.get(&value) {
+            return Ok(index);
         }
-        let key = (ValueId::new(self.id(), atom), input);
-        if let Some(&result) = passthrough.get(&key) {
-            return result;
+
+        if let Some(index) = self.input_ids().iter().position(|&input| input == atom) {
+            return Ok(Some(index));
         }
-        let Some(instruction) = self.instructions().iter().find(|instruction| instruction.outputs().contains(&atom))
-        else {
-            return false;
+
+        let Some((instruction, output_index)) = self.instructions().iter().find_map(|instruction| {
+            instruction.outputs().iter().position(|&output| output == atom).map(|index| (instruction, index))
+        }) else {
+            return Ok(None);
         };
-        let output_index = instruction.outputs().iter().position(|&output| output == atom).unwrap();
-        let result = match instruction.operation() {
+
+        let index = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
-                instruction.regions().iter().all(|&branch_id| {
-                    let branch = self.with_id(branch_id).unwrap();
+                // Resolve each branch input at the call site before comparing them. Two different branch
+                // positions can receive the same argument. The predicate occupies the first instruction input.
+                let mut source = |branch_id| -> Result<_, ProgramError> {
+                    let branch = self.with_id(branch_id)?;
                     let output = branch.output_ids()[output_index];
-                    branch.input_ids().iter().enumerate().any(|(index, &branch_input)| {
-                        branch.is_passthrough_atom(output, branch_input, passthrough)
-                            && self.is_passthrough_atom(instruction.inputs()[1 + index], input, passthrough)
-                    })
-                })
+                    let Some(index) = branch.forwarded_input_index(output, forwarded_inputs)? else {
+                        return Ok(None);
+                    };
+
+                    self.forwarded_input_index(instruction.inputs()[1 + index], forwarded_inputs)
+                };
+
+                let first = source(instruction.regions()[0])?;
+                if first == source(instruction.regions()[1])? { first } else { None }
             }
             KernelOperation::Portable(ArrayIrOperation::While(_)) => {
-                let body = self.with_id(instruction.regions()[1]).unwrap();
-                self.is_passthrough_atom(instruction.inputs()[output_index], input, passthrough)
-                    && body.is_passthrough_atom(
-                        body.output_ids()[output_index],
-                        body.input_ids()[output_index],
-                        passthrough,
-                    )
+                // A loop can run zero times. Its result forwards the initial argument only if every iteration
+                // returns the corresponding carry unchanged.
+                let body = self.with_id(instruction.regions()[1])?;
+                let output = body.output_ids()[output_index];
+                if body.forwarded_input_index(output, forwarded_inputs)? == Some(output_index) {
+                    self.forwarded_input_index(instruction.inputs()[output_index], forwarded_inputs)?
+                } else {
+                    None
+                }
             }
-            _ => false,
+            _ => None,
         };
-        passthrough.insert(key, result);
-        result
+
+        forwarded_inputs.insert(value, index);
+        Ok(index)
     }
 }
 
-/// Returns whether sorted, merged intervals contain every element of `selection`.
-fn contains(intervals: &[Range<usize>], selection: &Range<usize>) -> bool {
-    selection.is_empty() || intervals.iter().any(|range| range.start <= selection.start && range.end >= selection.end)
+/// Returns whether the sorted, merged `intervals` cover every element of `selection`.
+fn covers_range(intervals: &[Range<usize>], selection: &Range<usize>) -> bool {
+    if selection.is_empty() {
+        return true;
+    }
+
+    // Adjacent intervals are merged, so only the first interval ending after the start can cover the selection.
+    let index = intervals.partition_point(|range| range.end <= selection.start);
+    intervals
+        .get(index)
+        .is_some_and(|range| range.start <= selection.start && selection.end <= range.end)
 }
 
-/// Adds one interval to sorted intervals that are separated by gaps and coalesces the intervals that it touches,
-/// without storing one bit per element.
-fn insert(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
+/// Adds `selection` to the sorted, merged `intervals`, coalescing overlapping and adjacent ranges.
+fn insert_range(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
     if selection.is_empty() {
         return;
     }
-    // The intervals are sorted and separated by gaps, so the ones that touch `selection` are contiguous.
+
+    // Include intervals that meet either endpoint so a write that fills a gap joins both neighbors.
     let first = intervals.partition_point(|range| range.end < selection.start);
     let last = intervals.partition_point(|range| range.start <= selection.end);
     if first == last {
@@ -2054,8 +2092,7 @@ fn insert(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
     } else {
         let start = intervals[first].start.min(selection.start);
         let end = intervals[last - 1].end.max(selection.end);
-        #[allow(clippy::single_range_in_vec_init)]
-        intervals.splice(first..last, [start..end]);
+        intervals.splice(first..last, once(start..end));
     }
 }
 
@@ -2064,7 +2101,6 @@ mod tests {
     use std::borrow::Cow;
     use std::cell::Cell;
     use std::collections::HashMap;
-    use std::iter::once;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
@@ -2083,7 +2119,7 @@ mod tests {
         PlaceOperation, Placeholder, ProgramBuilder, REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME,
         REFERENCE_READ_OPERATION_NAME, REFERENCE_SWAP_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
         RESHARD_OPERATION_NAME, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
-        ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
+        ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceEffect, ReferenceFreezeOperation,
         ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation,
         RegionInterface, RegionRole, RegionSlot, RematerializeOperation, ReshardOperation, ResidualPolicyReference,
         SCAN_OPERATION_NAME, ScanOperation, ShardMapBoundary, ShardMapOperation, Sharding, StridedLayout, TiledLayout,
@@ -2092,7 +2128,7 @@ mod tests {
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
-    use crate::grids::{Grid, GridAxis, GridError};
+    use crate::grids::{GridAxis, GridError};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
     use crate::memory::{
         AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation,
@@ -6586,6 +6622,36 @@ mod tests {
     }
 
     #[test]
+    fn test_region_ref_validate_kernel_initialization_reports_first_invalid_attachment() {
+        // Each branch and the parent have an invalid extension. Visit the first attachment before either
+        // the other branch or the next instruction in the parent, regardless of the order of import.
+        let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
+        let operation = KernelOperation::Extension(TestExtension::MisclassifiedAllocation);
+        let branch = build_body::<TestExtension>(&call, |builder, _| {
+            builder.add_instruction(operation.clone(), vec![], vec![], None).unwrap();
+        });
+        let body = build_body::<TestExtension>(&call, |builder, _| {
+            let second = builder.import_region(branch.entry_region_ref());
+            let first = builder.import_program(branch);
+            let predicate = builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()));
+            builder
+                .add_instruction(ConditionOperation::new(), vec![first, second], vec![predicate], None)
+                .unwrap();
+            builder.add_instruction(operation, vec![], vec![], None).unwrap();
+        });
+
+        let entry = body.entry_region_ref();
+        let first = entry.instructions()[0].regions()[0];
+        assert_eq!(
+            entry.validate_kernel_initialization(&call, 1),
+            Err(KernelInitializationError::InvalidExtension {
+                instruction: InstructionId::new(first, 0),
+                message: "synchronous operations cannot allocate or consume references".to_owned(),
+            }),
+        );
+    }
+
+    #[test]
     fn test_region_ref_validate_kernel_initialization_rejects_unbounded_loops_in_inactive_regions() {
         assert_inactive_region_error(
             |builder| {
@@ -7705,9 +7771,8 @@ mod tests {
     }
 
     #[test]
-    fn test_region_ref_is_passthrough_atom() {
-        // Each condition attaches one shared branch twice. Every path forwards the second input, and a proof for
-        // that input must not leak into the query about the first input of the same type.
+    fn test_region_ref_forwarded_input_index() {
+        // Each condition attaches one shared branch twice. Every path forwards the second input of the outer region.
         let types = [ArrayType::scalar(DataType::I32).into(), ArrayType::scalar(DataType::I32).into()];
         let mut program = control_flow_region(&types, |_, inputs| vec![inputs[1]]);
         for _ in 0..12 {
@@ -7723,31 +7788,102 @@ mod tests {
         }
         let region = program.entry_region_ref();
         let output = region.output_ids()[0];
-        let mut passthrough = BTreeMap::new();
-        assert!(region.is_passthrough_atom(output, region.input_ids()[1], &mut passthrough));
-        assert!(!region.is_passthrough_atom(output, region.input_ids()[0], &mut passthrough));
+        let mut forwarded_inputs = BTreeMap::new();
+        assert_eq!(region.forwarded_input_index(output, &mut forwarded_inputs), Ok(Some(1)));
+        assert_eq!(region.forwarded_input_index(region.input_ids()[0], &mut forwarded_inputs), Ok(Some(0)));
     }
 
     #[test]
-    fn test_contains() {
-        assert!(contains(&[0..3, 5..8], &(1..3)));
-        assert!(contains(&[], &(0..0)));
-        assert!(!contains(&[0..3, 5..8], &(2..6)));
+    fn test_region_ref_forwarded_input_index_condition_arguments() {
+        // The same branches forward different input positions at both call sites. Only the second call
+        // passes the same argument in both positions.
+        let types = [
+            ArrayType::scalar(DataType::I32).into(),
+            ArrayType::scalar(DataType::I32).into(),
+            ArrayType::scalar(DataType::Boolean).into(),
+        ];
+        let first = control_flow_region(&types[..2], |_, inputs| vec![inputs[0]]);
+        let second = control_flow_region(&types[..2], |_, inputs| vec![inputs[1]]);
+        let program = control_flow_region(&types, |builder, inputs| {
+            let predicate = inputs[2];
+            let branches = vec![builder.import_program(first), builder.import_program(second)];
+            let different = builder
+                .add_instruction(
+                    ConditionOperation::new(),
+                    branches.clone(),
+                    vec![predicate, inputs[0], inputs[1]],
+                    None,
+                )
+                .unwrap()[0];
+            let same = builder
+                .add_instruction(ConditionOperation::new(), branches, vec![predicate, inputs[1], inputs[1]], None)
+                .unwrap()[0];
+            vec![different, same]
+        });
+
+        let region = program.entry_region_ref();
+        let mut forwarded_inputs = BTreeMap::new();
+        assert_eq!(region.forwarded_input_index(region.output_ids()[0], &mut forwarded_inputs), Ok(None));
+        assert_eq!(region.forwarded_input_index(region.output_ids()[1], &mut forwarded_inputs), Ok(Some(1)));
     }
 
     #[test]
-    fn test_insert() {
+    fn test_region_ref_forwarded_input_index_while() {
+        // The first carry preserves its initial value. The second carry receives the first only after an
+        // iteration, so the zero-iteration and positive-iteration paths disagree on its source.
+        let types = [
+            ArrayType::scalar(DataType::I32).into(),
+            ArrayType::scalar(DataType::I32).into(),
+            ArrayType::scalar(DataType::Boolean).into(),
+        ];
+        let condition = control_flow_region(&types, |_, inputs| vec![inputs[2]]);
+        let body = control_flow_region(&types, |builder, inputs| {
+            let done = builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()));
+            vec![inputs[0], inputs[0], done]
+        });
+        let program = control_flow_region(&types, |builder, inputs| {
+            let regions = vec![builder.import_program(condition), builder.import_program(body)];
+            let operation = WhileOperation::new().with_iteration_bound(2).unwrap();
+            builder
+                .add_instruction(operation, regions, vec![inputs[1], inputs[0], inputs[2]], None)
+                .unwrap()
+                .to_vec()
+        });
+
+        let region = program.entry_region_ref();
+        let mut forwarded_inputs = BTreeMap::new();
+        assert_eq!(region.forwarded_input_index(region.output_ids()[0], &mut forwarded_inputs), Ok(Some(1)));
+        assert_eq!(region.forwarded_input_index(region.output_ids()[1], &mut forwarded_inputs), Ok(None));
+        assert_eq!(region.forwarded_input_index(region.output_ids()[2], &mut forwarded_inputs), Ok(None));
+    }
+
+    #[test]
+    fn test_covers_range() {
+        let intervals = [0..3, 5..8];
+        assert!(covers_range(&[], &(0..0)));
+        assert!(!covers_range(&[], &(0..1)));
+        assert!(covers_range(&intervals, &(1..3)));
+        assert!(covers_range(&intervals, &(5..8)));
+        assert!(!covers_range(&intervals, &(2..6)));
+        assert!(!covers_range(&intervals, &(3..5)));
+        assert!(!covers_range(&intervals, &(8..9)));
+    }
+
+    #[test]
+    fn test_insert_range() {
         let mut intervals = vec![0..2, 4..6];
-        insert(&mut intervals, 2..4);
-        insert(&mut intervals, 1..3);
-        insert(&mut intervals, 8..8);
+        insert_range(&mut intervals, 2..4);
+        insert_range(&mut intervals, 1..3);
+        insert_range(&mut intervals, 8..8);
         assert_eq!(intervals, vec![0..6]);
-        insert(&mut intervals, 9..10);
-        insert(&mut intervals, 7..8);
+
+        insert_range(&mut intervals, 9..10);
+        insert_range(&mut intervals, 7..8);
         assert_eq!(intervals, vec![0..6, 7..8, 9..10]);
-        insert(&mut intervals, 6..7);
+
+        insert_range(&mut intervals, 6..7);
         assert_eq!(intervals, vec![0..8, 9..10]);
-        insert(&mut intervals, 2..12);
+        insert_range(&mut intervals, 2..12);
         assert_eq!(intervals, vec![0..12]);
     }
 }

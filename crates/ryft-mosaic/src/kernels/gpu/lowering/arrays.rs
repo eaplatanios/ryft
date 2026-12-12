@@ -669,8 +669,7 @@ mod tests {
         ReferenceWrite, SaturatingSubOperation,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, VerifiedKernel,
-        whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, whole_array_parameter,
     };
     use ryft_mlir::{Context as MlirContext, Operation as MlirOperation, WalkOrder, WalkResult};
 
@@ -704,7 +703,7 @@ mod tests {
             references[input_count].write(&value)
         })
         .unwrap();
-        let kernel = VerifiedKernel::new(&definition, 1).unwrap();
+        let kernel = definition.verify(1).unwrap();
         let context = MlirContext::new();
         let module = Compiler
             .module(&context, &kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
