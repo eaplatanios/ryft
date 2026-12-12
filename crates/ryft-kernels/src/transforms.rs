@@ -412,7 +412,7 @@ where
             &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
 
-        batch.wrap_outputs(context.parent(), &definition, &axes, values)
+        batch.wrap_outputs(context.parent(), definition.operation(), &axes, values)
     }
 }
 
@@ -602,12 +602,6 @@ impl<V: Value<Type = ArrayIrType>> KernelBatch<V> {
         &self.axis_sharding
     }
 
-    /// Decomposes this batch into `(inputs, explicit_batch_size, mesh, axis_sharding)`.
-    #[inline]
-    pub fn into_parts(self) -> (Vec<ArrayIrBatch<V>>, Option<usize>, Option<LogicalMesh>, ShardingDimension) {
-        (self.inputs, self.explicit_batch_size, self.mesh, self.axis_sharding)
-    }
-
     /// Restores the reconciled batch axis sharding onto write-only outputs over the shared mesh while preserving
     /// manual variation, and wraps `values` in [`ArrayIrBatch`] carriers at `axes`. When `axis` is `None` and the
     /// batch axis sharding is not replicated, the replicated write-only carrier is placed with replicated dimensions
@@ -616,20 +610,20 @@ impl<V: Value<Type = ArrayIrType>> KernelBatch<V> {
     /// # Parameters
     ///
     ///   - `context`: Parent [`Context`] in which any output reshard or broadcast operation is bound.
-    ///   - `definition`: Batched or unbatched [`KernelDefinition`] whose output parameter accesses classify `values`.
+    ///   - `call`: Batched or unbatched [`KernelCallOperation`] whose parameter accesses classify `values`.
     ///   - `axes`: Output batch axis position of each value in `values`, or `None` for a replicated output.
     ///   - `values`: Raw output values produced by binding or staging the kernel call in `context`.
     ///
     /// # Errors
     ///
     /// Returns [`BatchingError::MisalignedBatchAxes`] when `axes` does not match the non-read-only parameter count of
-    /// `definition` or when constructing the target output sharding fails, [`BatchingError::Program`] when `values`
+    /// `call` or when constructing the target output sharding fails, [`BatchingError::Program`] when `values`
     /// does not match that output count, [`BatchingError::Type`] when an output is not an array, and the errors of
     /// binding any output reshard or broadcast or constructing [`ArrayIrBatch`] carriers otherwise.
-    pub fn wrap_outputs<C: Context<Type = ArrayIrType, Value = V>, Extension: KernelExtension>(
-        self,
+    pub fn wrap_outputs<C: Context<Type = ArrayIrType, Value = V>>(
+        &self,
         context: &C,
-        definition: &KernelDefinition<Extension>,
+        call: &KernelCallOperation,
         axes: &[Option<usize>],
         values: Vec<V>,
     ) -> Result<Vec<ArrayIrBatch<V>>, BatchingError>
@@ -637,7 +631,6 @@ impl<V: Value<Type = ArrayIrType>> KernelBatch<V> {
         C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
         ArrayOperation<<C::Constant as ValueProjection<ArrayType>>::Projected>: Into<C::Operation>,
     {
-        let call = definition.operation();
         let output_count = call.parameter_output_types().count();
         if axes.len() != output_count {
             return Err(BatchingError::MisalignedBatchAxes {
@@ -710,6 +703,12 @@ impl<V: Value<Type = ArrayIrType>> KernelBatch<V> {
                 ArrayIrBatch::new(value, batch_axis)
             })
             .collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Decomposes this batch into `(inputs, explicit_batch_size, mesh, axis_sharding)`.
+    #[inline]
+    pub fn into_parts(self) -> (Vec<ArrayIrBatch<V>>, Option<usize>, Option<LogicalMesh>, ShardingDimension) {
+        (self.inputs, self.explicit_batch_size, self.mesh, self.axis_sharding)
     }
 }
 
@@ -3505,21 +3504,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_batch_into_parts() {
-        let input = TestBatch::replicated(TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()));
-        assert_eq!(replicated_copy_batch().into_parts(), (vec![input; 3], None, None, ShardingDimension::Replicated));
-
-        let placed = placed_copy_batch();
-        let expected = (
-            placed.inputs().to_vec(),
-            placed.explicit_batch_size(),
-            placed.mesh().cloned(),
-            placed.axis_sharding().clone(),
-        );
-        assert_eq!(placed.into_parts(), expected);
-    }
-
-    #[test]
     fn test_kernel_batch_wrap_outputs() {
         let definition = copy_definition();
         let context = batching_context(2);
@@ -3557,7 +3541,7 @@ mod tests {
         let write_only = Array::from_elements(write_only_type, &[1f32, 2.0, 3.0, 4.0]).unwrap();
         let read_write = Array::from_elements(mapped_type, &[5f32, 6.0, 5.0, 6.0]).unwrap();
         assert_eq!(
-            batch.wrap_outputs(context.parent(), &batched, &axes, values),
+            batch.wrap_outputs(context.parent(), batched.operation(), &axes, values),
             Ok(vec![
                 TestBatch::new(TestValue::Array(write_only), Some(0)).unwrap(),
                 TestBatch::new(TestValue::Array(read_write), Some(0)).unwrap(),
@@ -3572,11 +3556,11 @@ mod tests {
         let batch = replicated_copy_batch();
         let values = vec![TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()); 2];
         assert_eq!(
-            batch.clone().wrap_outputs(&parent, &definition, &[None], values),
+            batch.wrap_outputs(&parent, definition.operation(), &[None], values),
             Err(BatchingError::MisalignedBatchAxes { message: "expected 2 output batch axes but got 1".to_owned() }),
         );
         assert_eq!(
-            batch.wrap_outputs(&parent, &definition, &[None, None], vec![]),
+            batch.wrap_outputs(&parent, definition.operation(), &[None, None], vec![]),
             Err(BatchingError::Program(ProgramError::InvalidOutputCount { expected: 2, actual: 0 })),
         );
     }
@@ -3590,7 +3574,7 @@ mod tests {
         let write_only = Array::from_elements(matrix.clone(), &[1f32, 2.0, 3.0, 4.0]).unwrap();
         let values = vec![TestValue::Array(write_only), batch.inputs()[2].value().clone()];
         assert_eq!(
-            batch.wrap_outputs(&TestEagerContext::new(), &batched, &[Some(2), Some(0)], values),
+            batch.wrap_outputs(&TestEagerContext::new(), batched.operation(), &[Some(2), Some(0)], values),
             Err(BatchingError::BatchAxisOutOfBounds { r#type: Box::new(matrix), axis: Axis::from(2) }),
         );
     }
@@ -3602,8 +3586,9 @@ mod tests {
             TestValue::Dimension(DimensionValue::constant(2).unwrap()),
             TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()),
         ];
+        let batch = replicated_copy_batch();
         assert_eq!(
-            replicated_copy_batch().wrap_outputs(&TestEagerContext::new(), &copy_definition(), &[None, None], values),
+            batch.wrap_outputs(&TestEagerContext::new(), copy_definition().operation(), &[None, None], values),
             Err(BatchingError::from(TypeError::invalid("kernel write-only output must be an array"))),
         );
     }
@@ -3614,10 +3599,26 @@ mod tests {
             TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()),
             TestValue::Dimension(DimensionValue::constant(2).unwrap()),
         ];
+        let batch = replicated_copy_batch();
         assert_eq!(
-            replicated_copy_batch().wrap_outputs(&TestEagerContext::new(), &copy_definition(), &[None, None], values),
+            batch.wrap_outputs(&TestEagerContext::new(), copy_definition().operation(), &[None, None], values),
             Err(BatchingError::from(TypeError::invalid("kernel read-write output must be an array"))),
         );
+    }
+
+    #[test]
+    fn test_kernel_batch_into_parts() {
+        let input = TestBatch::replicated(TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()));
+        assert_eq!(replicated_copy_batch().into_parts(), (vec![input; 3], None, None, ShardingDimension::Replicated));
+
+        let placed = placed_copy_batch();
+        let expected = (
+            placed.inputs().to_vec(),
+            placed.explicit_batch_size(),
+            placed.mesh().cloned(),
+            placed.axis_sharding().clone(),
+        );
+        assert_eq!(placed.into_parts(), expected);
     }
 
     #[test]

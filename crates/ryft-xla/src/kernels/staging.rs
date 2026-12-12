@@ -571,7 +571,7 @@ where
             &definition,
             &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
-        batch.wrap_outputs(context.parent(), &definition, &axes, values)
+        batch.wrap_outputs(context.parent(), definition.operation(), &axes, values)
     }
 }
 

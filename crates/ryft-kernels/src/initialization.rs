@@ -150,7 +150,6 @@
 //! initialized.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::iter::from_fn;
 use std::mem::{replace, take};
 use std::ops::Range;
 
@@ -295,7 +294,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
         // The body and its structure are validated before a launch is deferred, because they depend on neither the
         // scalar prefetch values nor the grid extents.
         let references = call.validate_body(self)?;
-        let extensions = validate_structure(self, &references)?;
+        let extensions = self.validate_kernel_structure(&references)?;
         if !call.prefetch_types().is_empty() {
             return Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" });
         }
@@ -347,15 +346,15 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
         // 2, a launch with grid points has at most as many cases as grid points. Each case is one body analysis, so
         // more than one case must fit `maximum_programs` even when no parameter is enumerated, and otherwise the launch
         // fails with `QualificationLimit`. A grid axis with extent 1 always has coordinate zero, which every case
-        // knows. An empty launch runs no body, so no case is analyzed, even though its carry axes may be too many to
-        // count their cases. The structural extension declarations were already validated above, independently of the
-        // cases.
+        // knows. An empty launch runs no body, so no case is analyzed. The structural extension declarations were
+        // already validated above, independently of the cases.
         let mut carry_bits = vec![0usize; extents.len()];
         let cases = if points.len() == 0 {
             0
         } else {
-            // The limit reports the cases that would be analyzed rather than the grid points.
-            let cases = carry_case_count(carried_axes.len());
+            // Each distinct carry axis contributes one bit. The number of combinations fits in the grid point
+            // count checked by `Grid::points`, and the limit reports the number of body analyses.
+            let cases = 1usize << carried_axes.len();
             if cases > maximum_programs.max(1) {
                 return Err(KernelInitializationError::QualificationLimit {
                     programs: cases,
@@ -444,7 +443,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
                 // Both proofs have monotone starts. Evaluating the maximal point checks bounds and arithmetic for the
                 // whole grid and gives the smallest valid masked extent along each axis.
-                let last = evaluate_window(mapping, maximal_point, shape.dimensions())?;
+                let last = mapping.evaluate_window(maximal_point, shape.dimensions())?;
                 if mapping.boundary_policy() == BoundaryPolicy::Masked {
                     valid_shapes.insert(root, last.valid_shape());
                 }
@@ -476,7 +475,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             let mut covered = Vec::new();
             let mut previous_windows: Vec<(Vec<usize>, BlockWindow)> = Vec::new();
             for point in points.clone() {
-                let window = evaluate_window(mapping, &point, shape.dimensions())?;
+                let window = mapping.evaluate_window(&point, shape.dimensions())?;
                 if let Some(valid_shape) = &mut valid_shape {
                     for (valid, axis) in valid_shape.iter_mut().zip(window.valid_axes()) {
                         *valid = (*valid).min(axis.size());
@@ -501,7 +500,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 // Read-write inputs already cover the full array. Enumerating their individual rows can cost far more
                 // than enumerating the grid and contributes nothing to the output coverage proof.
                 if declaration.access() == KernelParameterAccess::WriteOnly {
-                    for range in logical_element_ranges(addressing, window.valid_axes())? {
+                    for range in addressing.logical_element_ranges(window.valid_axes())? {
                         insert(&mut covered, range);
                     }
                 }
@@ -569,7 +568,31 @@ impl KernelCallOperation {
             }
         }
 
-        carry_case_count(carried_axes.len()) > maximum_programs.max(1)
+        // Each carry axis has at least two coordinates, so the checked grid size bounds this shift.
+        (1usize << carried_axes.len()) > maximum_programs.max(1)
+    }
+}
+
+impl BlockMapping {
+    /// Evaluates this mapping at the concrete grid `coordinates` for an array with `array_shape`.
+    /// Scalar prefetch inputs have already been specialized, so each remaining input is a grid coordinate.
+    fn evaluate_window(
+        &self,
+        coordinates: &[usize],
+        array_shape: &[usize],
+    ) -> Result<BlockWindow, KernelInitializationError> {
+        let inputs = self
+            .program()
+            .input_types()
+            .into_owned()
+            .into_iter()
+            .zip(coordinates)
+            .map(|(r#type, &coordinate)| {
+                let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
+                DimensionValue::new(r#type, coordinate).map_err(ProgramError::from)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.evaluate(&inputs, array_shape)?)
     }
 }
 
@@ -628,8 +651,6 @@ pub(crate) fn slice_axes_overlap(first: &[ArraySliceAxis], second: &[ArraySliceA
 /// Validated memory timing and reference accesses of one extension instruction, in declaration order.
 type ExtensionDeclaration = (KernelExtensionMemorySemantics, Vec<(usize, ReferenceAccessMode)>);
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Ordered coverage state, keyed by canonical roots after substituting the inputs of each particular attachment.
 struct Initialization<'o> {
     /// Canonical access and view analysis of the whole closure of the body.
@@ -665,6 +686,8 @@ struct Initialization<'o> {
     check_coverage: bool,
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 impl<'o> Initialization<'o> {
     /// Creates an initialization pass over `references` and `extensions` with initial `states` and `addressing_by_root`.
     #[inline]
@@ -690,9 +713,9 @@ impl<'o> Initialization<'o> {
         }
     }
 
-    /// Visits instructions in execution order, in which releases retire allocations and joins retain definite
-    /// coverage. Copies that are pending when the region is entered stay pending throughout it, and every copy that the
-    /// region starts must complete in it, so the pending copies on exit are exactly those on entry.
+    /// Visits instructions in execution order, in which releases retire allocations and joins retain definite coverage.
+    /// Copies that are pending when the region is entered stay pending throughout it, and every copy that the region
+    /// starts must complete in it, so the pending copies on exit are exactly those on entry.
     fn region<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -720,7 +743,7 @@ impl<'o> Initialization<'o> {
                         match operation {
                             ArrayIrOperation::Condition(_) => self.condition(region, instruction_id, bindings)?,
                             ArrayIrOperation::While(_) => self.while_loop(region, instruction_id, bindings)?,
-                            _ => unreachable!("validated by validate_structure"),
+                            _ => unreachable!("validated by validate_kernel_structure"),
                         }
                         continue;
                     }
@@ -731,13 +754,15 @@ impl<'o> Initialization<'o> {
                         let ArrayIrType::Reference(r#type) = r#type.as_ref() else { unreachable!() };
                         let addressing = ArrayAddressing::new(r#type.referent().clone())?;
                         let count = addressing.element_count();
+
                         #[allow(clippy::single_range_in_vec_init)]
                         self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
                         self.addressing_by_root.insert(root, addressing);
                     }
+
                     self.accesses(region, instruction_id, bindings, None, false)?;
                 }
-                KernelOperation::Call(_) => unreachable!("validated by validate_structure"),
+                KernelOperation::Call(_) => unreachable!("validated by validate_kernel_structure"),
                 KernelOperation::Scratch(operation) => {
                     let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.states.insert(root, Vec::new());
@@ -761,12 +786,15 @@ impl<'o> Initialization<'o> {
                         (source, source_axes, ReferenceAccessMode::Read),
                         (destination, destination_axes, ReferenceAccessMode::Write),
                     ];
+
                     self.validate_disjoint_reservations(instruction_id, &reservations)?;
                     self.accesses(region, instruction_id, bindings, None, true)?;
+
                     let token = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.pending_copies
                         .insert(token, PendingCopy { accesses: reservations, protocol: None, committed: false });
                     self.addressing_by_root.insert(token, ArrayAddressing::new(ArrayType::scalar(DataType::Token))?);
+
                     #[allow(clippy::single_range_in_vec_init)]
                     self.states.insert(token, vec![0..1]);
                 }
@@ -785,8 +813,8 @@ impl<'o> Initialization<'o> {
                     self.accesses(region, instruction_id, bindings, Some(instruction.inputs()[2]), false)?;
                 }
                 KernelOperation::WindowMask(_) => {
-                    // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with a
-                    // pending copy, and is not an unmasked access of a padded window.
+                    // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with
+                    // a pending copy, and is not an unmasked access of a padded window.
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
                     let original = self.references.analysis().analysis().root_of(value).unwrap();
                     let root = bindings.get(&original).copied().unwrap_or(original);
@@ -841,6 +869,7 @@ impl<'o> Initialization<'o> {
             },
             _ => None,
         };
+
         for (input_index, &input) in instruction.inputs().iter().enumerate() {
             if completion_input != Some(input_index)
                 && region.atoms()[input.index()].r#type().is_reference()
@@ -855,6 +884,7 @@ impl<'o> Initialization<'o> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -894,8 +924,29 @@ impl<'o> Initialization<'o> {
         }
 
         // Each branch leaves pending copies as it found them, so only coverage needs a join.
-        if let Some(first) = first_branch {
-            self.states = intersect_states(first, &self.states);
+        if let Some(mut first) = first_branch {
+            for (root, ranges) in &mut first {
+                // Both branches have sorted, disjoint intervals. Advance past a second-branch interval once
+                // it cannot overlap any later first-branch interval. An absent root contributes no coverage.
+                let mut second = self.states.get(root).into_iter().flatten().peekable();
+                let mut intersection = Vec::new();
+                for left in ranges.iter() {
+                    while let Some(&right) = second.peek() {
+                        if right.start >= left.end {
+                            break;
+                        }
+                        if right.end > left.start {
+                            intersection.push(left.start.max(right.start)..left.end.min(right.end));
+                        }
+                        if right.end > left.end {
+                            break;
+                        }
+                        second.next();
+                    }
+                }
+                *ranges = intersection;
+            }
+            self.states = first;
         }
         Ok(())
     }
@@ -947,7 +998,7 @@ impl<'o> Initialization<'o> {
         for (input_index, &caller_input) in instruction.inputs().iter().enumerate() {
             let body_input = body_region.input_ids()[input_index];
             let body_output = body_region.output_ids()[input_index];
-            let is_invariant = is_passthrough_atom(body_region, body_output, body_input, &mut passthrough)
+            let is_invariant = body_region.is_passthrough_atom(body_output, body_input, &mut passthrough)
                 || matches!(
                     body_region.atoms()[body_input.index()].r#type().as_ref(),
                     ArrayIrType::Dimension(r#type) if r#type.extent().is_some(),
@@ -1091,7 +1142,8 @@ impl<'o> Initialization<'o> {
                 let conflicts = *reserved_mode != ReferenceAccessMode::Read || mode != ReferenceAccessMode::Read;
                 if *reserved_root == root && conflicts {
                     let axes = axes.clone().unwrap_or_else(|| self.whole(root));
-                    if logical_element_ranges(addressing, &axes)?
+                    if addressing
+                        .logical_element_ranges(&axes)?
                         .any(|reserved| range.start < reserved.end && reserved.start < range.end)
                     {
                         return Err(KernelInitializationError::PendingCopyAccess {
@@ -1361,8 +1413,9 @@ impl<'o> Initialization<'o> {
         })
     }
 
-    /// Applies extension timing to canonical reference effects without redefining access windows. The structural
-    /// declarations of the extension were validated once by [`validate_structure`] before any analysis case.
+    /// Applies extension timing to canonical reference effects without redefining access windows.
+    /// [`RegionRefKernelStructureExtension::validate_kernel_structure`] validated the declarations before
+    /// the first analysis case.
     fn extension<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -1465,7 +1518,7 @@ impl<'o> Initialization<'o> {
             let addressing = &self.addressing_by_root[&root];
             // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
             let state = self.states.get_mut(&root).unwrap();
-            for range in logical_element_ranges(addressing, &axes)? {
+            for range in addressing.logical_element_ranges(&axes)? {
                 insert(state, range);
             }
         }
@@ -1550,7 +1603,7 @@ impl<'o> Initialization<'o> {
                         self.writes_whole_selection(region, instruction_id, mask, root, &axes, bindings)
                     }));
             let addressing = &self.addressing_by_root[&root];
-            let mut ranges = logical_element_ranges(addressing, &axes)?;
+            let mut ranges = addressing.logical_element_ranges(&axes)?;
             let mut check_range = |range: Range<usize>| {
                 self.validate_reservations(root, &range, access.mode(), instruction_id)?;
                 if self.check_coverage && !writes_only && !contains(&self.states[&root], &range) {
@@ -1568,7 +1621,13 @@ impl<'o> Initialization<'o> {
                     let mut remaining = mask.as_slice();
                     for range in ranges {
                         let (selected, rest) = remaining.split_at(range.len());
-                        masked_ranges(range.start, selected).try_for_each(&mut check_range)?;
+                        // The mask is packed in selection order. Translate each run of true entries to the
+                        // corresponding interval of the root, restarting at every gap in the selection.
+                        let mut indices = 0..selected.len();
+                        while let Some(start) = indices.find(|&index| selected[index]) {
+                            let end = indices.find(|&index| !selected[index]).unwrap_or(selected.len());
+                            check_range(range.start + start..range.start + end)?;
+                        }
                         remaining = rest;
                     }
                 }
@@ -1606,73 +1665,6 @@ struct PendingCopy {
 
     /// Whether a commit has observed the token.
     committed: bool,
-}
-
-/// [`Iterator`] over the maximal contiguous flat row-major element index ranges selected by one array slice,
-/// independent of the array's physical storage [`Layout`](ryft_core::Layout).
-struct LogicalElementRanges<'o> {
-    /// Outer slice axes whose selected coordinates are enumerated in row-major order.
-    axes: &'o [ArraySliceAxis],
-
-    /// Flat row-major element strides of the underlying array for each axis in `axes`.
-    outer_strides: Vec<usize>,
-
-    /// Current coordinate index within `0..axes[axis].size()` for each outer axis.
-    coordinates: Vec<usize>,
-
-    /// Flat logical element offset of the coalesced inner suffix relative to each outer coordinate offset.
-    inner_base: usize,
-
-    /// Number of contiguous flat logical elements in the coalesced inner suffix for each outer coordinate.
-    contiguous_count: usize,
-
-    /// First non-coalesced range already computed while coalescing the previous output range.
-    pending: Option<Range<usize>>,
-
-    /// Whether every outer multi-index coordinate has already been visited by [`Self::next_block`].
-    exhausted: bool,
-}
-
-impl LogicalElementRanges<'_> {
-    /// Advances the outer multi-index by one step in row-major order and returns its contiguous inner element range.
-    fn next_block(&mut self) -> Option<Range<usize>> {
-        if self.exhausted {
-            return None;
-        }
-        let mut outer_offset = 0;
-        for ((axis, &stride), &position) in self.axes.iter().zip(&self.outer_strides).zip(&self.coordinates) {
-            outer_offset += (axis.start() + position * axis.stride()) * stride;
-        }
-        let start = outer_offset + self.inner_base;
-        let range = start..start + self.contiguous_count;
-
-        for axis in (0..self.axes.len()).rev() {
-            self.coordinates[axis] += 1;
-            if self.coordinates[axis] < self.axes[axis].size() {
-                return Some(range);
-            }
-            self.coordinates[axis] = 0;
-        }
-        self.exhausted = true;
-        Some(range)
-    }
-}
-
-impl Iterator for LogicalElementRanges<'_> {
-    type Item = Range<usize>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut range = self.pending.take().or_else(|| self.next_block())?;
-        while let Some(next) = self.next_block() {
-            if next.start == range.end {
-                range.end = next.end;
-            } else {
-                self.pending = Some(next);
-                break;
-            }
-        }
-        Some(range)
-    }
 }
 
 /// How to check one parameter's windows over a static grid.
@@ -1768,326 +1760,292 @@ impl WindowOrder {
     }
 }
 
-/// Validates operations, loop bounds and extension declarations once per instruction. Then checks completion
-/// protocols with the actual reference aliases and forwarded masks of each attachment, even on empty launches
-/// and before deferring a launch that still needs specialization.
-fn validate_structure<Extension: KernelExtension>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    references: &KernelReferenceSummary,
-) -> Result<BTreeMap<InstructionId, ExtensionDeclaration>, KernelInitializationError> {
-    /// Checks instructions in program order, visiting each attached region at its first use.
-    fn visit<Extension: KernelExtension>(
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        visited: &mut BTreeSet<RegionId>,
-        extensions: &mut BTreeMap<InstructionId, ExtensionDeclaration>,
-    ) -> Result<(), KernelInitializationError> {
-        for (index, instruction) in region.instructions().iter().enumerate() {
-            let instruction_id = InstructionId::new(region.id(), index);
-            match instruction.operation() {
-                KernelOperation::Portable(portable)
-                    if is_unsupported_portable_operation(portable)
-                        || (!instruction.regions().is_empty()
-                            && !matches!(portable, ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_))) =>
-                {
-                    return Err(KernelInitializationError::UnsupportedOperation {
-                        operation: instruction.operation().name(),
-                        instruction: instruction_id,
-                    });
-                }
-                KernelOperation::Portable(ArrayIrOperation::While(operation))
-                    if operation.iteration_bound().is_none() =>
-                {
-                    return Err(KernelInitializationError::UnboundedLoop { instruction: instruction_id });
-                }
-                KernelOperation::Call(_) => {
-                    return Err(KernelInitializationError::UnsupportedOperation {
-                        operation: instruction.operation().name(),
-                        instruction: instruction_id,
-                    });
-                }
-                KernelOperation::Extension(operation) => {
-                    let declaration = validate_extension_declarations(region, instruction_id, operation)?;
-                    extensions.insert(instruction_id, declaration);
-                }
-                _ => {}
-            }
-            for &nested in instruction.regions() {
-                if visited.insert(nested) {
-                    visit(region.with_id(nested).unwrap(), visited, extensions)?;
-                }
-            }
-        }
-        Ok(())
-    }
+/// Structural checks on kernel regions used by the initialization analysis.
+trait RegionRefKernelStructureExtension {
+    /// Kernel extension used by the operations in this region.
+    type Extension: KernelExtension;
 
-    let mut extensions = BTreeMap::new();
-    visit(region, &mut BTreeSet::from([region.id()]), &mut extensions)?;
+    /// Checks operation support, loop bounds, and extension declarations once per instruction in this
+    /// region and its descendants. Checks completion protocols for the actual aliases and masks of each
+    /// attachment, including on empty launches and before deferring a launch for specialization.
+    fn validate_kernel_structure(
+        self,
+        references: &KernelReferenceSummary,
+    ) -> Result<BTreeMap<InstructionId, ExtensionDeclaration>, KernelInitializationError>;
 
-    // A shared region can receive two different roots at one call site and the same root twice at another.
-    // Starting at the entry also lets a statically false mask suppress a conflicting access in a nested region.
-    let mut states = BTreeMap::new();
-    let mut addressing_by_root = BTreeMap::new();
-    for (input_index, &input) in region.input_ids().iter().enumerate() {
-        let r#type = region.atoms()[input.index()].r#type();
-        if let ArrayIrType::Reference(reference) = r#type.as_ref() {
-            let root = ReferenceRoot::RegionInput { region: region.id(), input_index };
-            states.insert(root, Vec::new());
-            addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
-        }
-    }
-    let mut initialization =
-        Initialization::new(references, &extensions, states, addressing_by_root, BTreeSet::new(), false);
-    initialization.region(region, &BTreeMap::new())?;
-    Ok(extensions)
+    /// Checks that the extension at `instruction_id` has no attached regions and that its
+    /// [`KernelExtension::memory_semantics`] agree with its reference effects, aliases, and allocation types.
+    /// Commit and wait operations require a scalar completion token. Returns the validated semantics and
+    /// the accesses in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelInitializationError::InvalidCopyToken`] for a mistyped completion input and
+    /// [`KernelInitializationError::InvalidExtension`] for inconsistent declarations. Propagates errors from
+    /// validating the storage of an allocated reference.
+    fn validate_extension_declarations(
+        self,
+        instruction_id: InstructionId,
+        operation: &Self::Extension,
+    ) -> Result<ExtensionDeclaration, KernelInitializationError>;
+
+    /// Returns whether `atom` always forwards `input` of this region. Cache each pair for the duration of
+    /// one loop analysis so shared branches are checked once per pair of values even across different paths.
+    fn is_passthrough_atom(
+        self,
+        atom: AtomId,
+        input: AtomId,
+        passthrough: &mut BTreeMap<(ValueId, AtomId), bool>,
+    ) -> bool;
 }
 
-/// Validates that the extension `operation` at instruction `instruction_id` of `region` has no attached regions, that
-/// its [`KernelExtension::memory_semantics`] agree with its canonical reference effects, its reference output aliases,
-/// and the types of its declared allocation, and that the completion input of a commit or a wait references a scalar
-/// token with no transforms, failing with [`KernelInitializationError::InvalidCopyToken`] or
-/// [`KernelInitializationError::InvalidExtension`] otherwise. Returns those semantics together with the operation's
-/// declared accesses in declaration order.
-fn validate_extension_declarations<Extension: KernelExtension>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    instruction_id: InstructionId,
-    operation: &Extension,
-) -> Result<ExtensionDeclaration, KernelInitializationError> {
-    let instruction = &region.instructions()[instruction_id.index()];
-    let invalid = |message: &str| KernelInitializationError::InvalidExtension {
-        instruction: instruction_id,
-        message: message.to_owned(),
-    };
-    if !instruction.regions().is_empty() {
-        return Err(invalid("nested extension regions are unsupported"));
+impl<Extension: KernelExtension> RegionRefKernelStructureExtension
+    for RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>
+{
+    type Extension = Extension;
+
+    fn validate_kernel_structure(
+        self,
+        references: &KernelReferenceSummary,
+    ) -> Result<BTreeMap<InstructionId, ExtensionDeclaration>, KernelInitializationError> {
+        /// Checks instructions in program order, visiting each attached region at its first use.
+        fn visit<Extension: KernelExtension>(
+            region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+            visited: &mut BTreeSet<RegionId>,
+            extensions: &mut BTreeMap<InstructionId, ExtensionDeclaration>,
+        ) -> Result<(), KernelInitializationError> {
+            for (index, instruction) in region.instructions().iter().enumerate() {
+                let instruction_id = InstructionId::new(region.id(), index);
+                match instruction.operation() {
+                    KernelOperation::Portable(portable)
+                        if is_unsupported_portable_operation(portable)
+                            || (!instruction.regions().is_empty()
+                                && !matches!(
+                                    portable,
+                                    ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)
+                                )) =>
+                    {
+                        return Err(KernelInitializationError::UnsupportedOperation {
+                            operation: instruction.operation().name(),
+                            instruction: instruction_id,
+                        });
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::While(operation))
+                        if operation.iteration_bound().is_none() =>
+                    {
+                        return Err(KernelInitializationError::UnboundedLoop { instruction: instruction_id });
+                    }
+                    KernelOperation::Call(_) => {
+                        return Err(KernelInitializationError::UnsupportedOperation {
+                            operation: instruction.operation().name(),
+                            instruction: instruction_id,
+                        });
+                    }
+                    KernelOperation::Extension(operation) => {
+                        let declaration = region.validate_extension_declarations(instruction_id, operation)?;
+                        extensions.insert(instruction_id, declaration);
+                    }
+                    _ => {}
+                }
+                for &nested in instruction.regions() {
+                    if visited.insert(nested) {
+                        visit(region.with_id(nested).unwrap(), visited, extensions)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        let mut extensions = BTreeMap::new();
+        visit(self, &mut BTreeSet::from([self.id()]), &mut extensions)?;
+
+        // A shared region can receive two different roots at one call site and the same root twice at another.
+        // Starting at the entry also lets a statically false mask suppress a conflicting access in a nested region.
+        let mut states = BTreeMap::new();
+        let mut addressing_by_root = BTreeMap::new();
+        for (input_index, &input) in self.input_ids().iter().enumerate() {
+            let r#type = self.atoms()[input.index()].r#type();
+            if let ArrayIrType::Reference(reference) = r#type.as_ref() {
+                let root = ReferenceRoot::RegionInput { region: self.id(), input_index };
+                states.insert(root, Vec::new());
+                addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
+            }
+        }
+        let mut initialization =
+            Initialization::new(references, &extensions, states, addressing_by_root, BTreeSet::new(), false);
+        initialization.region(self, &BTreeMap::new())?;
+        Ok(extensions)
     }
 
-    let semantics = operation.memory_semantics().map_err(|error| invalid(&error.to_string()))?;
-    let effects = operation.effects();
-    let declarations = effects.reference_effects();
-    let allocations = declarations
-        .iter()
-        .filter_map(|effect| match effect {
-            ReferenceEffect::Allocate { output_index } => Some(*output_index),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let accesses = declarations
-        .iter()
-        .filter_map(|effect| match effect {
-            ReferenceEffect::Access { input_index, mode } => Some((*input_index, *mode)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let aliases = (0..instruction.outputs().len())
-        .any(|output_index| operation.reference_output_identity_input(output_index).is_some());
+    fn validate_extension_declarations(
+        self,
+        instruction_id: InstructionId,
+        operation: &Self::Extension,
+    ) -> Result<ExtensionDeclaration, KernelInitializationError> {
+        let instruction = &self.instructions()[instruction_id.index()];
+        let invalid = |message: &str| KernelInitializationError::InvalidExtension {
+            instruction: instruction_id,
+            message: message.to_owned(),
+        };
+        if !instruction.regions().is_empty() {
+            return Err(invalid("nested extension regions are unsupported"));
+        }
 
-    let validate_completion_input = |input: AtomId| {
-        let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
-        if region.atoms()[input.index()].r#type().as_ref() == &token {
-            Ok(())
-        } else {
-            Err(KernelInitializationError::InvalidCopyToken { value: ValueId::new(region.id(), input) })
-        }
-    };
+        let semantics = operation.memory_semantics().map_err(|error| invalid(&error.to_string()))?;
+        let effects = operation.effects();
+        let declarations = effects.reference_effects();
+        let allocations = declarations
+            .iter()
+            .filter_map(|effect| match effect {
+                ReferenceEffect::Allocate { output_index } => Some(*output_index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let accesses = declarations
+            .iter()
+            .filter_map(|effect| match effect {
+                ReferenceEffect::Access { input_index, mode } => Some((*input_index, *mode)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let aliases = (0..instruction.outputs().len())
+            .any(|output_index| operation.reference_output_identity_input(output_index).is_some());
 
-    match semantics {
-        KernelExtensionMemorySemantics::Synchronous => {
-            if !allocations.is_empty() || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume) {
-                return Err(invalid("synchronous operations cannot allocate or consume references"));
+        let validate_completion_input = |input: AtomId| {
+            let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
+            if self.atoms()[input.index()].r#type().as_ref() == &token {
+                Ok(())
+            } else {
+                Err(KernelInitializationError::InvalidCopyToken { value: ValueId::new(self.id(), input) })
             }
-            for (output_index, &output) in instruction.outputs().iter().enumerate() {
-                let Some(input_index) = operation.reference_output_identity_input(output_index) else {
-                    continue;
-                };
-                let Some(&input) = instruction.inputs().get(input_index) else {
-                    return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
-                };
-                let output_type = region.atoms()[output.index()].r#type();
-                let input_type = region.atoms()[input.index()].r#type();
-                let (ArrayIrType::Reference(output_reference), ArrayIrType::Reference(input_reference)) =
-                    (output_type.as_ref(), input_type.as_ref())
-                else {
-                    return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
-                };
-                if output_reference.referent().data_type() == DataType::Token
-                    || input_reference.referent().data_type() == DataType::Token
+        };
+
+        match semantics {
+            KernelExtensionMemorySemantics::Synchronous => {
+                if !allocations.is_empty() || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume) {
+                    return Err(invalid("synchronous operations cannot allocate or consume references"));
+                }
+                for (output_index, &output) in instruction.outputs().iter().enumerate() {
+                    let Some(input_index) = operation.reference_output_identity_input(output_index) else {
+                        continue;
+                    };
+                    let Some(&input) = instruction.inputs().get(input_index) else {
+                        return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
+                    };
+                    let output_type = self.atoms()[output.index()].r#type();
+                    let input_type = self.atoms()[input.index()].r#type();
+                    let (ArrayIrType::Reference(output_reference), ArrayIrType::Reference(input_reference)) =
+                        (output_type.as_ref(), input_type.as_ref())
+                    else {
+                        return Err(invalid("synchronous reference aliases must pair reference inputs and outputs"));
+                    };
+                    if output_reference.referent().data_type() == DataType::Token
+                        || input_reference.referent().data_type() == DataType::Token
+                    {
+                        return Err(invalid("synchronous operations cannot alias token references"));
+                    }
+                    if output_reference.referent().data_type() == DataType::Zero
+                        || input_reference.referent().data_type() == DataType::Zero
+                    {
+                        return Err(invalid("synchronous extensions require physical non-token reference aliases"));
+                    }
+                    if output_reference.referent().shape() != input_reference.referent().shape() {
+                        return Err(invalid("synchronous reference aliases must preserve the referent shape"));
+                    }
+                }
+            }
+            KernelExtensionMemorySemantics::Allocation { output_index }
+            | KernelExtensionMemorySemantics::Asynchronous { completion_output_index: output_index, .. } => {
+                if allocations != [output_index] || aliases {
+                    return Err(invalid("classification requires exactly its declared allocation and no aliases"));
+                }
+                let asynchronous = matches!(semantics, KernelExtensionMemorySemantics::Asynchronous { .. });
+                if (!asynchronous && !accesses.is_empty())
+                    || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume)
                 {
-                    return Err(invalid("synchronous operations cannot alias token references"));
+                    return Err(invalid("allocation accesses do not match its initialization contract"));
                 }
-                if output_reference.referent().data_type() == DataType::Zero
-                    || input_reference.referent().data_type() == DataType::Zero
+                let output = instruction.outputs()[output_index];
+                let r#type = self.atoms()[output.index()].r#type();
+                let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
+                let referent = reference.referent().clone();
+                if asynchronous && referent != ArrayType::scalar(DataType::Token) {
+                    return Err(invalid("completion allocation must reference a scalar token"));
+                }
+                if !asynchronous && matches!(referent.data_type(), DataType::Token | DataType::Zero) {
+                    return Err(invalid("ordinary extension allocations require a physical non-token referent"));
+                }
+                ArrayAddressing::new(referent)?;
+            }
+            KernelExtensionMemorySemantics::Commit { completion_input_index: input_index, .. } => {
+                if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Read)] || aliases {
+                    return Err(invalid("commit must read exactly its declared completion reference"));
+                }
+                if operation
+                    .reference_access_descriptor(input_index)
+                    .is_none_or(|descriptor| !descriptor.transforms().is_empty())
                 {
-                    return Err(invalid("synchronous extensions require physical non-token reference aliases"));
+                    return Err(invalid("commit completion access cannot apply reference transforms"));
                 }
-                if output_reference.referent().shape() != input_reference.referent().shape() {
-                    return Err(invalid("synchronous reference aliases must preserve the referent shape"));
-                }
-            }
-        }
-        KernelExtensionMemorySemantics::Allocation { output_index }
-        | KernelExtensionMemorySemantics::Asynchronous { completion_output_index: output_index, .. } => {
-            if allocations != [output_index] || aliases {
-                return Err(invalid("classification requires exactly its declared allocation and no aliases"));
-            }
-            let asynchronous = matches!(semantics, KernelExtensionMemorySemantics::Asynchronous { .. });
-            if (!asynchronous && !accesses.is_empty())
-                || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume)
-            {
-                return Err(invalid("allocation accesses do not match its initialization contract"));
-            }
-            let output = instruction.outputs()[output_index];
-            let r#type = region.atoms()[output.index()].r#type();
-            let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
-            let referent = reference.referent().clone();
-            if asynchronous && referent != ArrayType::scalar(DataType::Token) {
-                return Err(invalid("completion allocation must reference a scalar token"));
-            }
-            if !asynchronous && matches!(referent.data_type(), DataType::Token | DataType::Zero) {
-                return Err(invalid("ordinary extension allocations require a physical non-token referent"));
-            }
-            ArrayAddressing::new(referent)?;
-        }
-        KernelExtensionMemorySemantics::Commit { completion_input_index: input_index, .. } => {
-            if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Read)] || aliases {
-                return Err(invalid("commit must read exactly its declared completion reference"));
-            }
-            if operation
-                .reference_access_descriptor(input_index)
-                .is_none_or(|descriptor| !descriptor.transforms().is_empty())
-            {
-                return Err(invalid("commit completion access cannot apply reference transforms"));
-            }
-            validate_completion_input(instruction.inputs()[input_index])?;
-        }
-        KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, .. }
-        | KernelExtensionMemorySemantics::Release { input_index } => {
-            if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Consume)] || aliases {
-                return Err(invalid("wait or release must consume exactly its declared reference"));
-            }
-            if matches!(semantics, KernelExtensionMemorySemantics::Wait { .. }) {
                 validate_completion_input(instruction.inputs()[input_index])?;
             }
+            KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, .. }
+            | KernelExtensionMemorySemantics::Release { input_index } => {
+                if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Consume)] || aliases {
+                    return Err(invalid("wait or release must consume exactly its declared reference"));
+                }
+                if matches!(semantics, KernelExtensionMemorySemantics::Wait { .. }) {
+                    validate_completion_input(instruction.inputs()[input_index])?;
+                }
+            }
         }
+
+        Ok((semantics, accesses))
     }
 
-    Ok((semantics, accesses))
-}
-
-/// Returns whether `atom` always forwards `input` of the same region. Shared branches and successive conditions
-/// can ask the same question on both sides of an attachment. Reuse each answer within this loop analysis so
-/// the work follows distinct pairs of values rather than the number of paths through a shared region graph.
-fn is_passthrough_atom<Extension: KernelExtension>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    atom: AtomId,
-    input: AtomId,
-    passthrough: &mut BTreeMap<(ValueId, AtomId), bool>,
-) -> bool {
-    if atom == input {
-        return true;
-    }
-    let key = (ValueId::new(region.id(), atom), input);
-    if let Some(&result) = passthrough.get(&key) {
-        return result;
-    }
-    let Some(instruction) = region.instructions().iter().find(|instruction| instruction.outputs().contains(&atom))
-    else {
-        return false;
-    };
-    let output_index = instruction.outputs().iter().position(|&output| output == atom).unwrap();
-    let result = match instruction.operation() {
-        KernelOperation::Portable(ArrayIrOperation::Condition(_)) => instruction.regions().iter().all(|&branch_id| {
-            let branch = region.with_id(branch_id).unwrap();
-            let output = branch.output_ids()[output_index];
-            branch.input_ids().iter().enumerate().any(|(index, &branch_input)| {
-                is_passthrough_atom(branch, output, branch_input, passthrough)
-                    && is_passthrough_atom(region, instruction.inputs()[1 + index], input, passthrough)
-            })
-        }),
-        KernelOperation::Portable(ArrayIrOperation::While(_)) => {
-            let body = region.with_id(instruction.regions()[1]).unwrap();
-            is_passthrough_atom(region, instruction.inputs()[output_index], input, passthrough)
-                && is_passthrough_atom(
-                    body,
-                    body.output_ids()[output_index],
-                    body.input_ids()[output_index],
-                    passthrough,
-                )
+    fn is_passthrough_atom(
+        self,
+        atom: AtomId,
+        input: AtomId,
+        passthrough: &mut BTreeMap<(ValueId, AtomId), bool>,
+    ) -> bool {
+        if atom == input {
+            return true;
         }
-        _ => false,
-    };
-    passthrough.insert(key, result);
-    result
-}
-
-/// Returns an [`Iterator`] over the maximal contiguous flat row-major element index ranges selected by `axes` in
-/// `addressing`, independent of its physical storage [`Layout`](ryft_core::Layout).
-fn logical_element_ranges<'o>(
-    addressing: &ArrayAddressing,
-    axes: &'o [ArraySliceAxis],
-) -> Result<LogicalElementRanges<'o>, ProgramError> {
-    if addressing.ranges(axes)?.element_count() == 0 {
-        return Ok(LogicalElementRanges {
-            axes: &[],
-            outer_strides: Vec::new(),
-            coordinates: Vec::new(),
-            inner_base: 0,
-            contiguous_count: 0,
-            pending: None,
-            exhausted: true,
-        });
-    }
-
-    // `ArrayAddressing::new` guarantees that every dimension of `addressing` has a static extent and that the total
-    // logical element count fits in `usize`.
-    let dimensions = addressing.r#type().shape().dimensions();
-    let mut split = axes.len();
-    let mut row_stride = 1;
-    let mut contiguous_count = 1;
-    let mut inner_base = 0;
-
-    while split > 0 {
-        let Dimension::Static(extent) = dimensions[split - 1] else { unreachable!() };
-        let axis = axes[split - 1];
-        if axis.start() == 0 && axis.size() == extent && (extent == 1 || axis.stride() == 1) {
-            split -= 1;
-            row_stride *= extent;
-            contiguous_count = row_stride;
-        } else {
-            break;
+        let key = (ValueId::new(self.id(), atom), input);
+        if let Some(&result) = passthrough.get(&key) {
+            return result;
         }
+        let Some(instruction) = self.instructions().iter().find(|instruction| instruction.outputs().contains(&atom))
+        else {
+            return false;
+        };
+        let output_index = instruction.outputs().iter().position(|&output| output == atom).unwrap();
+        let result = match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
+                instruction.regions().iter().all(|&branch_id| {
+                    let branch = self.with_id(branch_id).unwrap();
+                    let output = branch.output_ids()[output_index];
+                    branch.input_ids().iter().enumerate().any(|(index, &branch_input)| {
+                        branch.is_passthrough_atom(output, branch_input, passthrough)
+                            && self.is_passthrough_atom(instruction.inputs()[1 + index], input, passthrough)
+                    })
+                })
+            }
+            KernelOperation::Portable(ArrayIrOperation::While(_)) => {
+                let body = self.with_id(instruction.regions()[1]).unwrap();
+                self.is_passthrough_atom(instruction.inputs()[output_index], input, passthrough)
+                    && body.is_passthrough_atom(
+                        body.output_ids()[output_index],
+                        body.input_ids()[output_index],
+                        passthrough,
+                    )
+            }
+            _ => false,
+        };
+        passthrough.insert(key, result);
+        result
     }
-
-    if split > 0 && (axes[split - 1].size() == 1 || axes[split - 1].stride() == 1) {
-        let Dimension::Static(extent) = dimensions[split - 1] else { unreachable!() };
-        split -= 1;
-        inner_base = axes[split].start() * row_stride;
-        contiguous_count *= axes[split].size();
-        row_stride *= extent;
-    }
-
-    while split > 0 && axes[split - 1].size() == 1 {
-        let Dimension::Static(extent) = dimensions[split - 1] else { unreachable!() };
-        split -= 1;
-        inner_base += axes[split].start() * row_stride;
-        row_stride *= extent;
-    }
-
-    let mut outer_strides = vec![0; split];
-    for axis in (0..split).rev() {
-        outer_strides[axis] = row_stride;
-        let Dimension::Static(extent) = dimensions[axis] else { unreachable!() };
-        row_stride *= extent;
-    }
-
-    Ok(LogicalElementRanges {
-        axes: &axes[..split],
-        outer_strides,
-        coordinates: vec![0; split],
-        inner_base,
-        contiguous_count,
-        pending: None,
-        exhausted: false,
-    })
 }
 
 /// Returns whether sorted, merged intervals contain every element of `selection`.
@@ -2112,72 +2070,6 @@ fn insert(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
         #[allow(clippy::single_range_in_vec_init)]
         intervals.splice(first..last, [start..end]);
     }
-}
-
-/// Yields the contiguous active runs of `mask` in the interval of root elements starting at `offset`.
-fn masked_ranges(offset: usize, mask: &[bool]) -> impl Iterator<Item = Range<usize>> {
-    let mut indices = 0..mask.len();
-    from_fn(move || {
-        let start = indices.find(|&index| mask[index])?;
-        let end = indices.find(|&index| !mask[index]).unwrap_or(mask.len());
-        Some(offset + start..offset + end)
-    })
-}
-
-/// Retains only coverage proven by both branch states.
-fn intersect_states(
-    left: BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
-    right: &BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
-) -> BTreeMap<ReferenceRoot, Vec<Range<usize>>> {
-    left.into_iter()
-        .map(|(root, ranges)| {
-            let mut intersection = Vec::new();
-            // Both lists are sorted and disjoint. Once an interval ends, it cannot intersect any later
-            // interval of the other list, even for masks with many separate runs.
-            let mut right = right.get(&root).into_iter().flatten().peekable();
-            for left in ranges {
-                while let Some(&other) = right.peek() {
-                    if other.start >= left.end {
-                        break;
-                    }
-                    if other.end > left.start {
-                        intersection.push(left.start.max(other.start)..left.end.min(other.end));
-                    }
-                    if other.end > left.end {
-                        break;
-                    }
-                    right.next();
-                }
-            }
-            (root, intersection)
-        })
-        .collect()
-}
-
-/// Evaluates `mapping` against `array_shape` at the concrete grid `coordinates`.
-fn evaluate_window(
-    mapping: &BlockMapping,
-    coordinates: &[usize],
-    array_shape: &[usize],
-) -> Result<BlockWindow, KernelInitializationError> {
-    let inputs = mapping
-        .program()
-        .input_types()
-        .into_owned()
-        .into_iter()
-        .zip(coordinates)
-        .map(|(r#type, &coordinate)| {
-            let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
-            DimensionValue::new(r#type, coordinate).map_err(ProgramError::from)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(mapping.evaluate(&inputs, array_shape)?)
-}
-
-/// Returns the number of first or later cases of a launch with `carried_axes` distinct carry axes, saturating when the
-/// carry axes are too many to count their cases.
-fn carry_case_count(carried_axes: usize) -> usize {
-    u32::try_from(carried_axes).ok().and_then(|count| 1usize.checked_shl(count)).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -2207,8 +2099,8 @@ mod tests {
         ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
         ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation,
         RegionInterface, RegionRole, RegionSlot, RematerializeOperation, ReshardOperation, ResidualPolicyReference,
-        SCAN_OPERATION_NAME, ScanOperation, ShardMapBoundary, ShardMapOperation, Sharding, StridedLayout, Tile,
-        TileDimension, TiledLayout, TypeError, WhileOperation, ZeroOperation,
+        SCAN_OPERATION_NAME, ScanOperation, ShardMapBoundary, ShardMapOperation, Sharding, StridedLayout, TiledLayout,
+        TypeError, WhileOperation, ZeroOperation,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
@@ -5950,6 +5842,43 @@ mod tests {
     }
 
     #[test]
+    fn test_region_ref_validate_kernel_initialization_intersects_masked_branch_writes() {
+        let call = call(8, 8, 1);
+        let [left, right] = [
+            vec![true, true, true, false, true, true, false, true],
+            vec![false, true, true, true, true, false, false, true],
+        ]
+        .map(|mask| {
+            control_flow_region(&[call.parameters()[0].body_type()], |builder, inputs| {
+                let value = builder.add_constant(contents(&call));
+                let mask = builder.add_constant(TestValue::Array(Array::vector(mask).unwrap()));
+                builder
+                    .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
+                    .unwrap();
+                vec![]
+            })
+        });
+
+        // Leave one element to the branches. Only the runs 1..3, 4..5, and 7..8 are written in both.
+        for (index, covered) in [false, true, true, false, true, false, false, true].into_iter().enumerate() {
+            let body = build_body(&call, |builder, inputs| {
+                let predicate = builder.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
+                add_reference_condition(builder, predicate, inputs[0], [&left, &right]);
+                let value = builder.add_constant(contents(&call));
+                let mut mask = vec![true; 8];
+                mask[index] = false;
+                let mask = builder.add_constant(TestValue::Array(Array::vector(mask).unwrap()));
+                builder
+                    .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
+                    .unwrap();
+            });
+            let expected =
+                if covered { Ok(()) } else { Err(KernelInitializationError::IncompleteBody { parameter: 0 }) };
+            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64).map(drop), expected);
+        }
+    }
+
+    #[test]
     fn test_region_ref_validate_kernel_initialization_combines_outer_and_branch_writes() {
         let call = call(4, 4, 1);
         let types = [call.parameters()[0].body_type(), ArrayType::new_static(DataType::I32, [2]).into()];
@@ -7753,7 +7682,7 @@ mod tests {
     }
 
     #[test]
-    fn test_is_passthrough_atom() {
+    fn test_region_ref_is_passthrough_atom() {
         // Each condition attaches one shared branch twice. Every path forwards the second input, and a proof for
         // that input must not leak into the query about the first input of the same type.
         let types = [ArrayType::scalar(DataType::I32).into(), ArrayType::scalar(DataType::I32).into()];
@@ -7772,140 +7701,8 @@ mod tests {
         let region = program.entry_region_ref();
         let output = region.output_ids()[0];
         let mut passthrough = BTreeMap::new();
-        assert!(is_passthrough_atom(region, output, region.input_ids()[1], &mut passthrough));
-        assert!(!is_passthrough_atom(region, output, region.input_ids()[0], &mut passthrough));
-    }
-
-    #[test]
-    fn test_logical_element_ranges() {
-        let scalar = ArrayAddressing::new(ArrayType::scalar(DataType::F32)).unwrap();
-        assert_eq!(logical_element_ranges(&scalar, &[]).unwrap().collect::<Vec<_>>(), vec![0..1]);
-        assert!(matches!(
-            logical_element_ranges(&scalar, &[ArraySliceAxis::new(0, 1, 1)]),
-            Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == "array selection for rank 0 requires 0 slice axes but got 1",
-        ));
-
-        let empty_array = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [0, 3])).unwrap();
-        assert_eq!(
-            logical_element_ranges(&empty_array, &[ArraySliceAxis::new(0, 0, 1), ArraySliceAxis::new(0, 3, 1)])
-                .unwrap()
-                .collect::<Vec<_>>(),
-            vec![],
-        );
-
-        let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4])).unwrap();
-        assert_eq!(
-            logical_element_ranges(&contiguous, &[ArraySliceAxis::new(3, 0, 1), ArraySliceAxis::new(1, 2, 1)])
-                .unwrap()
-                .collect::<Vec<_>>(),
-            vec![],
-        );
-        assert!(matches!(
-            logical_element_ranges(&contiguous, &[ArraySliceAxis::new(4, 0, 1), ArraySliceAxis::new(0, 4, 1)]),
-            Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == "empty array selection starts at 4 on axis 0, past dimension size 3",
-        ));
-        assert!(matches!(
-            logical_element_ranges(&contiguous, &[ArraySliceAxis::new(0, 1, 0), ArraySliceAxis::new(0, 4, 1)]),
-            Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == "array selection stride must be positive on axis 0",
-        ));
-    }
-
-    #[test]
-    fn test_logical_element_ranges_layouts() {
-        let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4])).unwrap();
-        let strided = ArrayAddressing::new(
-            ArrayType::new_static(DataType::F32, [3, 4])
-                .with_layout(Layout::Strided(StridedLayout::new(vec![-32, -8]))),
-        )
-        .unwrap();
-        let tiled = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4]).with_layout(Layout::Tiled(
-            TiledLayout::new(vec![0, 1], vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(2)])]),
-        )))
-        .unwrap();
-        let whole_axes = [ArraySliceAxis::new(0, 3, 1), ArraySliceAxis::new(0, 4, 1)];
-        assert_eq!(strided.ranges(&whole_axes).unwrap().count(), 12);
-        for addressing in [&contiguous, &strided, &tiled] {
-            assert_eq!(logical_element_ranges(addressing, &whole_axes).unwrap().collect::<Vec<_>>(), vec![0..12]);
-            assert_eq!(
-                logical_element_ranges(addressing, &[ArraySliceAxis::new(1, 2, 1), ArraySliceAxis::new(0, 4, 1)])
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-                vec![4..12],
-            );
-            assert_eq!(
-                logical_element_ranges(addressing, &[ArraySliceAxis::new(1, 1, 2), ArraySliceAxis::new(1, 2, 1)])
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-                vec![5..7],
-            );
-            assert_eq!(
-                logical_element_ranges(addressing, &[ArraySliceAxis::new(0, 2, 1), ArraySliceAxis::new(1, 2, 1)])
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-                vec![1..3, 5..7],
-            );
-            assert_eq!(
-                logical_element_ranges(addressing, &[ArraySliceAxis::new(0, 2, 2), ArraySliceAxis::new(0, 4, 1)])
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-                vec![0..4, 8..12],
-            );
-            assert_eq!(
-                logical_element_ranges(addressing, &[ArraySliceAxis::new(0, 2, 2), ArraySliceAxis::new(1, 2, 2)])
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-                vec![1..2, 3..4, 9..10, 11..12],
-            );
-        }
-    }
-
-    #[test]
-    fn test_logical_element_ranges_strided_selections() {
-        // Logical offsets must match the default layout even when physical storage has gaps, reverses axes,
-        // or tiles columns. Include empty selections and strides that skip across rows.
-        let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::I8, [2, 3, 2])).unwrap();
-        let strided = ArrayAddressing::new(
-            ArrayType::new_static(DataType::I8, [2, 3, 2])
-                .with_layout(Layout::Strided(StridedLayout::new(vec![-32, -8, -2]))),
-        )
-        .unwrap();
-        let tiled = ArrayAddressing::new(ArrayType::new_static(DataType::I8, [2, 3, 2]).with_layout(Layout::Tiled(
-            TiledLayout::new(vec![0, 1, 2], vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(2)])]),
-        )))
-        .unwrap();
-        let extent_2_axes = [
-            ArraySliceAxis::new(0, 0, 1),
-            ArraySliceAxis::new(2, 0, 1),
-            ArraySliceAxis::new(0, 1, 1),
-            ArraySliceAxis::new(0, 1, 2),
-            ArraySliceAxis::new(1, 1, 2),
-            ArraySliceAxis::new(0, 2, 1),
-        ];
-        let extent_3_axes = [
-            ArraySliceAxis::new(0, 0, 1),
-            ArraySliceAxis::new(3, 0, 1),
-            ArraySliceAxis::new(0, 1, 2),
-            ArraySliceAxis::new(1, 1, 1),
-            ArraySliceAxis::new(2, 1, 1),
-            ArraySliceAxis::new(0, 2, 1),
-            ArraySliceAxis::new(1, 2, 1),
-            ArraySliceAxis::new(0, 2, 2),
-            ArraySliceAxis::new(0, 3, 1),
-        ];
-        for axis_0 in extent_2_axes {
-            for axis_1 in extent_3_axes {
-                for axis_2 in extent_2_axes {
-                    let axes = [axis_0, axis_1, axis_2];
-                    let expected = contiguous.ranges(&axes).unwrap().map(|range| range.elements()).collect::<Vec<_>>();
-                    for addressing in [&contiguous, &strided, &tiled] {
-                        assert_eq!(logical_element_ranges(addressing, &axes).unwrap().collect::<Vec<_>>(), expected);
-                    }
-                }
-            }
-        }
+        assert!(region.is_passthrough_atom(output, region.input_ids()[1], &mut passthrough));
+        assert!(!region.is_passthrough_atom(output, region.input_ids()[0], &mut passthrough));
     }
 
     #[test]
@@ -7929,32 +7726,5 @@ mod tests {
         assert_eq!(intervals, vec![0..8, 9..10]);
         insert(&mut intervals, 2..12);
         assert_eq!(intervals, vec![0..12]);
-    }
-
-    #[test]
-    fn test_masked_ranges() {
-        assert_eq!(masked_ranges(5, &[false, true, true, false, true]).collect::<Vec<_>>(), vec![6..8, 9..10]);
-        assert_eq!(masked_ranges(1, &[true, false, true, false]).collect::<Vec<_>>(), vec![1..2, 3..4]);
-        assert_eq!(masked_ranges(3, &[]).next(), None);
-        assert_eq!(masked_ranges(2, &[false, false]).next(), None);
-    }
-
-    #[test]
-    fn test_intersect_states() {
-        let root = ReferenceRoot::RegionInput { region: RegionId::new(0), input_index: 0 };
-        let left = BTreeMap::from([(root, vec![0..4, 6..10, 12..14])]);
-        let right = BTreeMap::from([(root, vec![2..8, 9..12, 14..16])]);
-        let expected = BTreeMap::from([(root, vec![2..4, 6..8, 9..10])]);
-        assert_eq!(intersect_states(left.clone(), &right), expected);
-        assert_eq!(intersect_states(right, &left), expected);
-        assert_eq!(intersect_states(left, &BTreeMap::new()), BTreeMap::from([(root, vec![])]));
-    }
-
-    #[test]
-    fn test_carry_case_count() {
-        assert_eq!(carry_case_count(0), 1);
-        assert_eq!(carry_case_count(3), 8);
-        assert_eq!(carry_case_count(usize::BITS as usize), usize::MAX);
-        assert_eq!(carry_case_count(usize::MAX), usize::MAX);
     }
 }
