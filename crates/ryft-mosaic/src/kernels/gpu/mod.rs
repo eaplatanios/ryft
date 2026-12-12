@@ -318,7 +318,7 @@ impl CompiledKernel {
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
 /// The adapter reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such as an
-/// invalid configuration or a shared-memory limit violation, retain their concrete [`Error`] in
+/// invalid configuration or a shared-memory limit violation, retain their concrete [`Error`](enum@Error) in
 /// [`KernelCompilationError::Compiler`]. The adapter starts no external tool and checks no installed version, so it
 /// never reports an unavailable or incompatible compiler.
 ///

@@ -1047,8 +1047,6 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Resolves a reference input to its canonical allocation and the root coordinate slice axes that its path selects,
     /// which are [`None`] when the path has a dynamic or otherwise unsupported transform. Such a selection may select
     /// any element of its root.
@@ -1096,6 +1094,7 @@ impl<'o> Initialization<'o> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -1116,8 +1115,8 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views. A
-    /// reservation whose selection is not statically known reserves its whole root.
+    /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views.
+    /// A reservation whose selection is not statically known reserves its whole root.
     fn validate_access_against_reservations(
         &self,
         root: ReferenceRoot,
@@ -1145,6 +1144,7 @@ impl<'o> Initialization<'o> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -1175,6 +1175,7 @@ impl<'o> Initialization<'o> {
         let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
             return Ok(None);
         };
+
         match operation {
             ArrayOperation::Zero(zero) if zero.r#type().data_type() == DataType::Boolean => {
                 ArrayAddressing::new(zero.r#type().clone())?;
@@ -1202,16 +1203,20 @@ impl<'o> Initialization<'o> {
                 let [input] = *instruction.inputs() else {
                     return Ok(None);
                 };
+
                 let is_scalar = matches!(
                     target_region.atoms()[input.index()].r#type().as_ref(),
                     ArrayIrType::Array(r#type) if r#type.rank() == 0 && r#type.data_type() == DataType::Boolean,
                 );
+
                 if !is_scalar {
                     return Ok(None);
                 }
+
                 let Some(mask) = self.known_boolean_mask(target_region, input)? else {
                     return Ok(None);
                 };
+
                 let scalar = match mask {
                     KnownBooleanMask::Uniform(scalar) => scalar,
                     KnownBooleanMask::Elements(elements) => {
@@ -1221,7 +1226,9 @@ impl<'o> Initialization<'o> {
                         *scalar
                     }
                 };
+
                 ArrayAddressing::new(broadcast.output_type().clone())?;
+
                 Ok(Some(KnownBooleanMask::Uniform(scalar)))
             }
             _ => Ok(None),
@@ -1241,7 +1248,6 @@ impl<'o> Initialization<'o> {
         let target_region = region.with_id(resolved.region()).unwrap();
         let instruction =
             target_region.instructions().iter().find(|instruction| instruction.outputs() == [resolved.atom()])?;
-
         match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Not(_))) => {
                 let [input] = *instruction.inputs() else {
@@ -1253,11 +1259,13 @@ impl<'o> Initialization<'o> {
                 let [left, right] = *instruction.inputs() else {
                     return None;
                 };
+
                 // Resolve each operand once, before testing either orientation of the comparison.
                 let [left, right] = [left, right].map(|atom| {
                     let value = ValueId::new(target_region.id(), atom);
                     self.value_bindings.get(&value).copied().unwrap_or(value)
                 });
+
                 let constant = |resolved: ValueId| {
                     let constant_region = region.with_id(resolved.region()).unwrap();
                     if let Atom::Constant(ArrayIrValue::Dimension(value)) =
@@ -1276,6 +1284,7 @@ impl<'o> Initialization<'o> {
                         _ => None,
                     }
                 };
+
                 let (left, right) = if self.zero_coordinates.contains(&left) {
                     (0, constant(right)?)
                 } else if self.zero_coordinates.contains(&right) {
@@ -1283,6 +1292,7 @@ impl<'o> Initialization<'o> {
                 } else {
                     return None;
                 };
+
                 Some(match operation.direction() {
                     ComparisonDirection::Equal => left == right,
                     ComparisonDirection::NotEqual => left != right,
@@ -1362,12 +1372,12 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for the
-    /// portable wait), to the pending copy of `token` named by the completion input `value` of instruction
-    /// `instruction_id`. Both must follow the protocol of the producer, which is checked before anything changes. A
-    /// commit only records that it observed the token. A wait retires the token and its reservations and publishes the
-    /// deferred writes of the copy, where a write whose selection is not statically known may select any element, so
-    /// it establishes no coverage.
+    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for
+    /// the portable wait), to the pending copy of `token` named by the completion input `value` of instruction
+    /// `instruction_id`. Both must follow the protocol of the producer, which is checked before anything changes.
+    /// A commit only records that it observed the token. A wait retires the token and its reservations and publishes
+    /// the deferred writes of the copy, where a write whose selection is not statically known may select any element,
+    /// so it establishes no coverage.
     fn complete_copy(
         &mut self,
         instruction_id: InstructionId,
@@ -1379,10 +1389,12 @@ impl<'o> Initialization<'o> {
         let Entry::Occupied(mut entry) = self.pending_copies.entry(token) else {
             return Err(KernelInitializationError::InvalidCopyToken { value });
         };
+
         let pending = entry.get();
         if !is_completion_compatible(pending.protocol, pending.committed, protocol, commit) {
             return Err(KernelInitializationError::IncompatibleCompletion { instruction: instruction_id, token });
         }
+
         if commit {
             entry.get_mut().committed = true;
             return Ok(());
@@ -1390,17 +1402,22 @@ impl<'o> Initialization<'o> {
 
         let pending = entry.remove();
         self.states.remove(&token);
+
         if !self.check_coverage {
             return Ok(());
         }
+
         for (root, axes, mode) in pending.accesses {
             if mode == ReferenceAccessMode::Read {
                 continue;
             }
+
             let Some(axes) = axes else {
                 continue;
             };
+
             let addressing = &self.addressing_by_root[&root];
+
             // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
             let state = self.states.get_mut(&root).unwrap();
             for range in addressing.logical_element_ranges(&axes)? {
@@ -1411,10 +1428,9 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Checks selected reads and records definite writes using the operation's optional mask. A runtime mask
-    /// requires the entire selected view for reads. Only a matching window mask or complementary stores can prove
-    /// full coverage under a runtime mask. A dynamic selection requires the entire root for reads and establishes
-    /// no write coverage.
+    /// Checks selected reads and records definite writes using the operation's optional mask. A runtime mask requires
+    /// the entire selected view for reads. Only a matching window mask or complementary stores can prove full coverage
+    /// under a runtime mask. A dynamic selection requires the entire root for reads and establishes no write coverage.
     ///
     /// Every read of the instruction is checked against the coverage that enters it, and its definite writes are
     /// published together only after all of its accesses are checked. An instruction may perform its accesses in any
@@ -1432,11 +1448,12 @@ impl<'o> Initialization<'o> {
             Some(mask) => self.known_boolean_mask(region, mask)?,
             None => None,
         };
+
         let instruction = &region.instructions()[instruction_id.index()];
+        let analysis = self.references.analysis().analysis();
+
         let mut writes = Vec::new();
         let mut consumed_roots = Vec::new();
-
-        let analysis = self.references.analysis().analysis();
         for access in analysis.access_modes().iter().filter(|access| access.instruction() == instruction_id) {
             let value = ValueId::new(region.id(), instruction.inputs()[access.input_index()]);
             let (root, selection) = self.reference_selection(instruction_id, access.input_index(), value, bindings);
@@ -1459,16 +1476,19 @@ impl<'o> Initialization<'o> {
                     let axes = shape.dimensions().iter().map(|&extent| ArraySliceAxis::new(0, extent, 1)).collect();
                     self.unmasked_accesses.push((root, instruction.operation().name(), axes));
                 }
+
                 let count = addressing.element_count();
                 if count != 0 {
                     self.validate_access_against_reservations(root, &(0..count), access.mode(), instruction_id)?;
                 }
+
                 if self.check_coverage && !writes_only && !contains(&self.states[&root], &(0..count)) {
                     return Err(KernelInitializationError::UnknownSelection {
                         instruction: instruction_id,
                         input_index: access.input_index(),
                     });
                 }
+
                 continue;
             };
 
@@ -1487,7 +1507,9 @@ impl<'o> Initialization<'o> {
                     let value = ValueId::new(region, atom);
                     self.value_bindings.get(&value).copied().unwrap_or(value)
                 };
+
                 let earlier = &region.instructions()[..instruction_id.index()];
+
                 let producer_of = |value: ValueId| -> Result<_, ProgramError> {
                     let instructions = if value.region() == region.id() {
                         earlier
@@ -1496,12 +1518,13 @@ impl<'o> Initialization<'o> {
                     };
                     Ok(instructions.iter().find(|producer| producer.outputs().contains(&value.atom())))
                 };
+
                 let mask = origin(region.id(), mask);
                 let producer = producer_of(mask)?;
 
-                // A matching window mask omits only padding. Masked reads exclude that padding, and launch
-                // validation rejects unmasked reads of it. The reference, transforms, and all dynamic transform
-                // inputs must match the store exactly. A derived mask or a different view gives no such guarantee.
+                // A matching window mask omits only padding. Masked reads exclude that padding, and launch validation
+                // rejects unmasked reads of it. The reference, transforms, and all dynamic transform inputs must match
+                // the store exactly. A derived mask or a different view gives no such guarantee.
                 establishes_write = producer.is_some_and(|producer| {
                     let KernelOperation::WindowMask(window) = producer.operation() else { return false };
                     let Some(store) = instruction.operation().reference_access_descriptor(access.input_index()) else {
@@ -1516,9 +1539,9 @@ impl<'o> Initialization<'o> {
                             .eq(store_inputs.iter().map(|&atom| origin(region.id(), atom)))
                 });
 
-                // A mask and its negation cover every element exactly once when the two writes agree on
-                // the root and slice axes. Equal axes give the same row-major order. Both writes must execute
-                // in this invocation, though their masks can come from an enclosing region.
+                // A mask and its negation cover every element exactly once when the two writes agree on the root and
+                // slice axes. Equal axes give the same row-major order. Both writes must execute in this invocation,
+                // though their masks can come from an enclosing region.
                 if !establishes_write {
                     let negated_input = |mask: ValueId, producer: Option<&Instruction<KernelOperation<Extension>>>| {
                         let producer = producer?;
@@ -1528,6 +1551,7 @@ impl<'o> Initialization<'o> {
                         )
                         .then(|| origin(mask.region(), producer.inputs()[0]))
                     };
+
                     let negated = negated_input(mask, producer);
                     for (index, earlier) in earlier.iter().enumerate() {
                         let earlier_id = InstructionId::new(region.id(), index);
@@ -1597,6 +1621,7 @@ impl<'o> Initialization<'o> {
         for (root, range) in writes {
             insert(self.states.get_mut(&root).unwrap(), range);
         }
+
         for root in consumed_roots {
             self.states.remove(&root);
         }
@@ -1604,6 +1629,8 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Statically known boolean mask values, keeping uniform masks compact without materializing one boolean per element.
 enum KnownBooleanMask {
