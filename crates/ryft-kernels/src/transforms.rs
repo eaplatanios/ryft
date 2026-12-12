@@ -81,8 +81,6 @@ use crate::mappings::BlockMapping;
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
-// TODO(eaplatanios): Review this module.
-
 /// Error produced when a kernel transform cannot preserve the declared boundary or prove its rewritten accesses.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelTransformError {
@@ -100,8 +98,8 @@ pub enum KernelTransformError {
 }
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
-    /// Returns whether the body mutates the read-write parameter that receives each kernel call input, in call input
-    /// order, including `false` for every trailing scalar prefetched input.
+    /// Returns whether the body of this kernel mutates the read-write parameter that receives each kernel call input,
+    /// in call input order, including `false` for every trailing scalar prefetched input.
     ///
     /// Under batching semantics every batch item updates its own copy of such an input, so batching rules give each
     /// replicated input marked here a leading batch axis (e.g., with a broadcast) whenever a batch is formed, before
@@ -121,19 +119,17 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             .collect()
     }
 
-    /// Adds a parallel batch axis to the grid and canonical windows of extent 1 for mapped parameters. The body
-    /// selects the original referents and window validity masks through folded access paths, widens carried mapped
-    /// references across [`ConditionOperation`](ryft_core::ConditionOperation) and
-    /// [`WhileOperation`](ryft_core::WhileOperation) regions, and executes once per original grid point per batch item.
-    /// Read-only parameters can remain shared. A read-write parameter can remain shared only if the body never
-    /// mutates it or accesses it exclusively through [`ryft_core::ReferenceAccessMode::AtomicAccumulate`]. Write-only
-    /// parameters must be mapped.
+    /// Adds a parallel batch axis to the grid and canonical windows of extent 1 for mapped parameters. The body selects
+    /// the original referents and window validity masks through folded access paths, widens carried mapped references
+    /// across [`ConditionOperation`](ryft_core::ConditionOperation) and [`WhileOperation`](ryft_core::WhileOperation)
+    /// regions, and executes once per original grid point per batch item. Read-only parameters can remain shared. A
+    /// read-write parameter can remain shared only if the body never mutates it or accesses it exclusively through
+    /// [`ryft_core::ReferenceAccessMode::AtomicAccumulate`]. Write-only parameters must be mapped.
     ///
     /// `axes` follows all parameters, including write-only outputs. Each mapped axis is inserted into the full array
-    /// and block shape of its parameter. The full array type is batched with
-    /// [`ArrayType::batched`](ryft_core::ArrayType::batched), which preserves the data type and memory while clearing
-    /// the layout. Parameter types are physical, so the batch dimension has no placement, and the batched call accepts
-    /// packed inputs however their batch is placed (refer to [`KernelCallOperation`]). Explicit source layouts are
+    /// and block shape of its parameter. The full array type is batched with [`ArrayType::batched`], which preserves
+    /// the data type and memory while clearing the layout. Parameter types are physical, so the batch dimension has no
+    /// placement, and the batched call accepts packed inputs however their batch is placed. Explicit source layouts are
     /// rejected because restoring them on the selected referents is not justified. Scalar prefetched inputs must be
     /// specialized first (e.g., with [`KernelDefinition::specialize_prefetch`]). A new executable proof checks all
     /// transformed accesses.
@@ -143,8 +139,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///   - `batch_size`: Static number of independent items. Zero produces an empty launch.
     ///   - `axes`: Position of the new batch axis in each mapped array, or `None` for a shared parameter.
     ///   - `maximum_programs`: Qualification budget of the batched definition, which bounds the grid points that
-    ///     qualification enumerates and the first and later cases of carried axes that it analyzes (refer to
-    ///     [`VerifiedKernel::new`]).
+    ///     qualification enumerates and the first and later cases of carried axes that it analyzes.
     ///
     /// # Errors
     ///
@@ -154,6 +149,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// [`KernelTransformError::Batching`] when a mapped axis is out of bounds, [`KernelTransformError::Kernel`] when
     /// canonical construction rejects the batched call or body, and [`KernelTransformError::Initialization`] when the
     /// new executable proof rejects the transformed accesses.
+    #[inline]
     pub fn batched(
         &self,
         batch_size: usize,
@@ -166,9 +162,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 
     /// Batches this definition like [`KernelDefinition::batched`] without verifying the batched definition. Callers
-    /// that stage the batched call use this function, because staging validates that call with
-    /// [`validate_kernel_call`]. That validation leaves a qualification that may exceed the staging budget to the
-    /// consumer of the call, so a batch is accepted whenever its call is accepted when it is staged directly.
+    /// that stage the batched call use this function, because staging validates the call with [`validate_kernel_call`].
+    /// That validation leaves a qualification that may exceed the staging budget to the consumer of the call, so a
+    /// batch is accepted whenever its call is accepted when it is staged directly.
     ///
     /// # Parameters
     ///
@@ -182,10 +178,15 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         // Validate parameter coverage and prefetch specialization, then append the parallel batch axis to the grid.
         let call = self.operation();
         if axes.len() != call.parameters().len() {
-            return Err(unsupported("batch axes must match every kernel parameter"));
+            return Err(KernelTransformError::Unsupported {
+                message: "batch axes must match every kernel parameter".to_owned(),
+            });
         }
+
         if !call.prefetch_types().is_empty() {
-            return Err(unsupported("scalar prefetched inputs must be specialized before batching"));
+            return Err(KernelTransformError::Unsupported {
+                message: "scalar prefetched inputs must be specialized before batching".to_owned(),
+            });
         }
 
         let mut grid_axes = call.grid().axes().to_vec();
@@ -197,10 +198,15 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let mut parameters = Vec::with_capacity(axes.len());
         for (index, (parameter, axis)) in call.parameters().iter().zip(axes).enumerate() {
             if axis.is_none() && !self.allows_unmapped_parameter(index) {
-                return Err(unsupported(format!("writable parameter {index} requires a mapped batch axis")));
+                return Err(KernelTransformError::Unsupported {
+                    message: format!("writable parameter {index} requires a mapped batch axis"),
+                });
             }
+
             if axis.is_some() && parameter.r#type().layout().is_some() {
-                return Err(unsupported(format!("mapped parameter {index} has an explicit layout")));
+                return Err(KernelTransformError::Unsupported {
+                    message: format!("mapped parameter {index} has an explicit layout"),
+                });
             }
 
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
@@ -244,6 +250,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             &[ArrayIrType::Dimension(coordinate)],
             &mut rewritten_regions,
         )?;
+
         Ok(Self::new(operation, body)?)
     }
 
@@ -252,11 +259,11 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///
     /// Write-only results acquire a leading batch axis, and read-write results retain the axis of their input. Unlike
     /// the explicit axes of [`KernelDefinition::batched`], the derived axes never share a read-write input that the
-    /// body mutates (refer to [`KernelDefinition::mutated_inputs`]), so such an input must already carry a batch axis
-    /// whenever a batch is formed. With entirely replicated inputs, the definition is qualified with [`VerifiedKernel`]
-    /// and returned unchanged together with replicated result axes. Kernel batching adds a grid axis whose extent is
-    /// the batch size. This axis requires a static extent because the launch has no sealed program boundary to
-    /// transport a dynamic one. Every batch item uses the same statically shaped block windows.
+    /// body mutates, so such an input must already carry a batch axis whenever a batch is formed. With entirely
+    /// replicated inputs, the definition is qualified with [`VerifiedKernel`] and returned unchanged together with
+    /// replicated result axes. Kernel batching adds a grid axis whose extent is the batch size. This axis requires
+    /// a static extent because the launch has no sealed program boundary to transport a dynamic one. Every batch
+    /// item uses the same statically shaped block windows.
     ///
     /// The packed inputs may be placed. Their unbatched types must match the declared input types up to their
     /// shardings, and the batched call accepts the packed inputs as they are, because the parameter types of a kernel
@@ -268,17 +275,17 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///
     ///   - `inputs`: Packed input carriers in outer kernel call input order.
     ///   - `maximum_programs`: Qualification budget of the batched definition, which bounds the grid points that
-    ///     qualification enumerates and the first and later cases of carried axes that it analyzes (refer to
-    ///     [`VerifiedKernel::new`]).
+    ///     qualification enumerates and the first and later cases of carried axes that it analyzes.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelTransformError::Kernel`] when [`KernelCallOperation::output_types_for`] rejects the unbatched or
-    /// packed input types (e.g., because of a signature mismatch, distinct meshes, or an explicit packed layout),
+    /// Returns [`KernelTransformError::Kernel`] when [`KernelCallOperation::output_types_for`] rejects the unbatched
+    /// or packed input types (e.g., because of a signature mismatch, distinct meshes, or an explicit packed layout),
     /// [`KernelTransformError::Unsupported`] when a mapped input has a dynamic batch extent or has a batch extent that
     /// differs from that of another input, or when a batch is formed and a read-write parameter that the body mutates
     /// receives a replicated input, and otherwise the errors of [`KernelDefinition::batched`] and
     /// [`VerifiedKernel::new`].
+    #[inline]
     pub fn batched_inputs<V: Value<Type = ArrayIrType>>(
         &self,
         inputs: &[ArrayIrBatch<V>],
@@ -289,10 +296,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         Ok((definition, axes))
     }
 
-    /// Batches this definition from `inputs` like [`KernelDefinition::batched_inputs`] without verifying the result
-    /// (refer to [`KernelDefinition::batched_unverified`]). Batching rules pass the extent that
-    /// [`prepare_batched_inputs`] returns and stage the result. An explicit extent forms a batch even when no input
-    /// carries a mapped axis (e.g., for empty launches or zero-input calls).
+    /// Batches this definition from `inputs` like [`KernelDefinition::batched_inputs`] without verifying the result.
+    /// Batching rules pass the extent that [`prepare_batched_inputs`] returns and stage the result. An explicit extent
+    /// forms a batch even when no input carries a mapped axis (e.g., for empty launches or zero-input calls).
     ///
     /// # Parameters
     ///
@@ -314,20 +320,25 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let unbatched_types = inputs.iter().map(ArrayIrBatch::unbatched_type).collect::<Vec<_>>();
         call.output_types_for(&unbatched_types).map_err(KernelError::from)?;
         if !call.prefetch_types().is_empty() {
-            return Err(unsupported("scalar prefetched inputs must be specialized before batching"));
+            return Err(KernelTransformError::Unsupported {
+                message: "scalar prefetched inputs must be specialized before batching".to_owned(),
+            });
         }
 
         let size = validate_batch_size(inputs, explicit_batch_size).map_err(|error| match error {
-            BatchingError::MismatchedBatchSizes { .. } => unsupported("kernel inputs have different batch extents"),
-            BatchingError::UnsupportedOperation { message } => unsupported(message),
+            BatchingError::MismatchedBatchSizes { .. } => {
+                KernelTransformError::Unsupported { message: "kernel inputs have different batch extents".to_owned() }
+            }
+            BatchingError::UnsupportedOperation { message } => KernelTransformError::Unsupported { message },
             error => KernelTransformError::Batching(error),
         })?;
+
         let Some(batch_size) = size else {
             return Ok((self.clone(), vec![None; call.parameter_output_types().count()]));
         };
 
-        // Write-only parameters have no packed input. They acquire a leading axis, while read-write outputs
-        // retain their input axis. A mutated input must have its own storage for every item.
+        // Write-only parameters have no packed input. They acquire a leading axis, while read-write outputs retain
+        // their input axis. A mutated input must have its own storage for every item.
         let mutated = self.mutated_inputs();
         let mut axes = Vec::with_capacity(call.parameters().len());
         let mut output_axes = Vec::new();
@@ -336,7 +347,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 Some(input) => {
                     let axis = inputs[input].batch_axis_position();
                     if axis.is_none() && mutated[input] {
-                        return Err(unsupported(format!("writable parameter {index} requires a mapped batch axis")));
+                        return Err(KernelTransformError::Unsupported {
+                            message: format!("writable parameter {index} requires a mapped batch axis"),
+                        });
                     }
                     axis
                 }
@@ -353,6 +366,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         batched.operation().output_types_for(&input_types).map_err(KernelError::from)?;
         Ok((batched, output_axes))
     }
+
+    // TODO(eaplatanios): Review this module.
 
     /// Returns whether the parameter at `index` may remain unmapped across parallel batch items without racing.
     fn allows_unmapped_parameter(&self, index: usize) -> bool {
@@ -387,7 +402,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             let mut r#type = region.atoms()[original.index()].r#type().into_owned();
             if let Some(axis) = axis {
                 let ArrayIrType::Reference(reference) = r#type else {
-                    return Err(unsupported("mapped kernel region input must be an array reference"));
+                    return Err(KernelTransformError::Unsupported {
+                        message: "mapped kernel region input must be an array reference".to_owned(),
+                    });
                 };
                 let referent =
                     reference.referent().batched(axis, Dimension::Static(1), ShardingDimension::Replicated)?;
@@ -472,10 +489,13 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                     let mut sources = entering.into_iter().chain(forwarded);
                     let axis = sources.next().flatten();
                     if sources.any(|other| other != axis) {
-                        return Err(unsupported(format!(
-                            "operation `{}` forwards incompatible mapped reference axes through output {output_index}",
-                            operation.name(),
-                        )));
+                        return Err(KernelTransformError::Unsupported {
+                            message: format!(
+                                "operation `{}` forwards incompatible mapped reference axes through output \
+                                 {output_index}",
+                                operation.name(),
+                            ),
+                        });
                     }
                     instruction_mapped_outputs.push(axis);
                 }
@@ -498,10 +518,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             if let KernelOperation::WindowMask(window_mask) = instruction.operation() {
                 for (input_index, input) in instruction.inputs().iter().enumerate().skip(1) {
                     if mapped.contains_key(input) {
-                        return Err(unsupported(format!(
-                            "operation `{}` uses mapped reference input {input_index} outside a reference access",
-                            instruction.operation().name(),
-                        )));
+                        return Err(KernelTransformError::Unsupported {
+                            message: format!(
+                                "operation `{}` uses mapped reference input {input_index} outside a reference access",
+                                instruction.operation().name(),
+                            ),
+                        });
                     }
                 }
                 let operation = if let Some(&axis) = instruction.inputs().first().and_then(|input| mapped.get(input)) {
@@ -529,10 +551,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                     .and_then(|input_index| instruction.inputs().get(input_index))
                     .is_some_and(|input| mapped.contains_key(input))
             }) {
-                return Err(unsupported(format!(
-                    "operation `{}` forwards a mapped reference input through an aliased output",
-                    instruction.operation().name(),
-                )));
+                return Err(KernelTransformError::Unsupported {
+                    message: format!(
+                        "operation `{}` forwards a mapped reference input through an aliased output",
+                        instruction.operation().name(),
+                    ),
+                });
             }
 
             let mut rewritten = instruction.clone();
@@ -541,12 +565,13 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 let descriptors =
                     validated_reference_access_descriptors(rewritten.operation(), rewritten.inputs().len())
                         .map_err(KernelError::from)?;
-                let descriptor = descriptors[input_index].as_ref().ok_or_else(|| {
-                    unsupported(format!(
-                        "operation `{}` uses mapped reference input {input_index} outside a reference access",
-                        instruction.operation().name(),
-                    ))
-                })?;
+                let descriptor =
+                    descriptors[input_index].as_ref().ok_or_else(|| KernelTransformError::Unsupported {
+                        message: format!(
+                            "operation `{}` uses mapped reference input {input_index} outside a reference access",
+                            instruction.operation().name(),
+                        ),
+                    })?;
                 let mut transforms =
                     vec![ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }];
                 transforms.extend_from_slice(descriptor.transforms());
@@ -1018,11 +1043,6 @@ fn validate_batch_size<V: Value<Type = ArrayIrType>>(
     Ok(size)
 }
 
-/// Creates a diagnostic for an unsupported transform input contract.
-fn unsupported(message: impl Into<String>) -> KernelTransformError {
-    KernelTransformError::Unsupported { message: message.into() }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1375,7 +1395,8 @@ mod tests {
         let kernel = KernelTransformError::from(KernelError::Program(error.clone()));
         let initialization = KernelTransformError::from(KernelInitializationError::Program(error));
         let batching = KernelTransformError::from(BatchingError::EmptyBatch);
-        let unsupported = unsupported("batch axes must match every kernel parameter");
+        let unsupported =
+            KernelTransformError::Unsupported { message: "batch axes must match every kernel parameter".to_owned() };
         assert_eq!(kernel.to_string(), "encountered malformed program: missing entry region");
         assert_eq!(initialization.to_string(), "encountered malformed program: missing entry region");
         assert_eq!(batching.to_string(), "encountered an empty batch");
