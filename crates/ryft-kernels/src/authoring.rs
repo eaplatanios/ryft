@@ -23,9 +23,9 @@
 //!     [`ReferenceAddUpdateOperation`], or with a masked load, an addition, and a masked store when the window is
 //!     masked. [`scratch`], [`async_copy`], and [`wait`] allocate scratch storage and copy between references
 //!     asynchronously, and [`reference_slice`] selects a static subwindow of a reference target as a [`ReferenceView`].
-//!   - [`dot`] delegates to [`Dot`] with [`DotDimensionNumbers::matmul`], and [`compare_dimension`] compares a
-//!     dimension (e.g., a grid coordinate) with a constant in the form that the first step initialization rule of
-//!     [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) recognizes.
+//!   - [`dot`] delegates to [`Dot`] with [`DotDimensionNumbers::matmul`]. [`compare_dimension`] compares a dimension
+//!     (e.g., a grid coordinate) with a constant in a form that the [initialization analysis](crate::initialization)
+//!     recognizes when checking the first step along a sequential axis.
 //!   - [`for_loop`] stages a bounded range loop as a [`WhileOperation`].
 //!   - [`zeros`], [`ones`], [`full`], and [`iota`] stage constant tiles.
 //!
@@ -1063,8 +1063,7 @@ where
 /// Compares the dimension `dimension` with the constant `constant` according to `direction` through a
 /// [`CompareOperation`] in `context` and returns a rank-0 Boolean array. The constant is a lifted dimension constant
 /// and the comparison is always staged, so a comparison of a grid coordinate with zero (e.g., `k == 0` on a sequential
-/// axis) has the form that [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization)
-/// recognizes as the first step of that axis.
+/// axis) lets the [initialization analysis](crate::initialization) recognize the first step of that axis.
 ///
 /// # Errors
 ///

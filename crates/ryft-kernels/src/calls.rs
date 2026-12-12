@@ -5,8 +5,8 @@
 //! signature, and the body sees only the window of each array that belongs to the current grid point. Each
 //! [`KernelParameter`] declares the full array type of one parameter, its [`KernelParameterAccess`], and the
 //! [`BlockMapping`] that selects its window for every grid point, and it derives the logical block reference type
-//! through which the body accesses that window. Compiler, launch, and schedule metadata are intentionally absent, so
-//! one definition serves every compiler adapter and the interpreter.
+//! through which the body accesses that window. Compiler, launch, and schedule metadata are intentionally absent,
+//! so one definition serves every compiler adapter and the interpreter.
 //!
 //! # Call Boundary
 //!
@@ -16,25 +16,25 @@
 //! after the grid coordinates. The body returns no values, because its stores produce the results of the call. Outside
 //! the call, every parameter that is not write-only contributes an ordinary array input, the scalar prefetched arrays
 //! follow those inputs, and every parameter that is not read-only contributes an ordinary array result. A read-write
-//! parameter therefore contributes one input and one result that may share storage (refer to
-//! [`KernelCallOperation::aliases`]), and no reference or input mutation is visible outside the call. A mapping or
+//! parameter therefore contributes one input and one result that may share storage (for more information on that, refer
+//! to [`KernelCallOperation::aliases`]), and no reference or input mutation is visible outside the call. A mapping or
 //! scalar prefetch conversion that may fail is an observable assertion of the call itself, and
 //! [`KernelDefinition::effects`] summarizes it together with the effects of the body.
 //!
 //! # Definitions and Validation
 //!
-//! [`KernelDefinition`] pairs a call with an immutable body that it validated before retaining either.
-//! [`KernelDefinition::new`] and the tracing constructors [`KernelDefinition::trace`] and
+//! [`KernelDefinition`] pairs a call with an immutable body that it validated before retaining
+//! either. [`KernelDefinition::new`] and the tracing constructors [`KernelDefinition::trace`] and
 //! [`KernelDefinition::trace_with_prefetch`] reject a body whose interface does not match the call signature, a body
 //! that contains a [`shard_map`](ryft_core::ShardMapOperation) anywhere in its attached region closure, and a body
-//! whose reference accesses violate the parameter declarations.
-//! Each nested call must match its own body and pass [`RegionRefKernelValidationExtension::validate_kernel_body`]
-//! with its own access declarations, even when several calls share the same body.
+//! whose reference accesses violate the parameter declarations. Each nested call must match its own body and pass
+//! [`RegionRefKernelValidationExtension::validate_kernel_body`] with its own access declarations, even when several
+//! calls share the same body.
 //!
 //! [`VerifiedKernel`](crate::VerifiedKernel) additionally checks initialization, bounds, complete output coverage,
-//! and whether concurrent grid points may access overlapping windows. This step rejects surviving nested kernel
-//! calls, which the execution backends do not support. [Interpretation](crate::interpretation) performs the same
-//! checks before it replays a body.
+//! and whether concurrent grid points may access overlapping windows. This step rejects surviving nested kernel calls,
+//! which the execution backends do not support. [Interpretation](crate::interpretation) performs the same checks before
+//! it replays a body.
 //!
 //! Dynamic grid extents and scalar prefetched values are specialized after tracing.
 //! [`KernelDefinition::specialize_grid`] and [`KernelDefinition::specialize_prefetch`] bind grid extents and scalar
@@ -45,22 +45,25 @@
 //! A definition holds its body in simplified form. [`KernelDefinition::new`] removes dead work with
 //! [`Program::into_simplified`](ryft_core::Program::into_simplified) before it validates the body, so an instruction
 //! that has no observable consequence and whose results nothing uses is never part of a kernel. Validation,
-//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler adapter therefore see
-//! the same instructions, and none of them depends on whether a caller simplified the body first.
+//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler adapter therefore
+//! see the same instructions, and none of them depends on whether a caller simplified the body first.
 //!
 //! # Semantic Keys
 //!
-//! [`KernelDefinition::semantic_key`] encodes the call and body in a canonical format versioned by
-//! [`KERNEL_KEY_VERSION`](crate::KERNEL_KEY_VERSION). It reuses the wire records of the
-//! [`serialization`](crate::serialization) module where possible and uses separate records for operations outside
-//! the transport schema. The key numbers nominal dimension identities in occurrence order and retains exact constant
-//! bytes and floating-point bits. It omits diagnostic provenance, nominal dimension names, and grid axis names.
-//! Operations whose identity is local to the process cannot participate. Execution integrations combine this key
-//! with the complete configuration key of the compiler adapter before reusing compiled work.
+//! [`KernelDefinition::semantic_key`] encodes the call and body in a canonical format versioned
+//! by [`KERNEL_KEY_VERSION`](crate::KERNEL_KEY_VERSION). It reuses the wire records of the
+//! [`serialization`](crate::serialization) module where possible and uses separate records for operations outside the
+//! transport schema. The key numbers nominal dimension identities in occurrence order and retains exact constant bytes
+//! and floating-point bits. It omits diagnostic provenance, nominal dimension names, and grid axis names. Operations
+//! whose identity is local to the process cannot participate. Execution integrations combine this key with the complete
+//! configuration key of the compiler adapter before reusing compiled work.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use ryft_core::programs::serialization::{
     SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
@@ -76,8 +79,6 @@ use ryft_core::{
     RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType, SerializedDimension, ShardableType, Sharding,
     Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
 };
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::authoring::validate_kernel_call;
 use crate::grids::{Grid, GridError, SerializedGridAxis};
@@ -90,8 +91,6 @@ use crate::validation::{
     KernelBoundaryContract, KernelParameterAccess, KernelReferenceSummary, KernelValidationError,
     RegionRefKernelValidationExtension,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Invalid kernel signature or body boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -115,45 +114,23 @@ pub enum KernelError {
     UnsupportedOperation { operation: &'static str, instruction: InstructionId },
 
     #[error("kernel parameter {parameter} mapping takes {actual} inputs but the call requires {expected}")]
-    MappingInputCount {
-        parameter: usize,
-
-        /// Number of grid axes plus the number of scalar prefetched arrays.
-        expected: usize,
-
-        /// Number of inputs of the mapping program.
-        actual: usize,
-    },
+    MappingInputCount { parameter: usize, expected: usize, actual: usize },
 
     #[error(
         "kernel parameter {parameter} mapping inputs {first_input} and {second_input} share a dimension identity but \
          may differ"
     )]
-    MappingInputIdentity {
-        parameter: usize,
-
-        /// Index of the first mapping input, which supplies a grid coordinate.
-        first_input: usize,
-
-        /// Index of the later mapping input with the same identity. This input supplies another grid coordinate or a
-        /// prefetched value.
-        second_input: usize,
-    },
+    MappingInputIdentity { parameter: usize, first_input: usize, second_input: usize },
 
     #[error("kernel parameter {parameter} mapping input {input} admits {actual}, but the grid requires {expected}")]
-    MappingInputBounds {
-        parameter: usize,
-        input: usize,
-
-        /// Coordinate interval required by the declared grid envelope.
-        expected: DimensionBounds,
-
-        /// Coordinate interval admitted by the mapping input.
-        actual: DimensionBounds,
-    },
+    MappingInputBounds { parameter: usize, input: usize, expected: DimensionBounds, actual: DimensionBounds },
 }
 
-/// Full logical array, declared access, and window mapping for one body reference input.
+/// An array parameter of a [`KernelCallOperation`]. Its [`Typed`] implementation returns the full array type at
+/// the call boundary. At each grid point, the [`BlockMapping`] selects a window of that array. The body receives a
+/// reference to the window with the access declared by [`Self::access`]. For example, if the full array has type
+/// `f32[1024]` and the mapping selects blocks of 128 elements, [`Self::body_type`] returns `ref<f32[128]>` and
+/// [`Self::referent_type`] returns `f32[128]`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelParameter {
     /// Full array type at the functional outer boundary.
@@ -165,22 +142,22 @@ pub struct KernelParameter {
     /// Pure mapping from grid points to windows, with an explicit boundary policy.
     mapping: BlockMapping,
 
-    /// Canonical reference type derived from the full array and logical block by the array slice transform rules.
-    body_type: ArrayIrType,
+    /// Reference type derived from the full array type, block shape, and boundary policy during construction.
+    body_type: ReferenceType<ArrayType>,
 }
 
 impl KernelParameter {
     /// Creates a parameter whose block rank agrees with its full array rank. The reference type is derived by the
     /// canonical [`ArrayReferenceTransform::Slice`] type rules, which preserve the layout and memory of a whole window
     /// and derive the layout and memory of a partial window. Masked windows have a fixed logical block type derived by
-    /// slicing the valid origin window and applying the canonical padding type rules of [`PadOperation`]. Their
-    /// private tile storage has no required physical layout. Invalid elements are accessible only through masked
-    /// memory operations with an explicit fallback, and padding does not initialize them.
+    /// slicing the valid origin window and applying the canonical padding type rules of [`PadOperation`]. Their private
+    /// tile storage has no required physical layout. Invalid elements are accessible only through masked memory
+    /// operations with an explicit fallback, and padding does not initialize them.
     ///
-    /// The full array type is physical. It has a physical element data type (i.e., neither `token` nor `zero`), a
-    /// static addressable shape within [`MAX_DIMENSION_EXTENT`], and no sharding, because a kernel runs on one device
-    /// and every type in its body follows from its parameters. How an argument is placed is a property of the call
-    /// (refer to [`KernelCallOperation`]), which accepts placed inputs of this type.
+    /// The full array type is physical. It has a physical element data type (i.e., neither `token` nor `zero`),
+    /// a static addressable shape within [`MAX_DIMENSION_EXTENT`], and no sharding, because a kernel runs on one device
+    /// and every type in its body follows from its parameters. How an argument is placed is a property of the call,
+    /// which accepts placed inputs of this type.
     ///
     /// # Errors
     ///
@@ -272,20 +249,11 @@ impl KernelParameter {
             transform.output_type(&r#type)?
         };
 
+        // Check the block's layout and storage size separately. A masked block can be larger than the full array,
+        // and even an empty array can have a nonempty block.
         ArrayAddressing::new(referent.clone())?;
-        let body_type = ArrayIrType::Reference(ReferenceType::new(referent));
-        Ok(Self { r#type, access, mapping, body_type })
-    }
 
-    /// Reconstructs and validates a [`KernelParameter`] from its [`SerializedKernelParameter`] wire representation
-    /// using `decoder`.
-    fn decode(
-        wire: SerializedKernelParameter,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, KernelSerializationError> {
-        let r#type = ArrayType::decode(wire.r#type, decoder)?;
-        let mapping = BlockMapping::decode(wire.mapping, wire.block_shape, wire.boundary_policy, decoder)?;
-        Ok(Self::new(r#type, wire.access, mapping)?)
+        Ok(Self { r#type, access, mapping, body_type: ReferenceType::new(referent) })
     }
 
     /// Returns a parameter with `type` as its full array type and the same access and window mapping, recomputing its
@@ -294,6 +262,7 @@ impl KernelParameter {
     /// # Errors
     ///
     /// Returns the errors of [`Self::new`] for `type` and the retained mapping.
+    #[inline]
     pub fn with_type(self, r#type: ArrayType) -> Result<Self, KernelError> {
         Self::new(r#type, self.access, self.mapping)
     }
@@ -311,6 +280,7 @@ impl KernelParameter {
     /// # Errors
     ///
     /// Returns the errors of [`Self::new`] for the retained full array type and `mapping`.
+    #[inline]
     pub fn with_mapping(self, mapping: BlockMapping) -> Result<Self, KernelError> {
         Self::new(self.r#type, self.access, mapping)
     }
@@ -327,20 +297,26 @@ impl KernelParameter {
         &self.mapping
     }
 
-    /// Returns the canonical logical reference type of this parameter inside the body. Windows that cover the whole
-    /// array retain the complete array type, and partial windows use the existing slice rules for layout and memory.
-    /// Masked windows use a private padded tile with no required physical layout.
+    /// Returns the [`ArrayIrType::Reference`] input that the kernel body receives for this parameter. Its referent
+    /// is the logical window described by [`Self::referent_type`].
     #[inline]
     pub fn body_type(&self) -> ArrayIrType {
-        self.body_type.clone()
+        ArrayIrType::Reference(self.body_type.clone())
     }
 
-    /// Returns the canonical logical array type of the window that this parameter exposes inside the body, which is
-    /// the referent of [`Self::body_type`].
+    /// Returns the [`ArrayType`] of the window accessed through [`Self::body_type`]. An in-bounds window covering
+    /// the whole array retains the full type returned by the [`Typed`] implementation. Partial windows derive their
+    /// layout and memory from the slice rules. Masked windows use a private padded tile with no required layout.
     #[inline]
     pub fn referent_type(&self) -> &ArrayType {
-        let ArrayIrType::Reference(reference) = &self.body_type else { unreachable!() };
-        reference.referent()
+        self.body_type.referent()
+    }
+
+    /// Encodes this [`KernelParameter`] into its [`KernelParameterKey`] semantic key record using `encoder`.
+    fn encode_key(&self, encoder: &mut SemanticKeyEncoder) -> Result<KernelParameterKey, SerializationError> {
+        let r#type = self.r#type.encode(encoder.encoder())?;
+        let (mapping, block_shape, boundary_policy) = self.mapping.encode_key(encoder)?;
+        Ok(KernelParameterKey { r#type, access: self.access, mapping, block_shape, boundary_policy })
     }
 
     /// Encodes this [`KernelParameter`] into its [`SerializedKernelParameter`] wire representation using `encoder`.
@@ -350,11 +326,15 @@ impl KernelParameter {
         Ok(SerializedKernelParameter { r#type, access: self.access, mapping, block_shape, boundary_policy })
     }
 
-    /// Encodes this [`KernelParameter`] into its [`KernelParameterKey`] semantic key record using `encoder`.
-    fn encode_key(&self, encoder: &mut SemanticKeyEncoder) -> Result<KernelParameterKey, SerializationError> {
-        let r#type = self.r#type.encode(encoder.encoder())?;
-        let (mapping, block_shape, boundary_policy) = self.mapping.encode_key(encoder)?;
-        Ok(KernelParameterKey { r#type, access: self.access, mapping, block_shape, boundary_policy })
+    /// Reconstructs and validates a [`KernelParameter`] from its [`SerializedKernelParameter`] wire representation
+    /// using `decoder`.
+    fn decode(
+        wire: SerializedKernelParameter,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, KernelSerializationError> {
+        let r#type = ArrayType::decode(wire.r#type, decoder)?;
+        let mapping = BlockMapping::decode(wire.mapping, wire.block_shape, wire.boundary_policy, decoder)?;
+        Ok(Self::new(r#type, wire.access, mapping)?)
     }
 }
 
@@ -382,22 +362,21 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// variation, as long as it carries no pending reduction and every such input uses the same mesh. A kernel cannot be
 /// assumed to produce the same result on every device, so when an input varies along manual axes, every result varies
 /// along them too. A write-only result has its declared type, placed replicated on the mesh of the inputs when it
-/// varies, which is how a custom call types a result without a declared sharding. The result of a read-write
-/// parameter is the storage of its input and has exactly the type of that input, which is what the alias of a custom
-/// call requires, so that input must itself vary along every manual axis along which another input varies. Whether a
-/// placed input is the local shard that one device can run the kernel on is decided where a kernel is compiled for a
-/// backend and not here.
+/// varies, which is how a custom call types a result without a declared sharding. The result of a read-write parameter
+/// is the storage of its input and has exactly the type of that input, which is what the alias of a custom call
+/// requires, so that input must itself vary along every manual axis along which another input varies. Whether a placed
+/// input is the local shard that one device can run the kernel on is decided where a kernel is compiled for a backend
+/// and not here.
 ///
 /// The effects of a call describe a qualified definition. Staging through
-/// [`KernelCallFamily::stage_kernel_call`](crate::authoring::KernelCallFamily::stage_kernel_call), and therefore
-/// through [`KernelCallContext::call_kernel`](crate::authoring::KernelCallContext::call_kernel) and
-/// [`call_kernel_in`](crate::authoring::call_kernel_in), verifies the definition with
-/// [`validate_kernel_call`] first, which rejects every launch that fails static qualification (e.g., a write-only
-/// output that the body never writes). A builder that places an explicitly constructed [`KernelCallOperation`] or
-/// [`KernelDefinition`] in a program directly must call [`validate_kernel_call`] itself, because the call declares
-/// no effect for such a failure. On a verified definition, the call declares an [`EffectClass::OrderedAssertion`] of
-/// its own whenever any of the following conditions may cause specialization, launch qualification, or window
-/// evaluation to fail.
+/// [`KernelCallFamily::stage_kernel_call`](crate::KernelCallFamily::stage_kernel_call),
+/// and therefore through [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
+/// [`call_kernel_in`](crate::call_kernel_in), verifies the definition with [`validate_kernel_call`] first, which
+/// rejects every launch that fails static qualification (e.g., a write-only output that the body never writes).
+/// A builder that places an explicitly constructed [`KernelCallOperation`] or [`KernelDefinition`] in a program
+/// directly must call [`validate_kernel_call`] itself, because the call declares no effect for such a failure.
+/// On a verified definition, the call declares an [`EffectClass::OrderedAssertion`] of its own whenever any of the
+/// following conditions may cause specialization, launch qualification, or window evaluation to fail:
 ///
 ///   - A mapping program has an assertion effect (e.g., a division by a prefetched dimension that may be zero).
 ///   - A scalar prefetched value is converted to a dimension, which fails for a negative or out-of-bounds value even
@@ -407,13 +386,11 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 ///     array shape that [`BlockMapping::evaluate`] succeeds for every grid point.
 ///   - Static qualification may run out of [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], the budget that
 ///     staging verifies with, because the grid has more points than that and qualifying a parameter enumerates them,
-///     or because the launch has more carry cases than that (refer to
-///     [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization)). The call alone
-///     decides this, so every read-write parameter counts as one that the body writes non-atomically, and a call may
-///     declare the assertion although the qualification of its definition finishes. Staging cannot decide such a
-///     call, and a consumer with a larger budget may still find that it fails. A consumer that verifies the definition
-///     discharges this assertion, so the effects of a [`VerifiedKernel`](crate::compilation::VerifiedKernel) exclude
-///     it.
+///     or because the launch has more carry cases than that. The call alone decides this, so every read-write parameter
+///     counts as one that the body writes non-atomically, and a call may declare the assertion although the
+///     qualification of its definition finishes. Staging cannot decide such a call, and a consumer with a larger budget
+///     may still find that it fails. A consumer that verifies the definition discharges this assertion, so the effects
+///     of a [`VerifiedKernel`](crate::VerifiedKernel) exclude it.
 ///
 /// Such a failure is observable even when the results of the call are unused, so simplification retains the call and
 /// preserves its order relative to other ordered effects. A call whose mapping programs are total, that converts no
@@ -422,16 +399,16 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// eliminated like pure work when its body is pure as well. [`KernelDefinition::effects`] combines these effects with
 /// those of the body.
 ///
-/// Partial evaluation keeps the call residual even when all inputs are known, so the kernel body runs only when
-/// the residual program executes. It can [specialize](KernelDefinition::specialize_prefetch) concrete scalar
-/// prefetch inputs that do not vary across manual mesh axes when effect ordering permits and the specialized call
-/// passes the same staging checks with unchanged output types.
+/// Partial evaluation keeps the call residual even when all inputs are known, so the kernel body runs only when the
+/// residual program executes. It can [specialize](KernelDefinition::specialize_prefetch) concrete scalar prefetch
+/// inputs that do not vary across manual mesh axes when effect ordering permits and the specialized call passes
+/// the same staging checks with unchanged output types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelCallOperation {
     /// Logical execution grid, independent of native launch dimensions.
     grid: Grid,
 
-    /// Logical array parameters in body input order.
+    /// Logical kernel parameters in body input order.
     parameters: Vec<KernelParameter>,
 
     /// Canonical logical coordinate types, in grid axis order after the reference inputs.
@@ -440,6 +417,8 @@ pub struct KernelCallOperation {
     /// Rank-0 integer arrays read before mapping evaluation and supplied as private body values.
     prefetch_types: Vec<ArrayType>,
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl KernelCallOperation {
     /// Creates a call with one mapping coordinate per logical grid axis. Full body validation belongs to
@@ -659,7 +638,9 @@ impl KernelCallOperation {
         &self.coordinate_types
     }
 
-    /// Returns the rank-0 integer array types in scalar prefetch order.
+    /// Returns the types of the prefetched scalars in the order they appear in the call's inputs. Each scalar is
+    /// a rank-0 integer array. The block mappings receive its value as a dimension, and the kernel body receives
+    /// the original array.
     #[inline]
     pub fn prefetch_types(&self) -> &[ArrayType] {
         &self.prefetch_types
@@ -2026,7 +2007,7 @@ mod tests {
                 "KernelParameter {{ type: {:?}, access: ReadOnly, mapping: {:?}, body_type: {:?} }}",
                 read_only.r#type().as_ref(),
                 read_only.mapping(),
-                read_only.body_type(),
+                ReferenceType::new(read_only.referent_type().clone()),
             ),
         );
 
@@ -2159,6 +2140,20 @@ mod tests {
                 origin_mapping(vec![1], BoundaryPolicy::InBounds),
             ),
             Err(error.clone()),
+        );
+
+        // A dense body tile cannot make a strided output root fit in a host buffer.
+        let strided =
+            ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
+        assert_eq!(
+            KernelParameter::new(
+                strided.clone(),
+                KernelParameterAccess::WriteOnly,
+                origin_mapping(vec![2], BoundaryPolicy::Masked),
+            ),
+            Err(KernelError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "array type `{strided}` requires more storage bytes than the host can allocate",
+            ))))),
         );
 
         // Even an empty full array requires an addressable block in the body.
