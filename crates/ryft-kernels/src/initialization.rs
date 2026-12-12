@@ -254,6 +254,15 @@ impl KernelInitializationError {
     }
 }
 
+/// Default limit on the number of grid points to enumerate and, separately, the number of body cases to analyze
+/// during [`KernelDefinition::verify`](crate::KernelDefinition::verify). Staging, batching, partial evaluation,
+/// and ordinary host interpretation use the same budget. Use
+/// [`KernelDefinition::verify_with_limit`](crate::KernelDefinition::verify_with_limit) to choose a different budget.
+///
+/// [`KernelDebugOptions`](crate::KernelDebugOptions) also uses this default as a hard cap on the number of grid points
+/// to replay. The limit affects neither the kernel's semantic identity nor its device launch limits.
+pub const DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS: usize = 10_000;
+
 /// Checks definite initialization and launch safety for a [`RegionRef`] containing [`KernelOperation`]s.
 /// The analysis uses the concrete array constants and the memory semantics of each operation in the body.
 pub trait RegionRefKernelInitializationExtension {
@@ -394,14 +403,15 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
                 let addressing = body_addressing[parameter].clone();
-                let count = addressing.element_count();
-                let empty = declaration.access() == KernelParameterAccess::WriteOnly
-                    && !windows[parameter].carry_axis(declaration.access()).is_some_and(later);
+                let initialized = if declaration.access() == KernelParameterAccess::WriteOnly
+                    && !windows[parameter].carry_axis(declaration.access()).is_some_and(later)
+                {
+                    InitializedRanges::default()
+                } else {
+                    InitializedRanges::full(addressing.element_count())
+                };
 
-                // A fully initialized nonempty array is represented by a single interval covering all its elements.
-                #[allow(clippy::single_range_in_vec_init)]
-                states.insert(root, if empty || count == 0 { vec![] } else { vec![0..count] });
-
+                states.insert(root, initialized);
                 addressing_by_root.insert(root, addressing);
             }
 
@@ -413,7 +423,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
                 let count = initialization.addressing_by_root[&root].element_count();
                 if declaration.access() == KernelParameterAccess::WriteOnly
-                    && !covers_range(&initialization.states[&root], &(0..count))
+                    && !initialization.states[&root].covers(&(0..count))
                 {
                     return Err(KernelInitializationError::IncompleteBody { parameter });
                 }
@@ -474,7 +484,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
             let mut valid_shape = (mapping.boundary_policy() == BoundaryPolicy::Masked && points.len() != 0)
                 .then(|| mapping.block_shape().to_vec());
-            let mut covered = Vec::new();
+            let mut output_coverage = InitializedRanges::default();
             let mut previous_windows: Vec<(Vec<usize>, BlockWindow)> = Vec::new();
             for point in points.clone() {
                 let window = mapping.evaluate_window(&point, shape.dimensions())?;
@@ -503,7 +513,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 // than enumerating the grid and contributes nothing to the output coverage proof.
                 if declaration.access() == KernelParameterAccess::WriteOnly {
                     for range in addressing.logical_element_ranges(window.valid_axes())? {
-                        insert_range(&mut covered, range);
+                        output_coverage.insert(range);
                     }
                 }
 
@@ -517,7 +527,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             }
 
             if declaration.access() == KernelParameterAccess::WriteOnly
-                && !covers_range(&covered, &(0..addressing.element_count()))
+                && !output_coverage.covers(&(0..addressing.element_count()))
             {
                 return Err(KernelInitializationError::IncompleteOutput { parameter });
             }
@@ -664,8 +674,8 @@ struct Initialization<'o> {
     /// Prevalidated structural declarations for every extension instruction in the body closure.
     extensions: &'o BTreeMap<InstructionId, ExtensionDeclaration>,
 
-    /// Definitely initialized logical intervals for every encountered root.
-    states: BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
+    /// Logical elements known to be initialized for each live root.
+    states: BTreeMap<ReferenceRoot, InitializedRanges>,
 
     /// Checked static storage addressing used to interpret canonical selections for each reference root.
     addressing_by_root: BTreeMap<ReferenceRoot, ArrayAddressing>,
@@ -697,7 +707,7 @@ impl<'o> Initialization<'o> {
     fn new(
         references: &'o KernelReferenceSummary,
         extensions: &'o BTreeMap<InstructionId, ExtensionDeclaration>,
-        states: BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
+        states: BTreeMap<ReferenceRoot, InitializedRanges>,
         addressing_by_root: BTreeMap<ReferenceRoot, ArrayAddressing>,
         zero_coordinates: BTreeSet<ValueId>,
         check_coverage: bool,
@@ -814,10 +824,7 @@ impl<'o> Initialization<'o> {
                         let r#type = region.atoms()[instruction.outputs()[0].index()].r#type();
                         let ArrayIrType::Reference(r#type) = r#type.as_ref() else { unreachable!() };
                         let addressing = ArrayAddressing::new(r#type.referent().clone())?;
-                        let count = addressing.element_count();
-
-                        #[allow(clippy::single_range_in_vec_init)]
-                        self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
+                        self.states.insert(root, InitializedRanges::full(addressing.element_count()));
                         self.addressing_by_root.insert(root, addressing);
                     }
 
@@ -826,7 +833,7 @@ impl<'o> Initialization<'o> {
                 KernelOperation::Call(_) => unreachable!("validated by validate_kernel_structure"),
                 KernelOperation::Scratch(operation) => {
                     let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
-                    self.states.insert(root, Vec::new());
+                    self.states.insert(root, InitializedRanges::default());
                     self.addressing_by_root.insert(root, ArrayAddressing::new(operation.referent().clone())?);
                 }
                 KernelOperation::TileLoad(_) => {
@@ -865,9 +872,7 @@ impl<'o> Initialization<'o> {
                     self.pending_copies
                         .insert(token, PendingCopy { accesses: reservations, protocol: None, committed: false });
                     self.addressing_by_root.insert(token, ArrayAddressing::new(ArrayType::scalar(DataType::Token))?);
-
-                    #[allow(clippy::single_range_in_vec_init)]
-                    self.states.insert(token, vec![0..1]);
+                    self.states.insert(token, InitializedRanges::full(1));
                 }
                 KernelOperation::Wait(_) => {
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
@@ -944,10 +949,9 @@ impl<'o> Initialization<'o> {
                 let saved_zero_coordinates = take(&mut self.zero_coordinates);
                 let saved_unmasked_count = self.unmasked_accesses.len();
 
-                #[allow(clippy::single_range_in_vec_init)]
                 for &root in saved_states.keys() {
                     let count = self.addressing_by_root[&root].element_count();
-                    self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
+                    self.states.insert(root, InitializedRanges::full(count));
                 }
 
                 self.analyze_region(branch, branch_bindings)?;
@@ -968,30 +972,10 @@ impl<'o> Initialization<'o> {
 
         // Each branch leaves pending copies as it found them, so only coverage needs a join.
         if let Some(mut first) = first_branch {
+            // A root absent from the other branch contributes no definite coverage.
+            let empty = InitializedRanges::default();
             for (root, ranges) in &mut first {
-                // Both branches have sorted, disjoint intervals. Advance past a second-branch interval once it cannot
-                // overlap any later first-branch interval. An absent root contributes no coverage.
-                let mut second = self.states.get(root).into_iter().flatten().peekable();
-                let mut intersection = Vec::new();
-                for left in ranges.iter() {
-                    while let Some(&right) = second.peek() {
-                        if right.start >= left.end {
-                            break;
-                        }
-
-                        if right.end > left.start {
-                            intersection.push(left.start.max(right.start)..left.end.min(right.end));
-                        }
-
-                        if right.end > left.end {
-                            break;
-                        }
-
-                        second.next();
-                    }
-                }
-
-                *ranges = intersection;
+                ranges.intersect(self.states.get(root).unwrap_or(&empty));
             }
 
             self.states = first;
@@ -1091,7 +1075,7 @@ impl<'o> Initialization<'o> {
                     );
                 }
                 self.addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
-                self.states.insert(root, Vec::new());
+                self.states.insert(root, InitializedRanges::default());
             }
             KernelExtensionMemorySemantics::Commit { completion_input_index: input_index, protocol }
             | KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, protocol } => {
@@ -1170,7 +1154,7 @@ impl<'o> Initialization<'o> {
                     self.validate_access_against_reservations(root, &(0..count), access.mode(), instruction_id)?;
                 }
 
-                if self.check_coverage && !writes_only && !covers_range(&self.states[&root], &(0..count)) {
+                if self.check_coverage && !writes_only && !self.states[&root].covers(&(0..count)) {
                     return Err(KernelInitializationError::UnknownSelection {
                         instruction: instruction_id,
                         input_index: access.input_index(),
@@ -1273,7 +1257,7 @@ impl<'o> Initialization<'o> {
 
             let mut validate_range = |range: Range<usize>| {
                 self.validate_access_against_reservations(root, &range, access.mode(), instruction_id)?;
-                if self.check_coverage && !writes_only && !covers_range(&self.states[&root], &range) {
+                if self.check_coverage && !writes_only && !self.states[&root].covers(&range) {
                     return Err(KernelInitializationError::UninitializedRead { instruction: instruction_id, root });
                 }
                 if establishes_write {
@@ -1307,7 +1291,7 @@ impl<'o> Initialization<'o> {
         }
 
         for (root, range) in writes {
-            insert_range(self.states.get_mut(&root).unwrap(), range);
+            self.states.get_mut(&root).unwrap().insert(range);
         }
 
         for root in consumed_roots {
@@ -1366,7 +1350,7 @@ impl<'o> Initialization<'o> {
             // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
             let state = self.states.get_mut(&root).unwrap();
             for range in addressing.logical_element_ranges(&axes)? {
-                insert_range(state, range);
+                state.insert(range);
             }
         }
 
@@ -1633,7 +1617,80 @@ impl<'o> Initialization<'o> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
+/// Set of initialized elements in the logical row-major order of an array. The default set is empty.
+#[derive(Clone, Default)]
+struct InitializedRanges {
+    /// Nonempty ranges in increasing order. Overlapping and adjacent ranges are merged, so each consecutive
+    /// pair is separated by at least one uninitialized element.
+    ranges: Vec<Range<usize>>,
+}
+
+impl InitializedRanges {
+    /// Returns a set covering all `element_count` elements of an array.
+    fn full(element_count: usize) -> Self {
+        if element_count == 0 {
+            return Self::default();
+        }
+
+        Self { ranges: once(0..element_count).collect() }
+    }
+
+    /// Returns whether every element of `selection` is initialized. An empty selection is always covered.
+    fn covers(&self, selection: &Range<usize>) -> bool {
+        if selection.is_empty() {
+            return true;
+        }
+
+        // Only the first range ending after the start of the selection can contain it.
+        let index = self.ranges.partition_point(|range| range.end <= selection.start);
+        self.ranges
+            .get(index)
+            .is_some_and(|range| range.start <= selection.start && selection.end <= range.end)
+    }
+
+    /// Marks every element of `selection` as initialized.
+    fn insert(&mut self, selection: Range<usize>) {
+        if selection.is_empty() {
+            return;
+        }
+
+        // Include ranges that meet either endpoint so a write that fills a gap joins both neighbors.
+        let first = self.ranges.partition_point(|range| range.end < selection.start);
+        let last = self.ranges.partition_point(|range| range.start <= selection.end);
+        if first == last {
+            self.ranges.insert(first, selection);
+        } else {
+            let start = self.ranges[first].start.min(selection.start);
+            let end = self.ranges[last - 1].end.max(selection.end);
+            self.ranges.splice(first..last, once(start..end));
+        }
+    }
+
+    /// Retains only the elements that are also initialized in `other`.
+    fn intersect(&mut self, other: &Self) {
+        let mut first = self.ranges.iter().peekable();
+        let mut second = other.ranges.iter().peekable();
+        let mut intersection = Vec::new();
+        while let (Some(&left), Some(&right)) = (first.peek(), second.peek()) {
+            let start = left.start.max(right.start);
+            let end = left.end.min(right.end);
+            if start < end {
+                intersection.push(start..end);
+            }
+
+            // The range that ends first cannot overlap any later range in the other set. Advance both
+            // iterators when the ranges end together.
+            if left.end <= right.end {
+                first.next();
+            }
+            if right.end <= left.end {
+                second.next();
+            }
+        }
+
+        self.ranges = intersection;
+    }
+}
 
 /// Boolean mask known during initialization. A uniform mask needs only one value regardless of the view size.
 enum KnownBooleanMask {
@@ -1713,7 +1770,10 @@ impl WindowQualification {
         }
     }
 
-    /// Returns the sequential axis along which a write-only parameter reuses its window.
+    /// Returns the index of the grid axis along which successive steps reuse the same output window. A write-only
+    /// parameter has such a *carry axis* when its separable tiling leaves exactly one varying grid axis unused and that
+    /// axis is sequential. In all other cases, returns [`None`]. With the other grid coordinates fixed, the step at
+    /// coordinate zero must initialize the window. Each later step can then read the values left by the preceding step.
     fn carry_axis(self, access: KernelParameterAccess) -> Option<usize> {
         match (self, access) {
             (Self::Separable(WindowOrder::Sequential(axis)), KernelParameterAccess::WriteOnly) => Some(axis),
@@ -1736,15 +1796,14 @@ enum WindowOrder {
 }
 
 impl WindowOrder {
-    /// Classifies the varying grid axes along which `separates` cannot prove disjointness. Two such axes can
-    /// move in opposite directions, leaving their points unordered even when both axes are sequential.
+    /// Classifies the varying grid axes along which `separates` cannot prove disjointness. Two such axes can move in
+    /// opposite directions, leaving their points unordered even when both axes are sequential.
     fn new(grid: &Grid, separates: impl Fn(usize) -> bool) -> Self {
         let mut axes = grid
             .axes()
             .iter()
             .enumerate()
             .filter(|&(index, axis)| !matches!(axis.extent(), Dimension::Static(0 | 1)) && !separates(index));
-
         match axes.next() {
             None => Self::Disjoint,
             Some((index, axis)) if axis.execution() == GridExecution::Sequential && axes.next().is_none() => {
@@ -1754,6 +1813,8 @@ impl WindowOrder {
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Structural checks on kernel regions used by the initialization analysis.
 trait RegionRefKernelStructureExtension {
@@ -1822,7 +1883,7 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
             let r#type = self.atoms()[input.index()].r#type();
             if let ArrayIrType::Reference(reference) = r#type.as_ref() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index };
-                states.insert(root, Vec::new());
+                states.insert(root, InitializedRanges::default());
                 addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
             }
         }
@@ -2062,37 +2123,6 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
 
         forwarded_inputs.insert(value, index);
         Ok(index)
-    }
-}
-
-/// Returns whether the sorted, merged `intervals` cover every element of `selection`.
-fn covers_range(intervals: &[Range<usize>], selection: &Range<usize>) -> bool {
-    if selection.is_empty() {
-        return true;
-    }
-
-    // Adjacent intervals are merged, so only the first interval ending after the start can cover the selection.
-    let index = intervals.partition_point(|range| range.end <= selection.start);
-    intervals
-        .get(index)
-        .is_some_and(|range| range.start <= selection.start && selection.end <= range.end)
-}
-
-/// Adds `selection` to the sorted, merged `intervals`, coalescing overlapping and adjacent ranges.
-fn insert_range(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
-    if selection.is_empty() {
-        return;
-    }
-
-    // Include intervals that meet either endpoint so a write that fills a gap joins both neighbors.
-    let first = intervals.partition_point(|range| range.end < selection.start);
-    let last = intervals.partition_point(|range| range.start <= selection.end);
-    if first == last {
-        intervals.insert(first, selection);
-    } else {
-        let start = intervals[first].start.min(selection.start);
-        let end = intervals[last - 1].end.max(selection.end);
-        intervals.splice(first..last, once(start..end));
     }
 }
 
@@ -7771,6 +7801,65 @@ mod tests {
     }
 
     #[test]
+    fn test_initialized_ranges_full() {
+        assert!(InitializedRanges::full(0).ranges.is_empty());
+        assert_eq!(InitializedRanges::full(5).ranges, vec![0..5]);
+    }
+
+    #[test]
+    fn test_initialized_ranges_covers() {
+        let mut initialized = InitializedRanges::default();
+        assert!(initialized.covers(&(0..0)));
+        assert!(!initialized.covers(&(0..1)));
+
+        initialized.insert(0..3);
+        initialized.insert(5..8);
+        assert!(initialized.covers(&(1..3)));
+        assert!(initialized.covers(&(5..8)));
+        assert!(!initialized.covers(&(2..6)));
+        assert!(!initialized.covers(&(3..5)));
+        assert!(!initialized.covers(&(8..9)));
+    }
+
+    #[test]
+    fn test_initialized_ranges_insert() {
+        let mut initialized = InitializedRanges::full(2);
+        initialized.insert(4..6);
+        initialized.insert(2..4);
+        initialized.insert(1..3);
+        initialized.insert(8..8);
+        assert_eq!(initialized.ranges, vec![0..6]);
+
+        initialized.insert(9..10);
+        initialized.insert(7..8);
+        assert_eq!(initialized.ranges, vec![0..6, 7..8, 9..10]);
+
+        initialized.insert(6..7);
+        assert_eq!(initialized.ranges, vec![0..8, 9..10]);
+        initialized.insert(2..12);
+        assert_eq!(initialized.ranges, vec![0..12]);
+    }
+
+    #[test]
+    fn test_initialized_ranges_intersect() {
+        // A range in either set can overlap several ranges in the other. Touching endpoints share no elements.
+        let mut first = InitializedRanges::full(4);
+        first.insert(6..9);
+        first.insert(10..12);
+        let mut second = InitializedRanges::default();
+        second.insert(1..2);
+        second.insert(3..7);
+        second.insert(8..9);
+        second.insert(12..15);
+
+        first.intersect(&second);
+        assert_eq!(first.ranges, vec![1..2, 3..4, 6..7, 8..9]);
+
+        first.intersect(&InitializedRanges::default());
+        assert!(first.ranges.is_empty());
+    }
+
+    #[test]
     fn test_region_ref_forwarded_input_index() {
         // Each condition attaches one shared branch twice. Every path forwards the second input of the outer region.
         let types = [ArrayType::scalar(DataType::I32).into(), ArrayType::scalar(DataType::I32).into()];
@@ -7855,35 +7944,5 @@ mod tests {
         assert_eq!(region.forwarded_input_index(region.output_ids()[0], &mut forwarded_inputs), Ok(Some(1)));
         assert_eq!(region.forwarded_input_index(region.output_ids()[1], &mut forwarded_inputs), Ok(None));
         assert_eq!(region.forwarded_input_index(region.output_ids()[2], &mut forwarded_inputs), Ok(None));
-    }
-
-    #[test]
-    fn test_covers_range() {
-        let intervals = [0..3, 5..8];
-        assert!(covers_range(&[], &(0..0)));
-        assert!(!covers_range(&[], &(0..1)));
-        assert!(covers_range(&intervals, &(1..3)));
-        assert!(covers_range(&intervals, &(5..8)));
-        assert!(!covers_range(&intervals, &(2..6)));
-        assert!(!covers_range(&intervals, &(3..5)));
-        assert!(!covers_range(&intervals, &(8..9)));
-    }
-
-    #[test]
-    fn test_insert_range() {
-        let mut intervals = vec![0..2, 4..6];
-        insert_range(&mut intervals, 2..4);
-        insert_range(&mut intervals, 1..3);
-        insert_range(&mut intervals, 8..8);
-        assert_eq!(intervals, vec![0..6]);
-
-        insert_range(&mut intervals, 9..10);
-        insert_range(&mut intervals, 7..8);
-        assert_eq!(intervals, vec![0..6, 7..8, 9..10]);
-
-        insert_range(&mut intervals, 6..7);
-        assert_eq!(intervals, vec![0..8, 9..10]);
-        insert_range(&mut intervals, 2..12);
-        assert_eq!(intervals, vec![0..12]);
     }
 }
