@@ -1,4 +1,4 @@
-//! Bounded, fingerprinted kernel schedule tuning over XLA executions.
+//! Measures kernel schedules on XLA and caches the results for reuse with the same workload.
 //!
 //! [`KernelTuningBudget`] defines explicit limits on candidate count, warmups, measured repeats, total samples, and
 //! total cooperative wall time. [`KernelTuningRequest`] fingerprints a verified kernel definition, compiler, target,
@@ -12,13 +12,12 @@
 //! candidates uncached, and wrapping each trial's [`ExecutionFence`] in [`Execution`].
 //!
 //! [`KernelTuner`] serializes measurements per shared tuner instance through a non-blocking gate, enforces cooperative
-//! cancellation and deadlines, ranks candidates by lowest upper median (breaking ties in candidate order), and
+//! cancellation and deadlines, ranks candidates by lowest upper median with ties broken in candidate order, and
 //! optionally persists validated [`KernelTuningResult`]s in a [`DiskCache`]. Share one [`KernelTuner`] per device to
 //! serialize measurements across callers in the same process. [`KernelTuner::for_session`] creates a tuner sharing the
 //! auxiliary disk cache of a session's compilation cache when configured. Errors are reported through
 //! [`KernelTuningError`].
 
-use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -47,8 +46,7 @@ use crate::kernels::staging::{
     KernelCompilerBinding, KernelExecutionFacts, KernelExtension, KernelTarget, kernel_program,
 };
 use crate::kernels::{
-    KernelCallError, KernelCustomCallAdapter, validate_kernel_effects, validate_kernel_input_sharding,
-    validate_kernel_sharding,
+    KernelCallError, KernelCustomCallAdapter, validate_kernel_effects, validate_kernel_input_placements,
 };
 use crate::{
     Array, CompilationOptions, CompiledProgram, Error, ExtentBucketing, FeedbackDirectedProfile,
@@ -57,7 +55,7 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Represents errors produced while preparing a [`KernelTuningRequest`], measuring schedules with a [`KernelTuner`],
+/// Reports failures while preparing a [`KernelTuningRequest`], measuring schedules with a [`KernelTuner`],
 /// or persisting and loading measurements.
 ///
 /// Converting to [`Error`] preserves the concrete error in [`Error::KernelTuning`]. Storage and JSON sources compare
@@ -389,6 +387,10 @@ impl KernelTuningRequest {
 /// that can be cancelled should use the same cancellation signal supplied to [`KernelTuner::run`].
 pub trait KernelTuningRunner {
     /// Prepares one candidate outside sample timing, including deterministic input initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of admission, compilation, or input initialization for this schedule.
     fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError>;
 
     /// Submits one equivalent invocation with its actual completion and error chain.
@@ -448,17 +450,16 @@ impl KernelTuningResult {
         if self.record.version != 1
             || self.record.identity_digest != request.identity_digest()
             || self.record.samples.len() != request.candidates.len()
-            || self.record.samples.iter().any(|samples| {
-                samples.len() != request.budget.repeats
-                    || samples.iter().any(|sample| *sample > request.budget.maximum_time)
-            })
+            || self.record.samples.iter().any(|samples| samples.len() != request.budget.repeats)
+            // The experiment expires as soon as its deadline is reached. Even without the time spent preparing
+            // candidates and warming them up, the samples alone must fit strictly inside the budget.
             || self
                 .record
                 .samples
                 .iter()
                 .flatten()
                 .try_fold(Duration::ZERO, |total, sample| total.checked_add(*sample))
-                .is_none_or(|total| total > request.budget.maximum_time)
+                .is_none_or(|total| total >= request.budget.maximum_time)
             || self.record.best_candidate != Self::winner(&self.record.samples)
         {
             return Err(KernelTuningError::Invalid { message: "stale or inconsistent measurement record".into() });
@@ -594,12 +595,13 @@ impl KernelTuner {
             },
         };
         result.validate(request)?;
-        let bytes = serde_json::to_vec(&result.record)?;
-        if bytes.len() > MAXIMUM_RECORD_BYTES {
-            return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
-        }
         validate_tuning_progress(cancelled, started, maximum_time)?;
         if let Some(cache) = &self.cache {
+            let bytes = serde_json::to_vec(&result.record)?;
+            if bytes.len() > MAXIMUM_RECORD_BYTES {
+                return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
+            }
+            validate_tuning_progress(cancelled, started, maximum_time)?;
             cache.put_auxiliary("kernel-tuning-v1", &request.identity, &bytes)?;
         }
         Ok(result)
@@ -661,9 +663,11 @@ impl SessionKernelTuningRunner {
     ///
     /// Returns [`KernelTuningError::Invalid`] if `environment` is empty, `compilation_options` enables profile-guided
     /// optimization, the kernel writes no elements and has no observable effect, the mesh is not a fully addressable
-    /// single process mesh, outer parameters are not arrays, or request construction fails validation. Returns
-    /// [`KernelTuningError::KernelCall`] if the kernel declares unsupported external effects or any input sharding
-    /// violates local shard requirements, and [`KernelTuningError::Execution`] if querying the session target fails.
+    /// single process mesh, the outer parameters are not arrays, or the encoded environment exceeds the identity
+    /// size limit. Returns [`KernelTuningError::KernelCall`] if the kernel declares unsupported external effects or
+    /// any input sharding violates local shard requirements, and [`KernelTuningError::Execution`] if querying the
+    /// session target fails. Propagates the errors of [`KernelTuningRequest::new`], including failures to query a
+    /// compiler configuration key or serialize the request identity.
     #[allow(clippy::too_many_arguments)]
     pub fn new<Extension, Compiler, Adapter>(
         session: &Session,
@@ -736,13 +740,7 @@ impl SessionKernelTuningRunner {
             };
             input_types.push(array_type.clone());
         }
-        let bound_axes = BTreeMap::new();
-        validate_kernel_sharding(&input_types, &bound_axes)?;
-        if let Some(shardings) = compilation_options.input_shardings() {
-            for (index, sharding) in shardings.iter().enumerate() {
-                validate_kernel_input_sharding(index, sharding, &bound_axes)?;
-            }
-        }
+        validate_kernel_input_placements(&input_types, &compilation_options)?;
         let staged_program = kernel_program(kernel.definition(), sharded_input_types)
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
@@ -793,7 +791,8 @@ impl SessionKernelTuningRunner {
         })
     }
 
-    /// Overrides the qualification budget forwarded to [`VerifiedKernel::new`] during per candidate selection.
+    /// Overrides the qualification budget forwarded to [`VerifiedKernel::new`] when selecting each candidate.
+    /// This limit affects verification only, so it leaves the request identity unchanged.
     #[inline]
     pub fn with_maximum_programs(mut self, maximum_programs: usize) -> Self {
         self.state.maximum_programs = maximum_programs;
@@ -813,8 +812,8 @@ impl SessionKernelTuningRunner {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelTuningError::Invalid`] when `seed_identity` is empty or makes the request identity exceed the
-    /// size limit of a measurement record.
+    /// Returns [`KernelTuningError::Invalid`] when `seed_identity` is empty or the resulting request identity exceeds
+    /// its size limit.
     pub fn with_seed_inputs<F>(mut self, seed_identity: &[u8], seed_inputs: F) -> Result<Self, KernelTuningError>
     where
         F: 'static + Send + FnMut(&Session) -> Result<Vec<Array>, Error>,
@@ -867,7 +866,11 @@ impl SessionKernelTuningRunner {
         let started = Instant::now();
         let request = &self.request;
         let mut adapter = SessionKernelTuningRunnerAdapter { request, state: &mut self.state, started, cancelled };
-        tuner.run_from(started, request, &mut adapter, cancelled)
+        let result = tuner.run_from(started, request, &mut adapter, cancelled);
+        // Every submitted trial has completed. A later experiment compiles its own candidates, so only the seed
+        // arrays need to survive this run, including when a trial failed or the caller cancelled it.
+        self.state.prepared_program = None;
+        result
     }
 }
 
@@ -935,7 +938,7 @@ struct SessionKernelTuningRunnerState {
     seed_inputs: Option<Vec<Array>>,
 
     /// Compiled executable for the currently prepared candidate schedule.
-    prepared_program: Option<Arc<CompiledProgram>>,
+    prepared_program: Option<CompiledProgram>,
 }
 
 impl SessionKernelTuningRunnerState {
@@ -1017,6 +1020,9 @@ impl SessionKernelTuningRunnerState {
             }
             .into());
         }
+        // Constructing the binding queries the compiler and adapter again. Check the budget before starting
+        // lowering, which can invoke external compiler processes.
+        validate_tuning_progress(cancelled, started, maximum_time)?;
         let candidate_options = self
             .compilation_options
             .clone()
@@ -1024,8 +1030,7 @@ impl SessionKernelTuningRunnerState {
             .with_kernel_compiler_binding(binding);
         let lowered = self.session.lower_program(&self.staged_program, 0, &candidate_options).map_err(map_xla_error)?;
         validate_tuning_progress(cancelled, started, maximum_time)?;
-        let compiled = Arc::new(self.session.compile_program(&lowered).map_err(map_xla_error)?);
-        self.prepared_program = Some(compiled);
+        self.prepared_program = Some(self.session.compile_program(&lowered).map_err(map_xla_error)?);
         Ok(())
     }
 
@@ -1240,10 +1245,19 @@ fn compute_session_tuning_environment(
     }
     let options_digest: [u8; 32] = hasher.finalize().into();
 
-    let mut encoded = Vec::with_capacity(
-        b"RYFT-SESSION-TUNING-ENV\0".len() + 2 * size_of::<u64>() + environment.len() + pjrt_bytes.len() + 32,
-    );
-    encoded.extend_from_slice(b"RYFT-SESSION-TUNING-ENV\0");
+    let prefix = b"RYFT-SESSION-TUNING-ENV\0";
+    let fixed_length = prefix.len() + 2 * size_of::<u64>() + options_digest.len();
+    let Some(encoded_length) = fixed_length
+        .checked_add(environment.len())
+        .and_then(|length| length.checked_add(pjrt_bytes.len()))
+        .filter(|&length| length <= MAXIMUM_IDENTITY_BYTES)
+    else {
+        return Err(KernelTuningError::Invalid {
+            message: "request identity or sample budget exceeds size limit".into(),
+        });
+    };
+    let mut encoded = Vec::with_capacity(encoded_length);
+    encoded.extend_from_slice(prefix);
     encoded.extend_from_slice(&(environment.len() as u64).to_le_bytes());
     encoded.extend_from_slice(environment);
     encoded.extend_from_slice(&(pjrt_bytes.len() as u64).to_le_bytes());
@@ -1319,8 +1333,12 @@ mod tests {
 
     use super::*;
 
-    /// Minimal compiler whose options and schedules have independent exact identities.
-    struct Compiler;
+    /// Supplies the same configuration key for every schedule so each schedule must contribute its own identity.
+    #[derive(Default)]
+    struct Compiler {
+        /// Optional failure when computing the configuration key.
+        configuration_error: Option<&'static str>,
+    }
 
     impl KernelCompiler for Compiler {
         type Target = Target;
@@ -1346,6 +1364,9 @@ mod tests {
             schedule: &KernelSchedule,
         ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
             let _ = (target, schedule);
+            if let Some(message) = self.configuration_error {
+                return Err(KernelCompilationError::Compiler(io::Error::other(message)));
+            }
             Ok(vec![*options])
         }
 
@@ -1361,13 +1382,19 @@ mod tests {
         }
     }
 
-    /// Explicit local fixture execution target.
-    struct Target;
+    /// Controls admission of the execution facts independently of compiler configuration.
+    enum Target {
+        Accepted,
+        Rejected,
+    }
 
     impl KernelTarget for Target {
         fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
             let _ = facts;
-            Ok(())
+            match self {
+                Self::Accepted => Ok(()),
+                Self::Rejected => Err(KernelCallError::Invalid { message: "target rejected execution facts".into() }),
+            }
         }
     }
 
@@ -1426,6 +1453,23 @@ mod tests {
         }
     }
 
+    /// Supplies unsorted samples with a unique winner for deterministic ranking and cache validation tests.
+    fn measurements(request: &KernelTuningRequest) -> KernelTuningResult {
+        let result = KernelTuningResult {
+            record: MeasurementRecord {
+                version: 1,
+                identity_digest: request.identity_digest(),
+                samples: vec![
+                    vec![Duration::from_nanos(3), Duration::from_nanos(1)],
+                    vec![Duration::from_nanos(1), Duration::from_nanos(2)],
+                ],
+                best_candidate: 1,
+            },
+        };
+        result.validate(request).unwrap();
+        result
+    }
+
     /// Constructs a fingerprinted empty kernel workload without external state or device dependencies.
     fn request() -> KernelTuningRequest {
         request_with_budget(
@@ -1472,8 +1516,8 @@ mod tests {
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         KernelTuningRequest::new(
             &kernel,
-            &Compiler,
-            &Target,
+            &Compiler::default(),
+            &Target::Accepted,
             &options,
             &Adapter(adapter),
             &KernelExecutionFacts::new(
@@ -1497,6 +1541,11 @@ mod tests {
     fn register_noop_handler(client: &Client<'_>) {
         static REGISTRATION: OnceLock<()> = OnceLock::new();
 
+        /// Registers metadata when XLA requests it and reports success without touching the input or output buffers.
+        ///
+        /// # Safety
+        ///
+        /// XLA must supply a valid call frame for the duration of this callback.
         unsafe extern "C" fn noop_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
             if let Ok(frame) = unsafe { FfiCallFrame::from_c_api(call_frame) } {
                 let _ = frame.register_metadata(FfiTypeId::default());
@@ -1645,7 +1694,7 @@ mod tests {
             compilation_options,
             kernel,
             CountingCompiler { compiled_schedules, dynamic_tag: Arc::new(AtomicU8::new(1)) },
-            Target,
+            Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             environment,
@@ -1674,6 +1723,29 @@ mod tests {
         }
     }
 
+    /// Checks that each wrapper of a kernel call error preserves the same classification and error identity.
+    fn check_kernel_call_errors(map: fn(Error) -> KernelTuningError, expected_compiler_error: KernelTuningError) {
+        let runtime = KernelCallError::from(PjrtError::internal("runtime failure"));
+        let platform = KernelCallError::Platform(Arc::new(io::Error::other("platform failure")));
+        let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        let r#type = KernelCallError::from(TypeError::invalid("type mismatch"));
+        let invalid = KernelCallError::Invalid { message: "invalid launch payload".into() };
+        let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
+        let compiler = KernelCallError::Compiler(Arc::new(io::Error::other("compiler failure")));
+        let wrappers: [fn(KernelCallError) -> Error; 4] = [
+            Error::from,
+            Error::custom,
+            |error| Error::from(ProgramError::custom(error)),
+            |error| Error::from(ProgramError::from(Error::from(error))),
+        ];
+        for wrap in wrappers {
+            for preserved in [&runtime, &platform, &payload, &r#type, &invalid, &unsupported] {
+                assert_eq!(map(wrap(preserved.clone())), KernelTuningError::KernelCall(preserved.clone()));
+            }
+            assert_eq!(map(wrap(compiler.clone())), expected_compiler_error);
+        }
+    }
+
     #[test]
     fn test_kernel_tuning_error() {
         let invalid = KernelTuningError::Invalid { message: "bad budget".into() };
@@ -1684,7 +1756,9 @@ mod tests {
         let execution = KernelTuningError::Execution { message: "launch failed".into() };
         let kernel_call = KernelTuningError::from(KernelCallError::Invalid { message: "bad call".into() });
         let storage = KernelTuningError::from(io::Error::other("disk full"));
-        let payload = KernelTuningError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        let source = serde_json::from_str::<u8>("x").unwrap_err();
+        let expected_payload = source.to_string();
+        let payload = KernelTuningError::from(source);
 
         assert_eq!(invalid.to_string(), "invalid kernel tuning request: bad budget");
         assert_eq!(busy.to_string(), "kernel tuner is busy");
@@ -1694,9 +1768,9 @@ mod tests {
         assert_eq!(execution.to_string(), "kernel tuning execution failed: launch failed");
         assert_eq!(kernel_call.to_string(), "invalid kernel custom call: bad call");
         assert_eq!(storage.to_string(), "disk full");
-        assert!(payload.to_string().contains("expected"));
-        assert!(format!("{busy:?}").contains("Busy"));
-        assert!(format!("{storage:?}").contains("Storage"));
+        assert_eq!(payload.to_string(), expected_payload);
+        assert_eq!(format!("{busy:?}"), "Busy");
+        assert_eq!(format!("{storage:?}"), format!("Storage({:?})", io::Error::other("disk full")));
 
         let variants = [
             invalid.clone(),
@@ -1745,19 +1819,23 @@ mod tests {
     #[test]
     fn test_kernel_tuning_budget_new() {
         let budget = KernelTuningBudget::new(2, 0, 3, Duration::from_secs(1)).unwrap();
-        assert_eq!(budget.maximum_candidates(), 2);
-        assert_eq!(budget.warmups(), 0);
-        assert_eq!(budget.repeats(), 3);
-        assert_eq!(budget.maximum_time(), Duration::from_secs(1));
-
-        // `Copy`, equality, and hashing follow value semantics.
+        let budgets = HashMap::from([(budget, "small")]);
+        assert_eq!(budgets.get(&budget), Some(&"small"));
         let copied = budget;
         assert_eq!(budget, copied);
         assert_eq!(hash_of(&budget), hash_of(&copied));
         assert_ne!(budget, KernelTuningBudget::new(3, 0, 3, Duration::from_secs(1)).unwrap());
 
         // Exact maximum total sample boundary succeeds, while exceeding `MAXIMUM_TOTAL_SAMPLES` fails.
-        assert!(KernelTuningBudget::new(100, 0, 1000, Duration::from_secs(1)).is_ok());
+        assert_eq!(
+            KernelTuningBudget::new(100, 0, 1000, Duration::from_secs(1)),
+            Ok(KernelTuningBudget {
+                maximum_candidates: 100,
+                warmups: 0,
+                repeats: 1000,
+                maximum_time: Duration::from_secs(1),
+            }),
+        );
         for (candidates, warmups, repeats, time) in [
             (0, 0, 1, 1),
             (257, 0, 1, 1),
@@ -1777,112 +1855,57 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_tuning_budget_maximum_candidates() {
+        let budget = KernelTuningBudget::new(256, 0, 1, Duration::from_secs(1)).unwrap();
+        assert_eq!(budget.maximum_candidates(), 256);
+    }
+
+    #[test]
+    fn test_kernel_tuning_budget_warmups() {
+        for warmups in [0, 1000] {
+            let budget = KernelTuningBudget::new(1, warmups, 1, Duration::from_secs(1)).unwrap();
+            assert_eq!(budget.warmups(), warmups);
+        }
+    }
+
+    #[test]
+    fn test_kernel_tuning_budget_repeats() {
+        let budget = KernelTuningBudget::new(1, 0, 1000, Duration::from_secs(1)).unwrap();
+        assert_eq!(budget.repeats(), 1000);
+    }
+
+    #[test]
+    fn test_kernel_tuning_budget_maximum_time() {
+        let budget = KernelTuningBudget::new(1, 0, 1, Duration::from_nanos(1)).unwrap();
+        assert_eq!(budget.maximum_time(), Duration::from_nanos(1));
+    }
+
+    #[test]
     fn test_kernel_tuning_request_new() {
         let first = request();
         let second = request();
         assert_eq!(first, second);
-        assert_eq!(first.identity, second.identity);
-        assert_eq!(first.candidates(), second.candidates());
-        assert_eq!(first.budget(), second.budget());
         assert!(first.identity.len() < MAXIMUM_IDENTITY_BYTES);
+
+        // Even with identical compiler keys, candidate order and the measurement budget affect cache identity.
+        let mut reversed = first.candidates.clone();
+        reversed.reverse();
+        let reordered = request_with(1, 2, "1", b"empty-workload", reversed).unwrap();
+        assert_ne!(first.identity, reordered.identity);
+        let longer = request_with_budget(
+            1,
+            2,
+            "1",
+            b"empty-workload",
+            first.candidates.clone(),
+            KernelTuningBudget::new(2, 1, 2, Duration::from_secs(11)).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(first.identity, longer.identity);
     }
 
     #[test]
-    fn test_kernel_tuning_request_new_identity_and_search_validation() {
-        /// Rejects every execution target admission check.
-        struct RejectingTarget;
-
-        impl KernelTarget for RejectingTarget {
-            fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
-                let _ = facts;
-                Err(KernelCallError::Invalid { message: "target rejected execution facts".into() })
-            }
-        }
-
-        /// Fails configuration-key queries to verify compiler error propagation in [`KernelTuningRequest::new`].
-        struct FailingKeyCompiler;
-
-        impl KernelCompiler for FailingKeyCompiler {
-            type Target = Target;
-            type Options = u8;
-            type Output = ();
-            type Error = io::Error;
-
-            fn admit(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &Target,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Self::Error>> {
-                let _ = (kernel, target, options, schedule);
-                Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &Target,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-                let _ = (target, options, schedule);
-                Err(KernelCompilationError::Compiler(io::Error::other("broken compiler key")))
-            }
-
-            fn compile(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &Target,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Self::Error>> {
-                let _ = (kernel, target, options, schedule);
-                Ok(())
-            }
-        }
-
-        /// Compiler paired with [`RejectingTarget`].
-        struct RejectingTargetCompiler;
-
-        impl KernelCompiler for RejectingTargetCompiler {
-            type Target = RejectingTarget;
-            type Options = u8;
-            type Output = ();
-            type Error = io::Error;
-
-            fn admit(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &RejectingTarget,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Self::Error>> {
-                let _ = (kernel, target, options, schedule);
-                Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &RejectingTarget,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-                let _ = (target, options, schedule);
-                Ok(vec![1])
-            }
-
-            fn compile(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &RejectingTarget,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Self::Error>> {
-                let _ = (kernel, target, options, schedule);
-                Ok(())
-            }
-        }
-
+    fn test_kernel_tuning_request_new_identity() {
         let baseline = request();
         for (options, adapter, platform, environment) in [
             (3, 2, "1", b"empty-workload".as_slice()),
@@ -1894,6 +1917,10 @@ mod tests {
             assert_ne!(baseline, changed);
             assert_ne!(baseline.identity, changed.identity);
         }
+    }
+
+    #[test]
+    fn test_kernel_tuning_request_new_search_validation() {
         assert!(matches!(
             request_with(1, 2, "1", b"workload", vec![]),
             Err(KernelTuningError::Invalid { message })
@@ -1942,8 +1969,8 @@ mod tests {
         assert!(matches!(
             KernelTuningRequest::new(
                 &kernel,
-                &RejectingTargetCompiler,
-                &RejectingTarget,
+                &Compiler::default(),
+                &Target::Rejected,
                 &1,
                 &Adapter(2),
                 &facts,
@@ -1957,8 +1984,8 @@ mod tests {
         assert!(matches!(
             KernelTuningRequest::new(
                 &kernel,
-                &FailingKeyCompiler,
-                &Target,
+                &Compiler { configuration_error: Some("broken compiler key") },
+                &Target::Accepted,
                 &1,
                 &Adapter(2),
                 &facts,
@@ -1966,7 +1993,7 @@ mod tests {
                 vec![KernelSchedule::default()],
                 budget,
             ),
-            Err(KernelTuningError::Compiler { message }) if message.contains("broken compiler key"),
+            Err(KernelTuningError::Compiler { message }) if message == "broken compiler key",
         ));
     }
 
@@ -2000,39 +2027,49 @@ mod tests {
 
     #[test]
     fn test_kernel_tuning_result_samples() {
-        let request = request();
-        let result = KernelTuner::new(None).run(&request, &mut Runner::default(), &AtomicBool::new(false)).unwrap();
-        assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
-        assert_eq!(result.best_samples().len(), 2);
+        assert_eq!(
+            measurements(&request()).samples(),
+            &[
+                vec![Duration::from_nanos(3), Duration::from_nanos(1)],
+                vec![Duration::from_nanos(1), Duration::from_nanos(2)],
+            ],
+        );
     }
 
     #[test]
     fn test_kernel_tuning_result_best_candidate() {
+        assert_eq!(measurements(&request()).best_candidate(), 1);
+        // Equal upper medians retain caller order even if the second candidate has a smaller minimum.
+        let samples =
+            [vec![Duration::from_nanos(2), Duration::from_nanos(2)], vec![Duration::ZERO, Duration::from_nanos(2)]];
+        assert_eq!(KernelTuningResult::winner(&samples), 0);
+    }
+
+    #[test]
+    fn test_kernel_tuning_result_best_samples() {
+        assert_eq!(measurements(&request()).best_samples(), &[Duration::from_nanos(1), Duration::from_nanos(2)]);
+    }
+
+    #[test]
+    fn test_kernel_tuning_result_best_schedule() {
         let request = request();
+        let result = measurements(&request);
         let other = request_with(3, 2, "1", b"empty-workload", request.candidates().to_vec()).unwrap();
-        // Persisted data written by hand tests ranking and accessors only, and these values are never presented as
-        // measured execution.
-        let result = KernelTuningResult {
-            record: MeasurementRecord {
-                version: 1,
-                identity_digest: request.identity_digest(),
-                samples: vec![
-                    vec![Duration::from_nanos(1), Duration::from_nanos(3)],
-                    vec![Duration::from_nanos(2), Duration::from_nanos(2)],
-                ],
-                best_candidate: 1,
-            },
-        };
-        result.validate(&request).unwrap();
-        assert_eq!(result.best_candidate(), 1);
-        assert_eq!(result.best_samples(), &[Duration::from_nanos(2), Duration::from_nanos(2)]);
         assert_eq!(result.best_schedule(&request), Some(&request.candidates()[1]));
         assert_eq!(result.best_schedule(&other), None);
+    }
+
+    #[test]
+    fn test_kernel_tuning_result_median_duration() {
+        let result = measurements(&request());
         assert_eq!(result.median_duration(0), Some(Duration::from_nanos(3)));
         assert_eq!(result.median_duration(1), Some(Duration::from_nanos(2)));
         assert_eq!(result.median_duration(2), None);
-        assert_eq!(result.best_median_duration(), Duration::from_nanos(2));
-        assert_eq!(KernelTuningResult::winner(&[vec![Duration::ZERO], vec![Duration::ZERO]]), 0);
+    }
+
+    #[test]
+    fn test_kernel_tuning_result_best_median_duration() {
+        assert_eq!(measurements(&request()).best_median_duration(), Duration::from_nanos(2));
     }
 
     #[test]
@@ -2082,42 +2119,33 @@ mod tests {
         let tuner = KernelTuner::new(Some(cache.clone()));
         assert_eq!(tuner.load(&request).unwrap(), None);
         let result = tuner.run(&request, &mut Runner::default(), &AtomicBool::new(false)).unwrap();
-        assert_eq!(tuner.load(&request).unwrap(), Some(result.clone()));
+        assert_eq!(tuner.load(&request), Ok(Some(result)));
 
-        let mut stale = result.clone();
-        stale.record.version = 2;
-        cache
-            .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&stale.record).unwrap())
-            .unwrap();
-        assert!(matches!(
-            tuner.load(&request),
-            Err(KernelTuningError::Invalid { message })
-                if message == "stale or inconsistent measurement record",
-        ));
+        // All of these payloads have a valid checksum. Loading still checks identity, sample counts, timing,
+        // and the recorded winner before returning any measurements.
+        let reject = |record: MeasurementRecord| {
+            cache
+                .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&record).unwrap())
+                .unwrap();
+            assert_eq!(
+                tuner.load(&request),
+                Err(KernelTuningError::Invalid { message: "stale or inconsistent measurement record".into() }),
+            );
+        };
+        let valid = measurements(&request).record;
+        reject(MeasurementRecord { version: 2, ..valid.clone() });
+        reject(MeasurementRecord { identity_digest: "0".repeat(64), ..valid.clone() });
+        reject(MeasurementRecord { best_candidate: 0, ..valid.clone() });
+        reject(MeasurementRecord { best_candidate: usize::MAX, ..valid.clone() });
+        reject(MeasurementRecord { samples: Vec::new(), ..valid.clone() });
+        reject(MeasurementRecord { samples: vec![Vec::new(), Vec::new()], ..valid.clone() });
 
-        let mut wrong_digest = result.clone();
-        wrong_digest.record.identity_digest = "0".repeat(64);
-        cache
-            .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&wrong_digest.record).unwrap())
-            .unwrap();
-        assert!(matches!(
-            tuner.load(&request),
-            Err(KernelTuningError::Invalid { message })
-                if message == "stale or inconsistent measurement record",
-        ));
+        // The submission through completion times alone exhaust the deadline exactly. Each sample is shorter
+        // than the deadline, and the winner is correct for this tie.
+        let sample = request.budget.maximum_time / 4;
+        reject(MeasurementRecord { samples: vec![vec![sample; 2]; 2], best_candidate: 0, ..valid.clone() });
+        reject(MeasurementRecord { samples: vec![vec![Duration::MAX; 2]; 2], best_candidate: 0, ..valid });
 
-        stale.record.version = 1;
-        stale.record.samples =
-            vec![vec![request.budget.maximum_time; request.budget.repeats]; request.candidates.len()];
-        stale.record.best_candidate = 0;
-        cache
-            .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&stale.record).unwrap())
-            .unwrap();
-        assert!(matches!(
-            tuner.load(&request),
-            Err(KernelTuningError::Invalid { message })
-                if message == "stale or inconsistent measurement record",
-        ));
         cache.put_auxiliary("kernel-tuning-v1", &request.identity, b"corrupt").unwrap();
         assert!(matches!(tuner.load(&request), Err(KernelTuningError::Payload(error)) if error.is_syntax()));
         cache
@@ -2136,6 +2164,7 @@ mod tests {
         let result = KernelTuner::new(None).run(&request, &mut runner, &AtomicBool::new(false)).unwrap();
         assert_eq!(runner.schedules, request.candidates);
         assert_eq!(runner.completed.load(Ordering::SeqCst), 6);
+        assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
         result.validate(&request).unwrap();
     }
 
@@ -2172,8 +2201,7 @@ mod tests {
         )
         .unwrap();
         let mut runner = Runner::default();
-        let started = Instant::now();
-        thread::sleep(Duration::from_millis(5));
+        let started = Instant::now() - request.budget.maximum_time;
         assert!(matches!(
             tuner.run_from(started, &request, &mut runner, &AtomicBool::new(false)),
             Err(KernelTuningError::Timeout),
@@ -2225,7 +2253,7 @@ mod tests {
 
             fn execute(&mut self) -> Execution<(), KernelTuningError> {
                 Execution::pending(Ok(()), ReferenceCompletion::ready(Err("execution failed".into())), |message| {
-                    KernelTuningError::Invalid { message: message.to_string() }
+                    KernelTuningError::Execution { message: message.to_string() }
                 })
             }
         }
@@ -2233,11 +2261,10 @@ mod tests {
         let tuner = KernelTuner::new(Some(Arc::new(DiskCache::open(directory.path()).unwrap())));
         let request = request();
         let previous = tuner.run(&request, &mut Runner::default(), &AtomicBool::new(false)).unwrap();
-        assert!(matches!(
+        assert_eq!(
             tuner.run(&request, &mut FailedRunner, &AtomicBool::new(false)),
-            Err(KernelTuningError::Invalid { message })
-                if message == "execution failed",
-        ));
+            Err(KernelTuningError::Execution { message: "execution failed".into() }),
+        );
         assert_eq!(tuner.load(&request).unwrap(), Some(previous));
     }
 
@@ -2287,7 +2314,7 @@ mod tests {
             fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError> {
                 let _ = schedule;
                 self.entered.send(()).unwrap();
-                self.release.recv().unwrap();
+                self.release.recv_timeout(Duration::from_secs(10)).unwrap();
                 Ok(())
             }
 
@@ -2309,7 +2336,7 @@ mod tests {
                     &AtomicBool::new(false),
                 )
             });
-            entered_receiver.recv().unwrap();
+            entered_receiver.recv_timeout(request.budget.maximum_time()).unwrap();
             assert!(matches!(
                 tuner.run(request, &mut Runner::default(), &AtomicBool::new(false)),
                 Err(KernelTuningError::Busy),
@@ -2344,10 +2371,16 @@ mod tests {
         assert!(runner.state.prepared_program.is_none());
         assert_eq!(runner.state.input_types, vec![ArrayType::scalar(DataType::F32); 2]);
         assert_eq!(runner.base_identity, runner.request().identity);
-        let debug = format!("{runner:?}");
-        assert!(debug.contains("SessionKernelTuningRunner"));
-        assert!(debug.contains("has_seed_inputs: false"));
-        assert!(debug.contains("has_prepared_program: false"));
+        assert_eq!(
+            format!("{runner:?}"),
+            format!(
+                "SessionKernelTuningRunner {{ request: {:?}, input_types: {:?}, maximum_programs: {}, \
+                 has_seed_generator: false, has_seed_inputs: false, has_prepared_program: false, .. }}",
+                runner.request(),
+                runner.state.input_types,
+                DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+            ),
+        );
     }
 
     #[test]
@@ -2460,16 +2493,15 @@ mod tests {
             .unwrap();
             let logical_mesh = two_device_mesh.logical_mesh().clone();
             let partitioned = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-            assert!(matches!(
-                runner(
-                    &two_device_session,
-                    CompilationOptions::new(two_device_mesh.clone()).with_input_shardings(vec![partitioned]),
-                    &vector_kernel,
-                    b"partitioned-input",
-                ),
-                Err(KernelTuningError::KernelCall(KernelCallError::Invalid { message }))
-                    if message == unbound_kernel_axis_message(0, "x"),
-            ));
+            let options = CompilationOptions::new(two_device_mesh.clone());
+            let placement = options.clone().with_input_placements(vec![Some(partitioned.clone())].into());
+            for options in [options.with_input_shardings(vec![partitioned]), placement.clone()] {
+                assert!(matches!(
+                    runner(&two_device_session, options, &vector_kernel, b"partitioned-input"),
+                    Err(KernelTuningError::KernelCall(KernelCallError::Invalid { message }))
+                        if message == unbound_kernel_axis_message(0, "x"),
+                ));
+            }
             let unconstrained = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::Unconstrained]).unwrap();
             assert!(matches!(
                 runner(
@@ -2510,121 +2542,71 @@ mod tests {
                         if message == unbound_kernel_axis_message(0, "x"),
                 ));
             } else {
+                // Explicit replication supersedes the placement inherited from specialization.
                 let replicated = Sharding::replicated(logical_mesh, 1);
                 let mut replicated_runner = runner(
                     &two_device_session,
-                    CompilationOptions::new(two_device_mesh).with_input_shardings(vec![replicated]),
+                    placement.with_input_shardings(vec![replicated]),
                     &vector_kernel,
                     b"replicated-input",
                 )
                 .unwrap();
-                assert!(replicated_runner.tune(&KernelTuner::new(None), &AtomicBool::new(false)).is_ok());
+                let result = replicated_runner.tune(&KernelTuner::new(None), &AtomicBool::new(false)).unwrap();
+                assert_eq!(result.best_schedule(replicated_runner.request()), Some(&candidates[0]));
             }
         }
     }
 
     #[test]
-    fn test_session_kernel_tuning_runner_new_rejects_removed_kernel_call() {
+    fn test_session_kernel_tuning_runner_new_rejects_unobservable_calls() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
 
-        // A kernel whose only parameter is `ReadOnly` and whose body is empty has no outputs or effects, so lowering
-        // removes its pure, unused call before kernel selection, and no trial would run the kernel.
-        let call = KernelCallOperation::new(
+        // Lowering removes an unused pure call. A read keeps the call through lowering, but discharging the
+        // reference leaves a pure custom call with no outputs, which XLA can remove.
+        let read_only = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
         )
         .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
-        assert!(matches!(
-            session_runner(
-                &session,
-                CompilationOptions::new(mesh),
-                &kernel,
-                b"removed-kernel-call",
-                session_candidates(),
-                KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
-                Arc::new(Mutex::new(Vec::new())),
-            ),
-            Err(KernelTuningError::Invalid { message })
-                if message == "kernel writes no element of a parameter and has no observable effect, so its \
-                               schedules cannot be measured",
-        ));
-    }
-
-    #[test]
-    fn test_session_kernel_tuning_runner_new_rejects_discharged_kernel_call() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-
-        // A kernel that only reads its `ReadOnly` parameter keeps its call through lowering, because the read is a
-        // reference effect. `CompiledKernel` discharges it, leaving a custom call without outputs or effects that XLA
-        // removes, so no trial would run the kernel.
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+        let unused: KernelDefinition = KernelDefinition::trace(read_only.clone(), |_| Ok(())).unwrap();
+        let discharged = KernelDefinition::trace(read_only, |(references, _)| {
             references[0].read()?;
             Ok(())
         })
         .unwrap();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
-        assert!(matches!(
-            session_runner(
-                &session,
-                CompilationOptions::new(mesh),
-                &kernel,
-                b"discharged-kernel-call",
-                session_candidates(),
-                KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
-                Arc::new(Mutex::new(Vec::new())),
-            ),
-            Err(KernelTuningError::Invalid { message })
-                if message == "kernel writes no element of a parameter and has no observable effect, so its \
-                               schedules cannot be measured",
-        ));
-    }
 
-    #[test]
-    fn test_session_kernel_tuning_runner_new_rejects_empty_result_kernel_call() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-
-        // A kernel whose only result is an empty array writes no element. XLA computes an empty result without the
-        // custom call and removes it, so no trial would run the kernel.
+        // XLA also computes empty results without running the kernel.
         let empty = ArrayType::new_static(DataType::F32, [0]);
-        let call = KernelCallOperation::new(
+        let write_only = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(empty.clone(), KernelParameterAccess::WriteOnly).unwrap()],
         )
         .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+        let empty_result = KernelDefinition::trace(write_only, |(references, _)| {
             let zero = references[0].context().zero(&empty.clone().into())?;
-            references[0].write(&zero)?;
-            Ok(())
+            references[0].write(&zero)
         })
         .unwrap();
-        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
-        assert!(matches!(
-            session_runner(
-                &session,
-                CompilationOptions::new(mesh),
-                &kernel,
-                b"empty-result-kernel-call",
-                session_candidates(),
-                KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
-                Arc::new(Mutex::new(Vec::new())),
-            ),
-            Err(KernelTuningError::Invalid { message })
-                if message == "kernel writes no element of a parameter and has no observable effect, so its \
-                               schedules cannot be measured",
-        ));
+
+        for definition in [unused, discharged, empty_result] {
+            let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+            assert!(matches!(
+                session_runner(
+                    &session,
+                    CompilationOptions::new(mesh.clone()),
+                    &kernel,
+                    b"unobservable-kernel-call",
+                    session_candidates(),
+                    KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
+                    Arc::new(Mutex::new(Vec::new())),
+                ),
+                Err(KernelTuningError::Invalid { message })
+                    if message == "kernel writes no element of a parameter and has no observable effect, so its \
+                                   schedules cannot be measured",
+            ));
+        }
     }
 
     #[test]
@@ -2721,7 +2703,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runner.state.maximum_programs, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS);
-        assert_eq!(runner.with_maximum_programs(3).state.maximum_programs, 3);
+        let request = runner.request().clone();
+        let runner = runner.with_maximum_programs(3);
+        assert_eq!(runner.state.maximum_programs, 3);
+        assert_eq!(runner.request(), &request);
     }
 
     #[test]
@@ -2741,7 +2726,7 @@ mod tests {
         let runner = || {
             session_runner(
                 &session,
-                CompilationOptions::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()).with_donation_flags(vec![true, true]),
                 &kernel,
                 b"seed-workload",
                 vec![session_candidates()[0]],
@@ -2765,8 +2750,13 @@ mod tests {
         assert_eq!(tuner.load(second_runner.request()).unwrap(), None);
         assert_eq!(tuner.load(default_runner.request()).unwrap(), None);
 
-        // Replacing the generator replaces its identity rather than extending it, and discards materialized seeds.
-        assert!(first_runner.state.seed_inputs.is_some());
+        // Both inputs remain readable even though the caller's compilation options requested donation.
+        let seeds = first_runner.state.seed_inputs.as_ref().unwrap();
+        assert_eq!(seeds.len(), 2);
+        assert_eq!(seeds[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0f32]);
+        assert_eq!(seeds[1].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0f32]);
+
+        // Replacing the generator replaces its identity and discards the previous seed arrays.
         let replaced_runner = first_runner
             .with_seed_inputs(b"fives-and-sixes", scalar_seed_inputs(mesh.clone(), [5.0, 6.0]))
             .unwrap();
@@ -2838,7 +2828,12 @@ mod tests {
         let result = mixed_runner.tune(&tuner, &AtomicBool::new(false)).unwrap();
         assert_eq!(*compiled_schedules.lock().unwrap(), session_candidates());
         assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
-        assert_eq!(tuner.load(mixed_runner.request()).unwrap(), Some(result));
+        assert_eq!(tuner.load(mixed_runner.request()), Ok(Some(result)));
+        assert!(mixed_runner.state.prepared_program.is_none());
+        assert_eq!(
+            mixed_runner.state.execute_candidate().r#await(),
+            Err(KernelTuningError::Invalid { message: "no candidate executable has been prepared".into() }),
+        );
 
         // A kernel with only a `WriteOnly` parameter has no outer inputs and tunes cleanly.
         let write_only_call = KernelCallOperation::new(
@@ -2863,7 +2858,9 @@ mod tests {
             Arc::new(Mutex::new(Vec::new())),
         )
         .unwrap();
-        assert!(write_only_runner.tune(&tuner, &AtomicBool::new(false)).is_ok());
+        let result = write_only_runner.tune(&tuner, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.best_samples().len(), budget.repeats());
+        assert_eq!(write_only_runner.state.seed_inputs.as_ref().unwrap().len(), 0);
     }
 
     #[test]
@@ -2937,7 +2934,7 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
             &kernel,
             AdmitAndCompileCompiler { calls: Arc::clone(&calls) },
-            Target,
+            Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             b"admit-and-compile-uncached",
@@ -2947,7 +2944,8 @@ mod tests {
         .unwrap()
         .with_seed_inputs(b"ones-and-twos", scalar_seed_inputs(mesh, [1.0, 2.0]))
         .unwrap();
-        assert!(runner.tune(&KernelTuner::new(None), &AtomicBool::new(false)).is_ok());
+        let result = runner.tune(&KernelTuner::new(None), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.samples().len(), session_candidates().len());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         // Trial executables bypass the compilation cache of the session.
         assert_eq!(session.compilation_cache().statistics().compilations, 0);
@@ -2976,7 +2974,7 @@ mod tests {
                     compiled_schedules: Arc::clone(&compiled_schedules),
                     dynamic_tag: Arc::clone(&compiler_drift),
                 },
-                Target,
+                Target::Accepted,
                 7,
                 DynamicAdapter { tag: Arc::clone(&adapter_drift) },
                 b"configuration-drift",
@@ -2995,6 +2993,38 @@ mod tests {
             ));
             assert!(compiled_schedules.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn test_session_kernel_tuning_runner_tune_cancelled_during_binding() {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let definition = mixed_kernel_definition();
+        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+        let compiled_schedules = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = session_runner(
+            &session,
+            CompilationOptions::new(domain_mesh(client, "x", 1)),
+            &kernel,
+            b"cancelled-during-binding",
+            session_candidates(),
+            KernelTuningBudget::new(2, 0, 1, Duration::from_secs(10)).unwrap(),
+            Arc::clone(&compiled_schedules),
+        )
+        .unwrap();
+
+        // Cancellation during configuration queries must prevent lowering from invoking the compiler.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let binding_factory = runner.state.binding_factory;
+        runner.state.binding_factory = Box::new(move |schedule, maximum_programs| {
+            let binding = binding_factory(schedule, maximum_programs)?;
+            signal.store(true, Ordering::Release);
+            Ok(binding)
+        });
+        assert_eq!(runner.tune(&KernelTuner::new(None), &cancelled), Err(KernelTuningError::Cancelled));
+        assert!(compiled_schedules.lock().unwrap().is_empty());
+        assert!(runner.state.prepared_program.is_none());
     }
 
     #[test]
@@ -3064,7 +3094,7 @@ mod tests {
             compilation_options,
             &kernel,
             CancellingCompiler { cancelled: Arc::clone(&cancelled) },
-            Target,
+            Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             b"cancelled-kernel-compilation",
@@ -3135,7 +3165,7 @@ mod tests {
             CompilationOptions::new(mesh),
             &kernel,
             SecondCandidateFailingCompiler,
-            Target,
+            Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             b"clear-prepared-program",
@@ -3145,7 +3175,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             runner.tune(&KernelTuner::new(None), &AtomicBool::new(false)),
-            Err(KernelTuningError::Compiler { message }) if message.contains("second candidate failed"),
+            Err(KernelTuningError::Compiler { message }) if message == "second candidate failed",
         ));
         assert!(runner.state.prepared_program.is_none());
     }
@@ -3159,15 +3189,15 @@ mod tests {
         let tuner = KernelTuner::new(None);
         let definition = mixed_kernel_definition();
         let kernel = VerifiedKernel::new(&definition, 16).unwrap();
-        let runner = |environment: &[u8], maximum_time, compiled_schedules| {
+        let runner = |session: &Session, environment: &[u8]| {
             session_runner(
-                &session,
+                session,
                 CompilationOptions::new(mesh.clone()),
                 &kernel,
                 environment,
                 vec![session_candidates()[0]],
-                KernelTuningBudget::new(2, 0, 1, maximum_time).unwrap(),
-                compiled_schedules,
+                KernelTuningBudget::new(2, 0, 1, Duration::from_secs(5)).unwrap(),
+                Arc::new(Mutex::new(Vec::new())),
             )
             .unwrap()
         };
@@ -3176,37 +3206,31 @@ mod tests {
         // outer session has no mesh or carries a differently named mesh on the same device.
         let different_session = session.with_device_mesh(domain_mesh(client, "y", 1));
         for base_session in [&session, &different_session] {
-            let mut placed_seed_runner = session_runner(
-                base_session,
-                CompilationOptions::new(mesh.clone()),
-                &kernel,
-                b"placed-seed-session",
-                vec![session_candidates()[0]],
-                KernelTuningBudget::new(2, 0, 1, Duration::from_secs(5)).unwrap(),
-                Arc::new(Mutex::new(Vec::new())),
-            )
-            .unwrap()
-            .with_seed_inputs(b"session-mesh-seeds", |seed_session| {
-                let mut inputs = Vec::with_capacity(2);
-                for value in [1.0f32, 2.0] {
-                    inputs.push(Array::from_host_buffer(
-                        seed_session,
-                        ArrayType::scalar(DataType::F32),
-                        None,
-                        None,
-                        value.to_ne_bytes(),
-                    )?);
-                }
-                Ok(inputs)
-            })
-            .unwrap();
-            assert!(placed_seed_runner.tune(&tuner, &AtomicBool::new(false)).is_ok());
+            let mut placed_seed_runner = runner(base_session, b"placed-seed-session")
+                .with_seed_inputs(b"session-mesh-seeds", |seed_session| {
+                    let mut inputs = Vec::with_capacity(2);
+                    for value in [1.0f32, 2.0] {
+                        inputs.push(Array::from_host_buffer(
+                            seed_session,
+                            ArrayType::scalar(DataType::F32),
+                            None,
+                            None,
+                            value.to_ne_bytes(),
+                        )?);
+                    }
+                    Ok(inputs)
+                })
+                .unwrap();
+            placed_seed_runner.tune(&tuner, &AtomicBool::new(false)).unwrap();
+            for seed in placed_seed_runner.state.seed_inputs.as_ref().unwrap() {
+                assert_eq!(seed.mesh(), &mesh);
+            }
         }
 
         // Seed generation runs inside the cancellation check of `KernelTuner::run` rather than during construction.
         let cancelled_invocations = Arc::new(AtomicUsize::new(0));
         let cancelled_generator_invocations = Arc::clone(&cancelled_invocations);
-        let mut cancelled_runner = runner(b"cancelled-seed", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
+        let mut cancelled_runner = runner(&session, b"cancelled-seed")
             .with_seed_inputs(b"empty", move |_| {
                 cancelled_generator_invocations.fetch_add(1, Ordering::SeqCst);
                 Ok(Vec::new())
@@ -3218,7 +3242,7 @@ mod tests {
         // Wrong seed count, mismatched array type, foreign PJRT client, and mismatched mesh are rejected as invalid
         // tuning requests.
         let wrong_count_mesh = mesh.clone();
-        let mut wrong_count_runner = runner(b"wrong-count", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
+        let mut wrong_count_runner = runner(&session, b"wrong-count")
             .with_seed_inputs(b"one-seed", move |session| {
                 Ok(vec![Array::from_host_buffer(
                     session,
@@ -3242,7 +3266,7 @@ mod tests {
             "runtime input type `{expected_wrong_type}` does not refine declared type `{}`",
             ArrayType::scalar(DataType::F32),
         );
-        let mut wrong_type_runner = runner(b"wrong-type", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
+        let mut wrong_type_runner = runner(&session, b"wrong-type")
             .with_seed_inputs(b"i32-seeds", move |session| {
                 Ok(vec![
                     Array::from_host_buffer(
@@ -3271,7 +3295,7 @@ mod tests {
         let foreign_mesh = domain_mesh(foreign_client, "x", 1);
         let foreign_session = Session::builder().client(foreign_client).build().unwrap();
         let mut foreign_seed_inputs = scalar_seed_inputs(foreign_mesh, [1.0, 2.0]);
-        let mut wrong_client_runner = runner(b"wrong-client", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
+        let mut wrong_client_runner = runner(&session, b"wrong-client")
             .with_seed_inputs(b"foreign-client", move |_| foreign_seed_inputs(&foreign_session))
             .unwrap();
         assert!(matches!(
@@ -3281,7 +3305,7 @@ mod tests {
         ));
 
         let different_mesh = domain_mesh(client, "other", 1);
-        let mut wrong_mesh_runner = runner(b"wrong-mesh", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
+        let mut wrong_mesh_runner = runner(&session, b"wrong-mesh")
             .with_seed_inputs(b"other-mesh", scalar_seed_inputs(different_mesh, [1.0, 2.0]))
             .unwrap();
         assert!(matches!(
@@ -3289,75 +3313,118 @@ mod tests {
             Err(KernelTuningError::Invalid { message })
                 if message == "seed input array mesh differs from the tuning compilation options mesh",
         ));
+    }
 
-        // A failed seed generator call is an execution failure, and the generator is retained so that the next `tune`
-        // call retries it instead of falling back to the default zero seed inputs.
+    #[test]
+    fn test_session_kernel_tuning_runner_tune_retries_failed_seed_generation() {
+        let client = cpu_client(1);
+        register_noop_handler(client);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let tuner = KernelTuner::new(None);
+        let definition = mixed_kernel_definition();
+        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+
+        // A failed generator remains installed so the next tuning run retries the same seed workload.
         let retry_attempts = Arc::new(AtomicUsize::new(0));
         let retry_generator_attempts = Arc::clone(&retry_attempts);
         let mut retry_seed_inputs = scalar_seed_inputs(mesh.clone(), [3.0, 4.0]);
-        let mut retry_runner = runner(b"retryable-seed", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
-            .with_seed_inputs(b"threes-and-fours", move |session| {
-                if retry_generator_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(Error::from(ProgramError::InvalidArgument {
-                        message: "transient seed upload failure".into(),
-                    }));
-                }
-                retry_seed_inputs(session)
-            })
-            .unwrap();
+        let mut retry_runner = session_runner(
+            &session,
+            CompilationOptions::new(mesh),
+            &kernel,
+            b"retryable-seed",
+            vec![session_candidates()[0]],
+            KernelTuningBudget::new(2, 0, 1, Duration::from_secs(5)).unwrap(),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .unwrap()
+        .with_seed_inputs(b"threes-and-fours", move |session| {
+            if retry_generator_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::from(ProgramError::InvalidArgument {
+                    message: "transient seed upload failure".into(),
+                }));
+            }
+            retry_seed_inputs(session)
+        })
+        .unwrap();
         assert!(matches!(
             retry_runner.tune(&tuner, &AtomicBool::new(false)),
             Err(KernelTuningError::Execution { message }) if message == "transient seed upload failure",
         ));
         assert_eq!(retry_attempts.load(Ordering::SeqCst), 1);
-        assert!(retry_runner.tune(&tuner, &AtomicBool::new(false)).is_ok());
+        retry_runner.tune(&tuner, &AtomicBool::new(false)).unwrap();
         assert_eq!(retry_attempts.load(Ordering::SeqCst), 2);
+        // Subsequent experiments reuse the successfully materialized seeds.
+        retry_runner.tune(&tuner, &AtomicBool::new(false)).unwrap();
+        assert_eq!(retry_attempts.load(Ordering::SeqCst), 2);
+    }
 
-        // Seed generation counts toward `maximum_time`. The generator sleeps for longer than the whole budget, so the
-        // deadline always expires during seed preparation, and no candidate is compiled.
+    #[test]
+    fn test_session_kernel_tuning_runner_tune_seed_preparation_timeout() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let tuner = KernelTuner::new(None);
+        let definition = mixed_kernel_definition();
+        let kernel = VerifiedKernel::new(&definition, 16).unwrap();
+
+        // Seed generation uses the entire time budget, so no candidate can start compilation.
         let entered = Arc::new(AtomicBool::new(false));
         let generator_entered = Arc::clone(&entered);
         let mut slow_seed_inputs = scalar_seed_inputs(mesh.clone(), [1.0, 2.0]);
         let compiled_schedules = Arc::new(Mutex::new(Vec::new()));
-        let mut timed_out_runner = runner(b"slow-seed", Duration::from_millis(120), Arc::clone(&compiled_schedules))
-            .with_seed_inputs(b"slow-ones-and-twos", move |session| {
-                generator_entered.store(true, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(160));
-                slow_seed_inputs(session)
-            })
-            .unwrap();
+        let mut timed_out_runner = session_runner(
+            &session,
+            CompilationOptions::new(mesh),
+            &kernel,
+            b"slow-seed",
+            vec![session_candidates()[0]],
+            KernelTuningBudget::new(2, 0, 1, Duration::from_millis(120)).unwrap(),
+            Arc::clone(&compiled_schedules),
+        )
+        .unwrap()
+        .with_seed_inputs(b"slow-ones-and-twos", move |session| {
+            generator_entered.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(160));
+            slow_seed_inputs(session)
+        })
+        .unwrap();
         assert!(matches!(timed_out_runner.tune(&tuner, &AtomicBool::new(false)), Err(KernelTuningError::Timeout)));
         assert!(entered.load(Ordering::SeqCst));
         assert!(compiled_schedules.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn test_map_xla_error() {
-        // A kernel call error is classified the same way whether it arrives directly, in `Error::Custom`, or wrapped
-        // inside `Error::Core(CoreError::Program(...))`.
-        let runtime = KernelCallError::from(PjrtError::internal("runtime failure"));
-        let platform = KernelCallError::Platform(Arc::new(io::Error::other("platform failure")));
-        let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
-        let r#type = KernelCallError::from(TypeError::invalid("type mismatch"));
-        let invalid = KernelCallError::Invalid { message: "invalid launch payload".into() };
-        let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
-        let compiler = KernelCallError::Compiler(Arc::new(io::Error::other("compiler failure")));
-        let wrappers: [fn(KernelCallError) -> Error; 4] = [
-            Error::from,
-            Error::custom,
-            |error| Error::from(ProgramError::custom(error)),
-            |error| Error::from(ProgramError::from(Error::from(error))),
-        ];
-        for wrap in wrappers {
-            for preserved in [&runtime, &platform, &payload, &r#type, &invalid, &unsupported] {
-                assert_eq!(map_xla_error(wrap(preserved.clone())), KernelTuningError::KernelCall(preserved.clone()));
-            }
-            assert_eq!(
-                map_xla_error(wrap(compiler.clone())),
-                KernelTuningError::Compiler { message: "compiler failure".into() },
-            );
-        }
+    fn test_trial_completion_is_ready() {
+        // Successful CPU submissions may already have completed when the fence is constructed.
+        let completion = TrialCompletion { fence: ExecutionFence::new(vec![]), _outputs: vec![] };
+        assert_eq!(completion.is_ready(), Ok(true));
+        assert_eq!(completion.r#await(), Ok(()));
+        assert_eq!(completion.is_ready(), Ok(true));
+    }
 
+    #[test]
+    fn test_compute_session_tuning_environment_size_limit() {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let options = CompilationOptions::new(domain_mesh(client, "x", 1));
+        let encode = |environment: &[u8]| compute_session_tuning_environment(&session, &options, &[], environment);
+
+        // The encoded environment must also accommodate the session options and framing before it is copied.
+        let overhead = encode(&[]).unwrap().len();
+        let mut environment = vec![0; MAXIMUM_IDENTITY_BYTES - overhead];
+        assert_eq!(encode(&environment).unwrap().len(), MAXIMUM_IDENTITY_BYTES);
+        environment.push(0);
+        assert_eq!(
+            encode(&environment),
+            Err(KernelTuningError::Invalid { message: "request identity or sample budget exceeds size limit".into() }),
+        );
+    }
+
+    #[test]
+    fn test_map_xla_error() {
+        check_kernel_call_errors(map_xla_error, KernelTuningError::Compiler { message: "compiler failure".into() });
         assert_eq!(
             map_xla_error(Error::custom(io::Error::other("extension failure"))),
             KernelTuningError::Compiler { message: "extension failure".into() },
@@ -3366,32 +3433,10 @@ mod tests {
 
     #[test]
     fn test_map_execution_error() {
-        let runtime = KernelCallError::from(PjrtError::internal("runtime failure"));
-        let platform = KernelCallError::Platform(Arc::new(io::Error::other("platform failure")));
-        let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
-        let r#type = KernelCallError::from(TypeError::invalid("type mismatch"));
-        let invalid = KernelCallError::Invalid { message: "invalid launch payload".into() };
-        let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
-        let compiler = KernelCallError::Compiler(Arc::new(io::Error::other("compiler failure")));
-        let wrappers: [fn(KernelCallError) -> Error; 4] = [
-            Error::from,
-            Error::custom,
-            |error| Error::from(ProgramError::custom(error)),
-            |error| Error::from(ProgramError::from(Error::from(error))),
-        ];
-        for wrap in wrappers {
-            for preserved in [&runtime, &platform, &payload, &r#type, &invalid, &unsupported] {
-                assert_eq!(
-                    map_execution_error(wrap(preserved.clone())),
-                    KernelTuningError::KernelCall(preserved.clone()),
-                );
-            }
-            assert_eq!(
-                map_execution_error(wrap(compiler.clone())),
-                KernelTuningError::Execution { message: "kernel compilation failed: compiler failure".into() },
-            );
-        }
-
+        check_kernel_call_errors(
+            map_execution_error,
+            KernelTuningError::Execution { message: "kernel compilation failed: compiler failure".into() },
+        );
         assert_eq!(
             map_execution_error(Error::custom(io::Error::other("extension failure"))),
             KernelTuningError::Execution { message: "extension failure".into() },

@@ -6,7 +6,7 @@
 //! [`KernelDefinition`] delegate to these functions and convert failures into serializer or deserializer errors.
 //! Deserialize a [`KernelSource`] first to handle reconstruction errors by variant.
 //!
-//! Source transport is available for the default [`NoKernelExtension`](crate::operations::NoKernelExtension) family.
+//! Source transport is available for the default [`NoKernelExtension`](crate::NoKernelExtension) family.
 //! [`KernelDefinition::semantic_key`] also supports extensions that provide an exact [`KernelExtension::semantic_key`].
 //!
 //! # Source Model
@@ -41,8 +41,8 @@
 //! compared, and it is never decoded.
 //!
 //! Every [`KernelSource`] records [`KERNEL_SOURCE_VERSION`], which is independent of [`KERNEL_KEY_VERSION`].
-//! Deserializing a [`KernelSource`] performs bounded structural decoding only, and [`KernelDefinition::from_source`]
-//! rejects any schema version other than [`KERNEL_SOURCE_VERSION`] with [`KernelSerializationError::Schema`].
+//! [`KernelDefinition::from_source`] rejects any other source version with [`KernelSerializationError::Schema`]
+//! before reconstructing the call or the body.
 
 use std::fmt::{Debug, Formatter};
 
@@ -110,9 +110,10 @@ pub const KERNEL_KEY_VERSION: u32 = 1;
 
 /// Versioned wire representation of one [`KernelDefinition`].
 ///
-/// [`KernelDefinition::to_source`] produces a source. Deserialization checks the record structure and individual
-/// collection limits. [`KernelDefinition::from_source`] checks the schema version, resolves identities, and enforces
-/// the cumulative record and literal storage budgets across the call, its mappings, and the body.
+/// [`KernelDefinition::to_source`] produces a source. Deserialization checks the record structure and limits the
+/// size of individual record collections. It places no limit on raw literal bytes. [`KernelDefinition::from_source`]
+/// checks the schema version, resolves identities, and enforces the cumulative record and literal storage budgets
+/// across the call, its mappings, and the body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelSource {
@@ -193,10 +194,13 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Returns a versioned structural key of this definition, which identifies its semantics for caching.
     ///
     /// The key consists of the header `kernel key {KERNEL_KEY_VERSION}`, a newline, and a compact JSON record.
-    /// It reuses wire records where available and preserves region sharing and arena order. A single identity
-    /// table numbers dimensions in order of occurrence across the call, mapping programs, and body. Bounds and
-    /// repeated identities are significant. Dimension names, grid axis names, and instruction provenance are
-    /// diagnostic and are omitted or replaced by their defaults. Mesh axis names remain significant.
+    /// It reuses wire records where available and preserves region sharing and arena order. The call, mapping
+    /// programs, and body share a table that numbers dimensions in order of occurrence. Each guard numbers its
+    /// declared dimensions locally and uses the shared table for identities it retains from the program. Bounds
+    /// and repeated identities are significant within each scope.
+    ///
+    /// Dimension names, grid axis names, and instruction provenance are diagnostic and are omitted or replaced
+    /// by their defaults. Mesh axis names remain significant.
     ///
     /// The key preserves dimension constants in mappings, the exact logical bytes of array literals in body atoms
     /// and operation payloads, and the IEEE bits of floating-point metadata. Adapter options, schedules, and
@@ -246,8 +250,8 @@ struct KernelKey<Extension: KernelExtension> {
     /// Schema version of the semantic key envelope, which is [`KERNEL_KEY_VERSION`].
     version: u32,
 
-    /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the key, which
-    /// records bounds only.
+    /// Bounds of the program's nominal [`DimensionVariable`](ryft_core::DimensionVariable)s in identity order.
+    /// Each guard carries a separate table for its declarations.
     variables: Vec<SerializedDimensionVariable>,
 
     /// Semantic key record of the kernel call metadata.
@@ -299,8 +303,10 @@ mod tests {
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelParameter};
+    use crate::compilation::VerifiedKernel;
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
+    use crate::initialization::KernelInitializationError;
     use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
     use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
     use crate::memory::{
@@ -382,12 +388,6 @@ mod tests {
             Ok(())
         })
         .unwrap()
-    }
-
-    /// Constant rank-0 mapping used by scalar semantic key fixtures.
-    fn scalar_mapping() -> BlockMapping {
-        let program = ProgramBuilder::new().build(vec![], vec![], vec![]).unwrap();
-        BlockMapping::new(program, vec![], BoundaryPolicy::InBounds).unwrap()
     }
 
     /// Declares the scalar input and output shared by the copy, addition, and guard fixtures.
@@ -516,12 +516,9 @@ mod tests {
     /// Publishes the scalar produced by an inner call. Its mapping policy and literal vary independently.
     fn nested_definition(boundary: BoundaryPolicy, value: f32) -> KernelDefinition {
         let scalar = ArrayType::scalar(DataType::F32);
-        let output = KernelParameter::new(
-            scalar.clone(),
-            KernelParameterAccess::WriteOnly,
-            scalar_mapping().with_boundary_policy(boundary),
-        )
-        .unwrap();
+        let program = ProgramBuilder::new().build(vec![], vec![], vec![]).unwrap();
+        let mapping = BlockMapping::new(program, vec![], boundary).unwrap();
+        let output = KernelParameter::new(scalar.clone(), KernelParameterAccess::WriteOnly, mapping).unwrap();
         let inner: KernelDefinition = KernelDefinition::trace(
             KernelCallOperation::new(Grid::empty(), vec![output]).unwrap(),
             |(references, _)| {
@@ -760,6 +757,62 @@ mod tests {
     fn payload_extension_key(first: &DimensionVariable, second: &DimensionVariable) -> String {
         let extensions = [TestExtension::Dimension(first.clone()), TestExtension::Dimension(second.clone())];
         extension_definition_on_grid(Grid::empty(), extensions).semantic_key().unwrap()
+    }
+
+    /// Declares either one repeated identity or two independent identities with the same bounds.
+    fn guard_dimensions(names: [&str; 2], shared: bool) -> [DimensionVariable; 2] {
+        let first = DimensionVariable::new(names[0], DimensionBounds::unbounded());
+        let second = if shared { first.clone() } else { DimensionVariable::new(names[1], first.bounds()) };
+        [first, second]
+    }
+
+    /// Guards the coordinates of a two-dimensional grid against the declared dimension identities.
+    fn coordinate_guard_key(names: [&str; 2], shared: bool) -> String {
+        let declared = guard_dimensions(names, shared).map(|variable| ArrayIrType::Dimension(variable.into()));
+        let guard = ArrayIrOperation::Guard(GuardOperation::new("coordinates", declared.to_vec()));
+        let grid = Grid::new(vec![GridAxis::parallel(2); 2]).unwrap();
+        let call = KernelCallOperation::new(grid, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(_, coordinates)| {
+            coordinates[0].context().bind(guard, vec![], &coordinates)?;
+            Ok(())
+        })
+        .unwrap();
+        definition.semantic_key().unwrap()
+    }
+
+    /// Guards the lengths of two vectors against the declared dimension identities.
+    fn array_guard_key(names: [&str; 2], shared: bool) -> String {
+        let declared = guard_dimensions(names, shared)
+            .map(|variable| ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(variable)])));
+        let guard = ArrayOperation::Guard(GuardOperation::new("arrays", declared.to_vec()));
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let parameter = whole_array_parameter(vector, KernelParameterAccess::ReadOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter; 2]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let inputs = [references[0].read()?, references[1].read()?];
+            references[0].context().bind(guard, vec![], &inputs)?;
+            Ok(())
+        })
+        .unwrap();
+        definition.semantic_key().unwrap()
+    }
+
+    /// Each guard declares equal coordinates and retains one coordinate from the surrounding call.
+    fn scoped_guard_key(reused: bool, retained: [usize; 2]) -> String {
+        let grid = Grid::new(vec![GridAxis::parallel(2); 2]).unwrap();
+        let call = KernelCallOperation::new(grid, vec![]).unwrap();
+        let retained = retained.map(|index| call.coordinate_types()[index].variable().unwrap().clone());
+        let declared = guard_dimensions(["extent"; 2], reused);
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(_, coordinates)| {
+            for (declared, retained) in declared.into_iter().zip(retained) {
+                let types = vec![ArrayIrType::Dimension(declared.into()); 2];
+                let guard = GuardOperation::new("coordinates", types).with_retained_identities(vec![retained]);
+                coordinates[0].context().bind(ArrayIrOperation::Guard(guard), vec![], &coordinates)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        definition.semantic_key().unwrap()
     }
 
     /// Applies a unary scalar operation to a constant and writes its result to a single output. Each attached
@@ -1259,6 +1312,12 @@ mod tests {
         assert_eq!(decoded.body().to_string(), refined.body().to_string());
         assert_eq!(checked.body().to_string(), conservative.body().to_string());
         assert_ne!(decoded.semantic_key().unwrap(), checked.semantic_key().unwrap());
+
+        // Decoding accepts the in-bounds store. Launch qualification still requires the entire output to be written.
+        assert_eq!(
+            VerifiedKernel::new(&decoded, 1).unwrap_err(),
+            KernelInitializationError::IncompleteBody { parameter: 1 },
+        );
     }
 
     #[test]
@@ -1285,130 +1344,130 @@ mod tests {
         assert_eq!(
             serde_json::to_string_pretty(&definition.to_source().unwrap()).unwrap(),
             indoc! {r#"
-            {
-              "version": 1,
-              "variables": [],
-              "call": {
-                "grid": [],
-                "parameters": [
-                  {
-                    "type": {
-                      "data_type": "F32",
-                      "shape": [],
-                      "layout": null,
-                      "memory": "Device",
-                      "sharding": null
-                    },
-                    "access": "WriteOnly",
-                    "mapping": {
-                      "regions": [
-                        {
-                          "atoms": [],
-                          "inputs": [],
-                          "outputs": [],
-                          "instructions": []
-                        }
-                      ],
-                      "entry": 0
-                    },
-                    "block_shape": [],
-                    "boundary_policy": "InBounds"
-                  }
-                ],
-                "coordinates": [],
-                "prefetch": []
-              },
-              "body": {
-                "regions": [
-                  {
-                    "atoms": [
+                {
+                  "version": 1,
+                  "variables": [],
+                  "call": {
+                    "grid": [],
+                    "parameters": [
                       {
-                        "Variable": {
-                          "Reference": {
-                            "data_type": "F32",
-                            "shape": [],
-                            "layout": null,
-                            "memory": "Device",
-                            "sharding": null
-                          }
-                        }
-                      },
-                      {
-                        "Variable": {
-                          "Array": {
-                            "data_type": "F32",
-                            "shape": [],
-                            "layout": null,
-                            "memory": "Device",
-                            "sharding": null
-                          }
-                        }
+                        "type": {
+                          "data_type": "F32",
+                          "shape": [],
+                          "layout": null,
+                          "memory": "Device",
+                          "sharding": null
+                        },
+                        "access": "WriteOnly",
+                        "mapping": {
+                          "regions": [
+                            {
+                              "atoms": [],
+                              "inputs": [],
+                              "outputs": [],
+                              "instructions": []
+                            }
+                          ],
+                          "entry": 0
+                        },
+                        "block_shape": [],
+                        "boundary_policy": "InBounds"
                       }
                     ],
-                    "inputs": [
-                      0
-                    ],
-                    "outputs": [],
-                    "instructions": [
+                    "coordinates": [],
+                    "prefetch": []
+                  },
+                  "body": {
+                    "regions": [
                       {
-                        "operation": {
-                          "Portable": {
-                            "Array": {
-                              "Constant": {
-                                "type": {
-                                  "data_type": "F32",
-                                  "shape": [],
-                                  "layout": null,
-                                  "memory": "Device",
-                                  "sharding": null
-                                },
-                                "bytes": "00000080"
+                        "atoms": [
+                          {
+                            "Variable": {
+                              "Reference": {
+                                "data_type": "F32",
+                                "shape": [],
+                                "layout": null,
+                                "memory": "Device",
+                                "sharding": null
+                              }
+                            }
+                          },
+                          {
+                            "Variable": {
+                              "Array": {
+                                "data_type": "F32",
+                                "shape": [],
+                                "layout": null,
+                                "memory": "Device",
+                                "sharding": null
                               }
                             }
                           }
-                        },
-                        "reference_transforms": [],
-                        "inputs": [],
-                        "outputs": [
-                          1
-                        ],
-                        "regions": [],
-                        "provenance": {
-                          "nodes": [
-                            "Unknown"
-                          ],
-                          "root": 0
-                        }
-                      },
-                      {
-                        "operation": {
-                          "Portable": "ReferenceWrite"
-                        },
-                        "reference_transforms": [
-                          {
-                            "input_index": 0,
-                            "transforms": []
-                          }
                         ],
                         "inputs": [
-                          0,
-                          1
+                          0
                         ],
                         "outputs": [],
-                        "regions": [],
-                        "provenance": {
-                          "nodes": [
-                            "Unknown"
-                          ],
-                          "root": 0
-                        }
+                        "instructions": [
+                          {
+                            "operation": {
+                              "Portable": {
+                                "Array": {
+                                  "Constant": {
+                                    "type": {
+                                      "data_type": "F32",
+                                      "shape": [],
+                                      "layout": null,
+                                      "memory": "Device",
+                                      "sharding": null
+                                    },
+                                    "bytes": "00000080"
+                                  }
+                                }
+                              }
+                            },
+                            "reference_transforms": [],
+                            "inputs": [],
+                            "outputs": [
+                              1
+                            ],
+                            "regions": [],
+                            "provenance": {
+                              "nodes": [
+                                "Unknown"
+                              ],
+                              "root": 0
+                            }
+                          },
+                          {
+                            "operation": {
+                              "Portable": "ReferenceWrite"
+                            },
+                            "reference_transforms": [
+                              {
+                                "input_index": 0,
+                                "transforms": []
+                              }
+                            ],
+                            "inputs": [
+                              0,
+                              1
+                            ],
+                            "outputs": [],
+                            "regions": [],
+                            "provenance": {
+                              "nodes": [
+                                "Unknown"
+                              ],
+                              "root": 0
+                            }
+                          }
+                        ]
                       }
-                    ]
+                    ],
+                    "entry": 0
                   }
-                ],
-                "entry": 0
-              }
-            }"#},
+                }"#},
         );
     }
 
@@ -1993,32 +2052,29 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_semantic_key_format() {
+        // After the first release, changing these bytes requires a `KERNEL_KEY_VERSION` bump.
         let definition = mapped_definition("row");
-        // After the first release of `ryft-kernels`, a deliberate change to this string requires a `KERNEL_KEY_VERSION`
-        // bump.
-        assert_eq!(
-            definition.semantic_key().unwrap(),
-            concat!(
-                "kernel key 1\n",
-                r#"{"version":1,"variables":[{"name":"","lower":0,"upper":2},{"name":"","lower":0,"upper":2},"#,
-                r#"{"name":"","lower":0,"upper":2}],"call":{"grid":[{"extent":{"Static":2},"name":null,"#,
-                r#""execution":"Parallel"}],"parameters":[{"type":{"data_type":"F32","shape":[{"Static":2}],"#,
-                r#""layout":null,"memory":"Device","sharding":null},"access":"WriteOnly","#,
-                r#""mapping":{"regions":[{"atoms":[{"Variable":{"Dimension":{"Dynamic":0}}},"#,
-                r#"{"Constant":{"Dimension":{"extent":1}}},{"Variable":{"Dimension":{"Dynamic":1}}}],"inputs":[0],"#,
-                r#""outputs":[2],"instructions":[{"operation":{"Dimension":{"Wire":{"Mul":{"left":{"Dynamic":0},"#,
-                r#""right":{"Static":1}}}}},"reference_transforms":[],"inputs":[0,1],"outputs":[2],"regions":[],"#,
-                r#""provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0},"block_shape":[1],"#,
-                r#""boundary_policy":"InBounds"}],"coordinates":[{"Dynamic":2}],"prefetch":[]},"#,
-                r#""body":{"regions":[{"atoms":[{"Variable":{"Reference":{"data_type":"F32","shape":[{"Static":1}],"#,
-                r#""layout":null,"memory":"Device","sharding":null}}},{"Variable":{"Dimension":{"Dynamic":2}}},"#,
-                r#"{"Constant":{"Array":{"type":{"data_type":"F32","shape":[{"Static":1}],"layout":null,"#,
-                r#""memory":"Device","sharding":null},"bytes":"0000c03f"}}}],"inputs":[0,1],"outputs":[],"#,
-                r#""instructions":[{"operation":{"Portable":{"Wire":"ReferenceWrite"}},"reference_transforms":[{"#,
-                r#""input_index":0,"transforms":[]}],"inputs":[0,2],"outputs":[],"regions":[],"#,
-                r#""provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0}}"#,
-            ),
-        );
+        let document = indoc! {r#"
+            {"version":1,"variables":[{"name":"","lower":0,"upper":2},{"name":"","lower":0,"upper":2},
+            {"name":"","lower":0,"upper":2}],"call":{"grid":[{"extent":{"Static":2},"name":null,
+            "execution":"Parallel"}],"parameters":[{"type":{"data_type":"F32","shape":[{"Static":2}],
+            "layout":null,"memory":"Device","sharding":null},"access":"WriteOnly",
+            "mapping":{"regions":[{"atoms":[{"Variable":{"Dimension":{"Dynamic":0}}},
+            {"Constant":{"Dimension":{"extent":1}}},{"Variable":{"Dimension":{"Dynamic":1}}}],"inputs":[0],
+            "outputs":[2],"instructions":[{"operation":{"Dimension":{"Wire":{"Mul":{"left":{"Dynamic":0},
+            "right":{"Static":1}}}}},"reference_transforms":[],"inputs":[0,1],"outputs":[2],"regions":[],
+            "provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0},"block_shape":[1],
+            "boundary_policy":"InBounds"}],"coordinates":[{"Dynamic":2}],"prefetch":[]},
+            "body":{"regions":[{"atoms":[{"Variable":{"Reference":{"data_type":"F32","shape":[{"Static":1}],
+            "layout":null,"memory":"Device","sharding":null}}},{"Variable":{"Dimension":{"Dynamic":2}}},
+            {"Constant":{"Array":{"type":{"data_type":"F32","shape":[{"Static":1}],"layout":null,
+            "memory":"Device","sharding":null},"bytes":"0000c03f"}}}],"inputs":[0,1],"outputs":[],
+            "instructions":[{"operation":{"Portable":{"Wire":"ReferenceWrite"}},"reference_transforms":[{
+            "input_index":0,"transforms":[]}],"inputs":[0,2],"outputs":[],"regions":[],
+            "provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0}}
+        "#}
+        .replace('\n', "");
+        assert_eq!(definition.semantic_key().unwrap(), format!("kernel key 1\n{document}"));
     }
 
     #[test]
@@ -2067,99 +2123,28 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_semantic_key_guard_identities() {
-        // Builds a kernel over a 2×2 grid whose body guards its two coordinates with declared dimensions named
-        // `names`, which are one shared identity when `shared` is set and two independent identities otherwise.
-        let key = |names: [&str; 2], shared: bool| {
-            let bounds = DimensionBounds::unbounded();
-            let first = DimensionType::new(names[0], bounds);
-            let second = if shared { first.clone() } else { DimensionType::new(names[1], bounds) };
-            let declared_types = vec![ArrayIrType::Dimension(first), ArrayIrType::Dimension(second)];
-            let guard = GuardOperation::new("coordinates", declared_types);
-            let grid = Grid::new(vec![GridAxis::parallel(2); 2]).unwrap();
-            let call = KernelCallOperation::new(grid, vec![]).unwrap();
-            let mut builder = TestBuilder::new();
-            let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect();
-            builder.add_instruction(ArrayIrOperation::Guard(guard), vec![], inputs, None).unwrap();
-            let body = builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap();
-            KernelDefinition::new(call, body).unwrap().semantic_key().unwrap()
-        };
-
-        // A guard that requires equal coordinates differs from one over independent identities with equal names.
-        assert_ne!(key(["extent", "extent"], true), key(["extent", "extent"], false));
-
-        // Guards that differ only in the names of their identities share a key.
-        assert_eq!(key(["extent", "extent"], true), key(["rows", "columns"], true));
-        assert_eq!(key(["extent", "extent"], false), key(["rows", "columns"], false));
+        let shared = coordinate_guard_key(["extent"; 2], true);
+        let independent = coordinate_guard_key(["extent"; 2], false);
+        assert_ne!(shared, independent);
+        assert_eq!(shared, coordinate_guard_key(["rows"; 2], true));
+        assert_eq!(independent, coordinate_guard_key(["rows", "columns"], false));
     }
 
     #[test]
     fn test_kernel_definition_semantic_key_array_guard_identities() {
-        let key = |names: [&str; 2], shared: bool| {
-            let bounds = DimensionBounds::unbounded();
-            let first = DimensionVariable::new(names[0], bounds);
-            let second = if shared { first.clone() } else { DimensionVariable::new(names[1], bounds) };
-            let declared_types = [first, second]
-                .map(|variable| ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(variable)])));
-            let guard = ArrayOperation::Guard(GuardOperation::new("arrays", declared_types.to_vec()));
-            let vector = ArrayType::new_static(DataType::F32, [2]);
-            let call = KernelCallOperation::new(
-                Grid::empty(),
-                vec![
-                    whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                    whole_array_parameter(vector, KernelParameterAccess::ReadOnly).unwrap(),
-                ],
-            )
-            .unwrap();
-            let mut builder = TestBuilder::new();
-            let left_reference = builder.add_input(call.body_input_types()[0].clone());
-            let right_reference = builder.add_input(call.body_input_types()[1].clone());
-            let left =
-                builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![left_reference], None).unwrap()[0];
-            let right =
-                builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![right_reference], None).unwrap()[0];
-            builder.add_instruction(guard, vec![], vec![left, right], None).unwrap();
-            let body = builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap();
-            KernelDefinition::new(call, body).unwrap().semantic_key().unwrap()
-        };
-        assert_ne!(key(["extent", "extent"], true), key(["extent", "extent"], false));
-        assert_eq!(key(["extent", "extent"], true), key(["rows", "columns"], true));
-        assert_eq!(key(["extent", "extent"], false), key(["rows", "columns"], false));
+        let shared = array_guard_key(["extent"; 2], true);
+        let independent = array_guard_key(["extent"; 2], false);
+        assert_ne!(shared, independent);
+        assert_eq!(shared, array_guard_key(["rows"; 2], true));
+        assert_eq!(independent, array_guard_key(["rows", "columns"], false));
     }
 
     #[test]
     fn test_kernel_definition_semantic_key_guard_identity_scopes() {
-        // Builds a kernel over a 2×2 grid whose body holds two guards that each require its two coordinates to be
-        // equal, where the second guard declares the identity of the first one when `reused` is set and an independent
-        // identity with the same name and bounds otherwise. Each guard retains the identity of the coordinate that
-        // `retained` selects.
-        let key = |reused: bool, retained: [usize; 2]| {
-            let grid = Grid::new(vec![GridAxis::parallel(2); 2]).unwrap();
-            let call = KernelCallOperation::new(grid, vec![]).unwrap();
-            let coordinates =
-                call.coordinate_types().iter().map(|r#type| r#type.variable().unwrap().clone()).collect::<Vec<_>>();
-            let bounds = DimensionBounds::unbounded();
-            let first = DimensionType::new("extent", bounds);
-            let second = if reused { first.clone() } else { DimensionType::new("extent", bounds) };
-            let mut builder = TestBuilder::new();
-            let inputs =
-                call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-            for (declared, retained) in [first, second].into_iter().zip(retained) {
-                let declared_types = vec![ArrayIrType::Dimension(declared.clone()), ArrayIrType::Dimension(declared)];
-                let guard = GuardOperation::new("coordinates", declared_types)
-                    .with_retained_identities(vec![coordinates[retained].clone()]);
-                builder.add_instruction(ArrayIrOperation::Guard(guard), vec![], inputs.clone(), None).unwrap();
-            }
-            let body = builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap();
-            KernelDefinition::new(call, body).unwrap().semantic_key().unwrap()
-        };
-
-        // The declared identities of each guard are local to it, so equal guards share a key whether or not they
-        // declare the same identity.
-        assert_eq!(key(true, [0, 0]), key(false, [0, 0]));
-
-        // The retained identities of the guards belong to the whole key, so retaining the same coordinate in both
-        // guards differs from retaining a different coordinate in each.
-        assert_ne!(key(false, [0, 0]), key(false, [0, 1]));
+        // Declared identities are local to each guard. Retained coordinates belong to the surrounding call.
+        let key = scoped_guard_key(false, [0, 0]);
+        assert_eq!(key, scoped_guard_key(true, [0, 0]));
+        assert_ne!(key, scoped_guard_key(false, [0, 1]));
     }
 
     #[test]
@@ -2326,7 +2311,7 @@ mod tests {
         let expected = Array::matrix(2, 3, vec![30f32, 36., 42., 66., 81., 96.]).unwrap();
         assert_eq!(
             decoded.interpret(vec![left, right], DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS),
-            Ok(vec![expected])
+            Ok(vec![expected]),
         );
         assert_eq!(decoded.body().regions().len(), definition.body().regions().len());
         assert_eq!(

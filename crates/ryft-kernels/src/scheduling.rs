@@ -242,7 +242,11 @@ where
         options: &KernelDebugOptions,
         maximum_interleavings: usize,
     ) -> Result<Vec<KernelInterleaving>, ProgramError> {
-        self.interpret_selected_interleavings(inputs, options, ScheduledSelection::Exhaustive { maximum_interleavings })
+        self.interpret_selected_interleavings(
+            inputs,
+            options,
+            InterleavingSelection::Exhaustive { maximum_interleavings },
+        )
     }
 
     /// Samples `sample_count` interleavings with replacement from a deterministic stream initialized by `seed` and
@@ -280,7 +284,7 @@ where
         sample_count: usize,
         seed: u64,
     ) -> Result<Vec<KernelInterleaving>, ProgramError> {
-        self.interpret_selected_interleavings(inputs, options, ScheduledSelection::Random { sample_count, seed })
+        self.interpret_selected_interleavings(inputs, options, InterleavingSelection::Random { sample_count, seed })
     }
 
     /// Qualifies this definition once and precomputes the parameter windows for each grid point. It then replays each
@@ -289,7 +293,7 @@ where
         &self,
         inputs: Vec<Array>,
         options: &KernelDebugOptions,
-        selection: ScheduledSelection,
+        selection: InterleavingSelection,
     ) -> Result<Vec<KernelInterleaving>, ProgramError> {
         let (specialized, inputs, output_types) = self.specialize_for_execution(inputs)?;
         let specialized = specialized.as_ref();
@@ -324,18 +328,21 @@ where
             return Err(ProgramError::custom(KernelSchedulingError::StepLimit { required, maximum }));
         }
 
-        // Plan from the checked grid size before allocating coordinates. Even an empty launch admits one interleaving.
+        // Check the limits before allocating coordinates. Even an empty launch admits one interleaving.
+        // Enumerate eagerly so exceeding the interleaving limit fails before any replay. Sampling has a known
+        // count and can yield one order at a time. Both iterators feed the same replay loop so every interleaving
+        // starts from the same inputs and uses the same parameter windows.
         let mut exhaustive;
         let mut random;
         let orders: &mut dyn Iterator<Item = Vec<usize>> = match selection {
-            ScheduledSelection::Exhaustive { maximum_interleavings } => {
+            InterleavingSelection::Exhaustive { maximum_interleavings } => {
                 exhaustive = grid
                     .interleavings(&extents, points.len(), instructions, maximum_interleavings)
                     .map_err(ProgramError::custom)?
                     .into_iter();
                 &mut exhaustive
             }
-            ScheduledSelection::Random { sample_count, seed } => {
+            InterleavingSelection::Random { sample_count, seed } => {
                 // A request for no samples still has to pass qualification and the replay budget checks.
                 if sample_count == 0 {
                     return Ok(Vec::new());
@@ -431,6 +438,8 @@ where
 
             let effects = operation.effects();
             if asynchronous {
+                // Parallel grid points can share an atomic-only parameter. If another point updates it between
+                // issue and wait, the relative order of the updates depends on when the extension applies its effect.
                 for (input, _) in effects.reference_accesses() {
                     let value = ValueId::new(body.id(), instruction.inputs()[input]);
                     if let Some(ReferenceRoot::RegionInput { region, input_index }) =
@@ -491,33 +500,36 @@ impl Grid {
         }
 
         let predecessors = self.predecessors(extents, program_count);
+
+        // `counts` records how many instructions each program contributes to the current prefix in `order`.
+        // `next_program` is the first candidate we have yet to try for this prefix.
         let mut counts = vec![0; program_count];
         let mut order = Vec::with_capacity(steps);
-        let mut next = 0;
-        let mut orders = Vec::new();
+        let mut next_program = 0;
+        let mut completed_orders = Vec::new();
         loop {
             if order.len() == steps {
-                if orders.len() == maximum {
+                if completed_orders.len() == maximum {
                     return Err(KernelSchedulingError::InterleavingLimit { maximum });
                 }
-                orders.push(order.clone());
-            } else if let Some(program) = (next..program_count).find(|&program| {
+                completed_orders.push(order.clone());
+            } else if let Some(program) = (next_program..program_count).find(|&program| {
                 counts[program] < instructions
                     && predecessors[program].iter().all(|&previous| counts[previous] == instructions)
             }) {
                 counts[program] += 1;
                 order.push(program);
-                next = 0;
+                next_program = 0;
                 continue;
             }
 
             // On backtracking, the last choice tells us where to resume searching at the previous depth.
             let Some(program) = order.pop() else { break };
             counts[program] -= 1;
-            next = program + 1;
+            next_program = program + 1;
         }
 
-        Ok(orders)
+        Ok(completed_orders)
     }
 
     /// Lazily samples `sample_count` interleavings with replacement, yielding the grid point order of each one in the
@@ -541,9 +553,9 @@ impl Grid {
             }
         }
 
-        // In reverse row-major order each dependent's weight is known before its predecessors need it. Split the
-        // weight equally at joins, rounding down so the total ready weight never exceeds `steps`. For independent
-        // chains the resulting weights count the remaining instructions exactly.
+        // In reverse row-major order each dependent's weight is known before its predecessors need it. Split the weight
+        // equally at joins, rounding down so the total ready weight never exceeds `steps`. For independent chains the
+        // resulting weights count the remaining instructions exactly.
         let mut downstream_steps = vec![0usize; program_count];
         for program in (0..program_count).rev() {
             downstream_steps[program] = dependents[program]
@@ -552,6 +564,8 @@ impl Grid {
                 .sum();
         }
 
+        // Only programs without predecessors can run initially. Leave all other weights at zero so the sampler cannot
+        // select a program before its last predecessor finishes.
         let initial_remaining_predecessors = predecessors.iter().map(Vec::len).collect::<Vec<_>>();
         let mut initial_fenwick = vec![0u64; program_count + 1];
         let mut initial_total_weight = 0u64;
@@ -563,6 +577,8 @@ impl Grid {
             }
         }
 
+        // Build the one-based Fenwick tree in linear time. Each node precedes its parent, so its range sum is complete
+        // by the time we add it to the parent.
         for index in 1..=program_count {
             let parent = index + index.isolate_lowest_one();
             if parent <= program_count {
@@ -570,6 +586,8 @@ impl Grid {
             }
         }
 
+        // Reset the schedule for each sample, but advance a single random stream across samples. Resetting the seed as
+        // well would produce the same interleaving every time.
         let mut state = seed;
         Ok((0..sample_count).map(move |_| {
             let mut counts = vec![0; program_count];
@@ -579,7 +597,9 @@ impl Grid {
             let mut order = Vec::with_capacity(steps);
 
             for _ in 0..steps {
-                // Find the first cumulative weight above the sampled target in the one-based Fenwick tree.
+                // Use binary lifting to skip the longest prefix whose weight is at most the sampled target. Each
+                // skipped range reduces the target by its weight. The number of programs skipped is the zero-based
+                // index of the selected program, even though the tree uses one-based indices.
                 let mut target = sample_weight(&mut state, total_weight);
                 let mut index = 0usize;
                 let mut bit = program_count.isolate_highest_one();
@@ -595,6 +615,9 @@ impl Grid {
                 let program = index;
                 order.push(program);
                 counts[program] += 1;
+
+                // Each instruction consumes one unit of weight. A finished program can no longer be selected, so its
+                // last instruction also removes its entire share of downstream work.
                 let finished = counts[program] == instructions;
                 let removed = if finished { 1 + downstream_steps[program] as u64 } else { 1 };
                 let mut cursor = program + 1;
@@ -605,6 +628,8 @@ impl Grid {
 
                 total_weight -= removed;
                 if finished {
+                    // At a join, only the last predecessor to finish makes the dependent ready. Add its full weight
+                    // once, including any remainder lost when splitting its work among predecessors.
                     for &dependent in &dependents[program] {
                         remaining_predecessors[dependent] -= 1;
                         if remaining_predecessors[dependent] == 0 {
@@ -643,11 +668,9 @@ impl Grid {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Strategy used by [`KernelDefinition`] to select interleavings after qualification.
 #[derive(Copy, Clone, Debug)]
-enum ScheduledSelection {
+enum InterleavingSelection {
     /// Enumerates all admitted interleavings or fails if their count exceeds `maximum_interleavings`.
     Exhaustive {
         /// Maximum number of interleavings allowed before returning [`KernelSchedulingError::InterleavingLimit`].
@@ -675,9 +698,11 @@ fn order_steps(points: usize, instructions: usize) -> Result<usize, KernelSchedu
     Ok(steps)
 }
 
-/// Draws a uniformly distributed weight in `0..total` from a SplitMix64 stream. Rejecting the first
-/// `2⁶⁴ % total` values leaves a multiple of the positive ready weight and avoids modulo bias.
+/// Draws a uniformly distributed weight in `0..total` from a SplitMix64 stream. Rejecting the first `2⁶⁴ % total`
+/// values leaves a multiple of the positive ready weight and avoids modulo bias.
 fn sample_weight(state: &mut u64, total: u64) -> u64 {
+    // For positive `total`, wrapping negation gives `2⁶⁴ - total`, which has the same remainder modulo `total` as `2⁶⁴`
+    // and fits in a `u64`.
     let threshold = total.wrapping_neg() % total;
     loop {
         *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -694,6 +719,8 @@ fn sample_weight(state: &mut u64, total: u64) -> u64 {
 /// Bounds the replay steps for one interleaving by charging each grid point one body entry plus the positive replay
 /// costs of its instructions. A grid without points takes no steps even when the per-point cost would overflow.
 fn replay_steps(costs: impl IntoIterator<Item = usize>, points: usize) -> Result<usize, KernelSchedulingError> {
+    // Validate every declared cost even for an empty grid. Defer reporting overflow until we know that at least one
+    // grid point will actually incur the per-point cost.
     let mut steps_per_point = Some(1usize);
     for cost in costs {
         if cost == 0 {
@@ -703,9 +730,11 @@ fn replay_steps(costs: impl IntoIterator<Item = usize>, points: usize) -> Result
         }
         steps_per_point = steps_per_point.and_then(|steps| steps.checked_add(cost));
     }
+
     if points == 0 {
         return Ok(0);
     }
+
     steps_per_point
         .and_then(|steps| steps.checked_mul(points))
         .ok_or(KernelSchedulingError::StepCountOverflow)
@@ -717,6 +746,7 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceTransform, ArrayReferenceTransformIndex,
         ArrayType, AttachedRegions, CompareOperation, ComparisonDirection, ConditionOperation, Context, DataType,
@@ -1146,13 +1176,14 @@ mod tests {
         input: Array,
         outputs: Vec<Array>,
         operations: &[&str],
-        order_count: usize,
+        interleaving_count: usize,
     ) {
         let expected = Ok(outputs);
         assert_eq!(definition.interpret(vec![input.clone()], 2), expected);
-        let executions =
-            definition.interpret_interleavings(vec![input], &KernelDebugOptions::new(), order_count).unwrap();
-        assert_eq!(executions.len(), order_count);
+        let executions = definition
+            .interpret_interleavings(vec![input], &KernelDebugOptions::new(), interleaving_count)
+            .unwrap();
+        assert_eq!(executions.len(), interleaving_count);
         assert!(executions.windows(2).all(|pair| pair[0].order() < pair[1].order()));
         for execution in &executions {
             assert_eq!(execution.result(), &expected);

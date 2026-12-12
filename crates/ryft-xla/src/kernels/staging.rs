@@ -21,22 +21,23 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use ryft_core::macros::check_count;
 use ryft_core::{
     Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, Atom, AtomId,
-    BatchableOperation, BatchingContext, BatchingDriver, BatchingError, CompositeJvpRule, CompositeOperation,
-    ConstantOperation, Context, CotangentAccumulator, CustomCallOperation, CustomRuleSource, DeviceMesh,
-    DifferentiableOperation, DifferentiationContext, DifferentiationDriver, DifferentiationDual, DifferentiationError,
-    DifferentiationPolicy, DimensionVariable, Domain, EffectClass, Effects, FlatProgram, GuardOperation,
-    InputRegionProvenance, Instruction, InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero,
-    MeshAxisType, MeshContext, NamedAxis, Operation as CoreOperation, OperationBoundaryPruning, OperationFoldOutput,
-    OperationProvider, OutputRegionProvenance, PartialEvaluationContext, PartialEvaluationDriver,
+    BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError, CompositeJvpRule,
+    CompositeOperation, ConstantOperation, Context, CotangentAccumulator, CustomCallOperation, CustomRuleSource,
+    DeviceMesh, DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver,
+    DifferentiationDual, DifferentiationError, DifferentiationPolicy, DimensionVariable, Domain, EffectClass, Effects,
+    FlatProgram, GuardOperation, InputRegionProvenance, Instruction, InterpretableOperation, InterpretationDriver,
+    LogicalMesh, MaybeZero, MeshAxisType, MeshContext, NamedAxis, Operation as CoreOperation, OperationBoundaryPruning,
+    OperationFoldOutput, OperationProvider, OutputRegionProvenance, PartialEvaluationContext, PartialEvaluationDriver,
     PartialEvaluationValue, PartialValue, PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder,
     ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
     Region, RegionArena, RegionDataFlow, RegionId, RegionInterface, RegionLiveness, RegionRef, RegionRole, RegionSlot,
     ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, Tracer, TracingContext, TransposableOperation,
     TranspositionContext, TranspositionDriver, Type as CoreType, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
-    Value,
+    Value, ZeroOperation,
 };
 use ryft_kernels::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler,
@@ -49,8 +50,8 @@ use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
 use serde_json::{Value as JsonValue, json};
 
 use crate::kernels::{
-    CompiledKernel, KernelCallError, KernelCustomCallAdapter, encode_length_prefixed_pair, placed_custom_call,
-    unbound_kernel_axis_message, validate_kernel_input_sharding,
+    CompiledKernel, KernelCallError, KernelCustomCallAdapter, encode_length_prefixed_pair, is_kernel_custom_call,
+    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -63,12 +64,11 @@ use crate::{
 
 /// Kernel extension operation of any adapter family, carried by XLA staging until explicit compiler selection.
 ///
-/// Portable operations remain ordinary [`PortableKernelOperation`](ryft_kernels::KernelOperation) variants. This
-/// carrier erases the family of an extension operation (i.e., the type that implements
-/// [`KernelExtension`](ryft_kernels::KernelExtension) for an adapter), so that the XLA operation family does not name
-/// any adapter. It forwards every operation contract to the operation that it holds, and two carriers are equal only
-/// when they hold equal operations of the same family. It does not choose a compiler or erase extension semantics. A
-/// [`KernelCompilerBinding`] recovers the family of its compiler with [`Self::downcast`] and rejects every other one.
+/// Portable operations remain ordinary [`ryft_kernels::KernelOperation`] variants. This carrier erases the family of
+/// an extension operation (i.e., the type that implements [`ryft_kernels::KernelExtension`] for an adapter), so the
+/// XLA operation family can hold extensions from any adapter. It forwards the operation's contracts, and two
+/// carriers compare equal only when they hold equal operations of the same family. A [`KernelCompilerBinding`]
+/// recovers the family of its compiler with [`Self::downcast`] and rejects every other one.
 ///
 /// An adapter makes its family usable with [`stage_kernel`] and [`KernelCompilerBinding::new_with_extensions`] by
 /// implementing `From<Family> for KernelExtension` with [`Self::new`] and `TryFrom<KernelExtension> for Family` with
@@ -508,11 +508,9 @@ where
                         .to_owned(),
                 });
             }
-            let regions = driver.regions().map(|region| region.to_program()).collect::<Vec<_>>();
-            context.residualize(self.clone(), regions, inputs)
+            context.residualize(self.clone(), driver.region_programs(), inputs)
         } else {
-            let regions = driver.regions().map(|region| region.to_program()).collect::<Vec<_>>();
-            context.fold_or_residualize(self.clone(), regions, inputs, None)
+            context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
         }
     }
 }
@@ -541,9 +539,8 @@ where
         // One kernel call runs on one device, so a batch that is placed on mesh axes outside of every manual region
         // is batched per device inside a `shard_map` over those axes. Scalar prefetched inputs are not parameters and
         // must be specialized before batching, which the ordinary path reports. The placement is the batch axis
-        // sharding that preparing the inputs reconciles, and not the placement of the packed inputs alone, because the
-        // batching context may place the batch explicitly while a mapped input is unplaced. The copy that batching
-        // broadcasts from a placed replicated input then carries that placement, and one call could not hold it.
+        // sharding that preparing the inputs reconciles. The batching context may place the batch explicitly while a
+        // mapped input is unplaced. A copy broadcast from a placed replicated input then carries that placement.
         let bound_axes = context.parent().manual_axes();
         let prepared = prepare_batched_inputs(context, &definition, inputs.to_vec())?;
         let placement = match (prepared.mesh(), prepared.axis_sharding()) {
@@ -662,10 +659,11 @@ impl KernelCall for XlaArray {
 /// Binds an unselected kernel with its real body attached to the surrounding XLA program.
 ///
 /// Portable instructions and enabled typed extensions remain visible to ordinary region, effect, and reference
-/// traversal. Lowering uses the enclosing XLA session's immutable compilation options to select the compiler and
-/// custom call adapter. Staging records the call without acquiring native runtime resources. Before staging, use
-/// [`KernelDefinition::specialize_prefetch`] to turn scalar prefetch values into static parameters. Partial evaluation
-/// requires an explicit transfer to materialize XLA capture references as host scalars.
+/// traversal. A tracing context records the call without acquiring native runtime resources. Lowering selects the
+/// compiler and custom call adapter from the compilation options or the enclosing XLA session. A live [`Session`]
+/// can also execute the call directly. Use [`KernelDefinition::specialize_prefetch`] before staging to bind scalar
+/// prefetch values on the host. Partial evaluation keeps the kernel call in the residual program and rejects a
+/// complete set of known prefetch inputs because it cannot implicitly transfer captured XLA values to the host.
 ///
 /// # Errors
 ///
@@ -686,11 +684,11 @@ where
     )
 }
 
-/// Stages a native kernel primal with an explicit canonical JVP region. The JVP receives primal inputs followed by
-/// active tangents and returns primal outputs followed by their tangents, as checked by a [`CompositeOperation`]
-/// with a JVP rule region. The supplied rule owns derivative semantics, and the mutable kernel body is never
-/// implicitly differentiated. The primal applies the kernel to inputs of the types of `inputs`, which may be placed
-/// (refer to [`KernelCallOperation`]), so the rule region must be staged for those types.
+/// Stages a native kernel primal with an explicit Jacobian-vector product (JVP) region. The [`CompositeOperation`]
+/// receives one tangent per primal input and returns one tangent per primal output in its JVP region. Each group of
+/// tangents follows the corresponding group of primals and includes slots for zero differential spaces. The supplied
+/// rule owns derivative semantics, and the mutable kernel body is never implicitly differentiated. Stage the rule
+/// for the actual types of `inputs`, including their placement (refer to [`KernelCallOperation`]).
 ///
 /// # Errors
 ///
@@ -764,11 +762,11 @@ where
     context.bind(CompositeOperation::new(rules), vec![kernel_program(definition, input_types(inputs))?], inputs)
 }
 
-/// Uses an explicitly supplied pure equivalent program for differentiation while ordinary execution retains the native
-/// kernel primal. This is an AD contract, not recovery from compiler errors, so the caller guarantees equivalence for
-/// every admitted input. Complete input and output types must agree with the declared signature, and for placed inputs
-/// the fallback is staged again over their types and must give the outputs of the call. The fallback cannot contain
-/// references or effects, and the native call cannot have observable effects beyond its confined local reference state,
+/// Uses a pure equivalent program for differentiation while ordinary execution retains the native kernel primal.
+/// The caller guarantees equivalence for every admitted input. Compilation failures propagate to the caller.
+/// Complete input and output types must agree with the declared signature. For placed inputs the fallback is staged
+/// again over their types and must give the outputs of the call. The fallback and its derivative rules must be free
+/// of references and effects. The native call cannot have observable effects beyond its confined local reference state,
 /// which [`KernelDefinition::effects`] summarizes together with the assertions of its mappings and scalar prefetch
 /// conversions. The assertion that a call declares only because its qualification may exceed the staging budget does
 /// not count when the definition is verified within that budget (refer to [`VerifiedKernel::effects`]), and it is
@@ -781,8 +779,8 @@ where
 /// # Errors
 ///
 /// Returns a [`ProgramError`] if `fallback` does not preserve the kernel signature, if `inputs` do not match the
-/// kernel call, if `definition` has observable effects or fails qualification, if `fallback` contains references or
-/// effects, or if JVP construction or staging fails.
+/// kernel call, if `definition` has observable effects or fails qualification, if `fallback` or its JVP contains
+/// references or effects, or if JVP construction or staging fails.
 pub fn stage_kernel_with_fallback<C, Extension>(
     context: &C,
     definition: &KernelDefinition<Extension>,
@@ -793,6 +791,19 @@ where
     C: Context<Type = Type, Constant = Constant, Operation = Operation>,
     Extension: PortableKernelExtension + Into<KernelExtension>,
 {
+    /// Differentiation can activate a dormant rule whose effects the entry region's summary excludes. Check the
+    /// complete closure, including reference atoms that no instruction uses.
+    fn validate_purity(program: &FlatProgram<Session>) -> Result<(), ProgramError> {
+        if program.entry_region_ref().any_region_in_closure(|region| {
+            !region.effects().is_pure() || region.atoms().iter().any(|atom| atom.r#type().is_reference())
+        }) {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     let signature_error_message = "pure kernel fallback must preserve the complete signature";
     if fallback.input_types() != definition.operation().input_types()
         || fallback.output_types() != definition.operation().output_types()
@@ -826,30 +837,20 @@ where
             message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
         });
     }
-    if !fallback.effects().classes().is_empty()
-        || fallback
-            .regions()
-            .iter()
-            .flat_map(|region| region.atoms())
-            .any(|atom| matches!(atom.r#type().as_ref(), Type::Reference(_)))
-    {
-        return Err(ProgramError::UnsupportedOperation {
-            message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
-        });
-    }
+    validate_purity(fallback)?;
 
-    // The fallback is declared over the physical signature. For placed inputs it is staged again over their types, so
+    // The fallback uses the declared kernel signature. For placed inputs it is staged again over their types, so
     // that it and its derivative rule have the interface of this call, and it must then give the outputs the types
     // that the kernel call gives them.
     let restaged;
-    let fallback = if actual_types == definition.operation().input_types() {
+    let fallback = if actual_types.as_slice() == fallback.input_types().as_ref() {
         fallback
     } else {
         let (output_types, program) = TracingContext::<Constant, Operation>::trace_with_context_and_named_axes(
             |context, values: Vec<Tracer<TracingContext<Constant, Operation>>>| {
                 fallback.interpret_in_context(context, values)
             },
-            actual_types.clone(),
+            actual_types,
             Vec::new(),
         )?;
         if output_types != expected_outputs {
@@ -858,11 +859,13 @@ where
         restaged = program.into_flat_program();
         &restaged
     };
-    let jvp = fallback.jvp().map_err(ProgramError::from)?;
+    let jvp = fallback_jvp(fallback)?;
+    // A retained derivative callback can introduce new operations when the fallback is differentiated.
+    validate_purity(&jvp)?;
     stage_kernel_with_jvp(context, definition, &jvp, inputs)
 }
 
-/// PJRT facts for one selected execution device, in the mesh's physical order.
+/// PJRT facts for one selected execution device, in the mesh's device order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelDeviceFacts {
     /// PJRT device kind, including the implementation's architecture description.
@@ -893,7 +896,7 @@ impl KernelDeviceFacts {
 
 /// Actual execution facts joined with the adapter target before kernel admission and compilation.
 ///
-/// These facts come from the live PJRT client and selected mesh, rather than target claims provided by the caller.
+/// During lowering, [`Self::from_target`] obtains these facts from the live PJRT client and the selected mesh.
 /// They enter the selected custom call's configuration identity before the ordinary cache lookup of lowered programs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelExecutionFacts {
@@ -1075,10 +1078,10 @@ impl<T: KernelTarget> KernelTarget for Arc<T> {
 
 /// One explicitly enabled compiler and its custom call adapter, selected by the enclosing XLA compilation options.
 ///
-/// The binding is immutable and uses its extension family identity, complete configuration key, and verification
-/// budget for equality and hashing. It does not own an executable, runtime registry, or cache. Each selection
-/// revalidates the current attached body before invoking the captured typed adapter. There is no fallback to another
-/// compiler or host interpretation.
+/// The binding uses its extension family identity, complete configuration key, and verification budget for equality
+/// and hashing. It owns no executable, runtime registry, or cache. Each selection revalidates the current attached
+/// body, checks the compiler and adapter configurations against the keys captured at binding time before and after
+/// their use, and propagates failures to the caller.
 #[derive(Clone)]
 pub struct KernelCompilerBinding {
     /// Type identity of the [`KernelExtension`] family accepted by this binding's compiler.
@@ -1106,7 +1109,7 @@ impl KernelCompilerBinding {
     /// [`KernelSchedule`].
     ///
     /// The adapter supplies every integration choice through its configuration key, including handler target,
-    /// physical mapping, payload schema, and plugin ABI requirements. `maximum_programs` bounds core verification work.
+    /// buffer mapping, payload schema, and plugin ABI requirements. `maximum_programs` bounds core verification work.
     ///
     /// # Errors
     ///
@@ -1187,14 +1190,26 @@ impl KernelCompilerBinding {
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
             let verified = VerifiedKernel::new(&definition, maximum_programs)?;
-            let output = verified
-                .compile(&compiler, &target, &options, &schedule)
-                .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+            let output = CompiledKernel::compile_with_configuration(
+                &verified,
+                &compiler,
+                &target,
+                &options,
+                &schedule,
+                &compiler_configuration,
+            )?;
             let facts_configuration = facts.configuration_key()?;
-            // `CompiledKernel::from_output` appends the adapter key exactly once. This component retains the
-            // compiler and execution facts identity, and the binding separately checks both captured configurations.
+            // The producer key includes the execution facts. Custom call construction checks the adapter key
+            // again after the adapter has consumed the output and incorporates that key exactly once.
             let configuration = encode_length_prefixed_pair(&compiler_configuration, &facts_configuration);
-            Ok(CompiledKernel::from_output(&verified, &configuration, &output, &adapter)?.into_custom_call())
+            let compiled = CompiledKernel::from_output_with_configuration(
+                &verified,
+                &configuration,
+                &output,
+                &adapter,
+                &adapter_configuration,
+            )?;
+            Ok(compiled.into_custom_call())
         });
         Ok(Self { extension_type_id: TypeId::of::<Extension>(), configuration, maximum_programs, compile })
     }
@@ -1260,7 +1275,8 @@ impl Hash for KernelCompilerBinding {
     }
 }
 
-/// Selects reachable kernel calls, discharges their state proven local, and extracts the remaining region closure.
+/// Checks the placement of previously compiled kernel calls, selects reachable kernel calls, discharges their state
+/// proven local, and extracts the remaining region closure. A program that needs no replacements returns [`None`].
 /// Dormant transform rule regions retain their unselected carriers until a transform makes them executable. A kernel
 /// operation outside a selected call is rejected only in a region that `lowering_rules` emit for `target_platforms`
 /// (refer to [`RegionLoweringExtension::emitted_regions`]). `target_platforms` must be non-empty.
@@ -1271,21 +1287,18 @@ pub(crate) fn select_kernels(
     lowering_rules: &LoweringRules,
     execution_facts: impl FnOnce() -> Result<KernelExecutionFacts, KernelCallError>,
 ) -> Result<Option<FlatProgram<Session>>, KernelCallError> {
-    if target_platforms.is_empty() {
-        return Err(KernelCallError::Invalid {
-            message: "kernel selection requires at least one target platform".to_owned(),
-        });
-    }
+    /// Manual axes common to every executable path to each region, keyed by region identifier and axis name.
+    type ExecutableRegions = HashMap<RegionId, BTreeMap<String, LogicalMesh>>;
 
     /// Rejects any kernel operation remaining in a region that `lowering_rules` emit for `platform`.
     fn validate_no_emitted_kernels(
         program: &FlatProgram<Session>,
-        platform: Option<&str>,
+        platform: &str,
         lowering_rules: &LoweringRules,
     ) -> Result<(), KernelCallError> {
         // Only the regions that lowering emits for `platform` must be free of kernel operations (refer to
         // `emitted_regions`), as lowering never emits the others.
-        for region in program.entry_region_ref().emitted_regions(platform, lowering_rules, CallTraversal::Enter) {
+        for region in program.entry_region_ref().emitted_regions(Some(platform), lowering_rules, CallTraversal::Enter) {
             if let Some(instruction) = region
                 .instructions()
                 .iter()
@@ -1309,11 +1322,11 @@ pub(crate) fn select_kernels(
         program: &FlatProgram<Session>,
         target_platform: &str,
         lowering_rules: &LoweringRules,
-    ) -> (HashMap<RegionId, BTreeMap<String, LogicalMesh>>, bool, bool) {
+    ) -> Result<(ExecutableRegions, bool, bool), KernelCallError> {
         // A selected call owns its entire body. Do not separately select descendants that its compiler consumes.
         // Ordinary computation edges remain visible, omitted bodies and dormant rule edges are skipped without being
         // compiled, and stray kernel operations are tracked so programs without any kernel call still reject them.
-        let mut executable_regions: HashMap<RegionId, BTreeMap<String, LogicalMesh>> = HashMap::new();
+        let mut executable_regions = ExecutableRegions::new();
         let mut pending: Vec<(RegionId, BTreeMap<String, LogicalMesh>)> = vec![(program.entry(), BTreeMap::new())];
         let mut has_kernel = false;
         let mut has_unselected_kernel = false;
@@ -1337,6 +1350,20 @@ pub(crate) fn select_kernels(
             for instruction in region.instructions() {
                 let operation = instruction.operation();
                 match operation {
+                    // A previously compiled kernel can be bound directly without a compiler binding. It still
+                    // consumes local shards, so check its actual inputs under every enclosing manual region.
+                    Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
+                        if is_kernel_custom_call(call) =>
+                    {
+                        for (index, input) in instruction.inputs().iter().enumerate() {
+                            if let Type::Array(r#type) = region.atoms()[input.index()].r#type().as_ref()
+                                && let Some(sharding) = r#type.sharding()
+                            {
+                                validate_kernel_input_sharding(index, sharding, &bound_axes)?;
+                            }
+                        }
+                        continue;
+                    }
                     Operation::Kernel(KernelOperation(PortableKernelOperation::Call(_))) => {
                         has_kernel = true;
                         continue;
@@ -1368,7 +1395,7 @@ pub(crate) fn select_kernels(
                 );
             }
         }
-        (executable_regions, has_kernel, has_unselected_kernel)
+        Ok((executable_regions, has_kernel, has_unselected_kernel))
     }
 
     /// Merges executable-region reachability across `target_platforms`, intersecting enclosing manual mesh axes when
@@ -1377,13 +1404,13 @@ pub(crate) fn select_kernels(
         program: &FlatProgram<Session>,
         target_platforms: &[String],
         lowering_rules: &LoweringRules,
-    ) -> (HashMap<RegionId, BTreeMap<String, LogicalMesh>>, bool, bool) {
-        let mut executable_regions: HashMap<RegionId, BTreeMap<String, LogicalMesh>> = HashMap::new();
+    ) -> Result<(ExecutableRegions, bool, bool), KernelCallError> {
+        let mut executable_regions = ExecutableRegions::new();
         let mut has_kernel = false;
         let mut has_unselected_kernel = false;
         for target_platform in target_platforms {
             let (platform_regions, platform_has_kernel, platform_has_unselected_kernel) =
-                collect_executable_regions(program, target_platform, lowering_rules);
+                collect_executable_regions(program, target_platform, lowering_rules)?;
             has_kernel |= platform_has_kernel;
             has_unselected_kernel |= platform_has_unselected_kernel;
             for (region_id, bound_axes) in platform_regions {
@@ -1396,17 +1423,21 @@ pub(crate) fn select_kernels(
                 }
             }
         }
-        (executable_regions, has_kernel, has_unselected_kernel)
+        Ok((executable_regions, has_kernel, has_unselected_kernel))
     }
 
-    let platforms = target_platforms.iter().map(|platform| Some(platform.as_str())).collect::<Vec<_>>();
+    if target_platforms.is_empty() {
+        return Err(KernelCallError::Invalid {
+            message: "kernel selection requires at least one target platform".to_owned(),
+        });
+    }
     let (executable_regions, has_kernel, has_unselected_kernel) =
-        collect_executable_regions_for_platforms(program, target_platforms, lowering_rules);
+        collect_executable_regions_for_platforms(program, target_platforms, lowering_rules)?;
     if !has_kernel && !has_unselected_kernel {
         return Ok(None);
     }
     if !has_kernel {
-        for &platform in &platforms {
+        for platform in target_platforms {
             validate_no_emitted_kernels(program, platform, lowering_rules)?;
         }
         return Ok(None);
@@ -1447,7 +1478,7 @@ pub(crate) fn select_kernels(
                             .map(|atom| region.atoms()[atom.index()].r#type().into_owned())
                             .collect::<Vec<_>>();
                         operation.output_types_for(&actual_input_types)?;
-                        // The parameter types of a kernel are physical, so the placement to validate is that of the
+                        // Kernel parameter types omit placement. Validate the placement of the
                         // values that the call receives, preserving original input indices for diagnostics.
                         for (input_index, r#type) in actual_input_types.iter().enumerate() {
                             if let Type::Array(r#type) = r#type
@@ -1457,7 +1488,7 @@ pub(crate) fn select_kernels(
                             }
                         }
 
-                        // The compiler sees the physical kernel. The custom call that replaces the kernel call is
+                        // The compiler sees the per-device kernel. The custom call that replaces the kernel call is
                         // declared for the placement of the values that the call receives and must give its outputs
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
                         let compiled = binding.compile(&definition, &facts)?;
@@ -1486,7 +1517,7 @@ pub(crate) fn select_kernels(
     let selected = RegionRef::new(&arena, program.entry())
         .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?
         .to_program();
-    for &platform in &platforms {
+    for platform in target_platforms {
         validate_no_emitted_kernels(&selected, platform, lowering_rules)?;
     }
     Ok(Some(selected))
@@ -1500,20 +1531,21 @@ pub(super) fn kernel_program<Extension: PortableKernelExtension + Into<KernelExt
     input_types: Vec<Type>,
 ) -> Result<FlatProgram<Session>, ProgramError> {
     let mut builder = ProgramBuilder::new();
+    let input_count = input_types.len();
     let inputs = input_types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
     let body = stage_body(definition)?;
-    let body_region = builder.import_region(body.entry_region_ref());
+    let body_region = builder.import_program(body);
     let outputs = builder
         .add_instruction(
             Operation::Kernel(KernelOperation::call(definition.operation().clone())),
             vec![body_region],
-            inputs.clone(),
+            inputs,
             None,
         )?
         .to_vec();
     builder.build(
         outputs,
-        vec![Placeholder; inputs.len()],
+        vec![Placeholder; input_count],
         vec![Placeholder; definition.operation().parameter_output_types().count()],
     )
 }
@@ -1618,8 +1650,7 @@ trait ErasedKernelExtension: 'static + Debug + Send + Sync {
     /// Forwards [`Operation::reference_output_identity_input`](CoreOperation::reference_output_identity_input).
     fn erased_reference_output_identity_input(&self, output_index: usize) -> Option<usize>;
 
-    /// Forwards
-    /// [`Operation::allows_reference_access_through_region_input`](CoreOperation::allows_reference_access_through_region_input).
+    /// Forwards [`CoreOperation::allows_reference_access_through_region_input`].
     fn erased_allows_reference_access_through_region_input(
         &self,
         region_index: usize,
@@ -1847,8 +1878,8 @@ fn unbound_batch_placement(
 /// of its own items. This follows the batching rule of JAX's `pallas_call`, which binds the batched call inside a
 /// `shard_map` over the mesh axes of the batch with the local batch size.
 ///
-/// The parameter types of a kernel are physical, so the body applies the kernel that is batched over the local batch
-/// extent to the local shards as they are. Its outputs vary along the manual axes like its inputs, and the output
+/// The body batches the kernel over the local batch extent and applies it directly to each local shard.
+/// Its outputs vary along the manual axes like its inputs, and the output
 /// shardings of the map place the batch axis of every output on those axes while preserving enclosing manual axis
 /// shardings on read-write outputs. The outputs are typed over `mesh`, which types the axes either as manual or, for a
 /// caller in JAX's explicit sharding mode, as explicit (refer to [`ShardMapBoundary::caller_mesh`]).
@@ -2024,16 +2055,18 @@ where
     let operation =
         ShardMapOperation::from_program(&body, input_types.into_iter().map(Type::Array).collect(), boundary)
             .map_err(ProgramError::custom)?;
+    let output_count = operation.global_output_types().len();
     let values = context.bind(
         Operation::ShardMap(Box::new(operation)),
         vec![body],
         &inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
     )?;
+    check_count!("output", values, output_count, ProgramError);
     let mut values = values.into_iter();
     outputs
         .into_iter()
         .map(|output| match output {
-            Ok(axis) => ArrayIrBatch::new(values.next().unwrap(), Some(axis as isize)),
+            Ok(axis) => ArrayIrBatch::new(values.next().unwrap(), BatchAxis::from_position(axis)),
             Err(input) => Ok(input.clone()),
         })
         .collect::<Result<Vec<_>, _>>()
@@ -2102,6 +2135,44 @@ fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
 /// Returns the types of `inputs`, which are the types that a kernel call on them is staged for.
 fn input_types<V: Value<Type = Type>>(inputs: &[V]) -> Vec<Type> {
     inputs.iter().map(|input| input.r#type().into_owned()).collect()
+}
+
+/// Derives the [`CompositeOperation`] JVP rule for a pure kernel fallback. [`Program::jvp`] omits slots whose
+/// differential space contains only zero, while an attached rule has one tangent slot per primal on each boundary.
+fn fallback_jvp(fallback: &FlatProgram<Session>) -> Result<FlatProgram<Session>, ProgramError> {
+    let jvp = fallback.jvp()?;
+    let input_count = 2 * fallback.input_count();
+    let output_count = 2 * fallback.output_count();
+    if jvp.input_count() == input_count && jvp.output_count() == output_count {
+        return Ok(jvp);
+    }
+
+    // Declare the complete input boundary, passing only live tangent slots to the compact program.
+    let mut builder = ProgramBuilder::<Constant, Operation>::new();
+    let input_types = fallback.input_types();
+    let mut inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
+    for r#type in input_types.iter() {
+        let tangent = r#type.tangent()?;
+        let live = !tangent.is_zero_space();
+        let input = builder.add_input(tangent);
+        if live {
+            inputs.push(input);
+        }
+    }
+    let mut outputs = builder.splice_program(&jvp, &inputs)?;
+    let mut tangents = outputs.split_off(fallback.output_count()).into_iter();
+    for r#type in fallback.output_types().iter() {
+        let tangent = r#type.tangent()?;
+        let output = if tangent.is_zero_space() {
+            // Kernel outputs are static arrays. The tangent type retains their placement and manual variation.
+            let zero = Operation::<Constant>::provide(ZeroOperation::new(tangent), &[])?;
+            builder.add_instruction(zero, vec![], vec![], None)?[0]
+        } else {
+            tangents.next().unwrap()
+        };
+        outputs.push(output);
+    }
+    builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])
 }
 
 /// Restores the current attached body for the core verifier, folding array constant instructions emitted by
@@ -2186,28 +2257,29 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, Array as CoreArray, ArrayIrOperation, ArrayReference, ArrayReferenceDischarge, ArrayType,
-        AssertOperation, AttachedRegions, CallOperation, CompilationDomain, CompilationTracer, CompositeKey,
-        ConditionOperation, CotangentDestinationKind, CustomRuleDefinition, CustomRuleRegistration, DataType, Device,
-        DimensionBounds, DimensionFromScalarOperation, DimensionType, DimensionValue, EmptyRegionDriver,
-        Error as CoreError, LiftedCustomRules, Memory, MeshAxis, MulOperation, NamedComposite, NothingSavable,
-        PartialEvaluation, PartitionedProgram, ProgramBuilder as CoreProgramBuilder, RecursiveBatchingDriver,
-        RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget,
-        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWrite,
-        ReferenceWriteOperation, RegionDriver, RematerializeOperation, ReshapeOperation, ResidualPolicyReference,
-        ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation, StagedFunction, StagedProgram, StagingContext,
-        TransferToMemoryOperation, WhileOperation,
+        ADD_OPERATION_NAME, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayReference,
+        ArrayReferenceDischarge, ArrayType, AssertOperation, AttachedRegions, CallOperation, CompilationDomain,
+        CompilationTracer, CompositeKey, ConditionOperation, CotangentDestinationKind, CustomRuleDefinition,
+        CustomRuleRegistration, DataType, Device, DimensionBounds, DimensionFromScalarOperation, DimensionType,
+        DimensionValue, EffectClasses, EmptyRegionDriver, Error as CoreError, InstructionId, LiftedCustomRules, Memory,
+        MeshAxis, MulOperation, NamedComposite, NothingSavable, PartialEvaluation, PartitionedProgram, PrintOperation,
+        RecursiveBatchingDriver, RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
+        ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot,
+        ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation,
+        ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation,
+        StagedFunction, StagedProgram, StagingContext, TransferToMemoryOperation, WhileOperation,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, Grid, GridAxis, KERNEL_CALL_OPERATION_NAME, KernelCallContext,
         KernelCompilationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, call_kernel_in,
         mapped_call, scratch, whole_array_parameter,
     };
-    use ryft_mlir::dialects::stable_hlo;
-    use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue};
     use sha2::{Digest, Sha256};
 
-    use crate::kernels::tests::{FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding};
+    use crate::kernels::tests::{
+        FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding, cpu_binding, definition,
+        mapping_assertion_definition,
+    };
     use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, configuration_digest, validate_custom_call_identity};
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::operations::composites::tests::SquareLoweringRule;
@@ -2221,6 +2293,18 @@ mod tests {
     };
 
     use super::*;
+
+    /// Builds programs in the XLA operation family.
+    type TestBuilder = ProgramBuilder<Constant, Operation>;
+
+    /// Builds portable kernel bodies before staging into the XLA operation family.
+    type KernelBuilder = ProgramBuilder<ArrayIrValue<CoreArray>, PortableKernelOperation>;
+
+    /// Traces XLA programs without an execution session.
+    type TestContext = TracingContext<Constant, Operation>;
+
+    /// A value traced by [`TestContext`].
+    type TestTracer = Tracer<TestContext>;
 
     /// Pure kernel extension family whose one operation returns its input unchanged and carries an opaque `key`.
     /// `FAMILY` distinguishes otherwise identical families, so that tests can stage the operations of one family and
@@ -2289,6 +2373,10 @@ mod tests {
             key.extend_from_slice(&self.key.to_le_bytes());
             Ok(key)
         }
+
+        fn replay_cost(&self) -> Option<usize> {
+            Some(1)
+        }
     }
 
     impl<const FAMILY: usize> From<FixtureExtension<FAMILY>> for KernelExtension {
@@ -2305,80 +2393,7 @@ mod tests {
         }
     }
 
-    /// Minimal CPU target admitting any execution facts for end-to-end integration tests.
-    struct CpuTarget;
-
-    impl KernelTarget for CpuTarget {
-        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
-            let _ = facts;
-            Ok(())
-        }
-    }
-
-    /// Minimal CPU compiler fixture paired with [`AddOneAdapter`] for end-to-end integration tests.
-    struct CpuCompiler;
-
-    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for CpuCompiler {
-        type Target = CpuTarget;
-        type Options = ();
-        type Output = ();
-        type Error = io::Error;
-
-        fn admit(
-            &self,
-            kernel: &VerifiedKernel<'_, Extension>,
-            target: &CpuTarget,
-            options: &(),
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<io::Error>> {
-            let _ = (kernel, target, options, schedule);
-            Ok(())
-        }
-
-        fn configuration_key(
-            &self,
-            target: &CpuTarget,
-            options: &(),
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
-            let _ = (target, options, schedule);
-            Ok(vec![1])
-        }
-
-        fn compile(
-            &self,
-            kernel: &VerifiedKernel<'_, Extension>,
-            target: &CpuTarget,
-            options: &(),
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<io::Error>> {
-            let _ = (kernel, target, options, schedule);
-            Ok(())
-        }
-    }
-
-    /// Adapter targeting [`ADD_ONE_CUSTOM_CALL_TARGET`] for end-to-end CPU integration tests.
-    struct AddOneAdapter;
-
-    impl<Extension: PortableKernelExtension> KernelCustomCallAdapter<(), Extension> for AddOneAdapter {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-            Ok(ADD_ONE_CUSTOM_CALL_TARGET.as_bytes().to_vec())
-        }
-
-        fn custom_call(
-            &self,
-            kernel: &VerifiedKernel<'_, Extension>,
-            output: &(),
-        ) -> Result<CustomCallOperation, KernelCallError> {
-            let _ = output;
-            Ok(CustomCallOperation::new(
-                ADD_ONE_CUSTOM_CALL_TARGET,
-                vec![kernel.definition().operation().parameters()[1].r#type().into_owned()],
-            ))
-        }
-    }
-
-    /// Deterministic execution facts for the adapter fixture written by hand.
+    /// Returns deterministic PJRT facts for the fixture compiler.
     fn facts() -> Result<KernelExecutionFacts, KernelCallError> {
         Ok(KernelExecutionFacts::new(
             "fixture",
@@ -2390,28 +2405,43 @@ mod tests {
         ))
     }
 
-    /// A scalar floating-point identity whose native body stays opaque to derivative construction.
-    fn differentiable_definition() -> KernelDefinition {
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+    /// Describes a GPU with device attributes distinct from those of its client.
+    fn gpu_device() -> KernelDeviceFacts {
+        KernelDeviceFacts::new(
+            "gpu",
+            BTreeMap::from([("compute_capability".to_owned(), PjrtValue::String("9.0".to_owned()))]),
+        )
+    }
+
+    /// Describes an offline client with two devices in mesh order.
+    fn gpu_facts() -> KernelExecutionFacts {
+        KernelExecutionFacts::new(
+            "cuda",
+            "12.8",
+            PjrtVersion { major: 0, minor: 115 },
+            true,
+            BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]),
+            vec![gpu_device(), KernelDeviceFacts::new("other", BTreeMap::new())],
+        )
+    }
+
+    /// Returns a call over a single read-write scalar.
+    fn scalar_call() -> KernelCallOperation {
+        KernelCallOperation::new(
+            Grid::empty(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
         )
-        .unwrap();
-        KernelDefinition::trace(call, |(references, _)| {
-            references[0].write(&references[0].read()?)?;
-            Ok(())
-        })
         .unwrap()
+    }
+
+    /// Returns an identity kernel whose native body stays opaque to derivative construction.
+    fn differentiable_definition() -> KernelDefinition {
+        KernelDefinition::trace(scalar_call(), |(references, _)| references[0].write(&references[0].read()?)).unwrap()
     }
 
     /// A scalar floating-point square kernel matching [`SquareLoweringRule`].
     fn square_definition() -> KernelDefinition {
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
-        )
-        .unwrap();
-        KernelDefinition::trace(call, |(references, _)| {
+        KernelDefinition::trace(scalar_call(), |(references, _)| {
             let context = references[0].context();
             let value = references[0].read()?;
             let squared = context
@@ -2430,7 +2460,7 @@ mod tests {
     fn add_one_definition() -> KernelDefinition {
         let vector = ArrayType::new_static(DataType::F32, [2]);
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 whole_array_parameter(vector, KernelParameterAccess::WriteOnly).unwrap(),
@@ -2452,7 +2482,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Creates a single-device CPU [`Session`] configured with [`CpuCompiler`] and [`AddOneAdapter`].
+    /// Creates a single-device CPU session that lowers kernels to the registered add-one custom call.
     fn add_one_session() -> (Session, DeviceMesh) {
         let client = cpu_client(1);
         ensure_add_one_handler_registered(client).unwrap();
@@ -2461,9 +2491,7 @@ mod tests {
             vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
         )
         .unwrap();
-        let cpu_binding =
-            KernelCompilerBinding::new(CpuCompiler, CpuTarget, (), KernelSchedule::default(), AddOneAdapter, 1)
-                .unwrap();
+        let cpu_binding = cpu_binding(&[1], ADD_ONE_CUSTOM_CALL_TARGET, 1);
         let session = Session::builder()
             .client(client)
             .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(cpu_binding))
@@ -2504,6 +2532,7 @@ mod tests {
         )
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        assert_eq!(inputs.len(), program.input_count());
         let inputs = inputs
             .iter()
             .zip(program.input_types().into_owned())
@@ -2521,29 +2550,18 @@ mod tests {
             .into_iter()
             .map(|value| {
                 let Value::Array(value) = value else { panic!("derivative returned a non-array value") };
-                value.block_until_ready().unwrap();
-                let bytes = value
-                    .addressable_shards()
-                    .next()
-                    .unwrap()
-                    .buffer()
-                    .unwrap()
-                    .copy_to_host(None)
-                    .unwrap()
-                    .r#await()
-                    .unwrap();
-                f32::from_ne_bytes(bytes.as_slice().try_into().unwrap())
+                let output = value.copy_to_host().unwrap();
+                let [result]: [f32; 1] = output.elements::<f32>().unwrap().try_into().unwrap();
+                result
             })
             .collect()
     }
 
     /// Creates an ordinary XLA graph with a real attached scalar kernel body.
     fn program() -> FlatProgram<Session> {
-        let definition = crate::kernels::tests::definition();
-        TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel(inputs[0].context(), &definition, &inputs)
-            },
+        let definition = definition();
+        TestContext::trace(
+            |inputs: Vec<TestTracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap()
@@ -2555,7 +2573,7 @@ mod tests {
     fn accumulate_definition(atomic: bool) -> KernelDefinition {
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap(),
@@ -2583,8 +2601,8 @@ mod tests {
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let mut axes = Vec::new();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 let parent = inputs[0].context();
                 let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
                 let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent)
@@ -2638,8 +2656,8 @@ mod tests {
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let mut result = None;
-        let (_, program) = TracingContext::<Constant, Operation>::trace_with_named_axes(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, program) = TestContext::trace_with_named_axes(
+            |inputs: Vec<TestTracer>| {
                 let parent = inputs[0].context();
                 let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
                 let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
@@ -2678,19 +2696,424 @@ mod tests {
                 whole_array_parameter(item, KernelParameterAccess::WriteOnly).unwrap(),
             ]
         };
-        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| references[references.len() - 1].write(&references[0].read()?))
             .unwrap()
     }
 
+    /// Returns an addition instruction that belongs to a kernel body.
+    fn kernel_add() -> KernelOperation {
+        KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::<
+            ArrayType,
+        >::new())))
+    }
+
+    /// Returns a kernel that stores the first scalar prefetch value in its only output.
+    fn prefetch_definition(names: &[&str]) -> KernelDefinition {
+        let scalar = ArrayType::scalar(DataType::I32);
+        let mut builder = ProgramBuilder::<ArrayIrValue<CoreArray>, ArrayIrOperation<CoreArray>>::new();
+        for &name in names {
+            builder.add_input(DimensionType::new(name, DimensionBounds::non_negative(Some(4)).unwrap()).into());
+        }
+        let mapping = builder.build(vec![], vec![Placeholder; names.len()], vec![]).unwrap();
+        let mapping = BlockMapping::new(mapping, vec![], BoundaryPolicy::InBounds).unwrap();
+        let parameter = KernelParameter::new(scalar.clone(), KernelParameterAccess::WriteOnly, mapping).unwrap();
+        let call =
+            KernelCallOperation::new_with_prefetch(Grid::empty(), vec![parameter], vec![scalar; names.len()]).unwrap();
+        KernelDefinition::trace_with_prefetch(call, |(references, _, values)| references[0].write(&values[0])).unwrap()
+    }
+
+    /// Returns a program that forwards each input unchanged, in order.
+    fn identity_program(types: Vec<Type>) -> FlatProgram<Session> {
+        let mut builder = TestBuilder::new();
+        let count = types.len();
+        let inputs = types.into_iter().map(|r#type| builder.add_input(r#type)).collect();
+        builder.build(inputs, vec![Placeholder; count], vec![Placeholder; count]).unwrap()
+    }
+
+    /// Stages a kernel and its fallback with the caller's actual input types, including any placement.
+    fn trace_fallback(
+        definition: &KernelDefinition,
+        fallback: &FlatProgram<Session>,
+        types: Vec<Type>,
+    ) -> Result<FlatProgram<Session>, ProgramError> {
+        let (_, program) = TestContext::trace_with_context_and_named_axes(
+            |context, inputs: Vec<TestTracer>| stage_kernel_with_fallback(context, definition, fallback, &inputs),
+            types,
+            Vec::new(),
+        )?;
+        Ok(program)
+    }
+
+    /// Stages a kernel call whose outputs are all unused by the enclosing computation.
+    fn unused_kernel_program(definition: &KernelDefinition) -> FlatProgram<Session> {
+        TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                stage_kernel(inputs[0].context(), definition, &inputs)?;
+                Ok(Vec::<TestTracer>::new())
+            },
+            definition.operation().input_types(),
+        )
+        .unwrap()
+        .1
+    }
+
+    /// Returns a mesh with one configurable axis and one manual axis.
+    fn batch_mesh(x: MeshAxisType) -> LogicalMesh {
+        LogicalMesh::new(vec![MeshAxis::new("x", 2, x).unwrap(), MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap()])
+            .unwrap()
+    }
+
+    /// Places the batch dimension on `axes` and replicates the item dimension.
+    fn batch_sharding(mesh: LogicalMesh, axes: &[&str]) -> Sharding {
+        Sharding::new(mesh, vec![ShardingDimension::Replicated, ShardingDimension::sharded(axes.iter().copied())])
+            .unwrap()
+    }
+
+    /// Batches an in-place copy inside manual regions that bind the given mesh axes.
+    fn batch_on_mesh(
+        sharding: Sharding,
+        bound: &[&str],
+        checks_manual_variation: bool,
+    ) -> Result<(FlatProgram<Session>, Vec<Option<usize>>), BatchingError> {
+        let bound_axes = bound
+            .iter()
+            .map(|name| {
+                let mesh = sharding.mesh().clone();
+                let axis = mesh.axis_index(name).unwrap();
+                (name.to_string(), NamedAxis::Mesh { mesh, axis, size: 2, checks_manual_variation })
+            })
+            .collect();
+        batch_sharded(&item_copy_definition(true), sharding, bound_axes)
+    }
+
+    /// Creates the input used by eager and compiled add-one calls.
+    fn add_one_input(session: &Session) -> Array {
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let bytes = [1.5f32, 2.5].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+        Array::from_host_buffer(session, vector, None, None, bytes).unwrap()
+    }
+
+    /// Admits only extensions from `FAMILY` while keeping all other compiler inputs fixed.
+    fn extension_binding<const FAMILY: usize>(target: &'static str) -> KernelCompilerBinding {
+        KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<FAMILY>>(
+            Compiler,
+            FixtureTarget::Available,
+            1,
+            KernelSchedule::default(),
+            Adapter::new(target),
+            1,
+        )
+        .unwrap()
+    }
+
+    /// Reconstructs the portable identity from its staged body, as selection does before compilation.
+    fn restored_definition() -> KernelDefinition<KernelExtension> {
+        let portable = definition();
+        let staged = stage_body(&portable).unwrap();
+        definition_from_body(portable.operation(), staged.entry_region_ref()).unwrap()
+    }
+
+    /// Selects the fixture compiler's custom calls for a program with reachable kernels.
+    fn select_program(program: &FlatProgram<Session>) -> FlatProgram<Session> {
+        select_kernels(program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Returns the local kernel body and its enclosing manual `shard_map`. A reshape, when present, requests
+    /// replicated sharding if `reshape == Some(true)`. A local reference keeps the reshaped result alive without
+    /// writing a sharded value into the unsharded parameter.
+    fn shard_map_program(reshape: Option<bool>) -> (FlatProgram<Session>, FlatProgram<Session>) {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh.clone(), vec![ShardingDimension::Sharded(vec!["device".to_owned()])]).unwrap();
+        let global = ArrayType::new_static(DataType::I32, [4]).with_sharding(sharding.clone()).unwrap();
+        let local = ArrayType::new_static(DataType::I32, [2])
+            .with_sharding(sharding.clone().with_varying_manual_axes(["device"]).unwrap())
+            .unwrap();
+        let parameter_type = ArrayType::new_static(DataType::I32, [2]);
+        let definition: KernelDefinition = KernelDefinition::trace(
+            KernelCallOperation::new(
+                Grid::empty(),
+                vec![whole_array_parameter(parameter_type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
+            )
+            .unwrap(),
+            |(references, _)| {
+                if let Some(request) = reshape {
+                    let shape = parameter_type.shape().clone();
+                    let operation = ReshapeOperation::new(shape.clone(), shape)
+                        .with_output_sharding(request.then(|| Sharding::replicated(mesh.clone(), 1)));
+                    let value = references[0].read()?;
+                    let operation = ArrayIrOperation::Array(ArrayOperation::Reshape(operation));
+                    let reshaped = references[0].context().bind(operation, vec![], std::slice::from_ref(&value))?;
+                    let local = references[0].context().bind(ReferenceNewOperation::new(), vec![], &reshaped)?;
+                    references[0].context().bind(ReferenceReadOperation::new(), vec![], &local)?;
+                    references[0].write(&value)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let body = kernel_program(&definition, vec![local.into()]).unwrap();
+        let operation = ShardMapOperation::from_program(
+            &body,
+            vec![global.clone().into()],
+            ShardMapBoundary::new(mesh, vec![sharding.clone()], vec![sharding], vec!["device".to_owned()]).unwrap(),
+        )
+        .unwrap();
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(global.into());
+        let region = builder.import_region(body.entry_region_ref());
+        let outputs = builder
+            .add_instruction(Operation::ShardMap(Box::new(operation)), vec![region], vec![input], None)
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        (body, program)
+    }
+
+    /// Applies `primal` to a single scan carry on each iteration.
+    fn scan_program(primal: &FlatProgram<Session>, length: usize) -> FlatProgram<Session> {
+        let scalar = primal.input_types()[0].clone();
+        let mut body = TestBuilder::new();
+        body.add_input(ArrayType::scalar(DataType::I64).into());
+        let carry = body.add_input(scalar.clone());
+        let outputs = body.splice_program(primal, &[carry]).unwrap();
+        let body = body
+            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+        let mut builder = TestBuilder::new();
+        let carry = builder.add_input(scalar);
+        let region = builder.import_region(body.entry_region_ref());
+        let outputs = builder
+            .add_instruction(Operation::Scan(ScanOperation::new(1, length)), vec![region], vec![carry], None)
+            .unwrap()
+            .to_vec();
+        builder
+            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
+            .unwrap()
+    }
+
+    /// Reads the input reference, applies `body`, and writes its first result back before returning all results.
+    fn through_reference(body: &FlatProgram<Session>) -> FlatProgram<Session> {
+        let Type::Array(scalar) = body.input_types()[0].clone() else {
+            panic!("expected an array");
+        };
+        let reference_type = Type::Reference(ReferenceType::new(scalar));
+        let mut builder = TestBuilder::new();
+        let reference = builder.add_input(reference_type);
+        let value = builder
+            .add_instruction(
+                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![reference],
+                None,
+            )
+            .unwrap()[0];
+        let outputs = builder.splice_program(body, &[value]).unwrap();
+        builder
+            .add_instruction(
+                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![reference, outputs[0]],
+                None,
+            )
+            .unwrap();
+        builder
+            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; body.output_count()])
+            .unwrap()
+    }
+
+    /// Returns the single-device CPU mesh shared by the lowering and execution tests.
+    fn cpu_mesh() -> DeviceMesh {
+        let client = cpu_client(1);
+        DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// Sessions that replace the named square on CPU, with optional and required replacements respectively.
+    fn square_sessions() -> [Session; 2] {
+        /// Requires the replacement whenever the CPU square rule accepts the call.
+        struct RequiredSquareLoweringRule;
+
+        impl LoweringRule for RequiredSquareLoweringRule {
+            fn lower<'b, 'c: 'b, 't: 'c>(
+                &self,
+                context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+            ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+                SquareLoweringRule { platform: "cpu" }.lower(context)
+            }
+
+            fn replacement(
+                &self,
+                key: &CompositeKey,
+                input_types: &[Type],
+                output_types: &[Type],
+                target_platform: Option<&str>,
+            ) -> Result<CompositeReplacement, Error> {
+                let _ = (input_types, output_types);
+                if key.version() == 1 && target_platform == Some("cpu") {
+                    Ok(CompositeReplacement::Required)
+                } else {
+                    Ok(CompositeReplacement::None)
+                }
+            }
+        }
+
+        let client = cpu_client(1);
+        [
+            Session::builder()
+                .client(client)
+                .named_composite_lowering_rule("ryft.test.square", SquareLoweringRule { platform: "cpu" })
+                .build()
+                .unwrap(),
+            Session::builder()
+                .client(client)
+                .named_composite_lowering_rule("ryft.test.square", RequiredSquareLoweringRule)
+                .build()
+                .unwrap(),
+        ]
+    }
+
+    /// Attaches the supplied scalar fallback to a named square so selection can omit or enter it.
+    fn square_composite(fallback: FlatProgram<Session>) -> FlatProgram<Session> {
+        let named = NamedComposite::new(
+            CompositeKey::new("ryft.test.square".to_owned(), 1),
+            |types: &[Type]| Ok(types.to_vec()),
+            |inputs| Ok(vec![inputs[0].clone() * inputs[0].clone()]),
+        );
+        let composite_rules =
+            CustomRuleRegistration::new(CustomRuleDefinition::new("square").with_named_composite(named));
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(fallback.input_types()[0].clone());
+        let fallback_region = builder.intern_callee(&Arc::new(fallback), None).unwrap();
+        let output = builder
+            .add_instruction(
+                Operation::Composite(CompositeOperation::new(composite_rules.reference())),
+                vec![fallback_region],
+                vec![input],
+                None,
+            )
+            .unwrap()[0];
+        builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap()
+    }
+
+    /// A square whose inner composite takes a local reference by identity. Reference discharge fails if it
+    /// enters the inner call, so this body distinguishes omitted regions from executable ones.
+    fn nested_reference_square() -> FlatProgram<Session> {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(Type::Array(scalar.clone()));
+        let output =
+            builder.add_instruction(MulOperation::<ArrayType>::new(), vec![], vec![input, input], None).unwrap()[0];
+        let square = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+        let nested_body = Arc::new(through_reference(&square));
+        let nested_rules = CustomRuleRegistration::new(CustomRuleDefinition::new("nested_ref_square"));
+
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(Type::Array(scalar));
+        let local_reference = builder
+            .add_instruction(Operation::ReferenceNew(ReferenceNewOperation::new()), vec![], vec![input], None)
+            .unwrap()[0];
+        let nested_region = builder.intern_callee(&nested_body, None).unwrap();
+        let output = builder
+            .add_instruction(
+                Operation::Composite(
+                    CompositeOperation::new(nested_rules.reference()).with_non_differentiated_count(1).unwrap(),
+                ),
+                vec![nested_region],
+                vec![local_reference],
+                None,
+            )
+            .unwrap()[0];
+        builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+    }
+
+    /// Checks both the public square result and the write through the discharged input reference.
+    fn check_stateful_square(session: &Session, program: &FlatProgram<Session>, options: &CompilationOptions) {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let lowered = session.lower_program(program, 0, options).unwrap();
+        assert_eq!(lowered.stable_hlo().matches("stablehlo.multiply").count(), 1);
+        assert!(!lowered.stable_hlo().contains("custom_call"));
+        assert!(lowered.invocation().kernel_execution_facts().is_none());
+        assert_eq!(lowered.invocation().reference_states().len(), 1);
+        assert_eq!(lowered.invocation().reference_states()[0].source(), ReferenceSource::Input { index: 0 });
+        assert_eq!(lowered.invocation().reference_states()[0].output_index(), Some(1));
+        let compiled = session.compile_program(&lowered).unwrap();
+        let reference = ArrayReference::new(
+            Array::from_host_buffer(session, scalar, options.mesh().clone(), None, 3.0f32.to_ne_bytes()).unwrap(),
+        );
+        let outputs = session
+            .execute(&compiled, vec![Value::Reference(Reference::new(reference.clone(), session.clone()))])
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        let Value::Array(output) = &outputs[0] else {
+            panic!("expected an array output");
+        };
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
+        assert_eq!(reference.read().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
+    }
+
+    /// Rendered result of selecting the scalar integer identity with `binding(1)`.
+    const SELECTED_IDENTITY: &str = indoc! {"
+        lambda %0:i32[] .
+        let %1:i32[] = custom_call [
+            target=ryft.test.aot,
+            ryft.kernel.schema=1,
+            ryft.kernel.semantic=\"df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d\",
+            ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
+            input_output_alias=0->0,
+        ] %0
+        in (%1)"};
+
     #[test]
-    fn test_kernel_extension() {
+    fn test_kernel_extension_new() {
+        let extension = KernelExtension::new(FixtureExtension::<0> { key: 1 });
+        let different_family = KernelExtension::new(FixtureExtension::<1> { key: 1 });
+        assert_eq!(extension.name(), "fixture.identity");
+        assert_eq!(extension.to_string(), "fixture.identity[family=0, key=1]");
+        assert_eq!(different_family.to_string(), "fixture.identity[family=1, key=1]");
+        assert_eq!(format!("{extension:?}"), "KernelExtension(FixtureExtension { key: 1 })");
+    }
+
+    #[test]
+    fn test_kernel_extension_downcast() {
+        let extension = KernelExtension::new(FixtureExtension::<0> { key: 1 });
+        let same = KernelExtension::from(FixtureExtension::<0> { key: 1 });
+        assert_eq!(extension.downcast::<FixtureExtension<0>>(), Ok(FixtureExtension::<0> { key: 1 }));
+        assert_eq!(FixtureExtension::<0>::try_from(same), Ok(FixtureExtension::<0> { key: 1 }));
+        assert_eq!(
+            extension.downcast::<FixtureExtension<1>>(),
+            Err(ProgramError::UnsupportedOperation {
+                message: "kernel extension operation `fixture.identity` does not belong to the family of the selected \
+                          compiler"
+                    .to_owned(),
+            }),
+        );
+        assert_eq!(
+            NoKernelExtension::try_from(extension),
+            Err(ProgramError::UnsupportedOperation {
+                message: "portable kernel compiler binding cannot consume kernel extension operation \
+                          `fixture.identity`"
+                    .to_owned(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_kernel_extension_equality_and_hashing() {
         let extension = KernelExtension::new(FixtureExtension::<0> { key: 1 });
         let same = KernelExtension::from(FixtureExtension::<0> { key: 1 });
         let different_operation = KernelExtension::new(FixtureExtension::<0> { key: 2 });
         let different_family = KernelExtension::new(FixtureExtension::<1> { key: 1 });
-
-        // Equal operations of one family are equal carriers with equal hashes, and anything else differs.
         assert_eq!(extension, same);
         assert_eq!(hash_of(&extension), hash_of(&same));
         assert_ne!(extension, different_operation);
@@ -2699,24 +3122,31 @@ mod tests {
         assert_eq!(indices.get(&same), Some(&0));
         assert_eq!(indices.get(&different_operation), Some(&1));
         assert_eq!(indices.get(&different_family), None);
+    }
 
-        // Downcasting recovers only operations of the requested family, and `NoKernelExtension` rejects all carriers.
-        assert_eq!(extension.downcast::<FixtureExtension<0>>(), Ok(FixtureExtension::<0> { key: 1 }));
-        assert_eq!(FixtureExtension::<0>::try_from(same), Ok(FixtureExtension::<0> { key: 1 }));
-        assert!(matches!(
-            extension.downcast::<FixtureExtension<1>>(),
-            Err(ProgramError::UnsupportedOperation { message })
-                if message == "kernel extension operation `fixture.identity` does not belong to the family of the \
-                    selected compiler",
-        ));
-        assert!(matches!(
-            NoKernelExtension::try_from(extension.clone()),
-            Err(ProgramError::UnsupportedOperation { message })
-                if message == "portable kernel compiler binding cannot consume kernel extension operation \
-                    `fixture.identity`",
-        ));
+    #[test]
+    fn test_kernel_extension_reference_access() {
+        let extension = KernelExtension::new(FixtureExtension::<0> { key: 1 });
+        assert_eq!(extension.base_input_count(), 1);
+        assert!(extension.reference_access_descriptor(0).is_none());
+        assert_eq!(
+            extension.with_reference_access_transforms(0, vec![]),
+            Err(ProgramError::UnsupportedOperation { message: "fixture extension has no reference inputs".to_owned() }),
+        );
+    }
 
-        // Operation, reference access, and portable kernel extension contracts forward to the held operation.
+    #[test]
+    fn test_kernel_extension_memory_semantics_and_cost() {
+        let inner = FixtureExtension::<0> { key: 1 };
+        let extension = KernelExtension::new(inner.clone());
+        assert_eq!(extension.semantic_key(&mut |_| 0), inner.semantic_key(&mut |_| 0));
+        assert_eq!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
+        assert_eq!(extension.replay_cost(), Some(1));
+    }
+
+    #[test]
+    fn test_kernel_extension_operation() {
+        /// An identity operation has no attached regions to query when pruning its boundary.
         struct UnusedRegionLiveness;
 
         impl RegionLiveness for UnusedRegionLiveness {
@@ -2731,10 +3161,8 @@ mod tests {
         }
 
         let inner = FixtureExtension::<0> { key: 1 };
+        let extension = KernelExtension::new(inner.clone());
         let scalar = vec![Type::Array(ArrayType::scalar(DataType::F32))];
-        assert_eq!(extension.name(), inner.name());
-        assert_eq!(extension.to_string(), "fixture.identity[family=0, key=1]");
-        assert_eq!(different_family.to_string(), "fixture.identity[family=1, key=1]");
         assert_eq!(extension.defined_type_identities().as_ref(), inner.defined_type_identities().as_ref());
         assert_eq!(extension.region_slots(), inner.region_slots());
         assert_eq!(extension.validate_region_interfaces(&[]), Ok(()));
@@ -2757,38 +3185,33 @@ mod tests {
         assert_eq!(extension.requires_fresh_storage(), inner.requires_fresh_storage());
         assert_eq!(extension.effects().as_ref(), inner.effects().as_ref());
         assert_eq!(extension.rename_type_identities(&TypeIdentityRenaming::new()), Ok(extension.clone()));
-        assert_eq!(extension.base_input_count(), 1);
-        assert!(extension.reference_access_descriptor(0).is_none());
-        assert!(matches!(
-            extension.with_reference_access_transforms(0, vec![]),
-            Err(ProgramError::UnsupportedOperation { message })
-                if message == "fixture extension has no reference inputs",
-        ));
-        assert_eq!(extension.semantic_key(&mut |_| 0), inner.semantic_key(&mut |_| 0));
-        assert_eq!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
-        assert_eq!(extension.replay_cost(), inner.replay_cost());
     }
 
     #[test]
     fn test_kernel_operation_new() {
-        let definition = crate::kernels::tests::definition();
+        let definition = definition();
         let carrier =
             KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Call(definition.operation().clone()));
         assert_eq!(carrier, KernelOperation::call(definition.operation().clone()));
-        assert_eq!(carrier.operation(), &PortableKernelOperation::Call(definition.operation().clone()));
-        assert_eq!(carrier.name(), definition.operation().name());
-        assert_eq!(carrier.region_slots(), definition.operation().region_slots());
-        assert_eq!(carrier.input_region_provenance(0, 0), InputRegionProvenance::Local);
 
-        // `KernelOperation::new` also widens adapter extension operations directly.
         let extended = KernelOperation::new(PortableKernelOperation::Extension(FixtureExtension::<0> { key: 7 }));
         assert_eq!(extended.name(), "fixture.identity");
         assert_eq!(extended.to_string(), "fixture.identity[family=0, key=7]");
     }
 
     #[test]
+    fn test_kernel_operation_operation() {
+        let definition = definition();
+        let carrier = KernelOperation::call(definition.operation().clone());
+        assert_eq!(carrier.operation(), &PortableKernelOperation::Call(definition.operation().clone()));
+        assert_eq!(carrier.name(), definition.operation().name());
+        assert_eq!(carrier.region_slots(), definition.operation().region_slots());
+        assert_eq!(carrier.input_region_provenance(0, 0), InputRegionProvenance::Local);
+    }
+
+    #[test]
     fn test_kernel_operation_region_data_flow() {
-        let definition = crate::kernels::tests::definition();
+        let definition = definition();
         let opaque = KernelOperation::call(definition.operation().clone());
         assert!(matches!(opaque.region_data_flow(), RegionDataFlow::Opaque));
         let ordinary = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(
@@ -2799,76 +3222,31 @@ mod tests {
         let recurrent = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Portable(
             ArrayIrOperation::<CoreArray>::from(ArrayOperation::Scan(ScanOperation::new(2, 3usize))),
         ));
-        let RegionDataFlow::Custom(expected) = recurrent.0.region_data_flow() else {
+        let RegionDataFlow::Custom(expected) = recurrent.operation().region_data_flow() else {
             panic!("a scan must declare its custom region data flow");
         };
         let RegionDataFlow::Custom(forwarded) = recurrent.region_data_flow() else {
             panic!("the XLA kernel carrier must retain custom region data flow");
         };
         assert!(std::ptr::eq(forwarded, expected));
-
-        assert!(matches!(
-            KernelExtension::new(FixtureExtension::<0> { key: 1 }).region_data_flow(),
-            RegionDataFlow::Opaque,
-        ));
     }
 
     #[test]
     fn test_kernel_operation_discharge_references() {
         let definition = differentiable_definition();
         let scalar = ArrayType::scalar(DataType::F32);
-        let outer = TracingContext::<Constant, Operation>::new();
-        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
 
-        // Individual kernel body operations still require owner reference discharge.
-        let non_call = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(
-            AddOperation::<ArrayType>::new(),
-        )));
-        assert_eq!(
-            non_call.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
-            Err(ProgramError::MalformedProgram(
-                "unselected kernel operation `add` requires owner reference discharge".to_owned(),
-            )),
-        );
-
-        // A kernel call validates its region count and rejects reference-typed outer inputs.
-        let call_carrier = KernelOperation::call(definition.operation().clone());
-        assert_eq!(
-            call_carrier.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
-            Err(ProgramError::MalformedProgram(
-                "operation `kernel_call` declares 1 region slots but 0 regions were attached".to_owned(),
-            )),
-        );
-        let body = [Arc::new(stage_body(&definition).unwrap())];
-        let attached = AttachedRegions::Callees(&body);
-        let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
-        let reference = discharge_context
-            .bind_discharged(ReferenceType::new(scalar.clone()), outer.input(scalar.clone().into()))
-            .unwrap();
-        let expected_reference_error =
-            format!("reference discharge expected a value input 0 of `kernel_call` but received {reference}");
-        assert_eq!(
-            call_carrier.discharge_references(&discharge_context, &driver, &[ReferenceDischargeValue::from(reference)]),
-            Err(ProgramError::MalformedProgram(expected_reference_error)),
-        );
-
-        // Inside a dormant custom VJP rule region, an unselected `kernel_call` passes through outer reference
-        // discharge with its local `body` references intact so later differentiation and native selection can consume
-        // it.
+        // A dormant VJP rule retains the kernel's private references for differentiation and compiler selection.
         let forward = kernel_primal(&definition).unwrap();
-        let mut backward = ProgramBuilder::<Constant, Operation>::new();
-        let cotangent = backward.add_input(scalar.clone().into());
-        let backward = backward
-            .build::<Vec<Constant>, Vec<Constant>>(vec![cotangent], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let (_, composite_program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let backward = identity_program(vec![Type::Array(scalar.clone())]);
+        let (_, composite_program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
             },
             vec![Type::Array(scalar.clone())],
         )
         .unwrap();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = TestBuilder::new();
         let state = builder.add_input(Type::Reference(ReferenceType::new(scalar)));
         let current = builder
             .add_instruction(
@@ -2948,25 +3326,56 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_discharge_references_rejects_body_instruction() {
+        let context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(TestContext::new());
+        assert_eq!(
+            kernel_add().discharge_references(&context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "unselected kernel operation `{ADD_OPERATION_NAME}` requires owner reference discharge",
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_discharge_references_invalid_call() {
+        let definition = differentiable_definition();
+        let scalar = ArrayType::scalar(DataType::F32);
+        let outer = TestContext::new();
+        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
+        let call_carrier = KernelOperation::call(definition.operation().clone());
+        assert_eq!(
+            call_carrier.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "operation `{KERNEL_CALL_OPERATION_NAME}` declares 1 region slots but 0 regions were attached",
+            ))),
+        );
+        let body = [Arc::new(stage_body(&definition).unwrap())];
+        let attached = AttachedRegions::Callees(&body);
+        let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
+        let reference = discharge_context
+            .bind_discharged(ReferenceType::new(scalar.clone()), outer.input(scalar.clone().into()))
+            .unwrap();
+        let expected_reference_error = format!(
+            "reference discharge expected a value input 0 of `{KERNEL_CALL_OPERATION_NAME}` but received {reference}"
+        );
+        assert_eq!(
+            call_carrier.discharge_references(&discharge_context, &driver, &[ReferenceDischargeValue::from(reference)]),
+            Err(ProgramError::MalformedProgram(expected_reference_error)),
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_interpret() {
         let session = Session::builder().client(cpu_client(1)).build().unwrap();
         let call = KernelOperation::call(differentiable_definition().operation().clone());
-        assert_eq!(
-            call.interpret(&session, &EmptyRegionDriver, &[]).map(|_| ()),
-            Err(ProgramError::MalformedProgram(
-                "unselected kernel operation `kernel_call` requires XLA compiler selection before interpretation"
-                    .to_owned(),
-            )),
-        );
-        let non_call = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(
-            AddOperation::<ArrayType>::new(),
-        )));
-        assert_eq!(
-            non_call.interpret(&session, &EmptyRegionDriver, &[]).map(|_| ()),
-            Err(ProgramError::MalformedProgram(
-                "unselected kernel operation `add` requires XLA compiler selection before interpretation".to_owned(),
-            )),
-        );
+        for (operation, name) in [(call, KERNEL_CALL_OPERATION_NAME), (kernel_add(), ADD_OPERATION_NAME)] {
+            assert_eq!(
+                operation.interpret(&session, &EmptyRegionDriver, &[]).map(|_| ()),
+                Err(ProgramError::MalformedProgram(format!(
+                    "unselected kernel operation `{name}` requires XLA compiler selection before interpretation",
+                ))),
+            );
+        }
     }
 
     #[test]
@@ -2975,7 +3384,7 @@ mod tests {
         let definition = differentiable_definition();
         let scalar = Type::Array(ArrayType::scalar(DataType::F32));
         let program = kernel_primal(&definition).unwrap();
-        let outer = TracingContext::<Constant, Operation>::new();
+        let outer = TestContext::new();
         let residual = program.partially_evaluate_in_context(&outer, &[PartialValue::Unknown(scalar.clone())]).unwrap();
         assert_eq!(
             residual.program().to_string(),
@@ -3003,21 +3412,16 @@ mod tests {
         let known = outer.input(scalar.clone());
         let residual_from_known = program.partially_evaluate_in_context(&outer, &[PartialValue::Known(known)]).unwrap();
         assert_eq!(residual_from_known.program().to_string(), residual.program().to_string());
+    }
 
-        // Non-call kernel operations fold or residualize through `fold_or_residualize`.
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+    #[test]
+    fn test_kernel_operation_partially_evaluate_body_instruction() {
+        let scalar = Type::Array(ArrayType::scalar(DataType::F32));
+        let outer = TestContext::new();
+        let mut builder = TestBuilder::new();
         let left = builder.add_input(scalar.clone());
         let right = builder.add_input(scalar.clone());
-        let sum = builder
-            .add_instruction(
-                Operation::Kernel(KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(
-                    ArrayOperation::Add(AddOperation::<ArrayType>::new()),
-                ))),
-                vec![],
-                vec![left, right],
-                None,
-            )
-            .unwrap()[0];
+        let sum = builder.add_instruction(Operation::Kernel(kernel_add()), vec![], vec![left, right], None).unwrap()[0];
         let non_call = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
@@ -3041,27 +3445,9 @@ mod tests {
     #[test]
     fn test_kernel_operation_partially_evaluate_prefetch() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let mut mapping = CoreProgramBuilder::<ArrayIrValue<CoreArray>, ArrayIrOperation<CoreArray>>::new();
-        mapping.add_input(DimensionType::new("prefetched", DimensionBounds::non_negative(Some(4)).unwrap()).into());
-        let parameter = KernelParameter::new(
-            scalar.clone(),
-            KernelParameterAccess::WriteOnly,
-            BlockMapping::new(
-                mapping.build(vec![], vec![Placeholder], vec![]).unwrap(),
-                vec![],
-                BoundaryPolicy::InBounds,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(
-            KernelCallOperation::new_with_prefetch(Grid::new(vec![]).unwrap(), vec![parameter], vec![scalar.clone()])
-                .unwrap(),
-            |(references, _, values)| references[0].write(&values[0]),
-        )
-        .unwrap();
+        let definition = prefetch_definition(&["prefetched"]);
         let program = kernel_primal(&definition).unwrap();
-        let outer = TracingContext::<Constant, Operation>::new();
+        let outer = TestContext::new();
         let known = outer.input(scalar.clone().into());
         let expected_error = ProgramError::UnsupportedOperation {
             message: "scalar prefetched inputs of XLA kernels must be specialized on the host before partial \
@@ -3103,33 +3489,7 @@ mod tests {
 
         // The host can specialize the scalar prefetch inputs only when all of them are known, so partial evaluation
         // rejects only that case and residualizes a call whose prefetch inputs are partly known.
-        let mut two_prefetch_mapping =
-            CoreProgramBuilder::<ArrayIrValue<CoreArray>, ArrayIrOperation<CoreArray>>::new();
-        two_prefetch_mapping
-            .add_input(DimensionType::new("first", DimensionBounds::non_negative(Some(4)).unwrap()).into());
-        two_prefetch_mapping
-            .add_input(DimensionType::new("second", DimensionBounds::non_negative(Some(4)).unwrap()).into());
-        let two_prefetch_parameter = KernelParameter::new(
-            scalar.clone(),
-            KernelParameterAccess::WriteOnly,
-            BlockMapping::new(
-                two_prefetch_mapping.build(vec![], vec![Placeholder; 2], vec![]).unwrap(),
-                vec![],
-                BoundaryPolicy::InBounds,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let two_prefetch_definition: KernelDefinition = KernelDefinition::trace_with_prefetch(
-            KernelCallOperation::new_with_prefetch(
-                Grid::new(vec![]).unwrap(),
-                vec![two_prefetch_parameter],
-                vec![scalar.clone(), scalar.clone()],
-            )
-            .unwrap(),
-            |(references, _, values)| references[0].write(&values[0]),
-        )
-        .unwrap();
+        let two_prefetch_definition = prefetch_definition(&["first", "second"]);
         let two_prefetch_program = kernel_primal(&two_prefetch_definition).unwrap();
         assert_eq!(
             two_prefetch_program
@@ -3222,31 +3582,30 @@ mod tests {
             }
         }
 
-        impl PartialEvaluationDriver<TracingContext<Constant, Operation>> for CallBodyDriver<'_> {
+        impl PartialEvaluationDriver<TestContext> for CallBodyDriver<'_> {
             fn partially_evaluate_region(
                 &self,
-                context: &PartialEvaluationContext<TracingContext<Constant, Operation>>,
+                context: &PartialEvaluationContext<TestContext>,
                 index: usize,
-                inputs: Vec<PartialEvaluationValue<Tracer<TracingContext<Constant, Operation>>>>,
-            ) -> Result<Vec<PartialEvaluationValue<Tracer<TracingContext<Constant, Operation>>>>, ProgramError>
-            {
+                inputs: Vec<PartialEvaluationValue<TestTracer>>,
+            ) -> Result<Vec<PartialEvaluationValue<TestTracer>>, ProgramError> {
                 let _ = (context, index, inputs);
                 panic!("a kernel call never partially evaluates its body")
             }
 
             fn partially_evaluate_program(
                 &self,
-                context: &PartialEvaluationContext<TracingContext<Constant, Operation>>,
+                context: &PartialEvaluationContext<TestContext>,
                 region: RegionRef<'_, Constant, Operation>,
-                knowledge: &[PartialValue<Tracer<TracingContext<Constant, Operation>>>],
-            ) -> Result<PartialEvaluation<TracingContext<Constant, Operation>>, ProgramError> {
+                knowledge: &[PartialValue<TestTracer>],
+            ) -> Result<PartialEvaluation<TestContext>, ProgramError> {
                 let _ = (context, region, knowledge);
                 panic!("a kernel call never partially evaluates its body")
             }
 
             fn partition_program(
                 &self,
-                context: &PartialEvaluationContext<TracingContext<Constant, Operation>>,
+                context: &PartialEvaluationContext<TestContext>,
                 region: RegionRef<'_, Constant, Operation>,
                 input_known: &[bool],
             ) -> Result<PartitionedProgram<Constant, Operation>, ProgramError> {
@@ -3260,7 +3619,7 @@ mod tests {
         let data_type = ArrayType::new_static(DataType::I32, vec![4]);
         let prefetch_type = ArrayType::scalar(DataType::I32);
         let call = mapped_call(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 (
                     data_type.clone(),
@@ -3288,15 +3647,14 @@ mod tests {
         let body = stage_body(&definition).unwrap();
         let driver = CallBodyDriver { body: &body };
         let operation = KernelOperation::call(definition.operation().clone());
-        let outer = TracingContext::<Constant, Operation>::new();
-        let evaluate = |known: &[bool], types: &[ArrayType]| {
+        let outer = TestContext::new();
+        let evaluate = |arguments: &[(bool, &ArrayType)]| {
             let context = PartialEvaluationContext::new(outer.clone());
-            let inputs = known
+            let inputs = arguments
                 .iter()
-                .zip(types)
                 .enumerate()
-                .map(|(index, (known, r#type))| {
-                    if *known {
+                .map(|(index, &(known, r#type))| {
+                    if known {
                         PartialEvaluationValue::known_input(outer.input(r#type.clone().into()))
                     } else {
                         context.unknown_input(r#type.clone().into(), index)
@@ -3312,17 +3670,18 @@ mod tests {
         // Inputs that do not match the original signature are rejected before the prefetch values are split off,
         // whether the trailing input is known or not.
         let i64_type = ArrayType::scalar(DataType::I64);
-        assert_eq!(evaluate(&[], &[]).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(evaluate(&[true], std::slice::from_ref(&prefetch_type)).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(evaluate(&[false], std::slice::from_ref(&prefetch_type)).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(evaluate(&[true], std::slice::from_ref(&data_type)).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(
-            evaluate(&[false, false, true], &[data_type.clone(), data_type.clone(), prefetch_type.clone()]).map(|_| ()),
-            Err(mismatch.clone()),
-        );
-        assert_eq!(evaluate(&[false, true], &[data_type.clone(), i64_type.clone()]).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(evaluate(&[false, false], &[data_type.clone(), i64_type]).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(evaluate(&[true, false], &[prefetch_type.clone(), data_type.clone()]).map(|_| ()), Err(mismatch));
+        for arguments in [
+            &[][..],
+            &[(true, &prefetch_type)],
+            &[(false, &prefetch_type)],
+            &[(true, &data_type)],
+            &[(false, &data_type), (false, &data_type), (true, &prefetch_type)],
+            &[(false, &data_type), (true, &i64_type)],
+            &[(false, &data_type), (false, &i64_type)],
+            &[(true, &prefetch_type), (false, &data_type)],
+        ] {
+            assert_eq!(evaluate(arguments).map(|_| ()), Err(mismatch.clone()), "{arguments:?}");
+        }
 
         // A known prefetch value must be specialized on the host instead, whether the data input is known or not.
         let unspecialized = ProgramError::UnsupportedOperation {
@@ -3330,17 +3689,15 @@ mod tests {
                       evaluation"
                 .to_owned(),
         };
-        assert_eq!(
-            evaluate(&[false, true], &[data_type.clone(), prefetch_type.clone()]).map(|_| ()),
-            Err(unspecialized.clone()),
-        );
-        assert_eq!(
-            evaluate(&[true, true], &[data_type.clone(), prefetch_type.clone()]).map(|_| ()),
-            Err(unspecialized),
-        );
+        for known in [false, true] {
+            assert_eq!(
+                evaluate(&[(known, &data_type), (true, &prefetch_type)]).map(|_| ()),
+                Err(unspecialized.clone())
+            );
+        }
 
         // An unknown prefetch value leaves the original call and its complete input list residual.
-        let residual = evaluate(&[false, false], &[data_type.clone(), prefetch_type.clone()]).unwrap();
+        let residual = evaluate(&[(false, &data_type), (false, &prefetch_type)]).unwrap();
         assert_eq!(
             residual.program().to_string(),
             indoc! {"
@@ -3375,7 +3732,7 @@ mod tests {
         );
 
         // A known data input becomes a residual program input after the unknown prefetch value.
-        let residual = evaluate(&[true, false], &[data_type, prefetch_type]).unwrap();
+        let residual = evaluate(&[(true, &data_type), (false, &prefetch_type)]).unwrap();
         assert_eq!(
             residual.program().to_string(),
             indoc! {"
@@ -3417,8 +3774,8 @@ mod tests {
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let vector = Type::Array(ArrayType::new_static(DataType::F32, [3]));
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 let parent = inputs[0].context();
                 let extent = parent.constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
                 let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
@@ -3427,6 +3784,7 @@ mod tests {
                     &driver,
                     &[ArrayIrBatch::new(inputs[0].clone(), Some(0))?],
                 )?;
+                assert_eq!(outputs.iter().map(ArrayIrBatch::batch_axis_position).collect::<Vec<_>>(), vec![Some(0)]);
                 Ok::<_, ProgramError>(outputs.into_iter().map(ArrayIrBatch::into_value).collect::<Vec<_>>())
             },
             vec![vector],
@@ -3465,25 +3823,30 @@ mod tests {
         };
         let body = program.region_ref(program.instructions()[0].regions()[0]).unwrap();
         assert_eq!(definition_from_body(call, body).unwrap().operation().input_types(), program.input_types().as_ref());
+    }
 
-        // Individual non-call kernel operations cannot be batched outside a complete kernel call.
-        let parent = TracingContext::<Constant, Operation>::new();
+    #[test]
+    fn test_kernel_operation_batch_rejects_body_instruction() {
+        let parent = TestContext::new();
         let extent = parent.constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
         let batch_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
-        let non_call = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(
-            AddOperation::<ArrayType>::new(),
-        )));
-        assert!(matches!(
-            non_call.batch(&batch_context, &EmptyRegionDriver, &[]),
-            Err(BatchingError::UnsupportedOperation { message })
-                if message == "kernel operation `add` must be batched through its complete kernel call",
-        ));
+        assert_eq!(
+            kernel_add().batch(&batch_context, &EmptyRegionDriver, &[]).map(|_| ()),
+            Err(BatchingError::UnsupportedOperation {
+                message: format!(
+                    "kernel operation `{ADD_OPERATION_NAME}` must be batched through its complete kernel call"
+                ),
+            }),
+        );
+    }
 
+    #[test]
+    fn test_kernel_operation_batch_replicated_symbolic_extent() {
         // A positive symbolic batch extent needs no batch grid axis when every input is replicated, so the unbatched
         // call is staged once and its result is replicated.
         let scalar = ArrayType::scalar(DataType::F32);
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 whole_array_parameter(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
@@ -3496,8 +3859,8 @@ mod tests {
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let items = DimensionType::new("n", DimensionBounds::new(1, Some(9)).unwrap());
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 let context =
                     BatchingContext::<_, ArrayIrBatchingPolicy>::new(inputs[0].context().clone(), inputs[0].clone());
                 let outputs = KernelOperation::call(copy.operation().clone()).batch(
@@ -3542,18 +3905,54 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_batch_rejects_extra_regions() {
+    fn test_kernel_operation_batch_replicated_empty_extent() {
+        let definition = differentiable_definition();
+        let callees = [Arc::new(stage_body(&definition).unwrap())];
+        let regions = AttachedRegions::Callees(&callees);
+        let driver = RecursiveBatchingDriver::new(&regions);
+        let operation = KernelOperation::call(definition.operation().clone());
+        let parent = TestContext::new();
+        let input = ArrayIrBatch::replicated(parent.input(Type::Array(ArrayType::scalar(DataType::F32))));
+
+        // A symbolic extent that includes zero cannot safely run the unbatched call once.
+        let items = DimensionType::new("n", DimensionBounds::non_negative(Some(9)).unwrap());
+        let extent = parent.input(Type::Dimension(items));
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
+        assert_eq!(
+            operation.batch(&context, &driver, std::slice::from_ref(&input)).map(|_| ()),
+            Err(BatchingError::UnsupportedOperation {
+                message: "kernel batching requires a static extent for the batch grid axis".to_owned(),
+            }),
+        );
+
+        // A known empty batch gives the mutable input an empty physical batch axis.
+        let zero = parent.constant(Constant::Dimension(DimensionValue::constant(0).unwrap()));
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, zero);
+        let outputs = operation.batch(&context, &driver, &[input]).unwrap();
+        let [output] = outputs.as_slice() else { panic!("expected one batched output") };
+        assert_eq!(output.batch_axis_position(), Some(0));
+        assert_eq!(output.value().r#type().as_ref(), &Type::Array(ArrayType::new_static(DataType::F32, [0])));
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_invalid_region_count() {
         let definition = differentiable_definition();
         let body = Arc::new(stage_body(&definition).unwrap());
         let callees = [body.clone(), body];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
-        let parent = TracingContext::<Constant, Operation>::new();
+        let parent = TestContext::new();
         let extent = parent.constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
         let value = parent.input(Type::Array(ArrayType::new_static(DataType::F32, [3])));
         let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
         let operation = KernelOperation::call(definition.operation().clone());
         let input = ArrayIrBatch::new(value, Some(0)).unwrap();
+        assert_eq!(
+            operation.batch(&context, &EmptyRegionDriver, std::slice::from_ref(&input)).map(|_| ()),
+            Err(BatchingError::Program(ProgramError::MalformedProgram(format!(
+                "operation `{KERNEL_CALL_OPERATION_NAME}` declares 1 region slots but 0 regions were attached",
+            )))),
+        );
         assert_eq!(
             operation.batch(&context, &driver, &[input]).map(|_| ()),
             Err(BatchingError::Program(ProgramError::MalformedProgram(format!(
@@ -3787,7 +4186,7 @@ mod tests {
         // unmapped. Its output is that input, and it stays replicated when the batch is placed on a mesh axis.
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 whole_array_parameter(vector.clone(), KernelParameterAccess::ReadWrite).unwrap(),
@@ -3882,8 +4281,8 @@ mod tests {
             assert_eq!(axes, vec![Some(if in_place { 1 } else { 0 })]);
             program
         };
-        // A caller that types `x` as explicit receives outputs typed over its own mesh. The body applies the physical
-        // kernel to the local shard, and the write-only output gains the batch as its leading dimension, which the
+        // A caller that types `x` as explicit receives outputs typed over its own mesh. The body applies the local
+        // kernel to the shard, and the write-only output gains the batch as its leading dimension, which the
         // output sharding of the map places like the batch axis of the input.
         assert_eq!(
             stage(MeshAxisType::Explicit, false).to_string(),
@@ -4044,38 +4443,13 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_batch_bound_and_mixed_batch_axes() {
-        // Batches an in-place kernel in a trace whose enclosing manual regions bind the mesh axes named `bound`, and
-        // returns the staged program and output batch axes or the batching error.
-        let mesh = |x: MeshAxisType| {
-            LogicalMesh::new(vec![
-                MeshAxis::new("x", 2, x).unwrap(),
-                MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-            ])
-            .unwrap()
-        };
-        let batch = |sharding: Sharding, bound: &[&str], checks_manual_variation: bool| {
-            let bound_axes = bound
-                .iter()
-                .map(|name| {
-                    let mesh = sharding.mesh().clone();
-                    let axis = mesh.axis_index(name).unwrap();
-                    (name.to_string(), NamedAxis::Mesh { mesh, axis, size: 2, checks_manual_variation })
-                })
-                .collect();
-            batch_sharded(&item_copy_definition(true), sharding, bound_axes)
-        };
-        let sharded = |mesh: LogicalMesh, axes: &[&str]| {
-            Sharding::new(mesh, vec![ShardingDimension::Replicated, ShardingDimension::sharded(axes.iter().copied())])
-                .unwrap()
-        };
-
+    fn test_kernel_operation_batch_bound_batch_axes() {
         // A batch that is placed on mesh axes that an enclosing manual region binds is the local batch of that region,
         // so the kernel is batched in place, whether or not the region tracks manual variation, and a write-only
         // output retains both the batch-axis sharding and the manual variation of the input.
-        let local = sharded(mesh(MeshAxisType::Manual), &["x"]);
+        let local = batch_sharding(batch_mesh(MeshAxisType::Manual), &["x"]);
         let local_varying = local.clone().with_varying_manual_axes(["x"]).unwrap();
-        let (local_varying_program, local_varying_axes) = batch(local_varying.clone(), &["x"], true).unwrap();
+        let (local_varying_program, local_varying_axes) = batch_on_mesh(local_varying.clone(), &["x"], true).unwrap();
         assert_eq!(local_varying_axes, vec![Some(1)]);
         assert_eq!(
             local_varying_program.to_string(),
@@ -4104,7 +4478,7 @@ mod tests {
             "}
             .trim_end(),
         );
-        let (local_program, local_axes) = batch(local, &["x"], false).unwrap();
+        let (local_program, local_axes) = batch_on_mesh(local, &["x"], false).unwrap();
         assert_eq!(local_axes, vec![Some(1)]);
         assert_eq!(
             local_program.to_string(),
@@ -4177,11 +4551,14 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
 
+    #[test]
+    fn test_kernel_operation_batch_global_batch_axes() {
         // A global batch is wrapped in a `shard_map` over the axes that it is placed on, including when an enclosing
         // manual region binds another axis.
         let (two_axis_program, two_axis_axes) =
-            batch(sharded(mesh(MeshAxisType::Manual), &["x", "y"]), &[], true).unwrap();
+            batch_on_mesh(batch_sharding(batch_mesh(MeshAxisType::Manual), &["x", "y"]), &[], true).unwrap();
         assert_eq!(two_axis_axes, vec![Some(1)]);
         assert_eq!(
             two_axis_program.to_string(),
@@ -4224,7 +4601,7 @@ mod tests {
             .trim_end(),
         );
         let (other_bound_program, other_bound_axes) =
-            batch(sharded(mesh(MeshAxisType::Manual), &["x"]), &["y"], true).unwrap();
+            batch_on_mesh(batch_sharding(batch_mesh(MeshAxisType::Manual), &["x"]), &["y"], true).unwrap();
         assert_eq!(other_bound_axes, vec![Some(1)]);
         assert_eq!(
             other_bound_program.to_string(),
@@ -4266,24 +4643,23 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
 
+    #[test]
+    fn test_kernel_operation_batch_sharded_item_axis() {
         // The item dimension is placed on `y`, which the map over the batch axis `x` does not make manual. One device
         // would hold only a part of each item, unless an enclosing manual region binds `y` with the same mesh
         // topology. When `y` is bound, a read-write output preserves its `{'y'}` sharding alongside `{'x'}`.
         let split = Sharding::new(
-            mesh(MeshAxisType::Manual),
+            batch_mesh(MeshAxisType::Manual),
             vec![ShardingDimension::sharded(["y"]), ShardingDimension::sharded(["x"])],
         )
         .unwrap();
         assert!(matches!(
-            batch(split.clone(), &[], true),
+            batch_on_mesh(split.clone(), &[], true),
             Err(BatchingError::UnsupportedOperation { message }) if message == unbound_kernel_axis_message(0, "y"),
         ));
-        let bound_y = vec![(
-            "y".to_string(),
-            NamedAxis::Mesh { mesh: split.mesh().clone(), axis: 1, size: 2, checks_manual_variation: true },
-        )];
-        let (split_program, split_axes) = batch_sharded(&item_copy_definition(true), split.clone(), bound_y).unwrap();
+        let (split_program, split_axes) = batch_on_mesh(split.clone(), &["y"], true).unwrap();
         assert_eq!(split_axes, vec![Some(1)]);
         assert_eq!(
             split_program.to_string(),
@@ -4336,17 +4712,18 @@ mod tests {
             batch_sharded(&item_copy_definition(true), split, wrong_topology),
             Err(BatchingError::UnsupportedOperation { message }) if message == unbound_kernel_axis_message(0, "y"),
         ));
+    }
 
-        // A placement of which an enclosing manual region binds only a part, or that mixes explicit and manual axes,
-        // is neither.
+    #[test]
+    fn test_kernel_operation_batch_rejects_mixed_batch_axes() {
         assert!(matches!(
-            batch(sharded(mesh(MeshAxisType::Manual), &["x", "y"]), &["x"], true),
+            batch_on_mesh(batch_sharding(batch_mesh(MeshAxisType::Manual), &["x", "y"]), &["x"], true),
             Err(BatchingError::UnsupportedOperation { message })
                 if message == "kernel batch axis is placed on `{'x', 'y'}`, of which an enclosing manual region binds \
                                only a part",
         ));
         assert!(matches!(
-            batch(sharded(mesh(MeshAxisType::Explicit), &["x", "y"]), &[], true),
+            batch_on_mesh(batch_sharding(batch_mesh(MeshAxisType::Explicit), &["x", "y"]), &[], true),
             Err(BatchingError::UnsupportedOperation { message })
                 if message == "kernel batch axis is placed on `{'x', 'y'}`, which mixes explicit and manual mesh axes",
         ));
@@ -4367,11 +4744,7 @@ mod tests {
 
     #[test]
     fn test_kernel_operation_batch_sharded_input_validation() {
-        let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap();
+        let mesh = batch_mesh(MeshAxisType::Manual);
 
         // An input with an unconstrained non-batch dimension is rejected before staging `shard_map`.
         let unconstrained =
@@ -4385,11 +4758,7 @@ mod tests {
         ));
 
         // An input carrying unbound manual variation along `y` is rejected.
-        let varying =
-            Sharding::new(mesh.clone(), vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])])
-                .unwrap()
-                .with_varying_manual_axes(["y"])
-                .unwrap();
+        let varying = batch_sharding(mesh.clone(), &["x"]).with_varying_manual_axes(["y"]).unwrap();
         assert!(matches!(
             batch_sharded(&item_copy_definition(true), varying, Vec::new()),
             Err(BatchingError::UnsupportedOperation { message }) if message == unbound_kernel_axis_message(0, "y"),
@@ -4397,8 +4766,7 @@ mod tests {
 
         // Inputs carrying pending reductions (`unreduced_axes` or `reduced_axes`) are rejected by `kernel_call`
         // signature validation before `shard_map` batching.
-        let base = Sharding::new(mesh.clone(), vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])])
-            .unwrap();
+        let base = batch_sharding(mesh.clone(), &["x"]);
         for (reduction, unbatched_sharding) in [
             (
                 base.clone().with_unreduced_axes(["y"]).unwrap(),
@@ -4416,12 +4784,15 @@ mod tests {
                 Err(BatchingError::from(TypeError::invalid(expected))),
             );
         }
+    }
 
-        // A replicated (unmapped) input sharded along the batch axis `x` would be split across devices if passed into
-        // the `shard_map`, so it is rejected with `unbound_kernel_axis_message`.
+    #[test]
+    fn test_kernel_operation_batch_rejects_sharded_replicated_input() {
+        // Splitting the unmapped input along `x` would leave each device with only part of the operand.
+        let mesh = batch_mesh(MeshAxisType::Manual);
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
@@ -4449,44 +4820,34 @@ mod tests {
             .unwrap();
         let replicated_sharded =
             vector.with_sharding(Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap()).unwrap();
-        let mut error = None;
-        TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                let parent = inputs[0].context();
-                let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
-                let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
-                error = KernelOperation::call(definition.operation().clone())
-                    .batch(
-                        &context,
-                        &driver,
-                        &[ArrayIrBatch::new(inputs[0].clone(), Some(0))?, ArrayIrBatch::replicated(inputs[1].clone())],
-                    )
-                    .err();
-                Ok::<_, ProgramError>(Vec::<Tracer<TracingContext<Constant, Operation>>>::new())
-            },
-            vec![Type::Array(mapped_type), Type::Array(replicated_sharded)],
-        )
-        .unwrap();
-        assert!(matches!(
-            error,
-            Some(BatchingError::UnsupportedOperation { message }) if message == unbound_kernel_axis_message(1, "x"),
-        ));
+        let parent = TestContext::new();
+        let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
+        let inputs = [
+            ArrayIrBatch::new(parent.input(Type::Array(mapped_type)), Some(0)).unwrap(),
+            ArrayIrBatch::replicated(parent.input(Type::Array(replicated_sharded))),
+        ];
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
+        let operation = KernelOperation::call(definition.operation().clone());
+        assert_eq!(
+            operation.batch(&context, &driver, &inputs).map(|_| ()),
+            Err(BatchingError::UnsupportedOperation { message: unbound_kernel_axis_message(1, "x") }),
+        );
     }
 
     #[test]
     fn test_kernel_operation_batch_sharded_constant_store() {
-        // The body stores a constant, which is the same on every device, into the window of each batch item. Kernel
-        // types are physical, so the constant carries no mesh and fits the local kernel of every device.
+        // Each device stores the same constant into the window of each batch item. Both the constant and the
+        // per-device kernel parameter have unsharded types.
         let item = ArrayType::new_static(DataType::F32, [3]);
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 whole_array_parameter(item.clone(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
-        let mut body = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+        let mut body = KernelBuilder::new();
         body.add_input(call.parameters()[0].body_type());
         let output = body.add_input(call.parameters()[1].body_type());
         let value = CoreArray::from_elements(item, &[1.0f32, 2.0, 3.0]).unwrap();
@@ -4604,7 +4965,7 @@ mod tests {
         let definition = |memory: Memory| {
             let item = ArrayType::new_static(DataType::F32, [3]).with_memory(memory);
             let call = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![whole_array_parameter(item, KernelParameterAccess::ReadWrite).unwrap()],
             )
             .unwrap();
@@ -4660,7 +5021,12 @@ mod tests {
 
         // A packed input in another memory than the kernel declares is not an input of that kernel.
         let error = batch_sharded_with_memory(&definition(Memory::Device), sharding, memory).unwrap_err();
-        assert_eq!(error.to_string(), "`kernel_call` input types do not match its logical signature");
+        assert_eq!(
+            error,
+            BatchingError::from(TypeError::invalid(format!(
+                "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
+            )))
+        );
     }
 
     #[test]
@@ -4671,7 +5037,7 @@ mod tests {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let scalar = ArrayType::scalar(DataType::I32);
         let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(
-            KernelCallOperation::new_with_prefetch(Grid::new(vec![]).unwrap(), vec![], vec![scalar]).unwrap(),
+            KernelCallOperation::new_with_prefetch(Grid::empty(), vec![], vec![scalar]).unwrap(),
             |_| Ok(()),
         )
         .unwrap();
@@ -4681,26 +5047,16 @@ mod tests {
         let packed = ArrayType::new_static(DataType::I32, [4])
             .with_sharding(Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
             .unwrap();
-        let mut error = None;
-        TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                let parent = inputs[0].context();
-                let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
-                let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
-                error = KernelOperation::call(definition.operation().clone())
-                    .batch(&context, &driver, &[ArrayIrBatch::new(inputs[0].clone(), Some(0))?])
-                    .err();
-                Ok::<_, ProgramError>(Vec::<Tracer<TracingContext<Constant, Operation>>>::new())
-            },
-            vec![Type::Array(packed)],
-        )
-        .unwrap();
+        let parent = TestContext::new();
+        let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
+        let input = ArrayIrBatch::new(parent.input(Type::Array(packed)), Some(0)).unwrap();
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
+        let operation = KernelOperation::call(definition.operation().clone());
         assert_eq!(
-            error.map(|error| error.to_string()),
-            Some(
-                "kernel transform is unsupported: scalar prefetched inputs must be specialized before batching"
-                    .to_owned(),
-            ),
+            operation.batch(&context, &driver, &[input]).map(|_| ()),
+            Err(BatchingError::Program(ProgramError::custom(KernelTransformError::Unsupported {
+                message: "scalar prefetched inputs must be specialized before batching".to_owned(),
+            }))),
         );
     }
 
@@ -4730,37 +5086,29 @@ mod tests {
     fn test_kernel_operation_lower() {
         // An empty-parameter kernel call has no reference state, so lowering without pruning reaches
         // `KernelOperation::lower` directly.
-        let empty_call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
+        let empty_call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let empty_definition: KernelDefinition = KernelDefinition::trace(empty_call, |_| Ok(())).unwrap();
         let empty_program = kernel_program(&empty_definition, vec![]).unwrap();
         assert!(matches!(
             empty_program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "kernel_call"
+                if operation == KERNEL_CALL_OPERATION_NAME
                     && reason == "unselected kernel operation requires an explicit XLA compiler binding",
         ));
 
         // Non-call kernel operations likewise fail lowering when left unselected.
         let scalar = Type::Array(ArrayType::scalar(DataType::F32));
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = TestBuilder::new();
         let input = builder.add_input(scalar);
-        let sum = builder
-            .add_instruction(
-                Operation::Kernel(KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(
-                    ArrayOperation::Add(AddOperation::<ArrayType>::new()),
-                ))),
-                vec![],
-                vec![input, input],
-                None,
-            )
-            .unwrap()[0];
+        let sum =
+            builder.add_instruction(Operation::Kernel(kernel_add()), vec![], vec![input, input], None).unwrap()[0];
         let non_call = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert!(matches!(
-            non_call.to_rendered_mlir("main", &LoweringOptions::default()),
+            non_call.to_rendered_mlir("main", &LoweringOptions::new()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "add"
+                if operation == ADD_OPERATION_NAME
                     && reason == "unselected kernel operation requires an explicit XLA compiler binding",
         ));
     }
@@ -4822,24 +5170,30 @@ mod tests {
     fn test_array_call_kernel() {
         let (session, _) = add_one_session();
         let definition = add_one_definition();
-        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let outputs = Array::call_kernel(&definition, &[add_one_input(&session)]).unwrap();
+        let [output] = outputs.as_slice() else { panic!("expected one output") };
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+    }
 
-        // Zero-input eager calls cannot recover a session from input arrays.
+    #[test]
+    fn test_array_call_kernel_requires_input() {
+        let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(
             Array::call_kernel(&definition, &[]).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid(
                 "zero-input XLA kernel calls require an explicit context via `Session::call_kernel` or `stage_kernel`",
             ))),
         );
+    }
 
-        // Eager `Array::call_kernel` executes through `Session::bind` and `select_kernels`.
-        let bytes = [1.5f32, 2.5].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
-        let input = Array::from_host_buffer(&session, vector.clone(), None, None, bytes).unwrap();
-        let eager_outputs = Array::call_kernel(&definition, std::slice::from_ref(&input)).unwrap();
-        assert_eq!(eager_outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
-
-        // A `kernel_call` whose body declares explicit `OrderedState` is rejected by eager `Session::bind`.
-        let mut opaque_body = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+    #[test]
+    fn test_array_call_kernel_rejects_explicit_ordered_state() {
+        let (session, _) = add_one_session();
+        let definition = add_one_definition();
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let input = add_one_input(&session);
+        let mut opaque_body = KernelBuilder::new();
         let input_reference = opaque_body.add_input(Type::Reference(ReferenceType::new(vector.clone())));
         let output_reference = opaque_body.add_input(Type::Reference(ReferenceType::new(vector.clone())));
         let current = opaque_body
@@ -4902,25 +5256,28 @@ mod tests {
             "}
             .trim_end(),
         );
-        assert!(program.effects().classes().contains(EffectClass::OrderedState));
+        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+        assert!(!program.effects().has_explicit_ordered_state());
     }
 
     #[test]
-    fn test_stage_kernel_session_and_compile() {
-        let (session, mesh) = add_one_session();
+    fn test_session_call_kernel() {
+        let (session, _) = add_one_session();
         let definition = add_one_definition();
-        let vector = ArrayType::new_static(DataType::F32, [2]);
-        let bytes = [1.5f32, 2.5].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
-        let input = Array::from_host_buffer(&session, vector.clone(), None, None, bytes).unwrap();
-
-        // `Session` implements `KernelCallContext` directly.
-        let session_outputs = session.call_kernel(&definition, &[Value::Array(input.clone())]).unwrap();
+        let input = add_one_input(&session);
+        let session_outputs = session.call_kernel(&definition, &[Value::Array(input)]).unwrap();
         let [Value::Array(session_output)] = session_outputs.as_slice() else {
             panic!("expected one array output from session kernel call");
         };
         assert_eq!(session_output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+    }
 
-        // `ArrayCompilationTracer` stages and compiles `kernel_call` end to end.
+    #[test]
+    fn test_array_compilation_tracer_call_kernel() {
+        let (session, mesh) = add_one_session();
+        let definition = add_one_definition();
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let input = add_one_input(&session);
         let compiled = compile::<ArrayType, ArrayType, _>(
             |tracer: ArrayCompilationTracer| {
                 ArrayCompilationTracer::call_kernel(&definition, &[tracer]).unwrap().remove(0)
@@ -4939,7 +5296,7 @@ mod tests {
         // A write-only output that the body never writes fails qualification. Its call declares no effect, so staging
         // reports the failure instead of staging a call that simplification could delete.
         let unwritten = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 whole_array_parameter(ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::WriteOnly)
                     .unwrap(),
@@ -4948,23 +5305,14 @@ mod tests {
         .unwrap();
         let unwritten: KernelDefinition = KernelDefinition::trace(unwritten, |_| Ok(())).unwrap();
         let incomplete = ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 });
-        assert_eq!(Operation::stage_kernel_call(&unwritten).err(), Some(incomplete.clone()));
-        let mut error = None;
-        TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                error = stage_kernel(inputs[0].context(), &unwritten, &[]).err();
-                Ok::<_, ProgramError>(Vec::<Tracer<TracingContext<Constant, Operation>>>::new())
-            },
-            vec![Type::Array(ArrayType::scalar(DataType::I32))],
-        )
-        .unwrap();
-        assert_eq!(error, Some(incomplete.clone()));
-        assert_eq!(kernel_program(&unwritten, vec![]).err(), Some(incomplete));
+        assert_eq!(Operation::stage_kernel_call(&unwritten).unwrap_err(), incomplete);
+        assert_eq!(stage_kernel(&TestContext::new(), &unwritten, &[]).unwrap_err(), incomplete);
+        assert_eq!(kernel_program(&unwritten, vec![]).unwrap_err(), incomplete);
     }
 
     #[test]
     fn test_stage_kernel_unused_outputs_preserve_assertions() {
-        let logical = crate::kernels::tests::definition().operation().clone();
+        let logical = definition().operation().clone();
         let definition = KernelDefinition::<NoKernelExtension>::trace(logical, |(references, _)| {
             let value = references[0].read()?;
             references[0].context().bind(
@@ -4978,15 +5326,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                // The complete kernel output is deliberately unused by its enclosing computation.
-                stage_kernel(inputs[0].context(), &definition, &inputs)?;
-                Ok(Vec::<Tracer<TracingContext<Constant, Operation>>>::new())
-            },
-            definition.operation().input_types(),
-        )
-        .unwrap();
+        let program = unused_kernel_program(&definition);
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5019,16 +5359,7 @@ mod tests {
 
     #[test]
     fn test_stage_kernel_unused_outputs_preserve_mapping_assertions() {
-        let definition = crate::kernels::tests::mapping_assertion_definition();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                // The complete kernel output is deliberately unused by its enclosing computation.
-                stage_kernel(inputs[0].context(), &definition, &inputs)?;
-                Ok(Vec::<Tracer<TracingContext<Constant, Operation>>>::new())
-            },
-            definition.operation().input_types(),
-        )
-        .unwrap();
+        let program = unused_kernel_program(&mapping_assertion_definition());
         assert!(program.effects().classes().contains(EffectClass::OrderedAssertion));
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
@@ -5036,10 +5367,10 @@ mod tests {
         // Selection requires an adapter that preserves the assertion of the mapping.
         let binding = KernelCompilerBinding::new(
             Compiler,
-            FixtureTarget(true),
+            FixtureTarget::Available,
             1,
             KernelSchedule::default(),
-            Adapter("ryft.test.aot"),
+            Adapter::new("ryft.test.aot"),
             2,
         )
         .unwrap();
@@ -5053,7 +5384,7 @@ mod tests {
     fn test_stage_kernel_with_jvp() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = TestBuilder::new();
         let primal = builder.add_input(scalar.clone());
         let tangent = builder.add_input(scalar.clone());
         let doubled = builder
@@ -5067,10 +5398,8 @@ mod tests {
         let rule = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![primal, doubled], vec![Placeholder; 2], vec![Placeholder; 2])
             .unwrap();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_jvp(inputs[0].context(), &definition, &rule, &inputs)
-            },
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| stage_kernel_with_jvp(inputs[0].context(), &definition, &rule, &inputs),
             vec![scalar],
         )
         .unwrap();
@@ -5115,12 +5444,8 @@ mod tests {
     fn test_stage_kernel_with_vjp() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut forward = ProgramBuilder::<Constant, Operation>::new();
-        let input = forward.add_input(scalar.clone());
-        let forward = forward
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let mut backward = ProgramBuilder::<Constant, Operation>::new();
+        let forward = identity_program(vec![scalar.clone()]);
+        let mut backward = TestBuilder::new();
         let cotangent = backward.add_input(scalar.clone());
         let doubled = backward
             .add_instruction(
@@ -5141,8 +5466,8 @@ mod tests {
         let backward = backward
             .build::<Vec<Constant>, Vec<Constant>>(vec![tripled], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
             },
             vec![scalar],
@@ -5187,7 +5512,7 @@ mod tests {
             "}
             .trim_end(),
         );
-        let context = TracingContext::<Constant, Operation>::new();
+        let context = TestContext::new();
         let input = context.input(program.input_types()[0].clone());
         let (_, pullback) = context
             .vjp(|input, ()| program.interpret_in_context(input.context(), vec![input.clone()]), input, ())
@@ -5217,15 +5542,15 @@ mod tests {
             CustomRuleDefinition::<ArrayConstant, ArrayOperation<ArrayConstant>>::new("double")
                 .with_jvp(|primals, tangents| Ok((primals.to_vec(), vec![tangents[0].clone() + tangents[0].clone()]))),
         );
-        let (_, native_program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, native_program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 stage_kernel_with_rules(inputs[0].context(), &definition, native.reference(), &inputs)
             },
             vec![scalar.clone()],
         )
         .unwrap();
-        let (_, member_program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+        let (_, member_program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
                 stage_kernel_with_rules(
                     inputs[0].context(),
                     &definition,
@@ -5278,18 +5603,8 @@ mod tests {
     fn test_stage_kernel_with_fallback() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(scalar.clone());
-        let fallback = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![scalar],
-        )
-        .unwrap();
+        let fallback = identity_program(vec![scalar.clone()]);
+        let program = trace_fallback(&definition, &fallback, vec![scalar]).unwrap();
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5332,18 +5647,12 @@ mod tests {
         // stages the fallback and its derivative rule for the placed type. The output has the type of the input.
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(scalar);
-        let fallback = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let fallback = identity_program(vec![scalar]);
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let placed = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
         let placed = Type::Array(placed);
-        let (staged_outputs, staged_program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel(inputs[0].context(), &definition, &inputs)
-            },
+        let (staged_outputs, staged_program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
             vec![placed.clone()],
         )
         .unwrap();
@@ -5371,14 +5680,8 @@ mod tests {
             "}
             .trim_end(),
         );
-        let (fallback_outputs, fallback_program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![placed.clone()],
-        )
-        .unwrap();
-        assert_eq!(fallback_outputs, vec![placed]);
+        let fallback_program = trace_fallback(&definition, &fallback, vec![placed.clone()]).unwrap();
+        assert_eq!(fallback_program.output_types().as_ref(), &[placed]);
         assert_eq!(
             fallback_program.to_string(),
             indoc! {"
@@ -5415,11 +5718,49 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_zero_and_mismatched_inputs() {
-        // A zero-input write-only kernel stages cleanly with a matching zero-input fallback.
+    fn test_stage_kernel_with_fallback_zero_differential_space() {
+        // The compact derivative omits integer tangents. The explicit composite rule needs their zero slots.
+        let float = ArrayType::scalar(DataType::F32);
+        let integer = ArrayType::scalar(DataType::I32);
+        let call = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                whole_array_parameter(integer.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+                whole_array_parameter(float.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            references[1].write(&references[1].read()?)
+        })
+        .unwrap();
+        let inputs = vec![Type::Array(integer), Type::Array(float.clone())];
+        let fallback = identity_program(inputs.clone());
+        let program = trace_fallback(&definition, &fallback, inputs.clone()).unwrap();
+        assert_eq!(program.input_types().as_ref(), inputs.as_slice());
+        assert_eq!(program.output_types().as_ref(), inputs.as_slice());
+        let [instruction] = program.instructions() else { panic!("expected one composite") };
+        assert!(matches!(instruction.operation(), Operation::Composite(_)));
+        let [_, jvp] = instruction.regions() else { panic!("expected a primal and a JVP rule") };
+        let rule = program.region(*jvp).unwrap();
+        let mut rule_types = inputs.clone();
+        rule_types.extend([Type::Array(ArrayType::scalar(DataType::Zero)), Type::Array(float.clone())]);
+        assert_eq!(rule.input_types(), rule_types);
+        assert_eq!(rule.output_types(), rule_types);
+
+        let derivative = program.jvp().unwrap();
+        let mut compact = inputs;
+        compact.push(Type::Array(float));
+        assert_eq!(derivative.input_types().as_ref(), compact.as_slice());
+        assert_eq!(derivative.output_types().as_ref(), compact.as_slice());
+    }
+
+    #[test]
+    fn test_stage_kernel_with_fallback_zero_inputs() {
         let scalar = ArrayType::scalar(DataType::F32);
         let zero_call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![whole_array_parameter(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap()],
         )
         .unwrap();
@@ -5428,22 +5769,15 @@ mod tests {
             references[0].write(&value)
         })
         .unwrap();
-        let mut zero_fallback = ProgramBuilder::<Constant, Operation>::new();
+        let mut zero_fallback = TestBuilder::new();
         let constant = zero_fallback
             .add_instruction(ConstantOperation::new(CoreArray::scalar(1.0f32).unwrap()), vec![], vec![], None)
             .unwrap()[0];
         let zero_fallback = zero_fallback
             .build::<Vec<Constant>, Vec<Constant>>(vec![constant], vec![], vec![Placeholder])
             .unwrap();
-        let (outputs, zero_program) = TracingContext::<Constant, Operation>::trace_with_context_and_named_axes(
-            |context, inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(context, &zero_definition, &zero_fallback, &inputs)
-            },
-            Vec::<Type>::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(outputs, vec![Type::Array(scalar.clone())]);
+        let zero_program = trace_fallback(&zero_definition, &zero_fallback, vec![]).unwrap();
+        assert_eq!(zero_program.output_types().as_ref(), &[Type::Array(scalar)]);
         assert_eq!(
             zero_program.to_string(),
             indoc! {"
@@ -5479,45 +5813,24 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
 
-        // Passing empty or mismatched inputs for a 1-input kernel fails signature validation before interpreting
-        // `fallback` (and never panics indexing `inputs[0]`).
+    #[test]
+    fn test_stage_kernel_with_fallback_rejects_invalid_call_inputs() {
         let definition = differentiable_definition();
-        let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-        let input = fallback.add_input(Type::Array(scalar));
-        let fallback = fallback
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let mismatch =
-            ProgramError::Type(TypeError::invalid("`kernel_call` input types do not match its logical signature"));
-        let empty_error = TracingContext::<Constant, Operation>::trace_with_context_and_named_axes(
-            |context, inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(context, &definition, &fallback, &inputs)
-            },
-            Vec::<Type>::new(),
-            Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(empty_error, mismatch);
-        let mismatched_error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![Type::Array(ArrayType::scalar(DataType::I32))],
-        )
-        .unwrap_err();
-        assert_eq!(mismatched_error, mismatch);
+        let fallback = identity_program(definition.operation().input_types());
+        let expected = ProgramError::Type(TypeError::invalid(format!(
+            "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
+        )));
+        assert_eq!(trace_fallback(&definition, &fallback, vec![]).unwrap_err(), expected);
+        let wrong_type = Type::Array(ArrayType::scalar(DataType::I32));
+        assert_eq!(trace_fallback(&definition, &fallback, vec![wrong_type]).unwrap_err(), expected);
     }
 
     #[test]
     fn test_stage_kernel_with_fallback_qualification_assertion() {
-        // Stages a kernel that leaves its read-write input as it is, with an identity fallback. The windows of the
-        // `overlapping` kernel share elements, so its call declares an assertion beyond the staging budget, because
-        // the call alone cannot tell that the body never writes them. Verification within that budget discharges it.
-        // The `reversed` kernel copies its elements in place in an order that has no affine proof, so its
-        // qualification does not finish beyond the budget and its assertion remains. A kernel that reads scratch
-        // storage before writing it fails qualification at every budget, and is rejected with that failure whether
-        // or not its call declares the assertion.
+        // The call cannot prove that overlapping windows are safe until verification sees that the body never
+        // writes them. A reversed copy has no affine proof, so its assertion survives beyond the verification budget.
         let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
         let stage = |programs: usize, is_reversed: bool, reads_scratch: bool| {
             let vector = ArrayType::new_static(DataType::F32, [programs + 1]);
@@ -5549,61 +5862,52 @@ mod tests {
             })
             .unwrap();
             assert_eq!(definition.effects().classes().contains(EffectClass::OrderedAssertion), programs > maximum);
-            let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-            let input = fallback.add_input(Type::Array(vector.clone()));
-            let fallback = fallback
-                .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            TracingContext::<Constant, Operation>::trace(
-                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                    stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-                },
-                vec![Type::Array(vector)],
-            )
-            .map(|(output_types, program)| (output_types.len(), program.instructions().len()))
+            let types = vec![Type::Array(vector)];
+            let fallback = identity_program(types.clone());
+            trace_fallback(&definition, &fallback, types)
         };
-        assert_eq!(stage(maximum, false, false), Ok((1, 1)));
-        assert_eq!(stage(maximum + 1, false, false), Ok((1, 1)));
-        assert_eq!(stage(maximum, true, false), Ok((1, 1)));
+        for (programs, reversed) in [(maximum, false), (maximum + 1, false), (maximum, true)] {
+            let program = stage(programs, reversed, false).unwrap();
+            let expected = Type::Array(ArrayType::new_static(DataType::F32, [programs + 1]));
+            assert_eq!(program.output_types().as_ref(), &[expected]);
+            assert_eq!(program.instructions().len(), 1);
+        }
         assert_eq!(
-            stage(maximum + 1, true, false),
-            Err(ProgramError::UnsupportedOperation {
+            stage(maximum + 1, true, false).unwrap_err(),
+            ProgramError::UnsupportedOperation {
                 message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
-            }),
+            },
         );
-        let uninitialized =
-            "kernel instruction ^0[1] reads uninitialized elements of allocation at ^0[0] output 0".to_owned();
-        assert_eq!(stage(maximum, false, true).map_err(|error| error.to_string()), Err(uninitialized.clone()));
-        assert_eq!(stage(maximum + 1, false, true).map_err(|error| error.to_string()), Err(uninitialized));
+
+        // Reading an uninitialized scratch allocation fails at either budget.
+        let uninitialized = ProgramError::custom(KernelInitializationError::UninitializedRead {
+            instruction: InstructionId::new(RegionId::new(0), 1),
+            root: ReferenceRoot::Allocation { instruction: InstructionId::new(RegionId::new(0), 0), output_index: 0 },
+        });
+        assert_eq!(stage(maximum, false, true).unwrap_err(), uninitialized);
+        assert_eq!(stage(maximum + 1, false, true).unwrap_err(), uninitialized);
     }
 
     #[test]
     fn test_stage_kernel_with_fallback_rejects_changed_signature() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-        let input = fallback.add_input(ArrayType::scalar(DataType::F64).into());
-        let fallback = fallback
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![scalar],
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            ProgramError::Type(TypeError::invalid("pure kernel fallback must preserve the complete signature")),
-        );
+        let expected =
+            ProgramError::Type(TypeError::invalid("pure kernel fallback must preserve the complete signature"));
+        let wrong_input = identity_program(vec![Type::Array(ArrayType::scalar(DataType::F64))]);
+        assert_eq!(trace_fallback(&definition, &wrong_input, vec![scalar.clone()]).unwrap_err(), expected);
+
+        let mut builder = TestBuilder::new();
+        builder.add_input(scalar.clone());
+        let missing_output = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
+        assert_eq!(trace_fallback(&definition, &missing_output, vec![scalar]).unwrap_err(), expected);
     }
 
     #[test]
     fn test_stage_kernel_with_fallback_rejects_effectful_fallback() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut fallback = ProgramBuilder::<Constant, Operation>::new();
+        let mut fallback = TestBuilder::new();
         let input = fallback.add_input(scalar.clone());
         let predicate = fallback
             .add_instruction(ConstantOperation::new(CoreArray::scalar(true).unwrap()), vec![], vec![], None)
@@ -5614,15 +5918,70 @@ mod tests {
         let fallback = fallback
             .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![scalar],
-        )
-        .unwrap_err();
         assert_eq!(
-            error,
+            trace_fallback(&definition, &fallback, vec![scalar]).unwrap_err(),
+            ProgramError::UnsupportedOperation {
+                message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn test_stage_kernel_with_fallback_rejects_effectful_attached_rule() {
+        let definition = differentiable_definition();
+        let scalar = Type::Array(ArrayType::scalar(DataType::F32));
+        let primal = identity_program(vec![scalar.clone()]);
+        let mut rule = TestBuilder::new();
+        let input = rule.add_input(scalar.clone());
+        let tangent = rule.add_input(scalar.clone());
+        rule.add_instruction(PrintOperation::<Type>::new("tangent"), vec![], vec![tangent], None).unwrap();
+        let rule = rule.build(vec![input, tangent], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap();
+        let (_, fallback) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                inputs[0].context().bind(
+                    CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Explicit, false),
+                    vec![primal.clone(), rule.clone()],
+                    &inputs,
+                )
+            },
+            vec![scalar.clone()],
+        )
+        .unwrap();
+
+        // The primal is pure. The print becomes observable only when a caller differentiates the fallback.
+        assert!(fallback.effects().classes().is_empty());
+        assert_eq!(
+            trace_fallback(&definition, &fallback, vec![scalar]).unwrap_err(),
+            ProgramError::UnsupportedOperation {
+                message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn test_stage_kernel_with_fallback_rejects_effectful_generated_jvp() {
+        let definition = differentiable_definition();
+        let scalar = Type::Array(ArrayType::scalar(DataType::F32));
+        let primal = identity_program(vec![scalar.clone()]);
+        let rules = CustomRuleRegistration::new(
+            CustomRuleDefinition::<Constant, Operation>::new("print_tangent").with_jvp(|primals, tangents| {
+                let printed = tangents[0].context().bind(PrintOperation::<Type>::new("tangent"), vec![], tangents)?;
+                Ok((primals.to_vec(), printed))
+            }),
+        );
+        let (_, fallback) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                inputs[0].context().bind(CompositeOperation::new(rules.reference()), vec![primal.clone()], &inputs)
+            },
+            vec![scalar.clone()],
+        )
+        .unwrap();
+
+        // Only applying the retained callback introduces the print. The entire original program is pure.
+        assert!(!fallback.entry_region_ref().has_observable_effects_in_closure());
+        assert!(fallback.jvp().unwrap().effects().classes().contains(EffectClass::OrderedIo));
+        assert_eq!(
+            trace_fallback(&definition, &fallback, vec![scalar]).unwrap_err(),
             ProgramError::UnsupportedOperation {
                 message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
             },
@@ -5653,27 +6012,13 @@ mod tests {
         let expected = ProgramError::UnsupportedOperation {
             message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
         };
-        let error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![scalar],
-        )
-        .unwrap_err();
-        assert_eq!(error, expected);
+        assert_eq!(trace_fallback(&definition, &fallback, vec![scalar]).unwrap_err(), expected);
 
         // Placed inputs trigger restaging, which must not drop the unused reference atom before validation runs.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let placed =
             Type::Array(ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap());
-        let placed_error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![placed],
-        )
-        .unwrap_err();
-        assert_eq!(placed_error, expected);
+        assert_eq!(trace_fallback(&definition, &fallback, vec![placed]).unwrap_err(), expected);
     }
 
     #[test]
@@ -5682,7 +6027,7 @@ mod tests {
         // differentiation, and that call with it, although only the private reference state of a body may be dropped.
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut body = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+        let mut body = KernelBuilder::new();
         let inputs = definition
             .body()
             .input_types()
@@ -5706,20 +6051,9 @@ mod tests {
         )
         .unwrap();
         assert!(definition.effects().has_explicit_ordered_state());
-        let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-        let input = fallback.add_input(scalar.clone());
-        let fallback = fallback
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![scalar],
-        )
-        .unwrap_err();
+        let fallback = identity_program(vec![scalar.clone()]);
         assert_eq!(
-            error,
+            trace_fallback(&definition, &fallback, vec![scalar]).unwrap_err(),
             ProgramError::UnsupportedOperation {
                 message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
             },
@@ -5734,7 +6068,7 @@ mod tests {
         let stage = |start: usize| {
             let vector = ArrayType::new_static(DataType::F32, [4]);
             let call = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![whole_array_parameter(vector.clone(), KernelParameterAccess::ReadWrite).unwrap()],
             )
             .unwrap();
@@ -5748,25 +6082,16 @@ mod tests {
                     Type::Array(ArrayType::scalar(DataType::F32)),
                 ])
                 .unwrap();
-            let mut body = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+            let mut body = KernelBuilder::new();
             let reference = body.add_input(input_types[0].clone());
             let start = body.add_constant(ArrayIrValue::Dimension(start));
             let other = body.add_constant(ArrayIrValue::Array(CoreArray::scalar(-1f32).unwrap()));
             body.add_instruction(operation, vec![], vec![reference, start, other], None).unwrap();
             let definition: KernelDefinition =
                 KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-            let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-            let input = fallback.add_input(Type::Array(vector.clone()));
-            let fallback = fallback
-                .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            TracingContext::<Constant, Operation>::trace(
-                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                    stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-                },
-                vec![Type::Array(vector)],
-            )
-            .map(|_| ())
+            let types = vec![Type::Array(vector)];
+            let fallback = identity_program(types.clone());
+            trace_fallback(&definition, &fallback, types).map(|_| ())
         };
         assert_eq!(
             stage(4),
@@ -5781,7 +6106,7 @@ mod tests {
     fn test_stage_kernel_with_fallback_rejects_observable_primal_effects() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
-        let mut body = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+        let mut body = KernelBuilder::new();
         let inputs = definition
             .body()
             .input_types()
@@ -5803,20 +6128,9 @@ mod tests {
             body.build(vec![], vec![Placeholder], vec![]).unwrap(),
         )
         .unwrap();
-        let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-        let input = fallback.add_input(scalar.clone());
-        let fallback = fallback
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![scalar],
-        )
-        .unwrap_err();
+        let fallback = identity_program(vec![scalar.clone()]);
         assert_eq!(
-            error,
+            trace_fallback(&definition, &fallback, vec![scalar]).unwrap_err(),
             ProgramError::UnsupportedOperation {
                 message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
             },
@@ -5825,22 +6139,11 @@ mod tests {
 
     #[test]
     fn test_stage_kernel_with_fallback_rejects_mapping_assertions() {
-        let definition = crate::kernels::tests::mapping_assertion_definition();
-        let vector = definition.operation().input_types()[0].clone();
-        let mut fallback = ProgramBuilder::<Constant, Operation>::new();
-        let input = fallback.add_input(vector.clone());
-        let fallback = fallback
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let error = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
-            },
-            vec![vector],
-        )
-        .unwrap_err();
+        let definition = mapping_assertion_definition();
+        let types = definition.operation().input_types();
+        let fallback = identity_program(types.clone());
         assert_eq!(
-            error,
+            trace_fallback(&definition, &fallback, types).unwrap_err(),
             ProgramError::UnsupportedOperation {
                 message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
             },
@@ -5851,64 +6154,42 @@ mod tests {
     fn test_kernel_device_facts_new() {
         let attributes = BTreeMap::from([("compute_capability".to_owned(), PjrtValue::String("9.0".to_owned()))]);
         let device = KernelDeviceFacts::new("gpu", attributes.clone());
-        assert_eq!(device.kind(), "gpu");
-        assert_eq!(device.attributes(), &attributes);
-        assert_eq!(device, KernelDeviceFacts::new("gpu", attributes.clone()));
+        assert_eq!(device, gpu_device());
         assert_ne!(device, KernelDeviceFacts::new("cpu", attributes));
         assert_ne!(device, KernelDeviceFacts::new("gpu", BTreeMap::new()));
     }
 
     #[test]
+    fn test_kernel_device_facts_kind() {
+        assert_eq!(gpu_device().kind(), "gpu");
+    }
+
+    #[test]
+    fn test_kernel_device_facts_attributes() {
+        let attributes = BTreeMap::from([("compute_capability".to_owned(), PjrtValue::String("9.0".to_owned()))]);
+        assert_eq!(gpu_device().attributes(), &attributes);
+    }
+
+    #[test]
     fn test_kernel_execution_facts_new() {
-        let attributes = BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]);
-        let device = KernelDeviceFacts::new(
-            "gpu",
-            BTreeMap::from([("compute_capability".to_owned(), PjrtValue::String("9.0".to_owned()))]),
-        );
-        let version = PjrtVersion { major: 0, minor: 115 };
-        let facts = KernelExecutionFacts::new("cuda", "12.8", version, true, attributes.clone(), vec![device.clone()]);
-        assert_eq!(facts.platform_name(), "cuda");
-        assert_eq!(facts.platform_version(), "12.8");
-        assert_eq!(facts.pjrt_version(), version);
-        assert!(facts.has_ffi_extension());
-        assert_eq!(facts.attributes(), &attributes);
-        assert_eq!(facts.devices(), std::slice::from_ref(&device));
         assert_eq!(
-            facts,
-            KernelExecutionFacts::new("cuda", "12.8", version, true, attributes.clone(), vec![device.clone()]),
+            gpu_facts(),
+            KernelExecutionFacts {
+                platform_name: "cuda".to_owned(),
+                platform_version: "12.8".to_owned(),
+                pjrt_version: PjrtVersion { major: 0, minor: 115 },
+                has_ffi_extension: true,
+                attributes: BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]),
+                devices: vec![gpu_device(), KernelDeviceFacts::new("other", BTreeMap::new())],
+            },
         );
-        assert_ne!(
-            facts,
-            KernelExecutionFacts::new("rocm", "12.8", version, true, attributes.clone(), vec![device.clone()]),
-        );
-        assert_ne!(
-            facts,
-            KernelExecutionFacts::new("cuda", "12.9", version, true, attributes.clone(), vec![device.clone()]),
-        );
-        assert_ne!(
-            facts,
-            KernelExecutionFacts::new(
-                "cuda",
-                "12.8",
-                PjrtVersion { major: 0, minor: 116 },
-                true,
-                attributes.clone(),
-                vec![device.clone()],
-            ),
-        );
-        assert_ne!(facts, KernelExecutionFacts::new("cuda", "12.8", version, false, attributes, vec![device]));
-        assert_ne!(facts, KernelExecutionFacts::new("cuda", "12.8", version, true, BTreeMap::new(), vec![]));
     }
 
     #[test]
     fn test_kernel_execution_facts_from_target() {
         let client = cpu_client(1);
         let devices = client.addressable_devices().unwrap();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            devices.iter().map(|device| Device::from_pjrt(device.clone()).unwrap()).collect(),
-        )
-        .unwrap();
+        let mesh = cpu_mesh();
         let target = Target::from_client(client).unwrap();
         let facts = KernelExecutionFacts::from_target(&target, &mesh).unwrap();
         assert_eq!(facts.platform_name(), client.platform_name().unwrap());
@@ -5930,261 +6211,134 @@ mod tests {
 
         let unknown_mesh =
             DeviceMesh::new(LogicalMesh::new(vec![]).unwrap(), vec![Device::new(usize::MAX, 0)]).unwrap();
-        assert!(matches!(
-            KernelExecutionFacts::from_target(&target, &unknown_mesh),
-            Err(KernelCallError::Invalid { message })
-                if message == format!("kernel execution device {} is not visible to the live client", usize::MAX),
-        ));
+        assert_eq!(
+            KernelExecutionFacts::from_target(&target, &unknown_mesh).unwrap_err(),
+            KernelCallError::Invalid {
+                message: format!("kernel execution device {} is not visible to the live client", usize::MAX),
+            },
+        );
     }
 
     #[test]
-    fn test_kernel_execution_facts_ignore_the_bodies_of_scans_without_iterations() {
-        // A lowered program records its target's execution facts when it contains a custom call carrying
-        // `ryft.kernel.schema`. Lowering omits the bodies of scans with zero iterations (refer to `omits_regions`).
-        let client = cpu_client(1);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+    fn test_kernel_execution_facts_from_target_omitted_scan_body() {
+        let session = Session::builder().client(cpu_client(1)).build().unwrap();
+        let mesh = cpu_mesh();
+        let expected = KernelExecutionFacts::from_target(session.target().unwrap(), &mesh).unwrap();
+        let options = CompilationOptions::new(mesh);
         let scalar = ArrayType::scalar(DataType::I32);
-        let mut body = ProgramBuilder::<Constant, Operation>::new();
-        body.add_input(ArrayType::scalar(DataType::I64).into());
-        let carry = body.add_input(scalar.clone().into());
-        let kernel = CustomCallOperation::new("ryft.test.kernel", vec![scalar.clone()])
-            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
-        let output = body.add_instruction(kernel, Vec::new(), vec![carry], None).unwrap()[0];
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let contains_kernel_calls = |length: usize| {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let carry = builder.add_input(scalar.clone().into());
-            let region = builder.import_region(body.entry_region_ref());
-            let outputs = builder
-                .add_instruction(Operation::Scan(ScanOperation::new(1, length)), vec![region], vec![carry], None)
-                .unwrap()
-                .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            session
-                .lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))
-                .unwrap()
-                .invocation()
-                .kernel_execution_facts()
-                .is_some()
-        };
-        assert!(!contains_kernel_calls(0));
-        assert!(contains_kernel_calls(1));
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(scalar.clone().into());
+        let kernel =
+            CustomCallOperation::new("ryft.test.kernel", vec![scalar]).with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
+        let output = builder.add_instruction(kernel, vec![], vec![input], None).unwrap()[0];
+        let body = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+
+        // Only a custom call emitted by lowering contributes execution facts to the invocation.
+        let empty = session.lower_program(&scan_program(&body, 0), 0, &options).unwrap();
+        assert_eq!(empty.invocation().kernel_execution_facts(), None);
+        let once = session.lower_program(&scan_program(&body, 1), 0, &options).unwrap();
+        assert_eq!(once.invocation().kernel_execution_facts(), Some(expected.configuration_key().unwrap().as_slice()));
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_platform_name() {
+        assert_eq!(gpu_facts().platform_name(), "cuda");
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_platform_version() {
+        assert_eq!(gpu_facts().platform_version(), "12.8");
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_pjrt_version() {
+        assert_eq!(gpu_facts().pjrt_version(), PjrtVersion { major: 0, minor: 115 });
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_has_ffi_extension() {
+        assert!(gpu_facts().has_ffi_extension());
+        let facts =
+            KernelExecutionFacts::new("cpu", "1", PjrtVersion { major: 0, minor: 115 }, false, BTreeMap::new(), vec![]);
+        assert!(!facts.has_ffi_extension());
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_attributes() {
+        assert_eq!(gpu_facts().attributes(), &BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]));
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_devices() {
+        assert_eq!(gpu_facts().devices(), &[gpu_device(), KernelDeviceFacts::new("other", BTreeMap::new())]);
     }
 
     #[test]
     fn test_kernel_execution_facts_configuration_key() {
-        let first = facts().unwrap();
-        let key = first.configuration_key().unwrap();
-        assert_eq!(key, first.clone().configuration_key().unwrap());
-        assert_ne!(
-            key,
-            KernelExecutionFacts::new(
-                "other",
-                "1",
-                PjrtVersion { major: 0, minor: 115 },
-                true,
-                BTreeMap::new(),
-                vec![],
-            )
-            .configuration_key()
-            .unwrap(),
+        assert_eq!(facts().unwrap().configuration_key().unwrap(), br#"[1,"fixture","1",0,115,true,[],[]]"#);
+
+        // The key retains attribute tags, exact NaN payloads, and the order and multiplicity of devices.
+        let attributes = BTreeMap::from([
+            ("text".to_owned(), PjrtValue::String("true".to_owned())),
+            ("count".to_owned(), PjrtValue::I64(1)),
+            ("list".to_owned(), PjrtValue::I64List(vec![1])),
+            ("flag".to_owned(), PjrtValue::Bool(true)),
+            ("nan".to_owned(), PjrtValue::F32(f32::from_bits(0x7fc0_0001))),
+            ("other_nan".to_owned(), PjrtValue::F32(f32::from_bits(0x7fc0_0002))),
+        ]);
+        let gpu = KernelDeviceFacts::new("gpu", BTreeMap::from([("zero".to_owned(), PjrtValue::F32(-0.0))]));
+        let cpu = KernelDeviceFacts::new("cpu", BTreeMap::new());
+        let facts = KernelExecutionFacts::new(
+            "cuda",
+            "12.8",
+            PjrtVersion { major: 1, minor: 116 },
+            false,
+            attributes,
+            vec![gpu.clone(), cpu, gpu],
         );
-        assert_ne!(
-            key,
-            KernelExecutionFacts::new(
-                "fixture",
-                "2",
-                PjrtVersion { major: 0, minor: 115 },
-                true,
-                BTreeMap::new(),
-                vec![],
-            )
-            .configuration_key()
-            .unwrap(),
+        let expected = concat!(
+            r#"[1,"cuda","12.8",1,116,false,["#,
+            r#"["count",["i64",1]],["flag",["bool",true]],["list",["i64_list",[1]]],"#,
+            r#"["nan",["f32",2143289345]],["other_nan",["f32",2143289346]],["text",["string","true"]]],"#,
+            r#"[["gpu",[["zero",["f32",2147483648]]]],["cpu",[]],["gpu",[["zero",["f32",2147483648]]]]]]"#,
         );
-        assert_ne!(
-            key,
-            KernelExecutionFacts::new(
-                "fixture",
-                "1",
-                PjrtVersion { major: 0, minor: 116 },
-                true,
-                BTreeMap::new(),
-                vec![],
-            )
-            .configuration_key()
-            .unwrap(),
-        );
-        assert_ne!(
-            key,
-            KernelExecutionFacts::new(
-                "fixture",
-                "1",
-                PjrtVersion { major: 0, minor: 115 },
-                false,
-                BTreeMap::new(),
-                vec![],
-            )
-            .configuration_key()
-            .unwrap(),
-        );
-        let with_device = KernelExecutionFacts::new(
-            "fixture",
-            "1",
-            PjrtVersion { major: 0, minor: 115 },
-            true,
-            BTreeMap::new(),
-            vec![KernelDeviceFacts::new("device", BTreeMap::new())],
-        );
-        let before_attribute = with_device.configuration_key().unwrap();
-        assert_ne!(key, before_attribute);
-        let with_device_attribute = KernelExecutionFacts::new(
-            "fixture",
-            "1",
-            PjrtVersion { major: 0, minor: 115 },
-            true,
-            BTreeMap::new(),
-            vec![KernelDeviceFacts::new(
-                "device",
-                BTreeMap::from([("compute_capability".to_owned(), PjrtValue::String("12.1".to_owned()))]),
-            )],
-        );
-        assert_ne!(before_attribute, with_device_attribute.configuration_key().unwrap());
-        for (first_value, second_value) in [
-            (PjrtValue::Bool(true), PjrtValue::String("true".to_owned())),
-            (PjrtValue::I64(1), PjrtValue::I64List(vec![1])),
-            (PjrtValue::F32(f32::from_bits(0x7fc0_0001)), PjrtValue::F32(f32::from_bits(0x7fc0_0002))),
-        ] {
-            let first_key = KernelExecutionFacts::new(
-                "fixture",
-                "1",
-                PjrtVersion { major: 0, minor: 115 },
-                true,
-                BTreeMap::from([("value".to_owned(), first_value)]),
-                vec![],
-            )
-            .configuration_key()
-            .unwrap();
-            let second_key = KernelExecutionFacts::new(
-                "fixture",
-                "1",
-                PjrtVersion { major: 0, minor: 115 },
-                true,
-                BTreeMap::from([("value".to_owned(), second_value)]),
-                vec![],
-            )
-            .configuration_key()
-            .unwrap();
-            assert_ne!(first_key, second_key);
-        }
+        assert_eq!(facts.configuration_key().unwrap(), expected.as_bytes());
+        assert_eq!(facts.clone().configuration_key().unwrap(), expected.as_bytes());
     }
 
     #[test]
     fn test_kernel_compiler_binding_new() {
-        let portable = KernelCompilerBinding::new(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("first"),
-            1,
-        )
-        .unwrap();
-        let same = KernelCompilerBinding::new(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("first"),
-            1,
-        )
-        .unwrap();
-        let different = KernelCompilerBinding::new(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("second"),
-            1,
-        )
-        .unwrap();
+        let portable = binding(1);
+        let same = binding(1);
+        let different = binding(2);
         let different_budget = KernelCompilerBinding::new(
             Compiler,
-            FixtureTarget(true),
+            FixtureTarget::Available,
             1,
             KernelSchedule::default(),
-            Adapter("first"),
+            Adapter::new("ryft.test.aot"),
             2,
         )
         .unwrap();
-        assert_eq!(portable.maximum_programs(), 1);
-        assert_eq!(different_budget.maximum_programs(), 2);
         assert_eq!(portable, same);
         assert_eq!(hash_of(&portable), hash_of(&same));
         assert_ne!(portable, different);
         assert_eq!(portable.configuration(), different_budget.configuration());
         assert_ne!(portable, different_budget);
 
-        let debug = format!("{portable:?}");
-        assert!(debug.starts_with("KernelCompilerBinding {"));
-        assert!(debug.contains("extension_type_id:"));
-        assert!(debug.contains("configuration:"));
-        assert!(debug.contains("maximum_programs: 1"));
-        assert!(debug.ends_with(".. }"));
-
-        // Distinct extension families never compare equal or collide in maps even with identical configuration bytes.
-        let binding = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("first"),
-            1,
-        )
-        .unwrap();
-        let other = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<1>>(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("first"),
-            1,
-        )
-        .unwrap();
-        assert_eq!(portable.configuration(), binding.configuration());
-        assert_eq!(binding.configuration(), other.configuration());
-        assert_eq!(portable.maximum_programs(), binding.maximum_programs());
-        assert_ne!(portable, binding);
-        assert_ne!(binding, other);
-        assert_ne!(portable, other);
-
-        let mut bindings = HashMap::new();
-        bindings.insert(portable.clone(), "portable");
-        bindings.insert(binding.clone(), "family-0");
-        assert_eq!(bindings.get(&same), Some(&"portable"));
-        assert_eq!(bindings.get(&binding), Some(&"family-0"));
-        assert_eq!(bindings.get(&different), None);
-        assert_eq!(bindings.get(&different_budget), None);
-        assert_eq!(bindings.get(&other), None);
+        assert_eq!(
+            format!("{portable:?}"),
+            format!(
+                "KernelCompilerBinding {{ extension_type_id: {:?}, configuration: {:?}, maximum_programs: 1, .. }}",
+                TypeId::of::<NoKernelExtension>(),
+                portable.configuration(),
+            ),
+        );
     }
 
     #[test]
     fn test_kernel_compiler_binding_new_with_extensions() {
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
-        )
-        .unwrap();
-        let definition = KernelDefinition::<FixtureExtension<0>>::trace(call, |(references, _)| {
+        let definition = KernelDefinition::<FixtureExtension<0>>::trace(scalar_call(), |(references, _)| {
             let input = references[0].read()?;
             let output = references[0].context().bind(
                 PortableKernelOperation::Extension(FixtureExtension::<0> { key: 1 }),
@@ -6194,58 +6348,59 @@ mod tests {
             references[0].write(&output[0])
         })
         .unwrap();
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel(inputs[0].context(), &definition, &inputs)
-            },
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap();
         let body_id = program.instructions()[0].regions()[0];
         assert_eq!(
-            program
-                .region_ref(body_id)
-                .unwrap()
-                .instructions()
-                .iter()
-                .filter(|instruction| {
-                    matches!(
-                        instruction.operation(),
-                        Operation::Kernel(KernelOperation(PortableKernelOperation::Extension(extension)))
-                            if *extension == KernelExtension::new(FixtureExtension::<0> { key: 1 }),
-                    )
-                })
-                .count(),
-            1,
+            program.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = kernel_call [
+                    grid=[],
+                    parameter_0=read-write f32[] [] InBounds,
+                    mapping_0={
+                        lambda  .
+                        in ()
+                    },
+                ] %0 [
+                    body={
+                        lambda %0:ref<f32[]> .
+                        let %1:f32[] = reference_read %0
+                            %2:f32[] = fixture.identity[family=0, key=1] %1
+                            () = reference_write %0 %2
+                        in ()
+                    },
+                ]
+                in (%1)
+            "}
+            .trim_end(),
         );
         let restored = definition_from_body(definition.operation(), program.region_ref(body_id).unwrap()).unwrap();
         assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
 
         let portable = KernelCompilerBinding::new(
             Compiler,
-            FixtureTarget(true),
+            FixtureTarget::Available,
             1,
             KernelSchedule::default(),
-            Adapter("fixture"),
+            Adapter::new("fixture"),
             1,
         )
         .unwrap();
-        assert!(matches!(
-            select_kernels(&program, Some(&portable), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message })
-                if message == "portable kernel compiler binding cannot consume kernel extension operation \
-                               `fixture.identity`",
-        ));
+        assert_eq!(
+            select_kernels(&program, Some(&portable), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                .unwrap_err(),
+            KernelCallError::Invalid {
+                message:
+                    "portable kernel compiler binding cannot consume kernel extension operation `fixture.identity`"
+                        .into(),
+            },
+        );
 
-        let binding = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("fixture"),
-            1,
-        )
-        .unwrap();
+        let binding = extension_binding::<0>("fixture");
         // Identical compiler configuration never bypasses the current body's family admission.
         assert_eq!(portable.configuration(), binding.configuration());
         let selected =
@@ -6254,7 +6409,7 @@ mod tests {
                 .unwrap();
         let compiler_configuration = <Compiler as KernelCompiler<FixtureExtension<0>>>::configuration_key(
             &Compiler,
-            &FixtureTarget(true),
+            &FixtureTarget::Available,
             &1,
             &KernelSchedule::default(),
         )
@@ -6278,25 +6433,49 @@ mod tests {
             "#}
             .trim_end(),
         );
-        assert!(!selected.effects().classes().contains(EffectClass::OrderedState));
+        assert_eq!(selected.effects().classes(), EffectClasses::NONE);
         assert_eq!(selected.regions().len(), 1);
 
-        // A binding for another family rejects the operation rather than reinterpreting it.
-        let other = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<1>>(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("fixture"),
-            1,
-        )
-        .unwrap();
-        assert!(matches!(
-            select_kernels(&program, Some(&other), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message })
-                if message == "kernel extension operation `fixture.identity` does not belong to the family of the \
-                               selected compiler",
-        ));
+        let other = extension_binding::<1>("fixture");
+        assert_eq!(
+            select_kernels(&program, Some(&other), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                .unwrap_err(),
+            KernelCallError::Invalid {
+                message: "kernel extension operation `fixture.identity` does not belong to the family of the selected \
+                          compiler"
+                    .into(),
+            },
+        );
+    }
+
+    #[test]
+    fn test_kernel_compiler_binding_new_with_extensions_distinguishes_families() {
+        let portable = binding(1);
+        let first = extension_binding::<0>("ryft.test.aot");
+        let second = extension_binding::<1>("ryft.test.aot");
+        assert_eq!(portable.configuration(), first.configuration());
+        assert_eq!(first.configuration(), second.configuration());
+        assert_eq!(portable.maximum_programs(), first.maximum_programs());
+        assert_ne!(portable, first);
+        assert_ne!(first, second);
+        assert_ne!(portable, second);
+
+        let bindings = HashMap::from([(portable, "portable"), (first, "family-0")]);
+        assert_eq!(bindings.get(&binding(1)), Some(&"portable"));
+        assert_eq!(bindings.get(&extension_binding::<0>("ryft.test.aot")), Some(&"family-0"));
+        assert_eq!(bindings.get(&second), None);
+    }
+
+    #[test]
+    fn test_kernel_compiler_binding_configuration() {
+        let expected = [&5u64.to_le_bytes()[..], &[1, 2, 0, 0, 0], &13u64.to_le_bytes(), b"ryft.test.aot"].concat();
+        assert_eq!(binding(2).configuration(), expected);
+    }
+
+    #[test]
+    fn test_kernel_compiler_binding_maximum_programs() {
+        assert_eq!(binding(1).maximum_programs(), 1);
+        assert_eq!(cpu_binding(b"cpu", ADD_ONE_CUSTOM_CALL_TARGET, 17).maximum_programs(), 17);
     }
 
     #[test]
@@ -6304,7 +6483,7 @@ mod tests {
         let binding = binding(1);
         let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
             &Compiler,
-            &FixtureTarget(true),
+            &FixtureTarget::Available,
             &1,
             &KernelSchedule::default(),
         )
@@ -6323,9 +6502,8 @@ mod tests {
     #[test]
     fn test_kernel_compiler_binding_compile() {
         let binding = binding(1);
-        let portable = crate::kernels::tests::definition();
-        let staged = stage_body(&portable).unwrap();
-        let definition = definition_from_body(portable.operation(), staged.entry_region_ref()).unwrap();
+        let portable = definition();
+        let definition = restored_definition();
         let first_facts = facts().unwrap();
         let first = binding.compile(&definition, &first_facts).unwrap();
         assert_eq!(
@@ -6344,21 +6522,14 @@ mod tests {
         let verified = VerifiedKernel::new(&portable, 1).unwrap();
         let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
             &Compiler,
-            &FixtureTarget(true),
+            &FixtureTarget::Available,
             &1,
             &KernelSchedule::default(),
         )
         .unwrap();
         let producer = encode_length_prefixed_pair(&compiler_configuration, &first_facts.configuration_key().unwrap());
         assert_eq!(validate_custom_call_identity(&first, &verified, Some((&producer, b"ryft.test.aot"))), Ok(()));
-        let changed_version = KernelExecutionFacts::new(
-            "fixture",
-            "2",
-            PjrtVersion { major: 0, minor: 115 },
-            true,
-            BTreeMap::new(),
-            vec![],
-        );
+        let changed_version = KernelExecutionFacts { platform_version: "2".into(), ..first_facts.clone() };
         let second = binding.compile(&definition, &changed_version).unwrap();
         assert_eq!(
             validate_custom_call_identity(&second, &verified, Some((&producer, b"ryft.test.aot"))),
@@ -6367,32 +6538,27 @@ mod tests {
             }),
         );
         assert_ne!(first.attributes(), second.attributes());
-        let changed_platform = KernelExecutionFacts::new(
-            "other",
-            "2",
-            PjrtVersion { major: 0, minor: 115 },
-            true,
-            BTreeMap::new(),
-            vec![],
-        );
-        assert!(matches!(
-            binding.compile(&definition, &changed_platform),
-            Err(KernelCallError::Invalid { message }) if message == "fixture execution platform mismatch",
-        ));
-        // Target mismatch wins over adapter rejection, proving the execution check precedes compiler admission.
+    }
+
+    #[test]
+    fn test_kernel_compiler_binding_compile_validates_platform_before_admission() {
+        let definition = restored_definition();
+        let changed_platform = KernelExecutionFacts { platform_name: "other".into(), ..facts().unwrap() };
         let unavailable = KernelCompilerBinding::new(
             Compiler,
-            FixtureTarget(false),
+            FixtureTarget::Unavailable,
             1,
             KernelSchedule::default(),
-            Adapter("fixture"),
+            Adapter::new("fixture"),
             1,
         )
         .unwrap();
-        assert!(matches!(
-            unavailable.compile(&definition, &changed_platform),
-            Err(KernelCallError::Invalid { message }) if message == "fixture execution platform mismatch",
-        ));
+        for binding in [binding(1), unavailable] {
+            assert_eq!(
+                binding.compile(&definition, &changed_platform).unwrap_err(),
+                KernelCallError::Invalid { message: "fixture execution platform mismatch".into() },
+            );
+        }
     }
 
     #[test]
@@ -6401,6 +6567,8 @@ mod tests {
         struct MutableAdapter {
             /// Configuration shared with the caller after the binding is created.
             configuration: Arc<AtomicUsize>,
+            /// Whether the callback itself changes the key while producing its result.
+            change_during_compilation: bool,
         }
 
         impl KernelCustomCallAdapter<()> for MutableAdapter {
@@ -6413,30 +6581,44 @@ mod tests {
                 kernel: &VerifiedKernel<'_>,
                 output: &(),
             ) -> Result<CustomCallOperation, KernelCallError> {
-                Adapter("fixture").custom_call(kernel, output)
+                if self.change_during_compilation {
+                    self.configuration.store(1, Ordering::SeqCst);
+                }
+                Adapter::new("fixture").custom_call(kernel, output)
             }
         }
 
+        let definition = restored_definition();
+        let facts = facts().unwrap();
         let configuration = Arc::new(AtomicUsize::new(0));
-        let binding = KernelCompilerBinding::new(
-            Compiler,
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            MutableAdapter { configuration: Arc::clone(&configuration) },
-            1,
-        )
-        .unwrap();
-        let portable = crate::kernels::tests::definition();
-        let staged = stage_body(&portable).unwrap();
-        let definition = definition_from_body(portable.operation(), staged.entry_region_ref()).unwrap();
-        assert!(binding.compile(&definition, &facts().unwrap()).is_ok());
+        let bind = |change_during_compilation| {
+            KernelCompilerBinding::new(
+                Compiler,
+                FixtureTarget::Available,
+                1,
+                KernelSchedule::default(),
+                MutableAdapter { configuration: Arc::clone(&configuration), change_during_compilation },
+                1,
+            )
+            .unwrap()
+        };
+        let binding = bind(false);
+        assert_eq!(binding.compile(&definition, &facts).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
-        assert!(matches!(
-            binding.compile(&definition, &facts().unwrap()),
-            Err(KernelCallError::Invalid { message })
-                if message == "selected kernel custom call adapter configuration changed after binding",
-        ));
+        assert_eq!(
+            binding.compile(&definition, &facts).unwrap_err(),
+            KernelCallError::Invalid {
+                message: "selected kernel custom call adapter configuration changed after binding".into(),
+            },
+        );
+
+        configuration.store(0, Ordering::SeqCst);
+        assert_eq!(
+            bind(true).compile(&definition, &facts).unwrap_err(),
+            KernelCallError::Invalid {
+                message: "kernel custom call adapter configuration changed during compilation".into(),
+            },
+        );
     }
 
     #[test]
@@ -6445,6 +6627,8 @@ mod tests {
         struct MutableCompiler {
             /// Configuration shared with the caller after the binding is created.
             configuration: Arc<AtomicUsize>,
+            /// Whether the callback itself changes the key while producing its result.
+            change_during_compilation: bool,
         }
 
         impl KernelCompiler for MutableCompiler {
@@ -6482,134 +6666,70 @@ mod tests {
                 schedule: &KernelSchedule,
             ) -> Result<(), KernelCompilationError<io::Error>> {
                 let _ = (kernel, target, options, schedule);
+                if self.change_during_compilation {
+                    self.configuration.store(1, Ordering::SeqCst);
+                }
                 Ok(())
             }
         }
 
+        let definition = restored_definition();
+        let facts = facts().unwrap();
         let configuration = Arc::new(AtomicUsize::new(0));
-        let binding = KernelCompilerBinding::new(
-            MutableCompiler { configuration: Arc::clone(&configuration) },
-            FixtureTarget(true),
-            1,
-            KernelSchedule::default(),
-            Adapter("fixture"),
-            1,
-        )
-        .unwrap();
-        let portable = crate::kernels::tests::definition();
-        let staged = stage_body(&portable).unwrap();
-        let definition = definition_from_body(portable.operation(), staged.entry_region_ref()).unwrap();
-        binding.compile(&definition, &facts().unwrap()).unwrap();
+        let bind = |change_during_compilation| {
+            KernelCompilerBinding::new(
+                MutableCompiler { configuration: Arc::clone(&configuration), change_during_compilation },
+                FixtureTarget::Available,
+                1,
+                KernelSchedule::default(),
+                Adapter::new("fixture"),
+                1,
+            )
+            .unwrap()
+        };
+        let binding = bind(false);
+        assert_eq!(binding.compile(&definition, &facts).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
-        assert!(matches!(
-            binding.compile(&definition, &facts().unwrap()),
-            Err(KernelCallError::Invalid { message })
-                if message == "selected kernel compiler configuration changed after binding",
-        ));
+        assert_eq!(
+            binding.compile(&definition, &facts).unwrap_err(),
+            KernelCallError::Invalid { message: "selected kernel compiler configuration changed after binding".into() },
+        );
+
+        configuration.store(0, Ordering::SeqCst);
+        assert_eq!(
+            bind(true).compile(&definition, &facts).unwrap_err(),
+            KernelCallError::Invalid { message: "kernel compiler configuration changed during compilation".into() },
+        );
     }
 
     #[test]
     fn test_select_kernels() {
         let program = program();
-        assert!(program.effects().classes().contains(EffectClass::OrderedState));
-        let binding = binding(1);
-        let selected =
-            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            selected.to_string(),
-            indoc! {"
-                lambda %0:i32[] .
-                let %1:i32[] = custom_call [
-                    target=ryft.test.aot,
-                    ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d\",
-                    ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
-                    input_output_alias=0->0,
-                ] %0
-                in (%1)
-            "}
-            .trim_end(),
-        );
+        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+        let selected = select_program(&program);
+        assert_eq!(selected.to_string(), SELECTED_IDENTITY);
         assert!(selected.effects().classes().is_empty());
         assert_eq!(selected.regions().len(), 1);
     }
 
     #[test]
     fn test_select_kernels_preserves_verification_error() {
-        let definition = crate::kernels::tests::mapping_assertion_definition();
+        let definition = mapping_assertion_definition();
         let program = kernel_program(&definition, definition.operation().input_types()).unwrap();
-        assert!(matches!(
-            select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Verification(error))
-                if *error == KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 },
-        ));
+        assert_eq!(
+            select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                .unwrap_err(),
+            KernelCallError::Verification(Box::new(KernelInitializationError::QualificationLimit {
+                programs: 2,
+                maximum: 1,
+            })),
+        );
     }
 
     #[test]
     fn test_select_kernels_in_shard_map() {
-        // Builds a `shard_map` whose body applies a kernel to its local shard and returns that body and the program,
-        // so that independently built equal programs can be compared. With `Some(request)`, the kernel also reshapes
-        // the value of its parameter, requesting a replicated output sharding when `request` is `true`, and reads
-        // the result back from a local reference, which keeps the reshape in the body. The result cannot be written
-        // to the parameter, because a parameter is physical and has no sharding.
-        let build = |reshape: Option<bool>| {
-            let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-            let sharding =
-                Sharding::new(mesh.clone(), vec![ShardingDimension::Sharded(vec!["device".to_owned()])]).unwrap();
-            let global = ArrayType::new_static(DataType::I32, [4]).with_sharding(sharding.clone()).unwrap();
-            let local = ArrayType::new_static(DataType::I32, [2])
-                .with_sharding(sharding.clone().with_varying_manual_axes(["device"]).unwrap())
-                .unwrap();
-            let physical = ArrayType::new_static(DataType::I32, [2]);
-            let definition: KernelDefinition = KernelDefinition::trace(
-                KernelCallOperation::new(
-                    Grid::new(vec![]).unwrap(),
-                    vec![whole_array_parameter(physical.clone(), KernelParameterAccess::ReadWrite).unwrap()],
-                )
-                .unwrap(),
-                |(references, _)| {
-                    if let Some(request) = reshape {
-                        let shape = physical.shape().clone();
-                        let operation = ReshapeOperation::new(shape.clone(), shape)
-                            .with_output_sharding(request.then(|| Sharding::replicated(mesh.clone(), 1)));
-                        let value = references[0].read()?;
-                        let operation = ArrayIrOperation::Array(ArrayOperation::Reshape(operation));
-                        let reshaped = references[0].context().bind(operation, vec![], std::slice::from_ref(&value))?;
-                        let local = references[0].context().bind(ReferenceNewOperation::new(), vec![], &reshaped)?;
-                        references[0].context().bind(ReferenceReadOperation::new(), vec![], &local)?;
-                        references[0].write(&value)?;
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-            let body = kernel_program(&definition, vec![local.into()]).unwrap();
-            let operation = ShardMapOperation::from_program(
-                &body,
-                vec![global.clone().into()],
-                ShardMapBoundary::new(mesh, vec![sharding.clone()], vec![sharding], vec!["device".to_owned()]).unwrap(),
-            )
-            .unwrap();
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(global.into());
-            let region = builder.import_region(body.entry_region_ref());
-            let outputs = builder
-                .add_instruction(Operation::ShardMap(Box::new(operation)), vec![region], vec![input], None)
-                .unwrap()
-                .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            (body, program)
-        };
-        let (body, program) = build(None);
-        let binding = binding(1);
-        let selected =
-            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap();
+        let (body, program) = shard_map_program(None);
+        let selected = select_program(&program);
         assert_eq!(
             selected.to_string(),
             indoc! {"
@@ -6638,101 +6758,73 @@ mod tests {
             "}
             .trim_end(),
         );
-        assert!(matches!(
-            select_kernels(&body, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
-        ));
-
-        // An independently built equal program selects the same keyed custom call, so it reuses the same entry.
-        let (_, again) = build(None);
         assert_eq!(
-            select_kernels(&again, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap()
-                .to_string(),
-            selected.to_string(),
+            select_kernels(&body, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                .unwrap_err(),
+            KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "device") },
         );
+        assert_eq!(select_program(&shard_map_program(None).1).to_string(), selected.to_string());
+    }
 
-        // A kernel body with a requested output sharding also has a key, which equal programs share and which differs
-        // from the key of the same body without the request.
-        let select = |reshape| {
-            select_kernels(&build(reshape).1, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap()
-                .to_string()
-        };
+    #[test]
+    fn test_select_kernels_shard_map_output_sharding_changes_semantic_key() {
+        let select = |reshape| select_program(&shard_map_program(reshape).1).to_string();
         let requested = select(Some(true));
+        let inferred = select(Some(false));
         assert_eq!(select(Some(true)), requested);
-        assert_ne!(select(Some(false)), requested);
-        assert_ne!(select(Some(false)), selected.to_string());
+        assert_ne!(inferred, requested);
+        assert_ne!(inferred, select(None));
+    }
+
+    #[test]
+    fn test_select_kernels_validates_preselected_custom_call_sharding() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let replicated = Sharding::replicated(mesh, 1);
+        let varying = replicated.clone().with_varying_manual_axes(["device"]).unwrap();
+        let select = |sharding| {
+            let mut builder = TestBuilder::new();
+            let input_type = ArrayType::new_static(DataType::I32, [2]).with_sharding(sharding).unwrap();
+            let input = builder.add_input(input_type.into());
+            let kernel = CustomCallOperation::new("ryft.test.kernel", vec![ArrayType::new_static(DataType::I32, [2])])
+                .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
+            let output = builder.add_instruction(kernel, vec![], vec![input], None).unwrap()[0];
+            let program = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+            select_kernels(&program, None, &["fixture".to_owned()], LoweringRules::builtin(), || {
+                unreachable!("a preselected kernel needs no execution facts")
+            })
+        };
+        assert_eq!(
+            select(varying).unwrap_err(),
+            KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "device") },
+        );
+        assert!(select(replicated).unwrap().is_none());
     }
 
     #[test]
     fn test_select_kernels_rejects_shared_region_called_outside_shard_map() {
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let sharding =
-            Sharding::new(mesh.clone(), vec![ShardingDimension::Sharded(vec!["device".to_owned()])]).unwrap();
-        let global = ArrayType::new_static(DataType::I32, [4]).with_sharding(sharding.clone()).unwrap();
-        let local = ArrayType::new_static(DataType::I32, [2])
-            .with_sharding(sharding.clone().with_varying_manual_axes(["device"]).unwrap())
-            .unwrap();
-        let physical = ArrayType::new_static(DataType::I32, [2]);
-        let definition: KernelDefinition = KernelDefinition::trace(
-            KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
-                vec![whole_array_parameter(physical, KernelParameterAccess::ReadWrite).unwrap()],
-            )
-            .unwrap(),
-            |_| Ok(()),
-        )
-        .unwrap();
-        let body = kernel_program(&definition, vec![local.clone().into()]).unwrap();
-        let shard_map = ShardMapOperation::from_program(
-            &body,
-            vec![global.clone().into()],
-            ShardMapBoundary::new(mesh, vec![sharding.clone()], vec![sharding], vec!["device".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let binding = binding(1);
+        let (body, mapped) = shard_map_program(None);
+        let shard_map = mapped.instructions()[0].operation().clone();
         for call_first in [false, true] {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let global_input = builder.add_input(global.clone().into());
-            let local_input = builder.add_input(local.clone().into());
+            let mut builder = TestBuilder::new();
+            let global = builder.add_input(mapped.input_types()[0].clone());
+            let local = builder.add_input(body.input_types()[0].clone());
             let shared = builder.import_region(body.entry_region_ref());
-            let outputs = if call_first {
-                let called = builder
-                    .add_instruction(Operation::Call(CallOperation::new(0)), vec![shared], vec![local_input], None)
-                    .unwrap()[0];
-                let mapped = builder
-                    .add_instruction(
-                        Operation::ShardMap(Box::new(shard_map.clone())),
-                        vec![shared],
-                        vec![global_input],
-                        None,
-                    )
-                    .unwrap()[0];
-                vec![mapped, called]
-            } else {
-                let mapped = builder
-                    .add_instruction(
-                        Operation::ShardMap(Box::new(shard_map.clone())),
-                        vec![shared],
-                        vec![global_input],
-                        None,
-                    )
-                    .unwrap()[0];
-                let called = builder
-                    .add_instruction(Operation::Call(CallOperation::new(0)), vec![shared], vec![local_input], None)
-                    .unwrap()[0];
-                vec![mapped, called]
-            };
+            let mut calls = [(shard_map.clone(), global), (Operation::Call(CallOperation::new(0)), local)];
+            if call_first {
+                calls.reverse();
+            }
+            let outputs = calls
+                .into_iter()
+                .map(|(op, input)| builder.add_instruction(op, vec![shared], vec![input], None).unwrap()[0])
+                .collect::<Vec<_>>();
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
                 .unwrap();
-            assert!(matches!(
-                select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-                Err(KernelCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
-            ));
+            assert_eq!(
+                select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                    .unwrap_err(),
+                KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "device") },
+            );
         }
     }
 
@@ -6751,25 +6843,12 @@ mod tests {
             .unwrap();
 
         // Same manual axis name and size (`'device'=2:manual`), but a different logical mesh topology.
-        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let other_sharding = Sharding::new(other_mesh, vec![ShardingDimension::Sharded(vec!["device".to_owned()])])
-            .unwrap()
-            .with_varying_manual_axes(["device"])
-            .unwrap();
-        let other_local = ArrayType::new_static(DataType::I32, [2]).with_sharding(other_sharding).unwrap();
-        let physical = ArrayType::new_static(DataType::I32, [2]);
-        let definition: KernelDefinition = KernelDefinition::trace(
-            KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
-                vec![whole_array_parameter(physical, KernelParameterAccess::ReadWrite).unwrap()],
-            )
-            .unwrap(),
-            |_| Ok(()),
-        )
-        .unwrap();
-        let inner = kernel_program(&definition, vec![other_local.clone().into()]).unwrap();
+        let (inner, _) = shard_map_program(None);
+        let Type::Array(other_local) = inner.input_types()[0].clone() else {
+            panic!("expected a local array");
+        };
 
-        let mut body_builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut body_builder = TestBuilder::new();
         let carry = body_builder.add_input(outer_local.into());
         let other_value = body_builder
             .add_instruction(CustomCallOperation::new("ryft.test.other_mesh", vec![other_local]), vec![], vec![], None)
@@ -6790,7 +6869,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = TestBuilder::new();
         let input = builder.add_input(global.into());
         let region = builder.import_region(body.entry_region_ref());
         let outputs = builder
@@ -6800,10 +6879,11 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
             .unwrap();
-        assert!(matches!(
-            select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
-        ));
+        assert_eq!(
+            select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                .unwrap_err(),
+            KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "device") },
+        );
     }
 
     #[test]
@@ -6811,7 +6891,6 @@ mod tests {
         let definition = differentiable_definition();
         let body = kernel_primal(&definition).unwrap();
         let scalar = body.input_types()[0].clone();
-        let binding = binding(1);
         for (operation, expected) in [
             (
                 Operation::Call(CallOperation::new(0)),
@@ -6854,68 +6933,44 @@ mod tests {
                 "},
             ),
         ] {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let mut builder = TestBuilder::new();
             let input = builder.add_input(scalar.clone());
             let body = builder.import_region(body.entry_region_ref());
-            let outputs = builder.add_instruction(operation.clone(), vec![body], vec![input], None).unwrap().to_vec();
+            let outputs = builder.add_instruction(operation, vec![body], vec![input], None).unwrap().to_vec();
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            let selected =
-                select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(selected.to_string(), expected.trim_end());
+            assert_eq!(select_program(&program).to_string(), expected.trim_end());
         }
     }
 
     #[test]
-    fn test_select_kernels_preserves_condition_and_while_regions() {
+    fn test_select_kernels_preserves_shared_condition_branches() {
         let body = kernel_primal(&differentiable_definition()).unwrap();
         let scalar = body.input_types()[0].clone();
-        let mut predicate = ProgramBuilder::<Constant, Operation>::new();
-        predicate.add_input(scalar.clone());
-        let result = predicate
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(scalar);
+        let region = builder.import_region(body.entry_region_ref());
+        let choice = builder
             .add_instruction(ConstantOperation::new(CoreArray::scalar(true).unwrap()), vec![], vec![], None)
             .unwrap()[0];
-        let predicate = predicate
-            .build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let binding = binding(1);
-        for (operation, expected) in [
-            (
+        let outputs = builder
+            .add_instruction(
                 Operation::Condition(ConditionOperation::new()),
-                indoc! {"
-                    lambda %0:f32[] .
-                    let %1:bool[] = constant [value=true]
-                        %2:f32[] = condition %1 %0 [
-                            true=^0={
-                                lambda %0:f32[] .
-                                let %1:f32[] = custom_call [
-                                    target=ryft.test.aot,
-                                    ryft.kernel.schema=1,
-                                    ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
-                                    ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
-                                    input_output_alias=0->0,
-                                ] %0
-                                in (%1)
-                            },
-                            false=^0,
-                        ]
-                    in (%2)
-                "},
-            ),
-            (
-                Operation::While(WhileOperation::new().with_iteration_bound(2).unwrap()),
-                indoc! {"
-                    lambda %0:f32[] .
-                    let %1:f32[] = while [iteration_bound=2] %0 [
-                        condition={
-                            lambda %0:f32[] .
-                            let %1:bool[] = constant [value=true]
-                            in (%1)
-                        },
-                        body={
+                vec![region, region],
+                vec![choice, input],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let program = builder.build(outputs, vec![Placeholder], vec![Placeholder]).unwrap();
+        assert_eq!(
+            select_program(&program).to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:bool[] = constant [value=true]
+                    %2:f32[] = condition %1 %0 [
+                        true=^0={
                             lambda %0:f32[] .
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
@@ -6926,61 +6981,63 @@ mod tests {
                             ] %0
                             in (%1)
                         },
+                        false=^0,
                     ]
-                    in (%1)
-                "},
-            ),
-        ] {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(scalar.clone());
-            let body_region = builder.import_region(body.entry_region_ref());
-            let (regions, inputs) = if operation.name() == "condition" {
-                let choice = builder
-                    .add_instruction(ConstantOperation::new(CoreArray::scalar(true).unwrap()), vec![], vec![], None)
-                    .unwrap()[0];
-                (vec![body_region, body_region], vec![choice, input])
-            } else {
-                let predicate_region = builder.import_region(predicate.entry_region_ref());
-                (vec![predicate_region, body_region], vec![input])
-            };
-            let outputs = builder.add_instruction(operation.clone(), regions, inputs, None).unwrap().to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            let selected =
-                select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(selected.to_string(), expected.trim_end());
-        }
+                in (%2)
+            "}.trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_select_kernels_preserves_while_regions() {
+        let body = kernel_primal(&differentiable_definition()).unwrap();
+        let scalar = body.input_types()[0].clone();
+        let mut predicate = TestBuilder::new();
+        predicate.add_input(scalar.clone());
+        let result = predicate
+            .add_instruction(ConstantOperation::new(CoreArray::scalar(true).unwrap()), vec![], vec![], None)
+            .unwrap()[0];
+        let predicate = predicate
+            .build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(scalar);
+        let condition = builder.import_region(predicate.entry_region_ref());
+        let body = builder.import_region(body.entry_region_ref());
+        let operation = Operation::While(WhileOperation::new().with_iteration_bound(2).unwrap());
+        let outputs = builder.add_instruction(operation, vec![condition, body], vec![input], None).unwrap().to_vec();
+        let program = builder.build(outputs, vec![Placeholder], vec![Placeholder]).unwrap();
+        assert_eq!(
+            select_program(&program).to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = while [iteration_bound=2] %0 [
+                    condition={
+                        lambda %0:f32[] .
+                        let %1:bool[] = constant [value=true]
+                        in (%1)
+                    },
+                    body={
+                        lambda %0:f32[] .
+                        let %1:f32[] = custom_call [
+                            target=ryft.test.aot,
+                            ryft.kernel.schema=1,
+                            ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
+                            ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
+                            input_output_alias=0->0,
+                        ] %0
+                        in (%1)
+                    },
+                ]
+                in (%1)
+            "}.trim_end(),
+        );
     }
 
     #[test]
     fn test_select_kernels_preserves_scan_region() {
         let primal = kernel_primal(&differentiable_definition()).unwrap();
-        let scalar = primal.input_types()[0].clone();
-        let mut body = ProgramBuilder::<Constant, Operation>::new();
-        body.add_input(ArrayType::scalar(DataType::I64).into());
-        let carry = body.add_input(scalar.clone());
-        let outputs = body.splice_program(&primal, &[carry]).unwrap();
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let carry = builder.add_input(scalar);
-        let region = builder.import_region(body.entry_region_ref());
-        let outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 3usize)), vec![region], vec![carry], None)
-            .unwrap()
-            .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let binding = binding(1);
-        let selected =
-            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap();
+        let selected = select_program(&scan_program(&primal, 3));
         assert_eq!(
             selected.to_string(),
             indoc! {"
@@ -7007,24 +7064,7 @@ mod tests {
     #[test]
     fn test_select_kernels_skips_zero_iteration_scan_body() {
         let primal = kernel_primal(&differentiable_definition()).unwrap();
-        let scalar = primal.input_types()[0].clone();
-        let mut body = ProgramBuilder::<Constant, Operation>::new();
-        body.add_input(ArrayType::scalar(DataType::I64).into());
-        let carry = body.add_input(scalar.clone());
-        let outputs = body.splice_program(&primal, &[carry]).unwrap();
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let carry = builder.add_input(scalar);
-        let region = builder.import_region(body.entry_region_ref());
-        let outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 0usize)), vec![region], vec![carry], None)
-            .unwrap()
-            .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let program = scan_program(&primal, 0);
         assert!(
             select_kernels(&program, None, &["fixture".to_owned()], LoweringRules::builtin(), || unreachable!(
                 "execution facts should not be queried"
@@ -7065,132 +7105,13 @@ mod tests {
     }
 
     #[test]
-    fn test_select_kernels_skips_replaced_composite_body_and_allows_reference_discharge() {
-        struct RequiredSquareLoweringRule {
-            platform: &'static str,
-        }
-
-        impl LoweringRule for RequiredSquareLoweringRule {
-            fn lower<'b, 'c: 'b, 't: 'c>(
-                &self,
-                context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
-            ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-                let input = context.input_values()[0];
-                let location = context.location();
-                let square = context.block().append_operation(stable_hlo::multiply(input, input, location)?)?;
-                Ok(vec![square.result(0)?.as_ref()])
-            }
-
-            fn replacement(
-                &self,
-                key: &CompositeKey,
-                input_types: &[Type],
-                output_types: &[Type],
-                target_platform: Option<&str>,
-            ) -> Result<CompositeReplacement, Error> {
-                let _ = (input_types, output_types);
-                if key.version() == 1 && target_platform == Some(self.platform) {
-                    Ok(CompositeReplacement::Required)
-                } else {
-                    Ok(CompositeReplacement::None)
-                }
-            }
-        }
-
-        let composite_name = "ryft.test.square";
+    fn test_select_kernels_skips_replaced_composite_fallback() {
+        let program = square_composite(kernel_primal(&square_definition()).unwrap());
         let scalar = ArrayType::scalar(DataType::F32);
-        let scalar_type = Type::Array(scalar.clone());
-        let fallback = Arc::new(kernel_primal(&square_definition()).unwrap());
-        let named = NamedComposite::new(
-            CompositeKey::new(composite_name.to_string(), 1),
-            |types: &[Type]| Ok(types.to_vec()),
-            |inputs| Ok(vec![inputs[0].clone() * inputs[0].clone()]),
-        );
-        let composite_rules =
-            CustomRuleRegistration::new(CustomRuleDefinition::new("square").with_named_composite(named));
-
-        let client = cpu_client(1);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
-        )
-        .unwrap();
-        let sessions = [
-            Session::builder()
-                .client(client)
-                .named_composite_lowering_rule(composite_name, SquareLoweringRule { platform: "cpu" })
-                .build()
-                .unwrap(),
-            Session::builder()
-                .client(client)
-                .named_composite_lowering_rule(composite_name, RequiredSquareLoweringRule { platform: "cpu" })
-                .build()
-                .unwrap(),
-        ];
-
-        // A replaced composite whose fallback body stages a square kernel (carrying local `ref<f32[]>`) lowers on CPU
-        // without a kernel compiler binding and emits the replacement multiply.
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(scalar_type.clone());
-        let fallback_region = builder.intern_callee(&fallback, None).unwrap();
-        let output = builder
-            .add_instruction(
-                Operation::Composite(CompositeOperation::new(composite_rules.reference())),
-                vec![fallback_region],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-
-        // Both optional and required replacements keep the composite's key across reference discharge of an unrelated
-        // external reference, so its fallback kernel body stays omitted whether or not a compiler binding is supplied.
-        let mut stateful_builder = ProgramBuilder::<Constant, Operation>::new();
-        let reference = stateful_builder.add_input(Type::Reference(ReferenceType::new(scalar.clone())));
-        let value = stateful_builder
-            .add_instruction(
-                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![reference],
-                None,
-            )
-            .unwrap()[0];
-        let fallback_region = stateful_builder.intern_callee(&fallback, None).unwrap();
-        let squared = stateful_builder
-            .add_instruction(
-                Operation::Composite(CompositeOperation::new(composite_rules.reference())),
-                vec![fallback_region],
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        stateful_builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![reference, squared],
-                None,
-            )
-            .unwrap();
-        let stateful_program = stateful_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![squared], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-
-        let identity_adapter_binding = KernelCompilerBinding::new(
-            CpuCompiler,
-            CpuTarget,
-            (),
-            KernelSchedule::default(),
-            Adapter("ryft.test.identity"),
-            1,
-        )
-        .unwrap();
-
-        for session in &sessions {
+        let mesh = cpu_mesh();
+        for session in &square_sessions() {
             let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
-            assert!(lowered.stable_hlo().contains("stablehlo.multiply"));
+            assert_eq!(lowered.stable_hlo().matches("stablehlo.multiply").count(), 1);
             assert!(!lowered.stable_hlo().contains("custom_call"));
             assert!(lowered.invocation().kernel_execution_facts().is_none());
             let compiled = session.compile_program(&lowered).unwrap();
@@ -7202,164 +7123,32 @@ mod tests {
                 panic!("expected an array output");
             };
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
+        }
+    }
 
-            for options in [
-                CompilationOptions::new(mesh.clone()),
-                CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(identity_adapter_binding.clone()),
-            ] {
-                let lowered_stateful = session.lower_program(&stateful_program, 0, &options).unwrap();
-                assert!(lowered_stateful.stable_hlo().contains("stablehlo.multiply"));
-                assert!(!lowered_stateful.stable_hlo().contains("@ryft.test.identity"));
-                assert!(!lowered_stateful.stable_hlo().contains("custom_call"));
-                assert!(lowered_stateful.invocation().kernel_execution_facts().is_none());
-                assert_eq!(lowered_stateful.invocation().reference_states().len(), 1);
-                assert_eq!(
-                    lowered_stateful.invocation().reference_states()[0].source(),
-                    ReferenceSource::Input { index: 0 },
-                );
-                assert_eq!(lowered_stateful.invocation().reference_states()[0].output_index(), Some(1));
-                let compiled_stateful = session.compile_program(&lowered_stateful).unwrap();
-                let reference = ArrayReference::new(
-                    Array::from_host_buffer(session, scalar.clone(), mesh.clone(), None, 3.0f32.to_ne_bytes()).unwrap(),
-                );
-                let outputs = session
-                    .execute(
-                        &compiled_stateful,
-                        vec![Value::Reference(Reference::new(reference.clone(), session.clone()))],
-                    )
-                    .unwrap();
-                assert_eq!(outputs.len(), 1);
-                let Value::Array(output) = &outputs[0] else {
-                    panic!("expected an array output");
-                };
-                assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
-                assert_eq!(reference.read().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
-            }
+    #[test]
+    fn test_select_kernels_preserves_composite_replacement_across_reference_discharge() {
+        let program = through_reference(&square_composite(kernel_primal(&square_definition()).unwrap()));
+        let options = CompilationOptions::new(cpu_mesh());
+        let binding = cpu_binding(&[1], "ryft.test.identity", 1);
+        let bound = options.clone().with_kernel_compiler_binding(binding);
+        for session in &square_sessions() {
+            check_stateful_square(session, &program, &options);
+            check_stateful_square(session, &program, &bound);
+        }
+    }
+
+    #[test]
+    fn test_select_kernels_skips_reference_discharge_in_replaced_composite_fallback() {
+        let program = through_reference(&square_composite(nested_reference_square()));
+        let options = CompilationOptions::new(cpu_mesh());
+        for session in &square_sessions() {
+            check_stateful_square(session, &program, &options);
         }
 
-        // A replaced composite whose unused fallback body creates a local `ref<f32[]>` and passes it to a nested
-        // `CompositeOperation` (which reference discharge rejects whenever it enters the fallback body) still lowers
-        // and executes cleanly on CPU alongside an outer external reference because discharge skips omitted composite
-        // bodies.
-        let mut nested_body_builder = ProgramBuilder::<Constant, Operation>::new();
-        let nested_reference = nested_body_builder.add_input(Type::Reference(ReferenceType::new(scalar.clone())));
-        let nested_value = nested_body_builder
-            .add_instruction(
-                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![nested_reference],
-                None,
-            )
-            .unwrap()[0];
-        let nested_squared = nested_body_builder
-            .add_instruction(MulOperation::<ArrayType>::new(), vec![], vec![nested_value, nested_value], None)
-            .unwrap()[0];
-        nested_body_builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![nested_reference, nested_squared],
-                None,
-            )
-            .unwrap();
-        let nested_body = Arc::new(
-            nested_body_builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![nested_squared], vec![Placeholder], vec![Placeholder])
-                .unwrap(),
-        );
-        let nested_rules = CustomRuleRegistration::new(CustomRuleDefinition::new("nested_ref_square"));
-
-        let mut nested_fallback_builder = ProgramBuilder::<Constant, Operation>::new();
-        let nested_fallback_input = nested_fallback_builder.add_input(scalar_type);
-        let local_reference = nested_fallback_builder
-            .add_instruction(
-                Operation::ReferenceNew(ReferenceNewOperation::new()),
-                vec![],
-                vec![nested_fallback_input],
-                None,
-            )
-            .unwrap()[0];
-        let nested_region = nested_fallback_builder.intern_callee(&nested_body, None).unwrap();
-        let nested_fallback_output = nested_fallback_builder
-            .add_instruction(
-                Operation::Composite(
-                    CompositeOperation::new(nested_rules.reference()).with_non_differentiated_count(1).unwrap(),
-                ),
-                vec![nested_region],
-                vec![local_reference],
-                None,
-            )
-            .unwrap()[0];
-        let nested_fallback = Arc::new(
-            nested_fallback_builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![nested_fallback_output],
-                    vec![Placeholder],
-                    vec![Placeholder],
-                )
-                .unwrap(),
-        );
-
-        let mut nested_stateful_builder = ProgramBuilder::<Constant, Operation>::new();
-        let outer_reference = nested_stateful_builder.add_input(Type::Reference(ReferenceType::new(scalar.clone())));
-        let outer_value = nested_stateful_builder
-            .add_instruction(
-                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![outer_reference],
-                None,
-            )
-            .unwrap()[0];
-        let nested_fallback_region = nested_stateful_builder.intern_callee(&nested_fallback, None).unwrap();
-        let outer_squared = nested_stateful_builder
-            .add_instruction(
-                Operation::Composite(CompositeOperation::new(composite_rules.reference())),
-                vec![nested_fallback_region],
-                vec![outer_value],
-                None,
-            )
-            .unwrap()[0];
-        nested_stateful_builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![outer_reference, outer_squared],
-                None,
-            )
-            .unwrap();
-        let nested_stateful_program = nested_stateful_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![outer_squared], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-
-        for session in &sessions {
-            let lowered =
-                session.lower_program(&nested_stateful_program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
-            assert!(lowered.stable_hlo().contains("stablehlo.multiply"));
-            assert!(!lowered.stable_hlo().contains("custom_call"));
-            assert!(lowered.invocation().kernel_execution_facts().is_none());
-            assert_eq!(lowered.invocation().reference_states().len(), 1);
-            assert_eq!(lowered.invocation().reference_states()[0].source(), ReferenceSource::Input { index: 0 });
-            assert_eq!(lowered.invocation().reference_states()[0].output_index(), Some(1));
-            let compiled = session.compile_program(&lowered).unwrap();
-            let reference = ArrayReference::new(
-                Array::from_host_buffer(session, scalar.clone(), mesh.clone(), None, 3.0f32.to_ne_bytes()).unwrap(),
-            );
-            let outputs = session
-                .execute(&compiled, vec![Value::Reference(Reference::new(reference.clone(), session.clone()))])
-                .unwrap();
-            assert_eq!(outputs.len(), 1);
-            let Value::Array(output) = &outputs[0] else {
-                panic!("expected an array output");
-            };
-            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
-            assert_eq!(reference.read().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), vec![9.0f32]);
-        }
-
-        // Without the CPU replacement rule, the fallback body is emitted and reference discharge enters it and rejects
-        // the nested composite receiving a reference input.
-        let unreplaced_session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(cpu_client(1)).build().unwrap();
         assert!(matches!(
-            unreplaced_session.lower_program(&nested_stateful_program, 0, &CompilationOptions::new(mesh.clone())),
+            session.lower_program(&program, 0, &options),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -7369,99 +7158,56 @@ mod tests {
                         first",
             ),
         ));
+    }
 
-        // A zero-iteration scan whose carry comes from an external reference read also skips its unused body during
-        // reference discharge, preserving the zero-iteration carry and empty stacked output without entering a nested
-        // composite receiving a local reference inside the dead scan body.
-        let mut zero_scan_body_builder = ProgramBuilder::<Constant, Operation>::new();
-        let _scan_index = zero_scan_body_builder.add_input(Type::Array(ArrayType::scalar(DataType::I64)));
-        let scan_carry = zero_scan_body_builder.add_input(Type::Array(scalar.clone()));
-        let scan_local_ref = zero_scan_body_builder
-            .add_instruction(ReferenceNewOperation::<ArrayType, Type>::new(), vec![], vec![scan_carry], None)
-            .unwrap()[0];
-        let scan_nested_region = zero_scan_body_builder.intern_callee(&nested_body, None).unwrap();
-        let scan_squared = zero_scan_body_builder
-            .add_instruction(
-                Operation::Composite(
-                    CompositeOperation::new(nested_rules.reference()).with_non_differentiated_count(1).unwrap(),
-                ),
-                vec![scan_nested_region],
-                vec![scan_local_ref],
-                None,
-            )
-            .unwrap()[0];
-        let zero_scan_body = Arc::new(
-            zero_scan_body_builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![scan_squared, scan_squared],
-                    vec![Placeholder, Placeholder],
-                    vec![Placeholder, Placeholder],
-                )
-                .unwrap(),
-        );
-        let mut zero_scan_builder = ProgramBuilder::<Constant, Operation>::new();
-        let scan_outer_ref = zero_scan_builder.add_input(Type::Reference(ReferenceType::new(scalar.clone())));
-        let scan_outer_value = zero_scan_builder
-            .add_instruction(
-                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![scan_outer_ref],
-                None,
-            )
-            .unwrap()[0];
-        let zero_scan_region = zero_scan_builder.intern_callee(&zero_scan_body, None).unwrap();
-        let zero_scan_outputs = zero_scan_builder
-            .add_instruction(
-                Operation::Scan(ScanOperation::new(1, 0usize)),
-                vec![zero_scan_region],
-                vec![scan_outer_value],
-                None,
-            )
+    #[test]
+    fn test_select_kernels_skips_reference_discharge_in_zero_iteration_scan_body() {
+        let session = Session::builder().client(cpu_client(1)).build().unwrap();
+        let scalar = ArrayType::scalar(DataType::F32);
+        let mesh = cpu_mesh();
+        let mut builder = TestBuilder::new();
+        builder.add_input(Type::Array(ArrayType::scalar(DataType::I64)));
+        let carry = builder.add_input(Type::Array(scalar.clone()));
+        let squared = builder.splice_program(&nested_reference_square(), &[carry]).unwrap()[0];
+        let body = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![squared, squared], vec![Placeholder; 2], vec![Placeholder; 2])
+            .unwrap();
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(Type::Array(scalar.clone()));
+        let region = builder.import_region(body.entry_region_ref());
+        let outputs = builder
+            .add_instruction(Operation::Scan(ScanOperation::new(1, 0usize)), vec![region], vec![input], None)
             .unwrap()
             .to_vec();
-        zero_scan_builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![scan_outer_ref, zero_scan_outputs[0]],
-                None,
-            )
+        let scan = builder.build(outputs, vec![Placeholder], vec![Placeholder; 2]).unwrap();
+        let program = through_reference(&scan);
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        assert_eq!(lowered.invocation().reference_states().len(), 1);
+        assert_eq!(lowered.invocation().reference_states()[0].source(), ReferenceSource::Input { index: 0 });
+        assert_eq!(lowered.invocation().reference_states()[0].output_index(), Some(2));
+        let compiled = session.compile_program(&lowered).unwrap();
+        let reference =
+            ArrayReference::new(Array::from_host_buffer(&session, scalar, mesh, None, 3.0f32.to_ne_bytes()).unwrap());
+        let outputs = session
+            .execute(&compiled, vec![Value::Reference(Reference::new(reference.clone(), session.clone()))])
             .unwrap();
-        let zero_scan_program = zero_scan_builder
-            .build::<Vec<Constant>, Vec<Constant>>(zero_scan_outputs, vec![Placeholder], vec![Placeholder, Placeholder])
-            .unwrap();
-        let lowered_zero_scan = unreplaced_session
-            .lower_program(&zero_scan_program, 0, &CompilationOptions::new(mesh.clone()))
-            .unwrap();
-        assert_eq!(lowered_zero_scan.invocation().reference_states().len(), 1);
-        let compiled_zero_scan = unreplaced_session.compile_program(&lowered_zero_scan).unwrap();
-        let scan_reference = ArrayReference::new(
-            Array::from_host_buffer(&unreplaced_session, scalar.clone(), mesh.clone(), None, 3.0f32.to_ne_bytes())
-                .unwrap(),
-        );
-        let scan_outputs = unreplaced_session
-            .execute(
-                &compiled_zero_scan,
-                vec![Value::Reference(Reference::new(scan_reference.clone(), unreplaced_session.clone()))],
-            )
-            .unwrap();
-        assert_eq!(scan_outputs.len(), 2);
-        let Value::Array(scan_carry_output) = &scan_outputs[0] else {
+        assert_eq!(outputs.len(), 2);
+        let Value::Array(carry) = &outputs[0] else {
             panic!("expected an array carry output");
         };
-        let Value::Array(scan_stacked_output) = &scan_outputs[1] else {
+        let Value::Array(stacked) = &outputs[1] else {
             panic!("expected an array stacked output");
         };
-        assert_eq!(scan_carry_output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0f32]);
-        assert_eq!(scan_stacked_output.r#type().data_type(), DataType::F32);
-        assert_eq!(scan_stacked_output.r#type().static_dimensions().unwrap(), vec![0]);
-        assert!(scan_stacked_output.copy_to_host().unwrap().elements::<f32>().unwrap().is_empty());
-        assert_eq!(scan_reference.read().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0f32]);
+        assert_eq!(carry.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0f32]);
+        assert_eq!(stacked.r#type().data_type(), DataType::F32);
+        assert_eq!(stacked.r#type().static_dimensions().unwrap(), vec![0]);
+        assert!(stacked.copy_to_host().unwrap().elements::<f32>().unwrap().is_empty());
+        assert_eq!(reference.read().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0f32]);
+    }
 
-        // A composite rule that supplies a replacement for an unspecified platform (`None`) and `"cuda"` while falling
-        // back to the attached kernel body on `"cpu"` selects the CPU fallback kernel when targeting `["cpu"]`, omits
-        // the body without querying facts when targeting `["cuda"]`, and selects the fallback when targeting
-        // `["cpu", "cuda"]`.
+    #[test]
+    fn test_select_kernels_uses_each_target_platform_for_composite_replacement() {
+        /// Replaces a square even for an unspecified platform. Only an explicit CPU target needs its fallback.
         struct NonCpuSquareLoweringRule;
 
         impl LoweringRule for NonCpuSquareLoweringRule {
@@ -7469,10 +7215,7 @@ mod tests {
                 &self,
                 context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
             ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-                let input = context.input_values()[0];
-                let location = context.location();
-                let square = context.block().append_operation(stable_hlo::multiply(input, input, location)?)?;
-                Ok(vec![square.result(0)?.as_ref()])
+                SquareLoweringRule { platform: "cuda" }.lower(context)
             }
 
             fn replacement(
@@ -7491,92 +7234,55 @@ mod tests {
             }
         }
 
-        let non_cpu_session = Session::builder()
-            .client(client)
-            .named_composite_lowering_rule(composite_name, NonCpuSquareLoweringRule)
+        let program = square_composite(kernel_primal(&square_definition()).unwrap());
+        let binding = cpu_binding(&[1], "ryft.test.identity", 1);
+        let mesh = cpu_mesh();
+        let session = Session::builder()
+            .client(cpu_client(1))
+            .named_composite_lowering_rule("ryft.test.square", NonCpuSquareLoweringRule)
             .build()
             .unwrap();
-        let cpu_facts = || {
-            let target = non_cpu_session.target().unwrap();
-            KernelExecutionFacts::from_target(target, &mesh)
-        };
-        assert!(
-            select_kernels(
-                &program,
-                Some(&identity_adapter_binding),
-                &["cpu".to_owned()],
-                non_cpu_session.lowering_rules(),
-                cpu_facts,
-            )
+        let select = |platforms: &[String]| {
+            select_kernels(&program, Some(&binding), platforms, session.lowering_rules(), || {
+                KernelExecutionFacts::from_target(session.target().unwrap(), &mesh)
+            })
             .unwrap()
-            .is_some(),
-        );
+            .unwrap()
+        };
+        let cpu = select(&["cpu".to_owned()]);
+        let both = select(&["cpu".to_owned(), "cuda".to_owned()]);
+        assert_eq!(both.to_string(), cpu.to_string());
+        assert_eq!(cpu.effects().classes(), EffectClasses::NONE);
         assert!(
-            select_kernels(&program, None, &["cuda".to_owned()], non_cpu_session.lowering_rules(), || unreachable!(
-                "replaced export platform should not query execution facts"
-            ),)
+            select_kernels(&program, None, &["cuda".to_owned()], session.lowering_rules(), || {
+                unreachable!("a replaced fallback needs no execution facts")
+            })
             .unwrap()
             .is_none(),
         );
-        assert!(
-            select_kernels(
-                &program,
-                Some(&identity_adapter_binding),
-                &["cpu".to_owned(), "cuda".to_owned()],
-                non_cpu_session.lowering_rules(),
-                cpu_facts,
-            )
-            .unwrap()
-            .is_some(),
-        );
+    }
 
-        // By contrast, an external reference paired with a `stage_kernel_with_vjp` call keeps its dormant `forward`
-        // rule's unselected `kernel_call` (with local `ref<f32[]>`) intact through partial discharge and lowers
-        // cleanly.
-        let forward = kernel_primal(&differentiable_definition()).unwrap();
-        let mut backward = ProgramBuilder::<Constant, Operation>::new();
-        let cotangent = backward.add_input(Type::Array(scalar.clone()));
-        let backward = backward
-            .build::<Vec<Constant>, Vec<Constant>>(vec![cotangent], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let (_, vjp_program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel_with_vjp(inputs[0].context(), &differentiable_definition(), &forward, &backward, &inputs)
+    #[test]
+    fn test_select_kernels_skips_dormant_vjp_forward_region_during_reference_discharge() {
+        let session = Session::builder().client(cpu_client(1)).build().unwrap();
+        let definition = differentiable_definition();
+        let forward = kernel_primal(&definition).unwrap();
+        let backward = identity_program(forward.output_types().into_owned());
+        let (_, vjp_program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
             },
-            vec![Type::Array(scalar.clone())],
+            definition.operation().input_types(),
         )
         .unwrap();
-        let mut vjp_stateful_builder = ProgramBuilder::<Constant, Operation>::new();
-        let vjp_reference = vjp_stateful_builder.add_input(Type::Reference(ReferenceType::new(scalar)));
-        let vjp_value = vjp_stateful_builder
-            .add_instruction(
-                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![vjp_reference],
-                None,
-            )
-            .unwrap()[0];
-        let vjp_outputs = vjp_stateful_builder.splice_program(&vjp_program, &[vjp_value]).unwrap();
-        vjp_stateful_builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![vjp_reference, vjp_outputs[0]],
-                None,
-            )
-            .unwrap();
-        let vjp_stateful_program = vjp_stateful_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vjp_outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let lowered_vjp_stateful = sessions[0]
-            .lower_program(
-                &vjp_stateful_program,
-                0,
-                &CompilationOptions::new(mesh).with_kernel_compiler_binding(identity_adapter_binding),
-            )
-            .unwrap();
-        assert!(lowered_vjp_stateful.stable_hlo().contains("@ryft.test.identity"));
-        assert_eq!(lowered_vjp_stateful.invocation().reference_states().len(), 1);
+        let program = through_reference(&vjp_program);
+        let binding = cpu_binding(&[1], "ryft.test.identity", 1);
+        let options = CompilationOptions::new(cpu_mesh()).with_kernel_compiler_binding(binding);
+        let lowered = session.lower_program(&program, 0, &options).unwrap();
+        assert_eq!(lowered.stable_hlo().matches("@ryft.test.identity").count(), 1);
+        assert_eq!(lowered.invocation().reference_states().len(), 1);
+        assert_eq!(lowered.invocation().reference_states()[0].source(), ReferenceSource::Input { index: 0 });
+        assert_eq!(lowered.invocation().reference_states()[0].output_index(), Some(1));
     }
 
     #[test]
@@ -7593,11 +7299,7 @@ mod tests {
             CustomRuleRegistration::new(CustomRuleDefinition::new("cuda_only_square").with_named_composite(named));
 
         let client = cpu_client(1);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
-        )
-        .unwrap();
+        let mesh = cpu_mesh();
         let session = Session::builder()
             .client(client)
             .named_composite_lowering_rule(composite_name, SquareLoweringRule { platform: "cuda" })
@@ -7656,43 +7358,21 @@ mod tests {
                 if message == "kernel call has no explicitly enabled XLA compiler binding",
         ));
         let selected = select_kernels(&program, Some(&binding(1)), &cpu_and_cuda, &rules, facts).unwrap().unwrap();
-        assert!(selected.to_string().contains("target=ryft.test.aot"));
+        let region = selected.instructions()[0].regions()[0];
+        let body = selected.region_ref(region).unwrap();
+        let [call] = body.instructions() else {
+            panic!("expected one selected kernel in the composite fallback");
+        };
+        let Operation::CustomCall(call) = call.operation() else {
+            panic!("expected a custom call");
+        };
+        assert_eq!(call.target_name(), "ryft.test.aot");
     }
 
     #[test]
     fn test_select_kernels_preserves_external_reference_order() {
         let body = kernel_primal(&differentiable_definition()).unwrap();
-        let Type::Array(scalar) = body.input_types()[0].clone() else {
-            panic!("expected an array");
-        };
-        let reference_type = Type::Reference(ReferenceType::new(scalar));
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let reference = builder.add_input(reference_type);
-        let value = builder
-            .add_instruction(
-                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![reference],
-                None,
-            )
-            .unwrap()[0];
-        let outputs = builder.splice_program(&body, &[value]).unwrap();
-        builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![reference, outputs[0]],
-                None,
-            )
-            .unwrap();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let binding = binding(1);
-        let selected =
-            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap();
+        let selected = select_program(&through_reference(&body));
         assert_eq!(
             selected.to_string(),
             indoc! {"
@@ -7710,7 +7390,7 @@ mod tests {
             "}
             .trim_end(),
         );
-        assert!(selected.effects().classes().contains(EffectClass::OrderedState));
+        assert_eq!(selected.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
     }
 
     #[test]
@@ -7720,7 +7400,7 @@ mod tests {
             panic!("expected an array");
         };
         let host = scalar.with_memory(Memory::Host { pinned: true });
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = TestBuilder::new();
         let input = builder.add_input(Type::Array(host));
         let device = builder
             .add_instruction(TransferToMemoryOperation::new(Memory::Device), vec![], vec![input], None)
@@ -7732,11 +7412,7 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let binding = binding(1);
-        let selected =
-            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
-                .unwrap()
-                .unwrap();
+        let selected = select_program(&program);
         assert_eq!(
             selected.to_string(),
             indoc! {"
@@ -7769,94 +7445,48 @@ mod tests {
     fn test_select_kernels_rejects_unselected_kernel_operation() {
         let body = kernel_primal(&differentiable_definition()).unwrap();
         let scalar = body.input_types()[0].clone();
-
-        // A stray non-`Call` kernel operation is rejected even when the program contains no `kernel_call`.
-        let mut stray_builder = ProgramBuilder::<Constant, Operation>::new();
-        let stray_input = stray_builder.add_input(scalar.clone());
-        let stray_output = stray_builder
-            .add_instruction(
-                Operation::Kernel(KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Portable(
-                    ArrayOperation::<CoreArray>::Add(AddOperation::<ArrayType>::new()).into(),
-                ))),
-                vec![],
-                vec![stray_input, stray_input],
-                None,
-            )
-            .unwrap()[0];
-        let stray_only = stray_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![stray_output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        assert!(matches!(
-            select_kernels(&stray_only, None, &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message })
-                if message == "kernel operation `add` remains outside a selected kernel call",
-        ));
-
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(scalar.clone());
-        let outputs = builder.splice_program(&body, &[input]).unwrap();
-        let doubled = builder
-            .add_instruction(
-                Operation::Kernel(KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Portable(
-                    ArrayOperation::<CoreArray>::Add(AddOperation::<ArrayType>::new()).into(),
-                ))),
-                vec![],
-                vec![outputs[0], outputs[0]],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![doubled], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        assert!(matches!(
-            select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message })
-                if message == "kernel operation `add` remains outside a selected kernel call",
-        ));
-
-        // Lowering emits nothing of the body of a scan that admits no iteration (refer to `omits_regions`), so
-        // selection skips it cleanly, while the same operation is rejected in the body of a scan that iterates.
-        let mut body = ProgramBuilder::<Constant, Operation>::new();
-        body.add_input(ArrayType::scalar(DataType::I64).into());
-        let carry = body.add_input(scalar.clone());
-        let outputs = body.splice_program(&program, &[carry]).unwrap();
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let scan = |length: usize| {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let carry = builder.add_input(scalar.clone());
-            let region = builder.import_region(body.entry_region_ref());
-            let outputs = builder
-                .add_instruction(Operation::Scan(ScanOperation::new(1, length)), vec![region], vec![carry], None)
-                .unwrap()
-                .to_vec();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap()
+        let add = PortableKernelOperation::<NoKernelExtension>::from(AddOperation::<ArrayType>::new());
+        let add = Operation::Kernel(KernelOperation::new(add));
+        let expected = KernelCallError::Invalid {
+            message: format!("kernel operation `{ADD_OPERATION_NAME}` remains outside a selected kernel call"),
         };
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(scalar.clone());
+        let doubled = builder.add_instruction(add.clone(), vec![], vec![input, input], None).unwrap()[0];
+        let stray = builder.build(vec![doubled], vec![Placeholder], vec![Placeholder]).unwrap();
+        assert_eq!(
+            select_kernels(&stray, None, &["fixture".to_owned()], LoweringRules::builtin(), facts).unwrap_err(),
+            expected,
+        );
+
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(scalar);
+        let output = builder.splice_program(&body, &[input]).unwrap()[0];
+        let doubled = builder.add_instruction(add, vec![], vec![output, output], None).unwrap()[0];
+        let program = builder.build(vec![doubled], vec![Placeholder], vec![Placeholder]).unwrap();
+        let binding = binding(1);
+        let select = |program: &FlatProgram<Session>| {
+            select_kernels(program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+        };
+        assert_eq!(select(&program).unwrap_err(), expected);
+        assert_eq!(select(&scan_program(&program, 1)).unwrap_err(), expected);
         assert!(
-            select_kernels(&scan(0), None, &["fixture".to_owned()], LoweringRules::builtin(), || unreachable!(
-                "execution facts should not be queried"
-            ))
+            select_kernels(&scan_program(&program, 0), None, &["fixture".to_owned()], LoweringRules::builtin(), || {
+                unreachable!("an omitted scan body needs no execution facts")
+            })
             .unwrap()
             .is_none(),
         );
-        assert!(matches!(
-            select_kernels(&scan(1), Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::Invalid { message })
-                if message == "kernel operation `add` remains outside a selected kernel call",
-        ));
     }
 
     #[test]
     fn test_select_kernels_admission_failure() {
         let binding = KernelCompilerBinding::new(
             Compiler,
-            FixtureTarget(false),
+            FixtureTarget::Unavailable,
             1,
             KernelSchedule::default(),
-            Adapter("ryft.test.selected"),
+            Adapter::new("ryft.test.selected"),
             1,
         )
         .unwrap();
@@ -7873,10 +7503,10 @@ mod tests {
         let original = program.to_string();
         let failing = KernelCompilerBinding::new(
             Compiler,
-            FixtureTarget(true),
+            FixtureTarget::Available,
             u32::MAX,
             KernelSchedule::default(),
-            Adapter("fixture"),
+            Adapter::new("fixture"),
             1,
         )
         .unwrap();
@@ -7895,21 +7525,7 @@ mod tests {
             select_kernels(&program, Some(&successful), &["fixture".to_owned()], LoweringRules::builtin(), facts)
                 .unwrap()
                 .unwrap();
-        assert_eq!(
-            first.to_string(),
-            indoc! {"
-                lambda %0:i32[] .
-                let %1:i32[] = custom_call [
-                    target=ryft.test.aot,
-                    ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d\",
-                    ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
-                    input_output_alias=0->0,
-                ] %0
-                in (%1)
-            "}
-            .trim_end(),
-        );
+        assert_eq!(first.to_string(), SELECTED_IDENTITY);
         assert_eq!(second.to_string(), first.to_string());
         assert!(first.effects().classes().is_empty());
     }
@@ -7917,13 +7533,14 @@ mod tests {
     #[test]
     fn test_select_kernels_revalidates_current_body_effects() {
         let program = program();
+        let body = program.instructions()[0].regions()[0];
         let regions = program
             .regions()
             .iter()
             .enumerate()
             .map(|(index, region)| {
                 let mut instructions = region.instructions().to_vec();
-                if index == 0 {
+                if RegionId::new(index) == body {
                     instructions.push(Instruction::new(
                         Operation::Kernel(KernelOperation::new(
                             PortableKernelOperation::<NoKernelExtension>::Portable(
@@ -7948,16 +7565,16 @@ mod tests {
             })
             .collect();
         let changed = Program::new(vec![Placeholder], vec![Placeholder], regions, program.entry()).unwrap();
-        let binding = binding(1);
-        assert!(matches!(
-            select_kernels(&changed, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts),
-            Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
-        ));
+        assert_eq!(
+            select_kernels(&changed, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                .unwrap_err(),
+            KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo },
+        );
     }
 
     #[test]
     fn test_stage_body() {
-        let definition = crate::kernels::tests::definition();
+        let definition = definition();
         let body = stage_body(&definition).unwrap();
         assert_eq!(
             body.to_string(),
@@ -7969,21 +7586,19 @@ mod tests {
             "}
             .trim_end(),
         );
-        let restored = definition_from_body(definition.operation(), body.entry_region_ref()).unwrap();
-        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
-        assert_eq!(restored.body().effects().classes(), definition.body().effects().classes());
+        assert_eq!(body.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
     }
 
     #[test]
     fn test_stage_body_materializes_array_literals() {
-        let operation = crate::kernels::tests::definition().operation().clone();
-        let mut builder = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+        let operation = definition().operation().clone();
+        let mut builder = KernelBuilder::new();
         let reference = builder.add_input(operation.body_input_types()[0].clone());
         let explicit = builder
             .add_instruction(
-                PortableKernelOperation::Portable(
-                    ArrayOperation::Constant(ConstantOperation::new(CoreArray::scalar(2i32).unwrap())).into(),
-                ),
+                PortableKernelOperation::from(ArrayOperation::Constant(ConstantOperation::new(
+                    CoreArray::scalar(2i32).unwrap(),
+                ))),
                 vec![],
                 vec![],
                 None,
@@ -7991,12 +7606,7 @@ mod tests {
             .unwrap()[0];
         let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(40i32).unwrap()));
         let sum = builder
-            .add_instruction(
-                PortableKernelOperation::Portable(ArrayOperation::Add(AddOperation::<ArrayType>::new()).into()),
-                vec![],
-                vec![literal, explicit],
-                None,
-            )
+            .add_instruction(AddOperation::<ArrayType>::new(), vec![], vec![literal, explicit], None)
             .unwrap()[0];
         builder
             .add_instruction(
@@ -8052,20 +7662,44 @@ mod tests {
     }
 
     #[test]
+    fn test_definition_from_body() {
+        let definition = definition();
+        let restored = restored_definition();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        assert_eq!(restored.body().to_string(), definition.body().to_string());
+        assert_eq!(restored.body().effects().classes(), definition.body().effects().classes());
+    }
+
+    #[test]
     fn test_definition_from_body_rejects_unreconstructible_operations() {
-        let definition = crate::kernels::tests::definition();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(ArrayType::scalar(DataType::I32).into());
-        let output = builder
-            .add_instruction(ArrayOperation::Add(AddOperation::<ArrayType>::new()), vec![], vec![input, input], None)
+        let definition = definition();
+        let mut builder = TestBuilder::new();
+        let reference = builder.add_input(definition.operation().body_input_types()[0].clone());
+        let read = PortableKernelOperation::<NoKernelExtension>::from(ReferenceReadOperation::<
+            ArrayType,
+            Type,
+            ArrayReferenceTransform,
+        >::new());
+        let value = builder
+            .add_instruction(Operation::Kernel(KernelOperation::new(read)), vec![], vec![reference], None)
             .unwrap()[0];
-        let body = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+        let sum = builder
+            .add_instruction(ArrayOperation::Add(AddOperation::<ArrayType>::new()), vec![], vec![value, value], None)
+            .unwrap()[0];
+        let write = PortableKernelOperation::<NoKernelExtension>::from(ReferenceWriteOperation::<
+            ArrayType,
+            Type,
+            ArrayReferenceTransform,
+        >::new());
+        builder
+            .add_instruction(Operation::Kernel(KernelOperation::new(write)), vec![], vec![reference, sum], None)
             .unwrap();
-        assert!(matches!(
-            definition_from_body(definition.operation(), body.entry_region_ref()),
-            Err(KernelError::Program(ProgramError::MalformedProgram(message)))
-                if message == "operation `add` of the XLA family has no kernel reconstruction",
-        ));
+        let body = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![]).unwrap();
+        assert_eq!(
+            definition_from_body(definition.operation(), body.entry_region_ref()).unwrap_err(),
+            KernelError::Program(ProgramError::MalformedProgram(format!(
+                "operation `{ADD_OPERATION_NAME}` of the XLA family has no kernel reconstruction",
+            ))),
+        );
     }
 }
