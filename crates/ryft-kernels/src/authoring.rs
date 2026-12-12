@@ -132,9 +132,11 @@ pub fn validate_kernel_call<Extension: KernelExtension>(
         // The effects of the call predict undecidable launches and qualification overruns from the call alone. Should
         // the two ever disagree, the call is rejected instead of becoming one that simplification may delete together
         // with an undiscovered failure.
-        Err(
-            KernelInitializationError::UnsupportedLaunch { .. } | KernelInitializationError::QualificationLimit { .. },
-        ) if definition.operation().effects().classes().contains(EffectClass::OrderedAssertion) => Ok(()),
+        Err(error)
+            if error.is_deferrable() && definition.operation().effects().declares(EffectClass::OrderedAssertion) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
