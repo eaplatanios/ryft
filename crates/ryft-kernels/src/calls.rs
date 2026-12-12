@@ -82,7 +82,6 @@ use ryft_core::{
 
 use crate::authoring::validate_kernel_call;
 use crate::grids::{Grid, GridError, SerializedGridAxis};
-use crate::initialization::may_exceed_qualification_limit;
 use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
@@ -999,7 +998,7 @@ impl KernelCallOperation {
         if has_dynamic_grid
             || has_uncovered_empty_launch
             || has_partial_windows
-            || (!is_verified && may_exceed_qualification_limit(self, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS))
+            || (!is_verified && self.may_exceed_qualification_limit(DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS))
         {
             classes.union(EffectClasses::single(EffectClass::OrderedAssertion))
         } else {

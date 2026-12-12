@@ -212,7 +212,7 @@
 //!
 //! # Qualification and Execution Bounds
 //!
-//! [`RegionRefKernelValidationExtension::validate_kernel_initialization`] checks the body and launch before
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the body and launch before
 //! [`VerifiedKernel::new`] admits a definition. Host interpretation performs the same checks. The `maximum_programs`
 //! argument limits grid enumeration and the number of carry axis cases, and is independent of kernel identity. After
 //! prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes its mapping
@@ -294,7 +294,7 @@ pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
 };
-pub use initialization::KernelInitializationError;
+pub use initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,
     KernelInterpretationError, KernelTraceAccess, KernelTraceEntry,

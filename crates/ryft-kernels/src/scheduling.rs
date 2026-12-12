@@ -62,15 +62,16 @@ use std::alloc::Layout;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use thiserror::Error;
+
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, Domain, EagerContext, InstructionId, InterpretableOperation, LiteralIdentity,
     Operation, ProgramError, ReferenceAccessMode, ReferenceRoot, Typed, ValueId,
 };
-use thiserror::Error;
 
 use crate::calls::KernelDefinition;
 use crate::grids::{Grid, GridExecution};
-use crate::initialization::{KernelInitializationError, validated_kernel_references};
+use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
 use crate::interpretation::{KernelDebugOptions, KernelInterpretationError, KernelTraceEntry, ScheduledReplay};
 use crate::mappings::BoundaryPolicy;
 use crate::operations::{KernelExtension, KernelExtensionMemorySemantics, KernelOperation};
@@ -310,12 +311,11 @@ where
         }
 
         let references = Rc::new(
-            validated_kernel_references(
-                specialized.body().entry_region_ref(),
-                specialized.operation(),
-                options.maximum_programs(),
-            )
-            .map_err(ProgramError::custom)?,
+            specialized
+                .body()
+                .entry_region_ref()
+                .validate_kernel_initialization(specialized.operation(), options.maximum_programs())
+                .map_err(ProgramError::custom)?,
         );
         let instructions = costs.len();
         let required = replay_steps(costs, points.len()).map_err(ProgramError::custom)?;

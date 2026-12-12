@@ -7,7 +7,7 @@
 //! # Verification
 //!
 //! An adapter compiles only a [`VerifiedKernel`]. Its [constructor](VerifiedKernel::new) requires
-//! [`RegionRefKernelValidationExtension::validate_kernel_initialization`] to accept the [`KernelDefinition`]. This
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to accept the [`KernelDefinition`]. This
 //! checks reference accesses, definite initialization, window bounds, full output coverage and races between grid
 //! points. A [`VerifiedKernel`] borrows its definition immutably. Its body and call metadata cannot change while an
 //! adapter holds it, and a semantic rewrite requires a new definition and verification. Support for a kernel on a
@@ -37,14 +37,14 @@
 
 use std::num::NonZeroUsize;
 
-use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
+
 use crate::calls::KernelDefinition;
-use crate::initialization::KernelInitializationError;
+use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
 use crate::operations::{KernelExtension, NoKernelExtension};
-use crate::validation::RegionRefKernelValidationExtension;
 
 // TODO(eaplatanios): Review this module.
 
@@ -235,7 +235,7 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// # Errors
     ///
     /// Propagates the [`KernelInitializationError`] returned by
-    /// [`RegionRefKernelValidationExtension::validate_kernel_initialization`].
+    /// [`RegionRefKernelInitializationExtension::validate_kernel_initialization`].
     pub fn new(
         definition: &'o KernelDefinition<Extension>,
         maximum_programs: usize,

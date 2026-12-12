@@ -8,13 +8,11 @@
 //!
 //! # Entry Points
 //!
-//! [`validate_kernel_initialization`](crate::RegionRefKernelValidationExtension::validate_kernel_initialization)
-//! checks the attached body against the [`KernelCallOperation`] that launches it.
-//! [`VerifiedKernel::new`](crate::VerifiedKernel::new) requires this proof before compiler admission.
-//! [`KernelDefinition::interpret`](crate::KernelDefinition::interpret)
-//! and [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same
-//! checks through `validated_kernel_references`. Both reuse the [`KernelReferenceSummary`] it returns when they
-//! replay the body.
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against
+//! the [`KernelCallOperation`] that launches it. [`VerifiedKernel::new`](crate::VerifiedKernel::new) requires this
+//! proof before compiler admission. [`KernelDefinition::interpret`](crate::KernelDefinition::interpret) and
+//! [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same
+//! checks and reuse the returned [`KernelReferenceSummary`] when they replay the body.
 //!
 //! # Coverage State
 //!
@@ -154,10 +152,6 @@
 //! window covers it. The coverage of the body is not analyzed, so no carry case is enumerated and no read needs to be
 //! initialized.
 
-// Initialized element intervals are lists of ranges that often hold one interval, which this lint mistakes for a
-// range to collect.
-#![allow(clippy::single_range_in_vec_init)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{replace, take};
 use std::ops::Range;
@@ -258,294 +252,335 @@ pub enum KernelInitializationError {
     IncompleteOutput { parameter: usize },
 }
 
-/// Checks the body of `call` and its static launch, returning the [`KernelReferenceSummary`] for replay. The public
-/// [initialization check](crate::RegionRefKernelValidationExtension::validate_kernel_initialization) discards this
-/// summary. The interpreter and scheduler reuse it to avoid a second validation.
-pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    call: &KernelCallOperation,
-    maximum_programs: usize,
-) -> Result<KernelReferenceSummary, KernelInitializationError> {
-    // The body and its structure are validated before a launch is deferred, because they depend on neither the
-    // scalar prefetch values nor the grid extents.
-    let references = call.validate_body(region)?;
-    let extensions = validate_structure(region, &references)?;
-    if !call.prefetch_types().is_empty() {
-        return Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" });
-    }
+/// Checks definite initialization and launch safety for a [`RegionRef`] containing [`KernelOperation`]s.
+/// The analysis uses the concrete array constants and the memory semantics of each operation in the body.
+pub trait RegionRefKernelInitializationExtension {
+    /// Validates this body and the launch described by `call` before allocation or execution. Returns the
+    /// [`KernelReferenceSummary`] of the body so that replay can reuse its access facts and swap lowerings.
+    /// This check uses the attached region as given, so diagnostics refer to its instructions.
+    /// A [`KernelDefinition`](crate::KernelDefinition) already holds a simplified body.
+    ///
+    /// Read-only and read-write parameters start initialized. Each write-only parameter must be initialized before
+    /// a read and complete when the body returns. A sequential step may inherit the complete window written by its
+    /// predecessor. The launch must cover the full output, and unordered grid points may overlap on mutable storage
+    /// only for exclusively atomic accumulation. See [`initialization`](crate::initialization) for the rules for masked
+    /// windows, control flow, asynchronous copies and empty launches.
+    ///
+    /// `maximum_programs` limits the number of grid points to enumerate and, separately, the number of combinations of
+    /// first and later steps to check when there is more than one. A zero budget still admits a single body analysis
+    /// and launches whose windows can be qualified without enumeration. The budget does not affect the semantic key
+    /// of a kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelInitializationError`] if the body violates its signature, reference boundary or memory
+    /// protocols, if the launch needs specialization or exceeds the qualification budget, or if initialization,
+    /// bounds, output coverage or race freedom cannot be proved.
+    fn validate_kernel_initialization(
+        self,
+        call: &KernelCallOperation,
+        maximum_programs: usize,
+    ) -> Result<KernelReferenceSummary, KernelInitializationError>;
+}
 
-    let extents = call
-        .grid()
-        .static_extents()
-        .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })?;
-    let points = call.grid().points(&extents).map_err(KernelError::from)?;
-    let parameter_addressings = call
-        .parameters()
-        .iter()
-        .map(|declaration| ArrayAddressing::new(declaration.r#type().into_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let tiling_axes = separable_tiling_axes(call);
-    let mut affine_windows = Vec::with_capacity(call.parameters().len());
-    for (parameter, declaration) in call.parameters().iter().enumerate() {
-        let summary = references.parameter(parameter).unwrap();
-        let non_atomic_mutable = summary.is_mutated() && !summary.is_atomic_only();
-        let qualified_affine = tiling_axes[parameter].is_none()
-            && has_qualified_affine_windows(
-                call,
-                &extents,
-                declaration,
-                &parameter_addressings[parameter],
-                non_atomic_mutable,
-            );
-        if points.len() > maximum_programs && tiling_axes[parameter].is_none() && !qualified_affine {
-            return Err(KernelInitializationError::QualificationLimit {
-                programs: points.len(),
-                maximum: maximum_programs,
-            });
+impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
+    for RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>
+{
+    fn validate_kernel_initialization(
+        self,
+        call: &KernelCallOperation,
+        maximum_programs: usize,
+    ) -> Result<KernelReferenceSummary, KernelInitializationError> {
+        // The body and its structure are validated before a launch is deferred, because they depend on neither the
+        // scalar prefetch values nor the grid extents.
+        let references = call.validate_body(self)?;
+        let extensions = validate_structure(self, &references)?;
+        if !call.prefetch_types().is_empty() {
+            return Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" });
         }
-        affine_windows.push(qualified_affine);
-    }
 
-    let carry_axes = carry_axes(call, &extents, &tiling_axes);
-    let carried_axes = carry_axes.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-
-    // A write-only parameter carries its window along its carry axis, the only sequential grid axis with an extent
-    // greater than 1 that its separable mapping leaves unused, when it has no other such axis of either execution.
-    // Separable windows of distinct coordinates along the used axes are disjoint, so the grid points that share such a
-    // window differ only in the carry coordinate, and no other grid point accesses that window. The sequential axis
-    // orders those points into a chain `k = 0, 1, 2, ...`. The body is analyzed once for every assignment of a first
-    // or a later case to each carry axis. In the first case, the carry coordinate is zero and every parameter carried
-    // along that axis starts empty. In the later case, every parameter carried along that axis starts complete. Every
-    // analysis requires every write-only parameter to end complete, and the coverage of an entering root never shrinks
-    // during a body, because writes only add coverage and branch joins intersect states that each contain the
-    // entering coverage. By induction along each chain, the step at `k = 0` leaves its window complete, and every step
-    // at `k > 0` enters with the window that its predecessor left complete, which is the later case. Masked windows
-    // reload the valid elements that their predecessor published and keep zero padding, so their tiles are
-    // deterministic too. Every combination of cases occurs at some grid point, and because every carry axis has an
-    // extent of at least 2, a launch with grid points has at most as many cases as grid points. Each case is one body
-    // analysis, so more than one case must fit `maximum_programs` even when no parameter is enumerated, and otherwise
-    // the launch fails with `QualificationLimit`. A grid axis with extent 1 always has coordinate zero, which every
-    // case knows. An empty launch runs no body, so no case is analyzed, even though its carry axes may be too many to
-    // count their cases. The structural extension declarations were already validated above, independently of the
-    // cases.
-    let cases = if points.len() == 0 {
-        0
-    } else {
-        // The limit reports the cases that would be analyzed rather than the grid points.
-        let cases = carry_case_count(carried_axes.len());
-        if cases > maximum_programs.max(1) {
-            return Err(KernelInitializationError::QualificationLimit { programs: cases, maximum: maximum_programs });
-        }
-        cases
-    };
-
-    let body_addressings = call
-        .parameters()
-        .iter()
-        .map(|declaration| ArrayAddressing::new(declaration.referent_type().clone()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut bindings = BTreeMap::new();
-    for parameter in 0..call.parameters().len() {
-        let root = ReferenceRoot::RegionInput { region: region.id(), input_index: parameter };
-        bindings.insert(root, root);
-    }
-
-    let mut unmasked_accesses = Vec::new();
-    for case in 0..cases {
-        let later = |axis: usize| {
-            carried_axes
-                .iter()
-                .position(|&carried| carried == axis)
-                .is_some_and(|position| (case >> position) & 1 == 1)
-        };
-        let zero_coordinates = extents
+        let extents = call
+            .grid()
+            .static_extents()
+            .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })?;
+        let points = call.grid().points(&extents).map_err(KernelError::from)?;
+        let parameter_addressings = call
+            .parameters()
             .iter()
-            .enumerate()
-            .filter(|&(axis, &extent)| extent == 1 || (carried_axes.contains(&axis) && !later(axis)))
-            .map(|(axis, _)| ValueId::new(region.id(), region.input_ids()[call.parameters().len() + axis]))
-            .collect();
-        let mut states = BTreeMap::new();
-        let mut addressings = BTreeMap::new();
+            .map(|declaration| ArrayAddressing::new(declaration.r#type().into_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let tiling_axes = separable_tiling_axes(call);
+        let mut affine_windows = Vec::with_capacity(call.parameters().len());
         for (parameter, declaration) in call.parameters().iter().enumerate() {
-            let root = ReferenceRoot::RegionInput { region: region.id(), input_index: parameter };
-            let addressing = body_addressings[parameter].clone();
-            let count = addressing.element_count();
-            let empty =
-                declaration.access() == KernelParameterAccess::WriteOnly && !carry_axes[parameter].is_some_and(later);
-            states.insert(root, if empty || count == 0 { vec![] } else { vec![0..count] });
-            addressings.insert(root, addressing);
+            let summary = references.parameter(parameter).unwrap();
+            let non_atomic_mutable = summary.is_mutated() && !summary.is_atomic_only();
+            let qualified_affine = tiling_axes[parameter].is_none()
+                && has_qualified_affine_windows(
+                    call,
+                    &extents,
+                    declaration,
+                    &parameter_addressings[parameter],
+                    non_atomic_mutable,
+                );
+            if points.len() > maximum_programs && tiling_axes[parameter].is_none() && !qualified_affine {
+                return Err(KernelInitializationError::QualificationLimit {
+                    programs: points.len(),
+                    maximum: maximum_programs,
+                });
+            }
+            affine_windows.push(qualified_affine);
         }
 
-        let mut initialization =
-            Initialization::new(&references, &extensions, states, addressings, zero_coordinates, true);
-        initialization.region(region, &bindings)?;
+        let carry_axes = carry_axes(call, &extents, &tiling_axes);
+        let carried_axes =
+            carry_axes.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
 
-        for (parameter, declaration) in call.parameters().iter().enumerate() {
-            let root = ReferenceRoot::RegionInput { region: region.id(), input_index: parameter };
-            let count = initialization.addressings[&root].element_count();
-            if declaration.access() == KernelParameterAccess::WriteOnly
-                && !contains(&initialization.states[&root], &(0..count))
-            {
-                return Err(KernelInitializationError::IncompleteBody { parameter });
+        // A write-only parameter carries its window when its separable mapping leaves exactly one varying grid axis
+        // unused and that axis is sequential. Distinct coordinates on the used axes select disjoint windows, so all
+        // points sharing a window differ only in the carry coordinate. The sequential axis orders those points into a
+        // chain `k = 0, 1, 2, ...`.
+        //
+        // The body is analyzed once for every assignment of a first or a later case to each carry axis. In the first
+        // case, the carry coordinate is zero and every parameter carried along that axis starts empty. In the later
+        // case, every parameter carried along that axis starts complete. Every analysis requires every write-only
+        // parameter to end complete, and the coverage of an entering root never shrinks during a body, because writes
+        // only add coverage and branch joins intersect states that each contain the entering coverage. By induction
+        // along each chain, the step at `k = 0` leaves its window complete, and every step at `k > 0` enters with the
+        // window that its predecessor left complete, which is the later case. Masked windows reload the valid elements
+        // that their predecessor published and keep zero padding, so their tiles are deterministic too.
+        //
+        // Every combination of cases occurs at some grid point, and because every carry axis has an extent of at least
+        // 2, a launch with grid points has at most as many cases as grid points. Each case is one body analysis, so
+        // more than one case must fit `maximum_programs` even when no parameter is enumerated, and otherwise the launch
+        // fails with `QualificationLimit`. A grid axis with extent 1 always has coordinate zero, which every case
+        // knows. An empty launch runs no body, so no case is analyzed, even though its carry axes may be too many to
+        // count their cases. The structural extension declarations were already validated above, independently of the
+        // cases.
+        let cases = if points.len() == 0 {
+            0
+        } else {
+            // The limit reports the cases that would be analyzed rather than the grid points.
+            let cases = carry_case_count(carried_axes.len());
+            if cases > maximum_programs.max(1) {
+                return Err(KernelInitializationError::QualificationLimit {
+                    programs: cases,
+                    maximum: maximum_programs,
+                });
             }
+            cases
+        };
+
+        let body_addressings = call
+            .parameters()
+            .iter()
+            .map(|declaration| ArrayAddressing::new(declaration.referent_type().clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bindings = BTreeMap::new();
+        for parameter in 0..call.parameters().len() {
+            let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
+            bindings.insert(root, root);
         }
-        unmasked_accesses.extend(initialization.unmasked_accesses);
-    }
 
-    let maximal_point = (points.len() != 0).then(|| extents.iter().map(|&extent| extent - 1).collect::<Vec<_>>());
-    let mut valid_shapes = BTreeMap::new();
-    for (parameter, declaration) in call.parameters().iter().enumerate() {
-        let root = ReferenceRoot::RegionInput { region: region.id(), input_index: parameter };
-        let mapping = declaration.mapping();
-        let summary = references.parameter(parameter).unwrap();
-        let mutable = summary.is_mutated();
-        let atomic_only = summary.is_atomic_only();
-        let addressing = &parameter_addressings[parameter];
-        // `KernelParameter::new` guarantees that every parameter has a static full array shape.
-        let shape = addressing.r#type().static_shape().unwrap();
-
-        if let Some(axes) = &tiling_axes[parameter] {
-            let Some(maximal_point) = &maximal_point else {
-                if declaration.access() == KernelParameterAccess::WriteOnly && addressing.element_count() != 0 {
-                    return Err(KernelInitializationError::IncompleteOutput { parameter });
-                }
-                continue;
-            };
-            // Every recognized start is monotone. Interpreting the maximal coordinate preserves canonical input
-            // binding, checked arithmetic, and bounds diagnostics without enumerating the launch.
-            let last = evaluate_window(mapping, maximal_point, shape.dimensions())?;
-            if mapping.boundary_policy() == BoundaryPolicy::Masked {
-                valid_shapes.insert(root, last.valid_shape());
-            }
-            let empty = addressing.element_count() == 0 || mapping.block_shape().contains(&0);
-            if mutable && !atomic_only && !empty {
-                let repeated_axes = repeated_axes(&extents, axes);
-                // Equal windows differ only on unused axes. A single sequential axis totally orders those points, and
-                // two varying sequential axes already contain incomparable opposite moves.
-                if repeated_axes.len() > 1
-                    || repeated_axes
-                        .first()
-                        .is_some_and(|&axis| call.grid().axes()[axis].execution() == GridExecution::Parallel)
-                {
-                    return Err(KernelInitializationError::OverlappingWindows { parameter });
-                }
-            }
-            if declaration.access() == KernelParameterAccess::WriteOnly
-                && addressing.element_count() != 0
-                && last
-                    .valid_axes()
+        let mut unmasked_accesses = Vec::new();
+        for case in 0..cases {
+            let later = |axis: usize| {
+                carried_axes
                     .iter()
-                    .zip(shape.dimensions())
-                    .any(|(axis, &extent)| axis.start() + axis.size() != extent)
-            {
-                return Err(KernelInitializationError::IncompleteOutput { parameter });
+                    .position(|&carried| carried == axis)
+                    .is_some_and(|position| (case >> position) & 1 == 1)
+            };
+            let zero_coordinates = extents
+                .iter()
+                .enumerate()
+                .filter(|&(axis, &extent)| extent == 1 || (carried_axes.contains(&axis) && !later(axis)))
+                .map(|(axis, _)| ValueId::new(self.id(), self.input_ids()[call.parameters().len() + axis]))
+                .collect();
+            let mut states = BTreeMap::new();
+            let mut addressings = BTreeMap::new();
+            for (parameter, declaration) in call.parameters().iter().enumerate() {
+                let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
+                let addressing = body_addressings[parameter].clone();
+                let count = addressing.element_count();
+                let empty = declaration.access() == KernelParameterAccess::WriteOnly
+                    && !carry_axes[parameter].is_some_and(later);
+                // A fully initialized nonempty array is represented by a single interval covering all its elements.
+                #[allow(clippy::single_range_in_vec_init)]
+                states.insert(root, if empty || count == 0 { vec![] } else { vec![0..count] });
+                addressings.insert(root, addressing);
             }
-            continue;
+
+            let mut initialization =
+                Initialization::new(&references, &extensions, states, addressings, zero_coordinates, true);
+            initialization.region(self, &bindings)?;
+
+            for (parameter, declaration) in call.parameters().iter().enumerate() {
+                let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
+                let count = initialization.addressings[&root].element_count();
+                if declaration.access() == KernelParameterAccess::WriteOnly
+                    && !contains(&initialization.states[&root], &(0..count))
+                {
+                    return Err(KernelInitializationError::IncompleteBody { parameter });
+                }
+            }
+            unmasked_accesses.extend(initialization.unmasked_accesses);
         }
 
-        if affine_windows[parameter] {
-            // Every affine start is monotonically non-decreasing in the grid coordinates, and valid masked window
-            // extents are monotonically non-increasing in the start, so evaluating at the maximal grid point checks
-            // bounds and arithmetic for every grid point and yields the smallest valid window along each axis.
-            if let Some(maximal_point) = &maximal_point {
+        let maximal_point = (points.len() != 0).then(|| extents.iter().map(|&extent| extent - 1).collect::<Vec<_>>());
+        let mut valid_shapes = BTreeMap::new();
+        for (parameter, declaration) in call.parameters().iter().enumerate() {
+            let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
+            let mapping = declaration.mapping();
+            let summary = references.parameter(parameter).unwrap();
+            let mutable = summary.is_mutated();
+            let atomic_only = summary.is_atomic_only();
+            let addressing = &parameter_addressings[parameter];
+            // `KernelParameter::new` guarantees that every parameter has a static full array shape.
+            let shape = addressing.r#type().static_shape().unwrap();
+
+            if let Some(axes) = &tiling_axes[parameter] {
+                let Some(maximal_point) = &maximal_point else {
+                    if declaration.access() == KernelParameterAccess::WriteOnly && addressing.element_count() != 0 {
+                        return Err(KernelInitializationError::IncompleteOutput { parameter });
+                    }
+                    continue;
+                };
+                // Every recognized start is monotone. Interpreting the maximal coordinate preserves canonical input
+                // binding, checked arithmetic, and bounds diagnostics without enumerating the launch.
                 let last = evaluate_window(mapping, maximal_point, shape.dimensions())?;
                 if mapping.boundary_policy() == BoundaryPolicy::Masked {
                     valid_shapes.insert(root, last.valid_shape());
                 }
-            }
-            continue;
-        }
-
-        let mut valid_shape = mapping.block_shape().to_vec();
-        let mut covered = Vec::new();
-        let mut previous_windows: Vec<(Vec<usize>, BlockWindow)> = Vec::new();
-        for point in points.clone() {
-            let window = evaluate_window(mapping, &point, shape.dimensions())?;
-            for (valid, &size) in valid_shape.iter_mut().zip(&window.valid_shape()) {
-                *valid = (*valid).min(size);
-            }
-            if mutable && !atomic_only {
-                for (previous_point, previous_window) in &previous_windows {
-                    if !call.grid().points_are_ordered(previous_point, &point)
-                        && previous_window.overlap(&window) != ReferenceViewOverlap::Disjoint
+                let empty = addressing.element_count() == 0 || mapping.block_shape().contains(&0);
+                if mutable && !atomic_only && !empty {
+                    let repeated_axes = repeated_axes(&extents, axes);
+                    // Points with equal windows differ only on unused axes. One sequential axis totally orders
+                    // these points. Two varying sequential axes admit incomparable moves in opposite directions.
+                    if repeated_axes.len() > 1
+                        || repeated_axes
+                            .first()
+                            .is_some_and(|&axis| call.grid().axes()[axis].execution() == GridExecution::Parallel)
                     {
                         return Err(KernelInitializationError::OverlappingWindows { parameter });
                     }
                 }
+                if declaration.access() == KernelParameterAccess::WriteOnly
+                    && addressing.element_count() != 0
+                    && last
+                        .valid_axes()
+                        .iter()
+                        .zip(shape.dimensions())
+                        .any(|(axis, &extent)| axis.start() + axis.size() != extent)
+                {
+                    return Err(KernelInitializationError::IncompleteOutput { parameter });
+                }
+                continue;
             }
-            // Read-write inputs already cover the full array. Enumerating their individual rows can cost far
-            // more than enumerating the grid and contributes nothing to the output coverage proof.
-            if declaration.access() == KernelParameterAccess::WriteOnly {
-                for range in logical_element_ranges(addressing, window.valid_axes())? {
-                    insert(&mut covered, range);
+
+            if affine_windows[parameter] {
+                // Every affine start is monotonically non-decreasing in the grid coordinates, and valid masked window
+                // extents are monotonically non-increasing in the start, so evaluating at the maximal grid point checks
+                // bounds and arithmetic for every grid point and yields the smallest valid window along each axis.
+                if let Some(maximal_point) = &maximal_point {
+                    let last = evaluate_window(mapping, maximal_point, shape.dimensions())?;
+                    if mapping.boundary_policy() == BoundaryPolicy::Masked {
+                        valid_shapes.insert(root, last.valid_shape());
+                    }
+                }
+                continue;
+            }
+
+            let mut valid_shape = mapping.block_shape().to_vec();
+            let mut covered = Vec::new();
+            let mut previous_windows: Vec<(Vec<usize>, BlockWindow)> = Vec::new();
+            for point in points.clone() {
+                let window = evaluate_window(mapping, &point, shape.dimensions())?;
+                for (valid, &size) in valid_shape.iter_mut().zip(&window.valid_shape()) {
+                    *valid = (*valid).min(size);
+                }
+                if mutable && !atomic_only {
+                    for (previous_point, previous_window) in &previous_windows {
+                        if !call.grid().points_are_ordered(previous_point, &point)
+                            && previous_window.overlap(&window) != ReferenceViewOverlap::Disjoint
+                        {
+                            return Err(KernelInitializationError::OverlappingWindows { parameter });
+                        }
+                    }
+                }
+                // Read-write inputs already cover the full array. Enumerating their individual rows can cost far
+                // more than enumerating the grid and contributes nothing to the output coverage proof.
+                if declaration.access() == KernelParameterAccess::WriteOnly {
+                    for range in logical_element_ranges(addressing, window.valid_axes())? {
+                        insert(&mut covered, range);
+                    }
+                }
+                if mutable && !atomic_only {
+                    previous_windows.push((point, window));
                 }
             }
-            if mutable && !atomic_only {
-                previous_windows.push((point, window));
+            if mapping.boundary_policy() == BoundaryPolicy::Masked && points.len() != 0 {
+                valid_shapes.insert(root, valid_shape);
+            }
+            if declaration.access() == KernelParameterAccess::WriteOnly
+                && !contains(&covered, &(0..addressing.element_count()))
+            {
+                return Err(KernelInitializationError::IncompleteOutput { parameter });
             }
         }
-        if mapping.boundary_policy() == BoundaryPolicy::Masked && points.len() != 0 {
-            valid_shapes.insert(root, valid_shape);
-        }
-        if declaration.access() == KernelParameterAccess::WriteOnly
-            && !contains(&covered, &(0..addressing.element_count()))
-        {
-            return Err(KernelInitializationError::IncompleteOutput { parameter });
-        }
-    }
 
-    for (root, operation, axes) in &unmasked_accesses {
-        if let Some(valid_shape) = valid_shapes.get(root)
-            && !axes.iter().any(|axis| axis.size() == 0)
-            && axes.iter().zip(valid_shape).any(|(axis, &valid)| axis.start() + axis.size() > valid)
-        {
-            return Err(KernelMemoryError::UnmaskedWindowAccess { operation }.into());
+        for (root, operation, axes) in &unmasked_accesses {
+            if let Some(valid_shape) = valid_shapes.get(root)
+                && !axes.iter().any(|axis| axis.size() == 0)
+                && axes.iter().zip(valid_shape).any(|(axis, &valid)| axis.start() + axis.size() > valid)
+            {
+                return Err(KernelMemoryError::UnmaskedWindowAccess { operation }.into());
+            }
         }
-    }
 
-    Ok(references)
+        Ok(references)
+    }
 }
 
-/// Returns whether qualifying a launch of `call` at `maximum_programs` can fail with
-/// [`KernelInitializationError::QualificationLimit`], judging by the call alone. The answer follows the limits of
-/// [`validated_kernel_references`] except that it assumes the body writes every read-write parameter
-/// non-atomically, which only the body can tell. It is `false` for a call with a dynamic grid or scalar prefetch
-/// values, which is qualified when it runs.
-///
-/// A consumer with a larger budget may find an initialization error that qualification at `maximum_programs` cannot
-/// reach, so [`KernelCallOperation::effects`] declares an assertion for such a call, which keeps that error observable
-/// when the results of the call are unused.
-pub(crate) fn may_exceed_qualification_limit(call: &KernelCallOperation, maximum_programs: usize) -> bool {
-    let Some(extents) = call.grid().static_extents().filter(|_| call.prefetch_types().is_empty()) else {
-        return false;
-    };
-    let Ok(points) = call.grid().points(&extents) else {
-        return false;
-    };
-    if points.len() == 0 {
-        return false;
-    }
-
-    let tiling_axes = separable_tiling_axes(call);
-    let is_enumerated = |(declaration, tiling_axes): (&KernelParameter, &Option<Vec<Option<usize>>>)| {
-        if tiling_axes.is_some() {
+impl KernelCallOperation {
+    /// Returns whether static qualification of this call may exceed `maximum_programs` and fail with
+    /// [`KernelInitializationError::QualificationLimit`]. Calls with dynamic grids or prefetched scalars are
+    /// qualified after specialization.
+    ///
+    /// A consumer with a larger budget can uncover an initialization error that staging could not reach.
+    /// [`KernelCallOperation::effects`] therefore keeps an assertion on such a call even when its results are unused.
+    pub(crate) fn may_exceed_qualification_limit(&self, maximum_programs: usize) -> bool {
+        let Some(extents) = self.grid().static_extents().filter(|_| self.prefetch_types().is_empty()) else {
+            return false;
+        };
+        let Ok(points) = self.grid().points(&extents) else {
+            return false;
+        };
+        if points.len() == 0 {
             return false;
         }
-        // `KernelParameter::new` validates `ArrayAddressing` for every parameter.
-        let addressing = ArrayAddressing::new(declaration.r#type().into_owned()).unwrap();
-        !has_qualified_affine_windows(
-            call,
-            &extents,
-            declaration,
-            &addressing,
-            declaration.access() == KernelParameterAccess::ReadWrite,
-        )
-    };
 
-    let carried_axes = carry_axes(call, &extents, &tiling_axes).into_iter().flatten().collect::<BTreeSet<_>>();
-    (points.len() > maximum_programs && call.parameters().iter().zip(&tiling_axes).any(is_enumerated))
-        || carry_case_count(carried_axes.len()) > maximum_programs.max(1)
+        let tiling_axes = separable_tiling_axes(self);
+        let is_enumerated = |(declaration, tiling_axes): (&KernelParameter, &Option<Vec<Option<usize>>>)| {
+            if tiling_axes.is_some() {
+                return false;
+            }
+            // Only the body can establish that a read-write parameter is untouched or updated exclusively
+            // by atomic operations. Assume non-atomic writes when checking whether its windows need enumeration.
+            // `KernelParameter::new` has already validated the full array's addressing.
+            let addressing = ArrayAddressing::new(declaration.r#type().into_owned()).unwrap();
+            !has_qualified_affine_windows(
+                self,
+                &extents,
+                declaration,
+                &addressing,
+                declaration.access() == KernelParameterAccess::ReadWrite,
+            )
+        };
+
+        let carried_axes = carry_axes(self, &extents, &tiling_axes).into_iter().flatten().collect::<BTreeSet<_>>();
+        (points.len() > maximum_programs && self.parameters().iter().zip(&tiling_axes).any(is_enumerated))
+            || carry_case_count(carried_axes.len()) > maximum_programs.max(1)
+    }
 }
 
 /// Returns whether `operation` is an SPMD collective, explicit placement, or unresolved composite or region carrier
@@ -769,6 +804,7 @@ impl<'o> Initialization<'o> {
                                             let saved_states = self.states.clone();
                                             let saved_zero_coordinates = take(&mut self.zero_coordinates);
                                             let saved_unmasked_count = self.unmasked_accesses.len();
+                                            #[allow(clippy::single_range_in_vec_init)]
                                             for (&root, ranges) in &mut self.states {
                                                 let count = self.addressings[&root].element_count();
                                                 *ranges = if count == 0 { vec![] } else { vec![0..count] };
@@ -852,6 +888,7 @@ impl<'o> Initialization<'o> {
                         let ArrayIrType::Reference(r#type) = r#type.as_ref() else { unreachable!() };
                         let addressing = ArrayAddressing::new(r#type.referent().clone())?;
                         let count = addressing.element_count();
+                        #[allow(clippy::single_range_in_vec_init)]
                         self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
                         self.addressings.insert(root, addressing);
                     }
@@ -887,6 +924,7 @@ impl<'o> Initialization<'o> {
                     self.pending_copies
                         .insert(token, PendingCopy { accesses: reservations, protocol: None, committed: false });
                     self.addressings.insert(token, ArrayAddressing::new(ArrayType::scalar(DataType::Token))?);
+                    #[allow(clippy::single_range_in_vec_init)]
                     self.states.insert(token, vec![0..1]);
                 }
                 KernelOperation::Wait(_) => {
@@ -1966,6 +2004,7 @@ fn insert(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
     } else {
         let start = intervals[first].start.min(selection.start);
         let end = intervals[last - 1].end.max(selection.end);
+        #[allow(clippy::single_range_in_vec_init)]
         intervals.splice(first..last, [start..end]);
     }
 }
@@ -2183,7 +2222,7 @@ mod tests {
     };
     use crate::operations::NoKernelExtension;
     use crate::operations::tests::TestExtension;
-    use crate::validation::{KernelValidationError, RegionRefKernelValidationExtension};
+    use crate::validation::KernelValidationError;
 
     use super::*;
 
@@ -3088,7 +3127,7 @@ mod tests {
             let region = body.entry_region_ref();
             let result = region.validate_kernel_initialization(call, 2);
             if write_on_true == expected {
-                assert_eq!(result, Ok(()));
+                result.unwrap();
             } else {
                 assert_eq!(
                     result,
@@ -3349,7 +3388,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validated_kernel_references() {
+    fn test_region_ref_validate_kernel_initialization() {
         let call = call(8, 2, 4);
         let valid_body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let output = inputs[0];
@@ -3378,7 +3417,7 @@ mod tests {
                 .unwrap();
         });
         let region = valid_body.entry_region_ref();
-        let summary = validated_kernel_references(region, &call, 0).unwrap();
+        let summary = region.validate_kernel_initialization(&call, 0).unwrap();
         assert_eq!(summary, call.validate_body(region).unwrap());
         assert_eq!(summary.swap_lowering(InstructionId::new(region.id(), 0)), Some(KernelSwapLowering::Store));
         assert_eq!(
@@ -3386,6 +3425,34 @@ mod tests {
             &BTreeSet::from([ReferenceAccessMode::Write, ReferenceAccessMode::ReadWrite]),
         );
         assert_eq!(summary.parameter(1), None);
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_checks_each_call() {
+        let output = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![output.clone()]).unwrap();
+        let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
+            let zero = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
+            builder
+                .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], zero], None)
+                .unwrap();
+        });
+        let region = body.entry_region_ref();
+        region.validate_kernel_initialization(&call, 0).unwrap();
+
+        // The same region must satisfy the access declarations of each call that attaches it.
+        let read_only =
+            KernelCallOperation::new(Grid::empty(), vec![output.with_access(KernelParameterAccess::ReadOnly)]).unwrap();
+        assert_eq!(
+            region.validate_kernel_initialization(&read_only, 0),
+            Err(KernelInitializationError::Call(KernelError::Validation(KernelValidationError::DisallowedAccess {
+                input_index: 0,
+                access: KernelParameterAccess::ReadOnly,
+                mode: ReferenceAccessMode::Write,
+                operation: REFERENCE_WRITE_OPERATION_NAME,
+                instruction: InstructionId::new(region.id(), 0),
+            }))),
+        );
     }
 
     #[test]
@@ -3486,7 +3553,7 @@ mod tests {
                 .add_instruction(ReferenceAddUpdateOperation::new(), vec![], vec![reference, value], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -3552,7 +3619,7 @@ mod tests {
                 builder.add_instruction(operation, vec![], vec![reference, value], None).unwrap();
             }
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -3590,7 +3657,7 @@ mod tests {
 
         let first = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] };
         let disjoint = tile_store_during_copy(&call, store.with_transforms(vec![first]));
-        assert_eq!(disjoint.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        disjoint.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -3622,7 +3689,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
         });
-        assert_eq!(prefix.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        prefix.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -3645,7 +3712,7 @@ mod tests {
             let first = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] };
             add_tile_load(builder, inputs[0], load.with_transforms(vec![first]));
         });
-        assert_eq!(prefix.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        prefix.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -3663,7 +3730,7 @@ mod tests {
             }),
         );
         let written = masked_slice_body(&call, 1);
-        assert_eq!(written.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        written.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -3683,7 +3750,7 @@ mod tests {
                     .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
                     .unwrap();
             });
-            assert_eq!(store.entry_region_ref().validate_kernel_initialization(&call, 0), expected);
+            assert_eq!(store.entry_region_ref().validate_kernel_initialization(&call, 0).map(drop), expected);
 
             let swap = build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let value = builder.add_constant(contents(&call));
@@ -3692,7 +3759,7 @@ mod tests {
                     .add_instruction(MaskedSwapOperation::new(), vec![], vec![inputs[0], value, mask, value], None)
                     .unwrap();
             });
-            assert_eq!(swap.entry_region_ref().validate_kernel_initialization(&call, 0), expected);
+            assert_eq!(swap.entry_region_ref().validate_kernel_initialization(&call, 0).map(drop), expected);
         }
     }
 
@@ -3713,7 +3780,7 @@ mod tests {
 
         // A live result requires the swap to read every active element and use the fallback for inactive ones.
         let first = swap(vec![true, false]);
-        assert_eq!(first.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        first.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let both = swap(vec![true, true]);
         let region = both.entry_region_ref();
         assert_eq!(
@@ -3743,7 +3810,7 @@ mod tests {
         };
 
         let first = update(vec![true, false]);
-        assert_eq!(first.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        first.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let both = update(vec![true, true]);
         let region = both.entry_region_ref();
         assert_eq!(
@@ -3795,7 +3862,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], update], None)
                 .unwrap();
         });
-        assert_eq!(complete.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        complete.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -3821,7 +3888,7 @@ mod tests {
                 })
             };
             let atomic = atomic_body(false);
-            assert_eq!(atomic.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+            atomic.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
             let mixed = atomic_body(true);
             assert_eq!(
                 mixed.entry_region_ref().validate_kernel_initialization(&call, 2),
@@ -3854,7 +3921,7 @@ mod tests {
                 .add_instruction(MaskedAtomicAddUpdateOperation::new(), vec![], vec![inputs[0], update, mask], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -3869,7 +3936,7 @@ mod tests {
                 .add_instruction(MaskedAtomicAddUpdateOperation::new(), vec![], vec![inputs[0], update, mask], None)
                 .unwrap();
         });
-        assert_eq!(masked.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        masked.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         let unmasked = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let update = builder.add_constant(TestValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
@@ -3901,20 +3968,20 @@ mod tests {
             let mask = ArrayOperation::Constant(ConstantOperation::new(Array::vector(vec![true, true]).unwrap()));
             builder.add_instruction(mask, vec![], vec![], None).unwrap()[0]
         });
-        assert_eq!(full.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        full.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         let empty = load_with_mask(&call, |builder| {
             let mask = ArrayOperation::Constant(ConstantOperation::new(Array::vector(vec![false, false]).unwrap()));
             builder.add_instruction(mask, vec![], vec![], None).unwrap()[0]
         });
-        assert_eq!(empty.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        empty.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         // Negation also resolves elementwise for an explicit array of mask values.
         let inverted = load_with_mask(&call, |builder| {
             let mask = builder.add_constant(TestValue::Array(Array::vector(vec![true, true]).unwrap()));
             builder.add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None).unwrap()[0]
         });
-        assert_eq!(inverted.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        inverted.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -3935,16 +4002,16 @@ mod tests {
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
         let zero_load = load_with_mask(&call, zero);
-        assert_eq!(zero_load.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        zero_load.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let one_store = store_with_mask(&call, one);
-        assert_eq!(one_store.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        one_store.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         // Negation exchanges the two uniform masks.
         let negated_zero = store_with_mask(&call, |builder| {
             let mask = zero(builder);
             builder.add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None).unwrap()[0]
         });
-        assert_eq!(negated_zero.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        negated_zero.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let negated_one = |builder: &mut TestBuilder| {
             let mask = one(builder);
             builder.add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None).unwrap()[0]
@@ -3955,7 +4022,7 @@ mod tests {
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
         let load = load_with_mask(&call, negated_one);
-        assert_eq!(load.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        load.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -3969,19 +4036,19 @@ mod tests {
             let broadcast = ArrayOperation::Broadcast(BroadcastOperation::new(mask_type.clone(), vec![]));
             builder.add_instruction(broadcast, vec![], vec![scalar], None).unwrap()[0]
         });
-        assert_eq!(full.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        full.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let empty = store_with_mask(&call, |builder| broadcast_mask(builder, false, mask_type.clone()));
         assert_eq!(
             empty.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
         let load = load_with_mask(&call, |builder| broadcast_mask(builder, false, mask_type.clone()));
-        assert_eq!(load.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        load.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let negated = store_with_mask(&call, |builder| {
             let mask = broadcast_mask(builder, false, mask_type.clone());
             builder.add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None).unwrap()[0]
         });
-        assert_eq!(negated.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        negated.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         // A length-one vector still has rank one. Only a scalar broadcast establishes a uniform mask.
         let vector = store_with_mask(&call, |builder| {
@@ -4022,7 +4089,7 @@ mod tests {
                     .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[1], value, mask], None)
                     .unwrap();
             });
-            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+            body.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
         }
     }
 
@@ -4054,7 +4121,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -4099,7 +4166,7 @@ mod tests {
 
         // A loop-invariant true mask covers the output in the condition and disables the scratch load in the body.
         let invariant = masked_loop(false, true);
-        assert_eq!(invariant.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        invariant.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         // A changing mask proves neither that the store covers the output nor that the load skips scratch.
         let changing = masked_loop(true, false);
@@ -4167,7 +4234,7 @@ mod tests {
             }),
         );
         let complete = masked_body(vec![true, true]);
-        assert_eq!(complete.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        complete.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -4182,7 +4249,7 @@ mod tests {
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![output, value, mask], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -4300,7 +4367,7 @@ mod tests {
             })
         };
         let matching = view_body(second_slice.clone());
-        assert_eq!(matching.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        matching.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let mismatched = view_body(first_slice.clone());
         assert_eq!(
             mismatched.entry_region_ref().validate_kernel_initialization(&call, 0),
@@ -4327,7 +4394,7 @@ mod tests {
 
         // Discarding the old value makes the swap a pure store. Using it requires an initialized window.
         let dead = swap(false);
-        assert_eq!(dead.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        dead.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let live = swap(true);
         let region = live.entry_region_ref().id();
         assert_eq!(
@@ -4358,9 +4425,9 @@ mod tests {
             })
         };
         let forward = stores(false);
-        assert_eq!(forward.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        forward.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let reversed = stores(true);
-        assert_eq!(reversed.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        reversed.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -4387,7 +4454,7 @@ mod tests {
                     }
                 }
             });
-            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+            body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         }
     }
 
@@ -4546,7 +4613,7 @@ mod tests {
 
         // Both branches must resolve the mask to the reference they update, even for identical windows.
         let matching = forwarded(0);
-        assert_eq!(matching.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        matching.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let mismatched = forwarded(1);
         assert_eq!(
             mismatched.entry_region_ref().validate_kernel_initialization(&call, 0),
@@ -4597,7 +4664,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -4631,7 +4698,7 @@ mod tests {
 
         // Only a mask carried unchanged still describes the window in the condition.
         let invariant = masked_loop(false);
-        assert_eq!(invariant.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        invariant.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let changing = masked_loop(true);
         assert_eq!(
             changing.entry_region_ref().validate_kernel_initialization(&call, 0),
@@ -4683,7 +4750,7 @@ mod tests {
 
         // Changing even one mask loses the proof that the two writes initialize all of scratch.
         let invariant = masked_loop(false);
-        assert_eq!(invariant.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        invariant.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let changing = masked_loop(true);
         let entry = changing.entry_region_ref();
         let region = entry.instructions()[3].regions()[1];
@@ -4773,7 +4840,7 @@ mod tests {
         }
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
         let body = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 3], vec![]).unwrap();
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -4879,9 +4946,9 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_async_copy() {
         let call = call(2, 2, 1);
         let body = copy_body(&call, None, true);
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
         let body = copy_body(&call, Some((true, false)), true);
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -4939,7 +5006,7 @@ mod tests {
             .unwrap()[0];
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, copied], None).unwrap();
         let body = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 2], vec![]).unwrap();
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -5012,7 +5079,7 @@ mod tests {
                 builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, loaded], None).unwrap();
             })
         };
-        assert_eq!(partial_copy(0).entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        partial_copy(0).entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
         let uncopied = partial_copy(1);
         let region = uncopied.entry_region_ref();
         assert_eq!(
@@ -5118,7 +5185,7 @@ mod tests {
         builder.add_instruction(WindowMaskOperation::new(), vec![], vec![source], None).unwrap();
         builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
         let body = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 2], vec![]).unwrap();
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -5196,7 +5263,7 @@ mod tests {
             builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 2], vec![]).unwrap()
         };
         let waited = branch_body(true);
-        assert_eq!(waited.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        waited.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
         let unwaited = branch_body(false);
         let region = unwaited.entry_region_ref();
         let branch = region.instructions()[3].regions()[0];
@@ -5273,7 +5340,7 @@ mod tests {
             })
         };
         let inactive = body(false);
-        assert_eq!(inactive.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+        inactive.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
 
         let active = body(true);
         let region = active.entry_region_ref();
@@ -5346,7 +5413,7 @@ mod tests {
                 builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap()[0];
             builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
             let body = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 2], vec![]).unwrap();
-            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+            body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
         }
     }
 
@@ -5411,7 +5478,7 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_extension_classification() {
         let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let synchronous = extension_body(TestExtension::Synchronous, None);
-        assert_eq!(synchronous.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+        synchronous.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
 
         let missing = extension_body(TestExtension::HiddenKey { key: 0, exact: false }, None);
         assert_eq!(
@@ -5473,7 +5540,7 @@ mod tests {
             let value = builder.add_constant(contents(&call));
             builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![alias, value], None).unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
 
         let empty = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         for (operation, message) in [
@@ -5625,7 +5692,7 @@ mod tests {
         let empty = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let token = Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap();
         let idle = extension_body(DeclarationExtension::SynchronousNonAccess, Some(token));
-        assert_eq!(idle.entry_region_ref().validate_kernel_initialization(&empty, 1), Ok(()));
+        idle.entry_region_ref().validate_kernel_initialization(&empty, 1).unwrap();
 
         let call = call(2, 2, 1);
         let pending = pending_token_body(&call, DeclarationExtension::SynchronousNonAccess);
@@ -5772,7 +5839,7 @@ mod tests {
             });
         }
         COUNTED_SEMANTICS.with(|count| count.set(0));
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
         assert_eq!(COUNTED_SEMANTICS.with(Cell::get), 1);
     }
 
@@ -5836,7 +5903,7 @@ mod tests {
             );
 
             let initialized = overlapping_copy_body(&call, 3, source_first);
-            assert_eq!(initialized.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+            initialized.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
         }
     }
 
@@ -5851,7 +5918,7 @@ mod tests {
                 add_copy_into(builder, source_first, (source, None), (source, None));
                 add_copy_into(builder, source_first, (inputs[0], None), (source, None));
             });
-            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+            body.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
         }
     }
 
@@ -5909,7 +5976,7 @@ mod tests {
                     token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 1), output_index: 0 },
                 }),
             };
-            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 1), expected);
+            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 1).map(drop), expected);
         }
     }
 
@@ -5918,7 +5985,7 @@ mod tests {
         // Repeated reads of the source are legal. The wait publishes the destination before it is read.
         let call = call(1, 1, 1);
         let initialized = async_update_body(&call, true, |_, _, _| {});
-        assert_eq!(initialized.entry_region_ref().validate_kernel_initialization(&call, 1), Ok(()));
+        initialized.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
 
         // The update reads its source as soon as it starts.
         let missing = async_update_body(&call, false, |_, _, _| {});
@@ -6001,7 +6068,7 @@ mod tests {
                 let predicate = builder.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
                 add_reference_condition(builder, predicate, inputs[0], branches);
             });
-            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), expected);
+            assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64).map(drop), expected);
         }
     }
 
@@ -6031,7 +6098,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -6103,7 +6170,7 @@ mod tests {
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
         let condition_writes = zero_iteration_loop(&call, true, Some(1));
-        assert_eq!(condition_writes.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        condition_writes.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -6179,12 +6246,12 @@ mod tests {
         // A singleton axis has no later step, so its only coordinate is known without a case split.
         let call = carried_call(&[(1, GridExecution::Sequential)]);
         let body = carried_body(&call, 0, false);
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         // A longer axis still requires just two analyses, one for the first step and one for all later steps.
         let call = carried_call(&[(100, GridExecution::Sequential)]);
         let body = carried_body(&call, 0, false);
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 }),
@@ -6209,7 +6276,7 @@ mod tests {
         });
         let call = mapped_call(grid, parameters.to_vec(), vec![]).unwrap();
         let carry_axes = two_axis_accumulation(&call, [0, 1]);
-        assert_eq!(carry_axes.entry_region_ref().validate_kernel_initialization(&call, 4), Ok(()));
+        carry_axes.entry_region_ref().validate_kernel_initialization(&call, 4).unwrap();
         assert_eq!(
             carry_axes.entry_region_ref().validate_kernel_initialization(&call, 3),
             Err(KernelInitializationError::QualificationLimit { programs: 4, maximum: 3 }),
@@ -6344,7 +6411,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
     }
 
     #[test]
@@ -6384,14 +6451,14 @@ mod tests {
                 .add_instruction(operation, vec![condition, loop_body], vec![output, coordinate, zero], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_while_requires_invariant_predicate() {
         let call = carried_call(&[(3, GridExecution::Sequential)]);
         let forwarded = loop_with_carried_predicate(&call, false);
-        assert_eq!(forwarded.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+        forwarded.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
 
         let mutated = loop_with_carried_predicate(&call, true);
         let region = mutated.entry_region_ref();
@@ -6476,7 +6543,7 @@ mod tests {
         // When a program runs, the first step must initialize the output before accumulating into it.
         let non_empty = carried_call(&[(1, GridExecution::Parallel), (3, GridExecution::Sequential)]);
         let early = carried_body(&non_empty, 0, false);
-        assert_eq!(early.entry_region_ref().validate_kernel_initialization(&non_empty, 2), Ok(()));
+        early.entry_region_ref().validate_kernel_initialization(&non_empty, 2).unwrap();
         let late = carried_body(&non_empty, 1, false);
         let region = late.entry_region_ref().id();
         assert_eq!(
@@ -6520,7 +6587,7 @@ mod tests {
 
         let empty = call(0, 0, 0);
         let body = freeze_scratch(&empty);
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&empty, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&empty, 64).unwrap();
     }
 
     #[test]
@@ -6777,7 +6844,7 @@ mod tests {
                 .add_instruction(ReferenceAddUpdateOperation::new(), vec![], vec![output, step], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
 
         // A reference allocated inside the branch still needs its own initializing write.
         let body = body_with_untaken_branch(&call, |builder, output, _| {
@@ -6868,7 +6935,7 @@ mod tests {
 
         // Negation turns a false base mask into a full store. A true base mask leaves scratch unwritten.
         let initialized = shared_calls_body(false, false);
-        assert_eq!(initialized.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        initialized.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         for (first_base, second_base) in [(false, true), (true, false)] {
             let rejected = shared_calls_body(first_base, second_base);
             let entry = rejected.entry_region_ref();
@@ -6919,7 +6986,7 @@ mod tests {
 
         let empty = carried_axes_call(0);
         let empty_body = build_body::<NoKernelExtension>(&empty, |_, _| {});
-        assert_eq!(empty_body.entry_region_ref().validate_kernel_initialization(&empty, 0), Ok(()));
+        empty_body.entry_region_ref().validate_kernel_initialization(&empty, 0).unwrap();
 
         // Even without a body analysis, the first output needs a covering window when it contains an element.
         let uncovered = carried_axes_call(1);
@@ -6953,19 +7020,19 @@ mod tests {
             non_empty_body.entry_region_ref().validate_kernel_initialization(&non_empty, 0),
             Err(KernelInitializationError::QualificationLimit { programs: 1, maximum: 0 }),
         );
-        assert_eq!(non_empty_body.entry_region_ref().validate_kernel_initialization(&non_empty, 1), Ok(()));
+        non_empty_body.entry_region_ref().validate_kernel_initialization(&non_empty, 1).unwrap();
 
         let empty = call(0, 0, 0);
         assert_eq!(empty.parameters()[0].mapping().tiling_axes(), None);
         let empty_body = build_body::<NoKernelExtension>(&empty, |_, _| {});
-        assert_eq!(empty_body.entry_region_ref().validate_kernel_initialization(&empty, 0), Ok(()));
+        empty_body.entry_region_ref().validate_kernel_initialization(&empty, 0).unwrap();
     }
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_separable_tiling_does_not_enumerate() {
         let call = call(1_000_000, 1, 1_000_000);
         let body = write_body(&call);
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -7015,7 +7082,7 @@ mod tests {
         // Independent coordinates cover the whole matrix without enumeration.
         let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
         let (separable_call, separable) = writes(grid, 1);
-        assert_eq!(separable.entry_region_ref().validate_kernel_initialization(&separable_call, 0), Ok(()));
+        separable.entry_region_ref().validate_kernel_initialization(&separable_call, 0).unwrap();
 
         // Reusing the row coordinate for the column writes only the diagonal. Enumeration exposes the missing cells.
         let (diagonal_call, diagonal) = writes(Grid::new(vec![GridAxis::parallel(2)]).unwrap(), 0);
@@ -7087,7 +7154,7 @@ mod tests {
             store.entry_region_ref().validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 }),
         );
-        assert_eq!(store.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+        store.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
 
         // A read-write parameter used only for loads qualifies without enumeration. The load still needs a mask.
         let masked = build_body::<NoKernelExtension>(&call, |builder, inputs| {
@@ -7097,7 +7164,7 @@ mod tests {
                 .add_instruction(MaskedLoadOperation::new(), vec![], vec![inputs[0], mask, other], None)
                 .unwrap();
         });
-        assert_eq!(masked.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        masked.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let unmasked = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap();
         });
@@ -7149,7 +7216,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], update], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -7188,11 +7255,11 @@ mod tests {
             writes.entry_region_ref().validate_kernel_initialization(&reversed, 1),
             Err(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 }),
         );
-        assert_eq!(writes.entry_region_ref().validate_kernel_initialization(&reversed, 2), Ok(()));
+        writes.entry_region_ref().validate_kernel_initialization(&reversed, 2).unwrap();
 
         // A read-write array can retain a third column from its input, but parallel writes must remain disjoint.
         let (partial, writes) = columns(3, 1);
-        assert_eq!(writes.entry_region_ref().validate_kernel_initialization(&partial, 2), Ok(()));
+        writes.entry_region_ref().validate_kernel_initialization(&partial, 2).unwrap();
         let (overlapping, writes) = columns(3, 2);
         assert_eq!(
             writes.entry_region_ref().validate_kernel_initialization(&overlapping, 2),
@@ -7219,14 +7286,14 @@ mod tests {
         let empty = call(0, 1, 0);
         assert_eq!(empty.parameters()[0].mapping().tiling_axes(), Some(vec![Some(0)]));
         let empty_body = build_body::<NoKernelExtension>(&empty, |_, _| {});
-        assert_eq!(empty_body.entry_region_ref().validate_kernel_initialization(&empty, 64), Ok(()));
+        empty_body.entry_region_ref().validate_kernel_initialization(&empty, 64).unwrap();
     }
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_masked_policy_and_overlapping_windows() {
         let masked = masked_call(4, 2, 2, KernelParameterAccess::WriteOnly);
         let masked_body = write_body(&masked);
-        assert_eq!(masked_body.entry_region_ref().validate_kernel_initialization(&masked, 64), Ok(()));
+        masked_body.entry_region_ref().validate_kernel_initialization(&masked, 64).unwrap();
 
         // Both parallel points write the first two elements. The race takes precedence over missing coverage.
         let overlapping = mapped_call(
@@ -7255,9 +7322,9 @@ mod tests {
         for separable in [true, false] {
             let call = repeated_call(&[GridExecution::Sequential], separable);
             let writes = repeated_body(&call, &[ReferenceAccessMode::Write, ReferenceAccessMode::Write]);
-            assert_eq!(writes.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+            writes.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
             let accumulation = repeated_body(&call, &[ReferenceAccessMode::Accumulate]);
-            assert_eq!(accumulation.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+            accumulation.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
             let parallel = repeated_call(&[GridExecution::Parallel], separable);
             let writes = repeated_body(&parallel, &[ReferenceAccessMode::Write]);
             assert_eq!(
@@ -7272,7 +7339,7 @@ mod tests {
         for separable in [true, false] {
             let call = repeated_call(&[GridExecution::Parallel], separable);
             let atomic = repeated_body(&call, &[ReferenceAccessMode::AtomicAccumulate]);
-            assert_eq!(atomic.entry_region_ref().validate_kernel_initialization(&call, 2), Ok(()));
+            atomic.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
             let mixed = repeated_body(&call, &[ReferenceAccessMode::Read, ReferenceAccessMode::AtomicAccumulate]);
             assert_eq!(
                 mixed.entry_region_ref().validate_kernel_initialization(&call, 2),
@@ -7298,7 +7365,7 @@ mod tests {
                 .add_instruction(ReferenceAddUpdateOperation::new(), vec![], vec![inputs[0], update], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
 
     #[test]
@@ -7335,7 +7402,7 @@ mod tests {
             })),
         );
         let valid_read = read(element(0));
-        assert_eq!(valid_read.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        valid_read.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let padding_read = read(element(1));
         assert_eq!(
             padding_read.entry_region_ref().validate_kernel_initialization(&call, 0),
@@ -7361,7 +7428,7 @@ mod tests {
             })
         };
         let dead_swap = swap(vec![], false);
-        assert_eq!(dead_swap.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        dead_swap.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let live_swap = swap(vec![], true);
         assert_eq!(
             live_swap.entry_region_ref().validate_kernel_initialization(&call, 0),
@@ -7370,7 +7437,7 @@ mod tests {
             })),
         );
         let valid_swap = swap(element(0), true);
-        assert_eq!(valid_swap.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        valid_swap.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
@@ -7404,7 +7471,7 @@ mod tests {
             })),
         );
         let (exact_call, exact) = dynamic_read(4);
-        assert_eq!(exact.entry_region_ref().validate_kernel_initialization(&exact_call, 0), Ok(()));
+        exact.entry_region_ref().validate_kernel_initialization(&exact_call, 0).unwrap();
     }
 
     #[test]
@@ -7439,13 +7506,13 @@ mod tests {
                 .add_instruction(MaskedLoadOperation::new(), vec![], vec![reference, mask, other], None)
                 .unwrap();
         });
-        assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 0), Ok(()));
+        body.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
-    fn test_may_exceed_qualification_limit() {
+    fn test_kernel_call_operation_may_exceed_qualification_limit() {
         // A separable tiling can qualify without enumerating even a large launch.
-        assert!(!may_exceed_qualification_limit(&call(1_000_000, 1, 1_000_000), 0));
+        assert!(!call(1_000_000, 1, 1_000_000).may_exceed_qualification_limit(0));
 
         let non_separable_write_window = ParameterWindow::ElementStarts {
             block_shape: vec![2],
@@ -7466,9 +7533,9 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(may_exceed_qualification_limit(&non_separable_write_only, 0));
-        assert!(may_exceed_qualification_limit(&non_separable_write_only, 1));
-        assert!(!may_exceed_qualification_limit(&non_separable_write_only, 2));
+        assert!(non_separable_write_only.may_exceed_qualification_limit(0));
+        assert!(non_separable_write_only.may_exceed_qualification_limit(1));
+        assert!(!non_separable_write_only.may_exceed_qualification_limit(2));
 
         // The same windows defer qualification until the launch is fully specialized.
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
@@ -7482,7 +7549,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(!may_exceed_qualification_limit(&dynamic_call, 0));
+        assert!(!dynamic_call.may_exceed_qualification_limit(0));
 
         let prefetched_call = mapped_call(
             Grid::new(vec![GridAxis::parallel(4)]).unwrap(),
@@ -7494,7 +7561,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
-        assert!(!may_exceed_qualification_limit(&prefetched_call, 0));
+        assert!(!prefetched_call.may_exceed_qualification_limit(0));
 
         // Empty static grids run no programs and analyze no carry cases.
         let empty_call = mapped_call(
@@ -7507,11 +7574,11 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(!may_exceed_qualification_limit(&empty_call, 0));
+        assert!(!empty_call.may_exceed_qualification_limit(0));
     }
 
     #[test]
-    fn test_may_exceed_qualification_limit_affine_windows() {
+    fn test_kernel_call_operation_may_exceed_qualification_limit_affine_windows() {
         // Affine `ReadOnly` windows and separated affine `ReadWrite` windows qualify at `maximum_programs = 0`.
         let separated_affine = mapped_call(
             Grid::new(vec![GridAxis::parallel(100), GridAxis::sequential(2)]).unwrap(),
@@ -7544,7 +7611,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(!may_exceed_qualification_limit(&separated_affine, 0));
+        assert!(!separated_affine.may_exceed_qualification_limit(0));
 
         // Unordered non-empty affine `ReadWrite` windows require enumeration above `maximum_programs`, whereas empty
         // windows do not.
@@ -7562,8 +7629,8 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(may_exceed_qualification_limit(&unordered_affine_read_write, 3));
-        assert!(!may_exceed_qualification_limit(&unordered_affine_read_write, 4));
+        assert!(unordered_affine_read_write.may_exceed_qualification_limit(3));
+        assert!(!unordered_affine_read_write.may_exceed_qualification_limit(4));
 
         let empty_affine_read_write = mapped_call(
             Grid::new(vec![GridAxis::parallel(4)]).unwrap(),
@@ -7579,15 +7646,15 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(!may_exceed_qualification_limit(&empty_affine_read_write, 0));
+        assert!(!empty_affine_read_write.may_exceed_qualification_limit(0));
     }
 
     #[test]
-    fn test_may_exceed_qualification_limit_carry_axes() {
+    fn test_kernel_call_operation_may_exceed_qualification_limit_carry_axes() {
         let single_carry = carried_call(&[(10, GridExecution::Sequential)]);
-        assert!(may_exceed_qualification_limit(&single_carry, 0));
-        assert!(may_exceed_qualification_limit(&single_carry, 1));
-        assert!(!may_exceed_qualification_limit(&single_carry, 2));
+        assert!(single_carry.may_exceed_qualification_limit(0));
+        assert!(single_carry.may_exceed_qualification_limit(1));
+        assert!(!single_carry.may_exceed_qualification_limit(2));
 
         let two_carries = mapped_call(
             Grid::new(vec![GridAxis::sequential(2); 2]).unwrap(),
@@ -7614,8 +7681,8 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert!(may_exceed_qualification_limit(&two_carries, 3));
-        assert!(!may_exceed_qualification_limit(&two_carries, 4));
+        assert!(two_carries.may_exceed_qualification_limit(3));
+        assert!(!two_carries.may_exceed_qualification_limit(4));
     }
 
     #[test]

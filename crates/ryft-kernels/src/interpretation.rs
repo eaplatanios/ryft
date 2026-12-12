@@ -120,6 +120,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::rc::Rc;
 
+use thiserror::Error;
+
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, AttachedRegions, Complex, Context, DataType,
@@ -128,11 +130,11 @@ use ryft_core::{
     ReferenceError, ReferenceId, ReferenceWriteOperation, RegionDriver, RegionInterpreter, RegionRef, TypeError, Typed,
     TypedProgram, ValueResolution, WeakReference, validated_reference_access_descriptors,
 };
-use thiserror::Error;
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelParameter};
 use crate::initialization::{
-    KernelInitializationError, is_unsupported_portable_operation, slice_axes_overlap, validated_kernel_references,
+    KernelInitializationError, RegionRefKernelInitializationExtension, is_unsupported_portable_operation,
+    slice_axes_overlap,
 };
 use crate::mappings::BoundaryPolicy;
 use crate::memory::{KernelMemoryError, MaskedStoreOperation, WINDOW_MASK_OPERATION_NAME};
@@ -818,7 +820,8 @@ impl KernelCallOperation {
                         maximum,
                     }));
                 }
-                let references = validated_kernel_references(body, self, options.qualification_budget)
+                let references = body
+                    .validate_kernel_initialization(self, options.qualification_budget)
                     .map_err(ProgramError::custom)?;
                 generated_points = points;
                 (&mut generated_points, Rc::new(references))
@@ -1141,7 +1144,8 @@ impl<'o> ScheduledReplay<'o> {
 
 /// Internal configuration for one host kernel execution after scalar prefetch specialization.
 struct KernelExecutionOptions<'o> {
-    /// Qualification budget passed to [`validated_kernel_references`] when `scheduled` is [`None`].
+    /// Qualification budget passed to [`RegionRefKernelInitializationExtension::validate_kernel_initialization`]
+    /// when `scheduled` is [`None`].
     qualification_budget: usize,
 
     /// Optional hard cap on total grid points enforced before qualification with

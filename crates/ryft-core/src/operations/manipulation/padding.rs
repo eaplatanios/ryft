@@ -1567,7 +1567,7 @@ impl Pad for Array {
         let padding_addressing = ArrayAddressing::new(padding_value.r#type().into_owned())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
         let padding_bytes = &padding_value.storage_bytes()[padding_addressing.byte_range_for_flat_index(0)];
-        let mut bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut bytes = output_addressing.allocate_storage()?;
 
         // Structural-zero arrays have no element bytes, even when their logical shape is enormous.
         // Empty outputs likewise need no coordinate traversal or fill operation.
@@ -3849,6 +3849,20 @@ mod tests {
             ),
             Err(ProgramError::Type(TypeError::invalid(format!(
                 "`{PAD_OPERATION_NAME}` padding value must be a scalar but has type `f64[1]`",
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_array_pad_exceeds_host_capacity() {
+        // The byte count fits in `usize` but exceeds the maximum capacity of a host byte vector.
+        let extent = isize::MAX as usize / size_of::<i32>() + 1;
+        let input = Array::vector(vec![1i32]).unwrap();
+        let padding = Array::scalar(0i32).unwrap();
+        assert_eq!(
+            input.pad(&padding, &[0], &[(extent - 1) as i64], &[0]),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "array type `i32[{extent}]` requires more storage bytes than the host can allocate",
             )))),
         );
     }

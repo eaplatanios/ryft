@@ -532,6 +532,7 @@ where
                 message: format!("kernel operation `{}` must be batched through its complete kernel call", self.name()),
             });
         };
+        call.validate_region_count(driver.region_count())?;
         let definition = definition_from_body(call, driver.region(0)?).map_err(|error| match error {
             KernelError::Program(error) => error,
             error => ProgramError::custom(error),
@@ -2198,9 +2199,9 @@ mod tests {
         TransferToMemoryOperation, WhileOperation,
     };
     use ryft_kernels::{
-        BlockMapping, BoundaryPolicy, Grid, GridAxis, KernelCallContext, KernelCompilationError, KernelParameter,
-        MappingExpression, ParameterWindow, TileLoadOperation, call_kernel_in, mapped_call, scratch,
-        whole_array_parameter,
+        BlockMapping, BoundaryPolicy, Grid, GridAxis, KERNEL_CALL_OPERATION_NAME, KernelCallContext,
+        KernelCompilationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, call_kernel_in,
+        mapped_call, scratch, whole_array_parameter,
     };
     use ryft_mlir::dialects::stable_hlo;
     use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue};
@@ -3541,6 +3542,27 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_batch_rejects_extra_regions() {
+        let definition = differentiable_definition();
+        let body = Arc::new(stage_body(&definition).unwrap());
+        let callees = [body.clone(), body];
+        let regions = AttachedRegions::Callees(&callees);
+        let driver = RecursiveBatchingDriver::new(&regions);
+        let parent = TracingContext::<Constant, Operation>::new();
+        let extent = parent.constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
+        let value = parent.input(Type::Array(ArrayType::new_static(DataType::F32, [3])));
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
+        let operation = KernelOperation::call(definition.operation().clone());
+        let input = ArrayIrBatch::new(value, Some(0)).unwrap();
+        assert_eq!(
+            operation.batch(&context, &driver, &[input]).map(|_| ()),
+            Err(BatchingError::Program(ProgramError::MalformedProgram(format!(
+                "operation `{KERNEL_CALL_OPERATION_NAME}` declares 1 region slots but 2 regions were attached",
+            )))),
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_batch_replicated_atomic_read_write() {
         // Every batch item accumulates atomically into its own copy of the replicated accumulator, which batching
         // broadcasts to a leading batch axis.
@@ -4328,6 +4350,19 @@ mod tests {
             Err(BatchingError::UnsupportedOperation { message })
                 if message == "kernel batch axis is placed on `{'x', 'y'}`, which mixes explicit and manual mesh axes",
         ));
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_sharded_extent_mismatch() {
+        // The enclosing batch has four items. Check its global extent before deriving a per-device grid.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]).unwrap();
+        let packed = ArrayType::new_static(DataType::F32, [3, 6]).with_sharding(sharding).unwrap();
+        assert_eq!(
+            batch_packed(&item_copy_definition(false), packed, vec![]).map(|_| ()),
+            Err(BatchingError::MismatchedBatchSizes { expected: 4, actual: 6 }),
+        );
     }
 
     #[test]

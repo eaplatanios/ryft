@@ -1079,10 +1079,10 @@ mod tests {
     use crate::authoring::{tiled_call, whole_array_parameter};
     use crate::calls::{KernelCallOperation, KernelDefinition};
     use crate::grids::Grid;
-    use crate::initialization::KernelInitializationError;
+    use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
     use crate::mappings::BlockMappingError;
     use crate::operations::KernelOperation;
-    use crate::validation::{KernelParameterAccess, RegionRefKernelValidationExtension};
+    use crate::validation::KernelParameterAccess;
 
     use super::*;
 
