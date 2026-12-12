@@ -52,7 +52,7 @@
 //!
 //! When forming a batch, [`prepare_batched_inputs`] broadcasts replicated inputs of mutated read-write parameters
 //! along a leading batch axis so that each item updates its own copy. After binding the call in the parent context,
-//! [`PreparedKernelBatch::finish_outputs`] propagates batch axis sharding to write-only outputs over the shared mesh.
+//! [`PreparedKernelBatch::batch_outputs`] propagates batch axis sharding to write-only outputs over the shared mesh.
 //! Kernel-specific body operations can only be batched as part of their complete kernel call.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -412,11 +412,9 @@ where
             &prepared.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
 
-        prepared.finish_outputs(context.parent(), &definition, &axes, values)
+        prepared.batch_outputs(context.parent(), &definition, &axes, values)
     }
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// Packed input carriers, optional explicit batch extent, shared mesh, and reconciled batch axis sharding produced by
 /// [`prepare_batched_inputs`].
@@ -484,9 +482,9 @@ impl<V: Value<Type = ArrayIrType>> PreparedKernelBatch<V> {
     ///
     /// Returns [`BatchingError::MisalignedBatchAxes`] when `axes` does not match the non-read-only parameter count of
     /// `definition` or when constructing the target output sharding fails, [`BatchingError::Program`] when `values`
-    /// does not match that output count, [`BatchingError::Type`] when an output is not an array, and the
-    /// errors of binding any output reshard or broadcast or constructing [`ArrayIrBatch`] carriers otherwise.
-    pub fn finish_outputs<C: Context<Type = ArrayIrType, Value = V>, Extension: KernelExtension>(
+    /// does not match that output count, [`BatchingError::Type`] when an output is not an array, and the errors of
+    /// binding any output reshard or broadcast or constructing [`ArrayIrBatch`] carriers otherwise.
+    pub fn batch_outputs<C: Context<Type = ArrayIrType, Value = V>, Extension: KernelExtension>(
         self,
         context: &C,
         definition: &KernelDefinition<Extension>,
@@ -501,12 +499,15 @@ impl<V: Value<Type = ArrayIrType>> PreparedKernelBatch<V> {
         let output_count = call.parameter_output_types().count();
         if axes.len() != output_count {
             return Err(BatchingError::MisalignedBatchAxes {
-                message: format!("expected {output_count} output batch axes but got {}", axes.len()),
+                message: format!("expected {} output batch axes but got {}", output_count, axes.len()),
             });
         }
+
         check_count!("output", values, output_count, ProgramError);
+
         let outputs =
             call.parameters().iter().filter(|parameter| parameter.access() != KernelParameterAccess::ReadOnly);
+
         values
             .into_iter()
             .zip(axes)
@@ -520,6 +521,7 @@ impl<V: Value<Type = ArrayIrType>> PreparedKernelBatch<V> {
 
                 // A read-write result already carries the placement of its packed input.
                 let batch_axis = BatchAxis::from_optional_position(axis);
+
                 if access == KernelParameterAccess::WriteOnly
                     && let Some(mesh) = &self.mesh
                     && !matches!(self.axis_sharding, ShardingDimension::Replicated)
@@ -528,8 +530,10 @@ impl<V: Value<Type = ArrayIrType>> PreparedKernelBatch<V> {
                     if let (_, Some(position)) = output_type.normalize_batch_axis(batch_axis)? {
                         dimensions[position] = self.axis_sharding.clone();
                     }
+
                     let sharding = Sharding::new(mesh.clone(), dimensions)
                         .map_err(|error| BatchingError::MisalignedBatchAxes { message: error.to_string() })?;
+
                     // A reshard cannot target a manual axis, including one introduced by a later batching level.
                     // An identity broadcast can carry the placement across those levels without changing the
                     // output shape or its existing manual variation.
@@ -540,27 +544,34 @@ impl<V: Value<Type = ArrayIrType>> PreparedKernelBatch<V> {
                                 .map_err(|error| BatchingError::MisalignedBatchAxes { message: error.to_string() })?,
                             None => sharding,
                         };
+
                         if output_type.sharding() == Some(&target) {
                             return ArrayIrBatch::new(value, batch_axis);
                         }
+
                         let output_axes = (0..output_type.rank()).collect();
                         let target_type = output_type
                             .clone()
                             .with_sharding(target)
                             .map_err(|error| BatchingError::MisalignedBatchAxes { message: error.to_string() })?;
+
                         ArrayOperation::Broadcast(BroadcastOperation::new(target_type, output_axes))
                     } else {
                         ArrayOperation::Reshard(ReshardOperation::new(sharding))
                     };
+
                     let mut placed = context.bind(operation, vec![], std::slice::from_ref(&value))?;
                     check_count!("output", placed, 1, ProgramError);
                     value = placed.remove(0);
                 }
+
                 ArrayIrBatch::new(value, batch_axis)
             })
             .collect::<Result<Vec<_>, _>>()
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Prepares the packed `inputs` of `definition` for batching over [`BatchingContext::axis_extent`]. [`KernelOperation`]
 /// and operation families that embed kernel calls share this preparation step.
@@ -3331,7 +3342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepared_kernel_batch_finish_outputs() {
+    fn test_prepared_kernel_batch_batch_outputs() {
         let definition = copy_definition();
         let context = batching_context(2);
         let varying_type = |shape: &[usize], dimensions| {
@@ -3368,7 +3379,7 @@ mod tests {
         let write_only = Array::from_elements(write_only_type, &[1f32, 2.0, 3.0, 4.0]).unwrap();
         let read_write = Array::from_elements(mapped_type, &[5f32, 6.0, 5.0, 6.0]).unwrap();
         assert_eq!(
-            prepared.finish_outputs(context.parent(), &batched, &axes, values),
+            prepared.batch_outputs(context.parent(), &batched, &axes, values),
             Ok(vec![
                 TestBatch::new(TestValue::Array(write_only), Some(0)).unwrap(),
                 TestBatch::new(TestValue::Array(read_write), Some(0)).unwrap(),
@@ -3377,23 +3388,23 @@ mod tests {
     }
 
     #[test]
-    fn test_prepared_kernel_batch_finish_outputs_counts() {
+    fn test_prepared_kernel_batch_batch_outputs_counts() {
         let parent = TestEagerContext::new();
         let definition = copy_definition();
         let prepared = replicated_copy_batch();
         let values = vec![TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()); 2];
         assert_eq!(
-            prepared.clone().finish_outputs(&parent, &definition, &[None], values),
+            prepared.clone().batch_outputs(&parent, &definition, &[None], values),
             Err(BatchingError::MisalignedBatchAxes { message: "expected 2 output batch axes but got 1".to_owned() }),
         );
         assert_eq!(
-            prepared.finish_outputs(&parent, &definition, &[None, None], vec![]),
+            prepared.batch_outputs(&parent, &definition, &[None, None], vec![]),
             Err(BatchingError::Program(ProgramError::InvalidOutputCount { expected: 2, actual: 0 })),
         );
     }
 
     #[test]
-    fn test_prepared_kernel_batch_finish_outputs_invalid_axis() {
+    fn test_prepared_kernel_batch_batch_outputs_invalid_axis() {
         let prepared = placed_copy_batch();
         let (batched, _) = copy_definition()
             .batched_inputs_unverified(prepared.inputs(), prepared.explicit_batch_size())
@@ -3402,32 +3413,32 @@ mod tests {
         let write_only = Array::from_elements(matrix.clone(), &[1f32, 2.0, 3.0, 4.0]).unwrap();
         let values = vec![TestValue::Array(write_only), prepared.inputs()[2].value().clone()];
         assert_eq!(
-            prepared.finish_outputs(&TestEagerContext::new(), &batched, &[Some(2), Some(0)], values),
+            prepared.batch_outputs(&TestEagerContext::new(), &batched, &[Some(2), Some(0)], values),
             Err(BatchingError::BatchAxisOutOfBounds { r#type: Box::new(matrix), axis: Axis::from(2) }),
         );
     }
 
     #[test]
-    fn test_prepared_kernel_batch_finish_outputs_non_array_write_only() {
+    fn test_prepared_kernel_batch_batch_outputs_non_array_write_only() {
         // Write-only values must be arrays even when the batch has no mesh placement.
         let values = vec![
             TestValue::Dimension(DimensionValue::constant(2).unwrap()),
             TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()),
         ];
         assert_eq!(
-            replicated_copy_batch().finish_outputs(&TestEagerContext::new(), &copy_definition(), &[None, None], values),
+            replicated_copy_batch().batch_outputs(&TestEagerContext::new(), &copy_definition(), &[None, None], values),
             Err(BatchingError::from(TypeError::invalid("kernel write-only output must be an array"))),
         );
     }
 
     #[test]
-    fn test_prepared_kernel_batch_finish_outputs_non_array_read_write() {
+    fn test_prepared_kernel_batch_batch_outputs_non_array_read_write() {
         let values = vec![
             TestValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()),
             TestValue::Dimension(DimensionValue::constant(2).unwrap()),
         ];
         assert_eq!(
-            replicated_copy_batch().finish_outputs(&TestEagerContext::new(), &copy_definition(), &[None, None], values),
+            replicated_copy_batch().batch_outputs(&TestEagerContext::new(), &copy_definition(), &[None, None], values),
             Err(BatchingError::from(TypeError::invalid("kernel read-write output must be an array"))),
         );
     }
