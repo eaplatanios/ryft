@@ -253,8 +253,6 @@ impl KernelInitializationError {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Checks definite initialization and launch safety for a [`RegionRef`] containing [`KernelOperation`]s.
 /// The analysis uses the concrete array constants and the memory semantics of each operation in the body.
 pub trait RegionRefKernelInitializationExtension {
@@ -307,7 +305,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             .static_extents()
             .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })?;
         let points = call.grid().points(&extents).map_err(KernelError::from)?;
-        let parameter_addressings = call
+        let parameter_addressing = call
             .parameters()
             .iter()
             .map(|declaration| ArrayAddressing::new(declaration.r#type().into_owned()))
@@ -333,8 +331,8 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
         // A write-only parameter carries its window when its separable mapping leaves exactly one varying grid axis
         // unused and that axis is sequential. Distinct coordinates on the used axes select disjoint windows, so all
-        // points sharing a window differ only in the carry coordinate. The sequential axis orders those points into a
-        // chain `k = 0, 1, 2, ...`.
+        // points sharing a window differ only in the carry coordinate. The sequential axis orders those points into
+        // a chain `k = 0, 1, 2, ...`.
         //
         // The body is analyzed once for every assignment of a first or a later case to each carry axis. In the first
         // case, the carry coordinate is zero and every parameter carried along that axis starts empty. In the later
@@ -364,54 +362,62 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                     maximum: maximum_programs,
                 });
             }
+
             // Assign bits in grid order so that parameters carried by the same axis always take the same case.
             for (position, axis) in carried_axes.into_iter().enumerate() {
                 carry_bits[axis] = 1 << position;
             }
+
             cases
         };
 
-        let body_addressings = call
+        let body_addressing = call
             .parameters()
             .iter()
             .map(|declaration| ArrayAddressing::new(declaration.referent_type().clone()))
             .collect::<Result<Vec<_>, _>>()?;
+
         let mut unmasked_accesses = Vec::new();
         for case in 0..cases {
             let later = |axis: usize| case & carry_bits[axis] != 0;
+
             let zero_coordinates = extents
                 .iter()
                 .enumerate()
                 .filter(|&(axis, &extent)| extent == 1 || (carry_bits[axis] != 0 && !later(axis)))
                 .map(|(axis, _)| ValueId::new(self.id(), self.input_ids()[call.parameters().len() + axis]))
                 .collect();
+
             let mut states = BTreeMap::new();
-            let mut addressings = BTreeMap::new();
+            let mut addressing_by_root = BTreeMap::new();
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
-                let addressing = body_addressings[parameter].clone();
+                let addressing = body_addressing[parameter].clone();
                 let count = addressing.element_count();
                 let empty = declaration.access() == KernelParameterAccess::WriteOnly
                     && !windows[parameter].carry_axis(declaration).is_some_and(later);
+
                 // A fully initialized nonempty array is represented by a single interval covering all its elements.
                 #[allow(clippy::single_range_in_vec_init)]
                 states.insert(root, if empty || count == 0 { vec![] } else { vec![0..count] });
-                addressings.insert(root, addressing);
+
+                addressing_by_root.insert(root, addressing);
             }
 
             let mut initialization =
-                Initialization::new(&references, &extensions, states, addressings, zero_coordinates, true);
+                Initialization::new(&references, &extensions, states, addressing_by_root, zero_coordinates, true);
             initialization.region(self, &BTreeMap::new())?;
 
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
-                let count = initialization.addressings[&root].element_count();
+                let count = initialization.addressing_by_root[&root].element_count();
                 if declaration.access() == KernelParameterAccess::WriteOnly
                     && !contains(&initialization.states[&root], &(0..count))
                 {
                     return Err(KernelInitializationError::IncompleteBody { parameter });
                 }
             }
+
             unmasked_accesses.extend(initialization.unmasked_accesses);
         }
 
@@ -422,7 +428,8 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             let mapping = declaration.mapping();
             let summary = references.parameter(parameter).unwrap();
             let non_atomic_mutable = summary.is_mutated() && !summary.is_atomic_only();
-            let addressing = &parameter_addressings[parameter];
+            let addressing = &parameter_addressing[parameter];
+
             // `KernelParameter::new` guarantees that every parameter has a static full array shape.
             let shape = addressing.r#type().static_shape().unwrap();
 
@@ -431,14 +438,17 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                     if declaration.access() == KernelParameterAccess::WriteOnly && addressing.element_count() != 0 {
                         return Err(KernelInitializationError::IncompleteOutput { parameter });
                     }
+
                     continue;
                 };
-                // Both proofs have monotone starts. Evaluating the maximal point checks bounds and arithmetic for
-                // the whole grid and gives the smallest valid masked extent along each axis.
+
+                // Both proofs have monotone starts. Evaluating the maximal point checks bounds and arithmetic for the
+                // whole grid and gives the smallest valid masked extent along each axis.
                 let last = evaluate_window(mapping, maximal_point, shape.dimensions())?;
                 if mapping.boundary_policy() == BoundaryPolicy::Masked {
                     valid_shapes.insert(root, last.valid_shape());
                 }
+
                 if matches!(windows[parameter], WindowQualification::Separable(WindowOrder::Unordered))
                     && non_atomic_mutable
                     && addressing.element_count() != 0
@@ -446,6 +456,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 {
                     return Err(KernelInitializationError::OverlappingWindows { parameter });
                 }
+
                 if declaration.access() == KernelParameterAccess::WriteOnly
                     && addressing.element_count() != 0
                     && last
@@ -456,6 +467,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 {
                     return Err(KernelInitializationError::IncompleteOutput { parameter });
                 }
+
                 continue;
             }
 
@@ -470,10 +482,12 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                         *valid = (*valid).min(axis.size());
                     }
                 }
+
                 // An empty window still restricts unmasked reads, but covers no elements and cannot overlap.
                 if window.valid_axes().iter().any(|axis| axis.size() == 0) {
                     continue;
                 }
+
                 if non_atomic_mutable {
                     for (previous_point, previous_window) in &previous_windows {
                         if !call.grid().points_are_ordered(previous_point, &point)
@@ -483,20 +497,24 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                         }
                     }
                 }
-                // Read-write inputs already cover the full array. Enumerating their individual rows can cost far
-                // more than enumerating the grid and contributes nothing to the output coverage proof.
+
+                // Read-write inputs already cover the full array. Enumerating their individual rows can cost far more
+                // than enumerating the grid and contributes nothing to the output coverage proof.
                 if declaration.access() == KernelParameterAccess::WriteOnly {
                     for range in logical_element_ranges(addressing, window.valid_axes())? {
                         insert(&mut covered, range);
                     }
                 }
+
                 if non_atomic_mutable {
                     previous_windows.push((point, window));
                 }
             }
+
             if let Some(valid_shape) = valid_shape {
                 valid_shapes.insert(root, valid_shape);
             }
+
             if declaration.access() == KernelParameterAccess::WriteOnly
                 && !contains(&covered, &(0..addressing.element_count()))
             {
@@ -519,18 +537,19 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
 impl KernelCallOperation {
     /// Returns whether static qualification of this call may exceed `maximum_programs` and fail with
-    /// [`KernelInitializationError::QualificationLimit`]. Calls with dynamic grids or prefetched scalars are
-    /// qualified after specialization.
-    ///
-    /// A consumer with a larger budget can uncover an initialization error that staging could not reach.
-    /// [`KernelCallOperation::effects`] therefore keeps an assertion on such a call even when its results are unused.
+    /// [`KernelInitializationError::QualificationLimit`]. Calls with dynamic grids or prefetched scalars are qualified
+    /// after specialization. A consumer with a larger budget can uncover an initialization error that staging could not
+    /// reach. [`KernelCallOperation::effects`] therefore keeps an assertion on such a call even when its results are
+    /// unused.
     pub(crate) fn may_exceed_qualification_limit(&self, maximum_programs: usize) -> bool {
         let Some(extents) = self.grid().static_extents().filter(|_| self.prefetch_types().is_empty()) else {
             return false;
         };
+
         let Ok(points) = self.grid().points(&extents) else {
             return false;
         };
+
         // Every carry axis has at least two coordinates, so even the full set of carry cases fits if the grid fits.
         if points.len() <= maximum_programs {
             return false;
@@ -544,16 +563,18 @@ impl KernelCallOperation {
             if matches!(qualification, WindowQualification::Enumerate) {
                 return true;
             }
+
             if let Some(axis) = qualification.carry_axis(declaration) {
                 carried_axes.insert(axis);
             }
         }
+
         carry_case_count(carried_axes.len()) > maximum_programs.max(1)
     }
 }
 
-/// Returns whether `operation` is an SPMD collective, explicit placement, or unresolved composite or region carrier
-/// that kernel initialization and interpretation never admit inside a kernel body.
+/// Returns whether `operation` is a Single Program Multiple Data (SPMD) collective, explicit placement, or unresolved
+/// composite or region carrier that kernel initialization and interpretation never admit inside a kernel body.
 pub(crate) fn is_unsupported_portable_operation(operation: &ArrayIrOperation<Array>) -> bool {
     matches!(
         operation,
@@ -607,6 +628,8 @@ pub(crate) fn slice_axes_overlap(first: &[ArraySliceAxis], second: &[ArraySliceA
 /// Validated memory timing and reference accesses of one extension instruction, in declaration order.
 type ExtensionDeclaration = (KernelExtensionMemorySemantics, Vec<(usize, ReferenceAccessMode)>);
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// Ordered coverage state, keyed by canonical roots after substituting the inputs of each particular attachment.
 struct Initialization<'o> {
     /// Canonical access and view analysis of the whole closure of the body.
@@ -618,8 +641,8 @@ struct Initialization<'o> {
     /// Definitely initialized logical intervals for every encountered root.
     states: BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
 
-    /// Checked static storage addressings used to interpret canonical selections for every encountered root.
-    addressings: BTreeMap<ReferenceRoot, ArrayAddressing>,
+    /// Checked static storage addressing used to interpret canonical selections for each reference root.
+    addressing_by_root: BTreeMap<ReferenceRoot, ArrayAddressing>,
 
     /// Ordinary reads and read-write accesses checked against actual launch validity after body initialization. Swaps
     /// lowered to stores never read, so they are not recorded.
@@ -643,13 +666,13 @@ struct Initialization<'o> {
 }
 
 impl<'o> Initialization<'o> {
-    /// Creates an initialization pass over `references` and `extensions` starting from `states` and `addressings`.
+    /// Creates an initialization pass over `references` and `extensions` with initial `states` and `addressing_by_root`.
     #[inline]
     fn new(
         references: &'o KernelReferenceSummary,
         extensions: &'o BTreeMap<InstructionId, ExtensionDeclaration>,
         states: BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
-        addressings: BTreeMap<ReferenceRoot, ArrayAddressing>,
+        addressing_by_root: BTreeMap<ReferenceRoot, ArrayAddressing>,
         zero_coordinates: BTreeSet<ValueId>,
         check_coverage: bool,
     ) -> Self {
@@ -657,7 +680,7 @@ impl<'o> Initialization<'o> {
             references,
             extensions,
             states,
-            addressings,
+            addressing_by_root,
             unmasked_accesses: Vec::new(),
             pending_copies: BTreeMap::new(),
             zero_coordinates,
@@ -710,7 +733,7 @@ impl<'o> Initialization<'o> {
                         let count = addressing.element_count();
                         #[allow(clippy::single_range_in_vec_init)]
                         self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
-                        self.addressings.insert(root, addressing);
+                        self.addressing_by_root.insert(root, addressing);
                     }
                     self.accesses(region, instruction_id, bindings, None, false)?;
                 }
@@ -718,7 +741,7 @@ impl<'o> Initialization<'o> {
                 KernelOperation::Scratch(operation) => {
                     let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.states.insert(root, Vec::new());
-                    self.addressings.insert(root, ArrayAddressing::new(operation.referent().clone())?);
+                    self.addressing_by_root.insert(root, ArrayAddressing::new(operation.referent().clone())?);
                 }
                 KernelOperation::TileLoad(_) => {
                     self.accesses(region, instruction_id, bindings, None, false)?;
@@ -743,7 +766,7 @@ impl<'o> Initialization<'o> {
                     let token = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.pending_copies
                         .insert(token, PendingCopy { accesses: reservations, protocol: None, committed: false });
-                    self.addressings.insert(token, ArrayAddressing::new(ArrayType::scalar(DataType::Token))?);
+                    self.addressing_by_root.insert(token, ArrayAddressing::new(ArrayType::scalar(DataType::Token))?);
                     #[allow(clippy::single_range_in_vec_init)]
                     self.states.insert(token, vec![0..1]);
                 }
@@ -893,7 +916,7 @@ impl<'o> Initialization<'o> {
         let saved_unmasked_count = self.unmasked_accesses.len();
         #[allow(clippy::single_range_in_vec_init)]
         for &root in saved_states.keys() {
-            let count = self.addressings[&root].element_count();
+            let count = self.addressing_by_root[&root].element_count();
             self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
         }
         self.region(branch, bindings)?;
@@ -993,7 +1016,7 @@ impl<'o> Initialization<'o> {
             .references
             .path(instruction_id, input_index)
             .unwrap()
-            .root_slice_axes(self.addressings[&root].r#type());
+            .root_slice_axes(self.addressing_by_root[&root].r#type());
         (root, axes)
     }
 
@@ -1001,7 +1024,7 @@ impl<'o> Initialization<'o> {
     /// is not statically known.
     fn whole(&self, root: ReferenceRoot) -> Vec<ArraySliceAxis> {
         // Every recorded root type is addressable, so its shape is static.
-        self.addressings[&root]
+        self.addressing_by_root[&root]
             .r#type()
             .static_shape()
             .unwrap()
@@ -1062,7 +1085,7 @@ impl<'o> Initialization<'o> {
         mode: ReferenceAccessMode,
         instruction_id: InstructionId,
     ) -> Result<(), KernelInitializationError> {
-        let addressing = &self.addressings[&root];
+        let addressing = &self.addressing_by_root[&root];
         for (&token, copy) in &self.pending_copies {
             for (reserved_root, axes, reserved_mode) in &copy.accesses {
                 let conflicts = *reserved_mode != ReferenceAccessMode::Read || mode != ReferenceAccessMode::Read;
@@ -1333,7 +1356,7 @@ impl<'o> Initialization<'o> {
                 && self
                     .references
                     .path(earlier_id, 0)
-                    .and_then(|path| path.root_slice_axes(self.addressings[&root].r#type()))
+                    .and_then(|path| path.root_slice_axes(self.addressing_by_root[&root].r#type()))
                     .is_some_and(|other_axes| other_axes == axes)
         })
     }
@@ -1377,7 +1400,7 @@ impl<'o> Initialization<'o> {
                         PendingCopy { accesses: reservations, protocol: Some(protocol), committed: false },
                     );
                 }
-                self.addressings.insert(root, ArrayAddressing::new(reference.referent().clone())?);
+                self.addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
                 self.states.insert(root, Vec::new());
             }
             KernelExtensionMemorySemantics::Commit { completion_input_index: input_index, protocol }
@@ -1390,7 +1413,7 @@ impl<'o> Initialization<'o> {
             KernelExtensionMemorySemantics::Release { input_index } => {
                 let value = ValueId::new(region.id(), instruction.inputs()[input_index]);
                 let (root, _) = self.selection(instruction_id, input_index, value, bindings);
-                if matches!(self.addressings[&root].r#type().data_type(), DataType::Token | DataType::Zero) {
+                if matches!(self.addressing_by_root[&root].r#type().data_type(), DataType::Token | DataType::Zero) {
                     return Err(KernelInitializationError::InvalidExtension {
                         instruction: instruction_id,
                         message: "release requires a physical non-token allocation".to_owned(),
@@ -1439,7 +1462,7 @@ impl<'o> Initialization<'o> {
             let Some(axes) = axes else {
                 continue;
             };
-            let addressing = &self.addressings[&root];
+            let addressing = &self.addressing_by_root[&root];
             // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
             let state = self.states.get_mut(&root).unwrap();
             for range in logical_element_ranges(addressing, &axes)? {
@@ -1500,7 +1523,7 @@ impl<'o> Initialization<'o> {
                     let whole = self.whole(root);
                     self.unmasked_accesses.push((root, instruction.operation().name(), whole));
                 }
-                let count = self.addressings[&root].element_count();
+                let count = self.addressing_by_root[&root].element_count();
                 if count != 0 {
                     self.validate_reservations(root, &(0..count), access.mode(), instruction_id)?;
                 }
@@ -1526,7 +1549,7 @@ impl<'o> Initialization<'o> {
                     || mask.is_none_or(|mask| {
                         self.writes_whole_selection(region, instruction_id, mask, root, &axes, bindings)
                     }));
-            let addressing = &self.addressings[&root];
+            let addressing = &self.addressing_by_root[&root];
             let mut ranges = logical_element_ranges(addressing, &axes)?;
             let mut check_range = |range: Range<usize>| {
                 self.validate_reservations(root, &range, access.mode(), instruction_id)?;
@@ -1803,16 +1826,17 @@ fn validate_structure<Extension: KernelExtension>(
     // A shared region can receive two different roots at one call site and the same root twice at another.
     // Starting at the entry also lets a statically false mask suppress a conflicting access in a nested region.
     let mut states = BTreeMap::new();
-    let mut addressings = BTreeMap::new();
+    let mut addressing_by_root = BTreeMap::new();
     for (input_index, &input) in region.input_ids().iter().enumerate() {
         let r#type = region.atoms()[input.index()].r#type();
         if let ArrayIrType::Reference(reference) = r#type.as_ref() {
             let root = ReferenceRoot::RegionInput { region: region.id(), input_index };
             states.insert(root, Vec::new());
-            addressings.insert(root, ArrayAddressing::new(reference.referent().clone())?);
+            addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
         }
     }
-    let mut initialization = Initialization::new(references, &extensions, states, addressings, BTreeSet::new(), false);
+    let mut initialization =
+        Initialization::new(references, &extensions, states, addressing_by_root, BTreeSet::new(), false);
     initialization.region(region, &BTreeMap::new())?;
     Ok(extensions)
 }

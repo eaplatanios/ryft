@@ -542,23 +542,23 @@ where
         // sharding that preparing the inputs reconciles. The batching context may place the batch explicitly while a
         // mapped input is unplaced. A copy broadcast from a placed replicated input then carries that placement.
         let bound_axes = context.parent().manual_axes();
-        let prepared = KernelBatch::new(context, &definition, inputs.to_vec())?;
-        let placement = match (prepared.mesh(), prepared.axis_sharding()) {
+        let batch = KernelBatch::new(context, &definition, inputs.to_vec())?;
+        let placement = match (batch.mesh(), batch.axis_sharding()) {
             (Some(mesh), ShardingDimension::Sharded(axes))
                 if call.prefetch_types().is_empty()
-                    && prepared.inputs().iter().any(|input| input.batch_axis_position().is_some()) =>
+                    && batch.inputs().iter().any(|input| input.batch_axis_position().is_some()) =>
             {
                 unbound_batch_placement(mesh.clone(), axes.clone(), &bound_axes)?
             }
             _ => None,
         };
         if let Some((mesh, axes)) = placement {
-            return batch_in_shard_map(context.parent(), &definition, prepared.inputs(), &mesh, axes, &bound_axes);
+            return batch_in_shard_map(context.parent(), &definition, batch.inputs(), &mesh, axes, &bound_axes);
         }
 
         // Staging verifies the batched call like every other staged call.
         let (definition, axes) = definition
-            .batched_inputs_unverified(prepared.inputs(), prepared.explicit_batch_size())
+            .batched_inputs_unverified(batch.inputs(), batch.explicit_batch_size())
             .map_err(|error| match error {
                 KernelTransformError::Kernel(KernelError::Type(error)) => BatchingError::from(error),
                 error @ KernelTransformError::Kernel(_) => ProgramError::custom(error).into(),
@@ -569,9 +569,9 @@ where
         let values = stage_kernel(
             context.parent(),
             &definition,
-            &prepared.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
+            &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
-        prepared.batch_outputs(context.parent(), &definition, &axes, values)
+        batch.wrap_outputs(context.parent(), &definition, &axes, values)
     }
 }
 
