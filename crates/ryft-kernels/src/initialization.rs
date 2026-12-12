@@ -686,8 +686,6 @@ struct Initialization<'o> {
     check_coverage: bool,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<'o> Initialization<'o> {
     /// Creates an initialization pass over `references` and `extensions` with initial `states` and `addressing_by_root`.
     #[inline]
@@ -721,20 +719,63 @@ impl<'o> Initialization<'o> {
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
     ) -> Result<(), KernelInitializationError> {
-        // The structural pass has no incoming coverage to distinguish. The caller already rejected any
-        // transitive conflict with its pending copies, and this region must complete all its own copies.
+        // The structural pass has no incoming coverage to distinguish. The caller already rejected any transitive
+        // conflict with its pending copies, and this region must complete all its own copies.
         if !self.check_coverage
             && !self.checked_attachments.insert((region.id(), bindings.clone(), self.value_bindings.clone()))
         {
             return Ok(());
         }
 
+        let analysis = self.references.analysis().analysis();
         let entering_copies = self.pending_copies.keys().copied().collect::<BTreeSet<_>>();
         for (index, instruction) in region.instructions().iter().enumerate() {
             let instruction_id = InstructionId::new(region.id(), index);
 
             if !self.pending_copies.is_empty() {
-                self.validate_pending_copy_accesses(region, instruction_id, bindings)?;
+                // An attached region can run while a copy is pending only if it leaves the token and the reserved
+                // storage alone. Transitive accesses identify whole roots. Direct accesses retain their selections,
+                // so `Self::accesses` can check just the elements they touch.
+                if !instruction.regions().is_empty()
+                    && let Some(access) = analysis.transitive_access(instruction_id)
+                    && access.roots().any(|root| {
+                        let root = bindings.get(&root).copied().unwrap_or(root);
+                        self.pending_copies.iter().any(|(&token, copy)| {
+                            token == root || copy.accesses.iter().any(|(reserved, _, _)| *reserved == root)
+                        })
+                    })
+                {
+                    return Err(KernelInitializationError::CrossRegionCopy { instruction: instruction_id });
+                }
+
+                // Only the designated completion input of a commit or wait may name a pending token.
+                // Check every other reference input, even if the operation declares no access to it.
+                let completion_input = match instruction.operation() {
+                    KernelOperation::Wait(_) => Some(0),
+                    KernelOperation::Extension(_) => match self.extensions[&instruction_id].0 {
+                        KernelExtensionMemorySemantics::Commit { completion_input_index, .. }
+                        | KernelExtensionMemorySemantics::Wait { completion_input_index, .. } => {
+                            Some(completion_input_index)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+
+                for (input_index, &input) in instruction.inputs().iter().enumerate() {
+                    if completion_input != Some(input_index)
+                        && region.atoms()[input.index()].r#type().is_reference()
+                        && let Some(original) = analysis.root_of(ValueId::new(region.id(), input))
+                    {
+                        let token = bindings.get(&original).copied().unwrap_or(original);
+                        if self.pending_copies.contains_key(&token) {
+                            return Err(KernelInitializationError::InvalidCopyTokenAccess {
+                                instruction: instruction_id,
+                                token,
+                            });
+                        }
+                    }
+                }
             }
 
             match instruction.operation() {
@@ -800,7 +841,7 @@ impl<'o> Initialization<'o> {
                 }
                 KernelOperation::Wait(_) => {
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
-                    let original = self.references.analysis().analysis().root_of(value).unwrap();
+                    let original = analysis.root_of(value).unwrap();
                     let token = bindings.get(&original).copied().unwrap_or(original);
                     self.complete(instruction_id, value, token, None, false)?;
                 }
@@ -816,7 +857,7 @@ impl<'o> Initialization<'o> {
                     // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with
                     // a pending copy, and is not an unmasked access of a padded window.
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
-                    let original = self.references.analysis().analysis().root_of(value).unwrap();
+                    let original = analysis.root_of(value).unwrap();
                     let root = bindings.get(&original).copied().unwrap_or(original);
                     self.states.get(&root).unwrap();
                 }
@@ -834,59 +875,7 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Rejects transitive accesses to reserved roots and direct uses of pending tokens outside their completion
-    /// inputs. Direct storage accesses are checked separately against the selected elements in [`Self::accesses`].
-    fn validate_pending_copy_accesses<Extension: KernelExtension>(
-        &self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        instruction_id: InstructionId,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
-    ) -> Result<(), KernelInitializationError> {
-        let instruction = &region.instructions()[instruction_id.index()];
-        let analysis = self.references.analysis().analysis();
-
-        // Transitive accesses carry no selections, so check whole roots. An independent region may run while a
-        // copy is pending because it can neither access the reserved storage nor complete the enclosing copy.
-        if !instruction.regions().is_empty()
-            && let Some(access) = analysis.transitive_access(instruction_id)
-            && access.roots().any(|root| {
-                let root = bindings.get(&root).copied().unwrap_or(root);
-                self.pending_copies.iter().any(|(&token, copy)| {
-                    token == root || copy.accesses.iter().any(|(reserved, _, _)| *reserved == root)
-                })
-            })
-        {
-            return Err(KernelInitializationError::CrossRegionCopy { instruction: instruction_id });
-        }
-
-        // Check even reference inputs without a declared access. Only a commit or wait may name a pending token.
-        let completion_input = match instruction.operation() {
-            KernelOperation::Wait(_) => Some(0),
-            KernelOperation::Extension(_) => match self.extensions[&instruction_id].0 {
-                KernelExtensionMemorySemantics::Commit { completion_input_index, .. }
-                | KernelExtensionMemorySemantics::Wait { completion_input_index, .. } => Some(completion_input_index),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        for (input_index, &input) in instruction.inputs().iter().enumerate() {
-            if completion_input != Some(input_index)
-                && region.atoms()[input.index()].r#type().is_reference()
-                && let Some(original) = analysis.root_of(ValueId::new(region.id(), input))
-            {
-                let token = bindings.get(&original).copied().unwrap_or(original);
-                if self.pending_copies.contains_key(&token) {
-                    return Err(KernelInitializationError::InvalidCopyTokenAccess {
-                        instruction: instruction_id,
-                        token,
-                    });
-                }
-            }
-        }
-
-        Ok(())
-    }
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Checks both branches in attachment order. A known predicate credits only its selected branch. Otherwise
     /// both branches start from the same coverage and only their intersection survives the condition.
@@ -897,11 +886,12 @@ impl<'o> Initialization<'o> {
         bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
     ) -> Result<(), KernelInitializationError> {
         let instruction = &region.instructions()[instruction_id.index()];
+
         // The true branch is attached first.
         let taken = self.known_predicate(region, instruction.inputs()[0]).map(|known| usize::from(!known));
         let mut first_branch = None;
         for (position, &nested) in instruction.regions().iter().enumerate() {
-            let branch = region.with_id(nested).unwrap();
+            let branch = region.with_id(nested)?;
             let branch_bindings = self.bindings(instruction_id, position, bindings);
             let mut values = self.value_bindings.clone();
             for (&input, &argument) in branch.input_ids().iter().zip(&instruction.inputs()[1..]) {
