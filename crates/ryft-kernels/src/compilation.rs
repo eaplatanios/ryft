@@ -85,14 +85,11 @@ impl<E: std::error::Error> KernelCompilationError<E> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Optional compilation hints that preserve kernel results. Absence leaves the choice to the adapter.
-///
-/// These hints never define execution agent membership, synchronization, atomics, or numerical precision. Those
-/// remain semantic operations and cannot be erased with a schedule. Adapters may ignore a performance hint or reject
-/// an unavailable resource budget, but must not change kernel results. Layouts specific to a target belong to adapter
-/// options. Portable [`Layout`](ryft_core::Layout) and [`Memory`](ryft_core::Memory) constraints use the existing
+/// Optional compilation hints that preserve kernel results. Absence leaves the choice to the adapter. These hints
+/// never define execution agent membership, synchronization, atomics, or numerical precision. Those remain semantic
+/// operations and cannot be erased with a schedule. Adapters may ignore a performance hint or reject an unavailable
+/// resource budget, but must not change kernel results. Layouts specific to a target belong to adapter options.
+/// Portable [`Layout`](ryft_core::Layout) and [`Memory`](ryft_core::Memory) constraints use the existing
 /// [`ArrayType`](ryft_core::ArrayType) metadata, including scratch types, so no parallel placement or layout
 /// descriptor is introduced. Those type constraints retain their ordinary meaning when hints are erased.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,65 +107,57 @@ pub struct KernelSchedule {
 
 impl KernelSchedule {
     /// Creates an empty schedule that leaves pipeline stages, buffering depth, and scratch budget to the adapter.
-    #[inline]
     pub const fn new() -> Self {
         Self { pipeline_stages: None, buffering_depth: None, maximum_scratch_bytes: None }
     }
 
-    /// Requests a nonzero pipeline stage count without changing the semantic definition.
-    #[inline]
+    /// Requests a non-zero pipeline stage count without changing the semantic definition.
     pub const fn with_pipeline_stages(self, stages: NonZeroUsize) -> Self {
         Self { pipeline_stages: Some(stages), ..self }
     }
 
     /// Returns this schedule without an explicit pipeline stage count, leaving the choice to the adapter.
-    #[inline]
     pub const fn without_pipeline_stages(self) -> Self {
         Self { pipeline_stages: None, ..self }
     }
 
-    /// Requests a nonzero buffering depth without changing the semantic definition.
-    #[inline]
+    /// Requests a non-zero buffering depth without changing the semantic definition.
     pub const fn with_buffering_depth(self, depth: NonZeroUsize) -> Self {
         Self { buffering_depth: Some(depth), ..self }
     }
 
     /// Returns this schedule without an explicit buffering depth, leaving the choice to the adapter.
-    #[inline]
     pub const fn without_buffering_depth(self) -> Self {
         Self { buffering_depth: None, ..self }
     }
 
     /// Limits adapter scratch allocation. A budget of zero is valid and forbids scratch allocation.
-    #[inline]
     pub const fn with_maximum_scratch_bytes(self, bytes: usize) -> Self {
         Self { maximum_scratch_bytes: Some(bytes), ..self }
     }
 
     /// Returns this schedule without an explicit scratch budget, leaving the choice to the adapter.
-    #[inline]
     pub const fn without_maximum_scratch_bytes(self) -> Self {
         Self { maximum_scratch_bytes: None, ..self }
     }
 
     /// Returns the optional pipeline stage count.
-    #[inline]
     pub const fn pipeline_stages(&self) -> Option<NonZeroUsize> {
         self.pipeline_stages
     }
 
     /// Returns the optional buffering depth.
-    #[inline]
     pub const fn buffering_depth(&self) -> Option<NonZeroUsize> {
         self.buffering_depth
     }
 
     /// Returns the optional scratch budget in bytes.
-    #[inline]
     pub const fn maximum_scratch_bytes(&self) -> Option<usize> {
         self.maximum_scratch_bytes
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Borrowed immutable definition that passed the executable core verifier.
 ///
