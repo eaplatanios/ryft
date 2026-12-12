@@ -3,7 +3,6 @@ name = "ryft"
 version = "0.0.3"
 readme = "../../README.md"
 description = "A Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation"
-keywords = ["ryft", "tracing", "autodiff", "compiler", "machine-learning"]
 include = [
     "src/**/*",
     "examples/**/*",
@@ -18,6 +17,8 @@ include = [
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 

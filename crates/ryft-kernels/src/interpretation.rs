@@ -66,9 +66,10 @@
 //! the interpreter restores the pending record. This cannot undo side effects that the rule itself has already
 //! performed.
 //!
-//! The host traversal chooses one admitted order for parallel atomic updates. Floating-point results can differ across
-//! orders. [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`]
-//! explore other orders for supported kernels.
+//! Ordinary host interpretation runs grid points one at a time. When parallel grid points update the same value
+//! atomically, different interleavings of their instructions can produce different floating-point results.
+//! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] explore
+//! these interleavings for supported kernels.
 //!
 //! All bindings, including those issued by rules, run through a private context that records the optional trace,
 //! charges a step, and applies numerical and memory checks. Canonical eager rules enter nested regions through
@@ -1004,8 +1005,6 @@ pub(crate) struct KernelInvocation<'o, Extension: Operation<Type = ArrayIrType>>
     output_types: Vec<ArrayIrType>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Extension> KernelInvocation<'_, Extension>
 where
     EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Domain<
@@ -1069,11 +1068,12 @@ pub(crate) struct ScheduledWindows {
     coordinates: Vec<Vec<ArrayIrValue<Array>>>,
 }
 
-/// Prequalified schedule and precomputed windows for each grid point supplied by the schedule explorer for one
-/// instruction order.
+/// One interleaving selected by the [scheduler](crate::scheduling), together with the validated reference summary
+/// and precomputed parameter windows shared by all interleavings of the same launch.
 #[derive(Copy, Clone)]
 pub(crate) struct ScheduledReplay<'o> {
-    /// Row-major grid point indices scheduled at each body instruction step.
+    /// The sequence of row-major grid point indices returned by [`crate::KernelInterleaving::order`]. Each index
+    /// selects the grid point that executes its next body instruction.
     order: &'o [usize],
 
     /// Validated reference summary shared across all explored interleavings.
@@ -1085,7 +1085,6 @@ pub(crate) struct ScheduledReplay<'o> {
 
 impl<'o> ScheduledReplay<'o> {
     /// Creates a [`ScheduledReplay`] borrowing `order`, `references`, and `windows`.
-    #[inline]
     pub(crate) const fn new(
         order: &'o [usize],
         references: &'o Rc<KernelReferenceSummary>,
@@ -1094,6 +1093,8 @@ impl<'o> ScheduledReplay<'o> {
         Self { order, references, windows }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Internal configuration for one host kernel execution after scalar prefetch specialization.
 struct KernelExecutionOptions<'o> {
@@ -1117,7 +1118,7 @@ struct KernelExecutionOptions<'o> {
     /// Optional trace collector shared across all grid points and nested regions of the invocation.
     trace: Option<Rc<RefCell<KernelTraceState>>>,
 
-    /// Optional prequalified instruction order and precomputed windows from the schedule explorer.
+    /// The interleaving and shared launch data supplied by the scheduler. With [`None`], grid points run one at a time.
     scheduled: Option<ScheduledReplay<'o>>,
 }
 
@@ -5153,7 +5154,7 @@ mod tests {
         (context, parameter)
     }
 
-    /// Checks a dynamic mutation on a shared scalar in ordinary replay and both possible program orders.
+    /// Checks a dynamic mutation on a shared scalar during ordinary replay and both possible interleavings.
     fn assert_dynamic_mutation(extension: BindingExtension, expected: Result<Vec<Array>, ProgramError>) {
         let call = mapped_call(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),

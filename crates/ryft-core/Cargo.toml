@@ -3,7 +3,6 @@ name = "ryft-core"
 version = "0.0.3"
 readme = "README.md"
 description = "Core abstractions of the Ryft library."
-keywords = ["ryft", "tracing", "autodiff", "compiler", "machine-learning"]
 include = [
     "src/**/*",
     "Cargo.toml",
@@ -17,6 +16,7 @@ include = [
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 
