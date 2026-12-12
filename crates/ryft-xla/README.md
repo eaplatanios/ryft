@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-xla-dark.svg">
-  <img src="../../assets/logos/ryft-xla.svg" alt="ryft-xla logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-xla-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-xla-wordmark.svg" alt="ryft-xla" width="338">
+  </picture>
+</h1>
 
-# **Ryft XLA:** XLA Backend for Ryft
+<p align="center">
+  XLA backend for Ryft
+</p>
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

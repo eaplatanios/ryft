@@ -1,9 +1,9 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mosaic-dark.svg">
-  <img src="../../assets/logos/ryft-mosaic.svg" alt="ryft-mosaic logo" width="96">
-</picture>
-
-# Ryft Mosaic
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mosaic-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-mosaic-wordmark.svg" alt="ryft-mosaic" width="467">
+  </picture>
+</h1>
 
 Experimental Mosaic GPU compilation of portable `ryft_kernels` definitions. The adapter owns typed GPU target
 contracts, lowering, compiler payloads and communication simulation. It emits binary Mosaic source for the existing

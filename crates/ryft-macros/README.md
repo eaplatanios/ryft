@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-macros-dark.svg">
-  <img src="../../assets/logos/ryft-macros.svg" alt="ryft-macros logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-macros-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-macros-wordmark.svg" alt="ryft-macros" width="480">
+  </picture>
+</h1>
 
-# **Ryft Macros:** Procedural Macros for the Ryft Library
+<p align="center">
+  Procedural macros for the Ryft library
+</p>
 
 This crate currently provides three derive macros that are aimed at improving ergonomics for the `ryft` library:
 

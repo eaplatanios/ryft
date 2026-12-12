@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mlir-dark.svg">
-  <img src="../../assets/logos/ryft-mlir.svg" alt="ryft-mlir logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mlir-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-mlir-wordmark.svg" alt="ryft-mlir" width="364">
+  </picture>
+</h1>
 
-# **Ryft MLIR:** Rust Bindings for MLIR
+<p align="center">
+  Rust bindings for MLIR
+</p>
 
 This crate provides high-level Rust bindings for [MLIR](https://mlir.llvm.org/) and a growing set of MLIR dialects
 used by XLA-related tooling (including [StableHLO](https://openxla.org/stablehlo) and Shardy). It wraps the MLIR C API

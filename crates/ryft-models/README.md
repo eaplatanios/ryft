@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-models-dark.svg">
-  <img src="../../assets/logos/ryft-models.svg" alt="ryft-models logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-models-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-models-wordmark.svg" alt="ryft-models" width="469">
+  </picture>
+</h1>
 
-# **Ryft Models:** Work-in-Progress Model Definitions and Importers
+<p align="center">
+  Work-in-progress model definitions and importers
+</p>
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

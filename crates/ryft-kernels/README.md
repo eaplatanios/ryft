@@ -1,9 +1,9 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-kernels-dark.svg">
-  <img src="../../assets/logos/ryft-kernels.svg" alt="ryft-kernels logo" width="96">
-</picture>
-
-# Ryft Kernels
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-kernels-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-kernels-wordmark.svg" alt="ryft-kernels" width="472">
+  </picture>
+</h1>
 
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
 that the kernel writes every output element and that parallel blocks can run without data races. You can run the kernel

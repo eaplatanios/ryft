@@ -40,10 +40,10 @@ use ryft_core::{
     Value, ZeroOperation,
 };
 use ryft_kernels::{
-    DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler,
-    KernelDefinition, KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
-    KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
-    NoKernelExtension, VerifiedKernel, prepare_batched_inputs, validate_kernel_call,
+    DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelBatch, KernelCall, KernelCallFamily, KernelCallOperation,
+    KernelCompiler, KernelDefinition, KernelError, KernelExtension as PortableKernelExtension,
+    KernelExtensionMemorySemantics, KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule,
+    KernelTransformError, NoKernelExtension, VerifiedKernel, validate_kernel_call,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -542,7 +542,7 @@ where
         // sharding that preparing the inputs reconciles. The batching context may place the batch explicitly while a
         // mapped input is unplaced. A copy broadcast from a placed replicated input then carries that placement.
         let bound_axes = context.parent().manual_axes();
-        let prepared = prepare_batched_inputs(context, &definition, inputs.to_vec())?;
+        let prepared = KernelBatch::new(context, &definition, inputs.to_vec())?;
         let placement = match (prepared.mesh(), prepared.axis_sharding()) {
             (Some(mesh), ShardingDimension::Sharded(axes))
                 if call.prefetch_types().is_empty()
@@ -571,7 +571,7 @@ where
             &definition,
             &prepared.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
-        prepared.finish_outputs(context.parent(), &definition, &axes, values)
+        prepared.batch_outputs(context.parent(), &definition, &axes, values)
     }
 }
 
@@ -1882,7 +1882,7 @@ fn unbound_batch_placement(
 /// caller in JAX's explicit sharding mode, as explicit (refer to [`ShardMapBoundary::caller_mesh`]).
 ///
 /// The input of a read-write parameter that the body only reads may stay replicated (refer to
-/// [`prepare_batched_inputs`]). The output of that parameter is that input, so the local kernel declares the parameter
+/// [`KernelBatch::new`]). The output of that parameter is that input, so the local kernel declares the parameter
 /// read-only and the returned output is the input itself, which keeps its placement and stays unbatched.
 ///
 /// An input that carries pending reductions, unconstrained dimensions, unbound manual variation, or non-batch

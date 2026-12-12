@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-experiments-dark.svg">
-  <img src="../../assets/logos/ryft-experiments.svg" alt="ryft-experiments logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-experiments-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-experiments-wordmark.svg" alt="ryft-experiments" width="643">
+  </picture>
+</h1>
 
-# **Ryft Experiments:** Work-in-Progress End-to-End Experiments
+<p align="center">
+  Work-in-progress end-to-end experiments
+</p>
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

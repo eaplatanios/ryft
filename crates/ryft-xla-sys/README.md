@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-xla-sys-dark.svg">
-  <img src="../../assets/logos/ryft-xla-sys.svg" alt="ryft-xla-sys logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-xla-sys-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-xla-sys-wordmark.svg" alt="ryft-xla-sys" width="460">
+  </picture>
+</h1>
 
-# **Ryft XLA-SYS:** Rust Bindings for XLA
+<p align="center">
+  Rust bindings for XLA
+</p>
 
 This library contains low-level Rust bindings for components of the [XLA compiler](https://openxla.org/xla)
 that are used by the `ryft` framework. Specifically, it contains bindings for:

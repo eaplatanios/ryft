@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-optimizers-dark.svg">
-  <img src="../../assets/logos/ryft-optimizers.svg" alt="ryft-optimizers logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-optimizers-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-optimizers-wordmark.svg" alt="ryft-optimizers" width="577">
+  </picture>
+</h1>
 
-# **Ryft Optimizers:** Work-in-Progress Composable Optimizers
+<p align="center">
+  Work-in-progress composable optimizers
+</p>
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

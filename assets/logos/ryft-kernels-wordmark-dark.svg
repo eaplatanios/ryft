@@ -1,0 +1,73 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="669" height="136" viewBox="0 0 669 136">
+  <title>ryft-kernels</title>
+  <desc>An array of four connected tiles. The ryft-kernels wordmark appears alongside.</desc>
+  <g transform="translate(20.13333 14.13333) scale(0.84167)">
+    <g transform="translate(4 4) scale(0.46875)">
+      <defs>
+        <linearGradient id="Solo1p1" gradientUnits="userSpaceOnUse" x1="19" y1="99" x2="109" y2="30">
+          <stop offset="0" stop-color="#5521B5"/>
+          <stop offset="0.5" stop-color="#962FAD"/>
+          <stop offset="1" stop-color="#FF638F"/>
+        </linearGradient>
+        <linearGradient id="Solo1p2" gradientUnits="userSpaceOnUse" x1="9" y1="12" x2="103" y2="81">
+          <stop offset="0" stop-color="#673BF4"/>
+          <stop offset="0.33333" stop-color="#AC58F4"/>
+          <stop offset="0.66667" stop-color="#F366BF"/>
+          <stop offset="1" stop-color="#FFA082"/>
+        </linearGradient>
+        <linearGradient id="Solo1p3" gradientUnits="userSpaceOnUse" x1="34" y1="122" x2="97" y2="21">
+          <stop offset="0" stop-color="#962FAD"/>
+          <stop offset="0.5" stop-color="#AC58F4"/>
+          <stop offset="1" stop-color="#FF638F"/>
+        </linearGradient>
+        <linearGradient id="Solo1p4" gradientUnits="userSpaceOnUse" x1="2" y1="1" x2="90" y2="90">
+          <stop offset="0" stop-color="#AC58F4"/>
+          <stop offset="0.33333" stop-color="#F366BF"/>
+          <stop offset="0.66667" stop-color="#FF638F"/>
+          <stop offset="1" stop-color="#FFA082"/>
+        </linearGradient>
+        <linearGradient id="Solo1p5" gradientUnits="userSpaceOnUse" x1="166" y1="21" x2="93" y2="247">
+          <stop offset="0" stop-color="#2769FF"/>
+          <stop offset="0.42" stop-color="#281AB3"/>
+          <stop offset="0.61" stop-color="#190E93"/>
+          <stop offset="1" stop-color="#7940FF"/>
+        </linearGradient>
+        <linearGradient id="Solo1p6" gradientUnits="userSpaceOnUse" x1="145" y1="22" x2="131" y2="250">
+          <stop offset="0" stop-color="#06C8FF"/>
+          <stop offset="0.34" stop-color="#11F4FF"/>
+          <stop offset="0.58" stop-color="#06C8FF"/>
+          <stop offset="0.78" stop-color="#00D9FF"/>
+          <stop offset="1" stop-color="#2769FF"/>
+        </linearGradient>
+        <radialGradient id="Solo1p7" gradientUnits="userSpaceOnUse" cx="64" cy="146" r="90">
+          <stop offset="0" stop-color="#00E8FF"/>
+          <stop offset="1" stop-color="#00E8FF" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <path fill="url(#Solo1p1)" d="M37 0H85Q122 0 122 37V85Q122 122 85 122H37Q0 122 0 85V37Q0 0 37 0Z"/>
+      <path fill="url(#Solo1p2)" d="M37 0H85Q122 0 122 37C114 72 30 58 9 111Q0 102 0 85V37Q0 0 37 0Z"/>
+      <g transform="rotate(180 128 128)">
+        <path fill="url(#Solo1p3)" d="M37 0H85Q122 0 122 37V85Q122 122 85 122H37Q0 122 0 85V37Q0 0 37 0Z"/>
+        <path fill="url(#Solo1p4)" d="M37 0H85Q122 0 122 37C114 72 30 58 9 111Q0 102 0 85V37Q0 0 37 0Z"/>
+      </g>
+      <path fill="url(#Solo1p5)" d="M134 37Q134 0 171 0H219Q256 0 256 37V85Q256 122 219 122H166Q122 122 122 166V219Q122 256 85 256H37Q0 256 0 219V171Q0 134 37 134H90Q134 134 134 90Z"/>
+      <path fill="url(#Solo1p6)" d="M37 134H90C131 134 177 67 195 0H219Q256 0 256 37V85Q256 122 219 122H166C125 122 79 189 61 256H37Q0 256 0 219V171Q0 134 37 134Z"/>
+      <path fill="url(#Solo1p7)" d="M37 134H90C131 134 177 67 195 0H219Q256 0 256 37V85Q256 122 219 122H166C125 122 79 189 61 256H37Q0 256 0 219V171Q0 134 37 134Z"/>
+    </g>
+  </g>
+  <g transform="translate(148 19) scale(0.86)" fill="#fff">
+    <path d="M0 84V54Q0 25 28 25Q36 25 42 26Q43.5 26.5 43.2 28L42 35Q41.7 36.5 40 36Q35 35 29 35Q12 35 12 54V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path d="M48 27Q47 25 49.4 25H58.6Q60 25 60.8 26.6L82.5 72.5L102.6 27Q103.5 25 105 25H113Q115.4 25 114.6 27L88 88Q76.5 115 53.5 115Q46 115 39 113Q37 112.5 37.5 111L39 104Q39.5 102 41.5 102.7Q48 104.5 53.5 104.5Q68.4 104.5 76.6 85Z"/>
+    <path d="M125 84V35H118Q116 35 116 33V27Q116 25 118 25H125V23Q125 0 147 0Q152.5 0 157 1.5Q159 2 158.5 3.8L157 10Q156.5 12 154.8 11.4Q151 10.2 147.5 10.2Q137 10.2 137 23V25H154Q156 25 156 27V33Q156 35 154 35H137V84Q137 86 135 86H127Q125 86 125 84Z"/>
+    <path d="M167 25V9Q167 7 169 7H177Q179 7 179 9V25H196Q198 25 198 27V33Q198 35 196 35H179V64Q179 76.5 190 76.5Q194 76.5 198 75.5Q200 75 200 77L200.5 83Q200.5 85 199 85.5Q194 87 188 87Q167 87 167 65V35H162Q160 35 160 33V27Q160 25 162 25Z"/>
+  </g>
+  <g transform="translate(344 19) scale(0.86)" fill="#ACB2C1" fill-rule="evenodd">
+    <path transform="translate(0 0)" d="M0 2Q0 0 2 0H10Q12 0 12 2V51L36 26.5Q37.5 25 39.5 25H50Q53 25 51 27L25 53L53.5 84Q55 86 52.5 86H41Q39 86 38 84.5L12 56V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(57 0)" d="M12 59C13 72 20 77 33 77Q42 77 50 74Q52 73 52.5 75L54 81.5Q54.5 83.5 52 84Q44 87 32 87C11 87 0 76 0 55.5C0 35 11 24 29 24Q56 24 56 53V57Q56 59 54 59ZM12 50H44Q43.5 33.5 29 33.5Q14 33.5 12 50Z"/>
+    <path transform="translate(121 0)" d="M0 84V54Q0 25 28 25Q36 25 42 26Q43.5 26.5 43.2 28L42 35Q41.7 36.5 40 36Q35 35 29 35Q12 35 12 54V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(171 0)" d="M0 84V52Q0 24 27 24Q54 24 54 52V84Q54 86 52 86H44Q42 86 42 84V52Q42 34 27 34Q12 34 12 52V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(233 0)" d="M12 59C13 72 20 77 33 77Q42 77 50 74Q52 73 52.5 75L54 81.5Q54.5 83.5 52 84Q44 87 32 87C11 87 0 76 0 55.5C0 35 11 24 29 24Q56 24 56 53V57Q56 59 54 59ZM12 50H44Q43.5 33.5 29 33.5Q14 33.5 12 50Z"/>
+    <path transform="translate(298 0)" d="M0 84V2Q0 0 2 0H10Q12 0 12 2V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(318 0)" d="M46.5 29L45 35Q44.5 37 42.5 36Q35 33.5 26 33.5Q13 33.5 13 41Q13 47 25 49.5C41 53 48 57 48 68C48 80 39 87 22 87Q10 87 1.5 83.5Q0 83 0.5 81L2 74.5Q2.5 72.5 4.5 73.5Q13 77.5 22 77.5Q36 77.5 36 69Q36 63 23 60C8 56.5 1 52 1 41.5C1 30 10 24 26 24Q37 24 45 26.5Q47 27 46.5 29Z"/>
+  </g>
+</svg>

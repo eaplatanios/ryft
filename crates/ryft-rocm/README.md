@@ -1,9 +1,9 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-rocm-dark.svg">
-  <img src="../../assets/logos/ryft-rocm.svg" alt="ryft-rocm logo" width="96">
-</picture>
-
-# Ryft ROCm
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-rocm-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-rocm-wordmark.svg" alt="ryft-rocm" width="407">
+  </picture>
+</h1>
 
 `ryft-rocm` owns concrete HSACO artifacts and the HIP launcher used by Ryft's direct Triton adapter. It does not
 compile kernels, allocate outer program buffers, or create streams. The embedding runtime supplies a primary-context

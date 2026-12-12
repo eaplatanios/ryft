@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-core-dark.svg">
-  <img src="../../assets/logos/ryft-core.svg" alt="ryft-core logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-core-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-core-wordmark.svg" alt="ryft-core" width="388">
+  </picture>
+</h1>
 
-# **Ryft Core:** Work-in-Progress Core APIs
+<p align="center">
+  Work-in-progress core APIs
+</p>
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

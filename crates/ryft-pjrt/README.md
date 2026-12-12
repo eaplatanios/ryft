@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-pjrt-dark.svg">
-  <img src="../../assets/logos/ryft-pjrt.svg" alt="ryft-pjrt logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-pjrt-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-pjrt-wordmark.svg" alt="ryft-pjrt" width="361">
+  </picture>
+</h1>
 
-# **Ryft PJRT:** Rust Bindings for PJRT
+<p align="center">
+  Rust bindings for PJRT
+</p>
 
 This crate provides high-level Rust bindings for [PJRT](https://openxla.org/xla/pjrt), the runtime interface used by
 XLA backends (e.g., CPU, GPU, TPU, etc.). It wraps the PJRT C API exposed by `ryft-xla-sys` with ownership-aware Rust

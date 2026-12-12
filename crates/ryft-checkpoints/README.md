@@ -1,9 +1,13 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-checkpoints-dark.svg">
-  <img src="../../assets/logos/ryft-checkpoints.svg" alt="ryft-checkpoints logo" width="96">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-checkpoints-wordmark-dark.svg">
+    <img src="../../assets/logos/ryft-checkpoints-wordmark.svg" alt="ryft-checkpoints" width="626">
+  </picture>
+</h1>
 
-# **Ryft Checkpoints:** Modular and Customizable Checkpointing Support for Ryft
+<p align="center">
+  Modular and customizable checkpointing support for Ryft
+</p>
 
 `ryft-checkpoints` saves, loads, and imports the parameter structures of [`ryft-core`](../ryft-core). It follows the v1 API
 of [Orbax](https://orbax.readthedocs.io/): free functions (`save`, `save_async`, `load`, and their checkpointables

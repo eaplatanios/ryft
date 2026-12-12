@@ -313,7 +313,7 @@ pub use operations::{
 };
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
-pub use transforms::{KernelTransformError, PreparedKernelBatch, prepare_batched_inputs};
+pub use transforms::{KernelBatch, KernelTransformError};
 pub use validation::{
     KernelBoundaryContract, KernelParameterAccess, KernelParameterSummary, KernelReferenceSummary, KernelSwapLowering,
     KernelValidationError, RegionRefKernelValidationExtension,

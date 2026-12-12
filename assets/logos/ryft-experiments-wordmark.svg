@@ -1,0 +1,72 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="911" height="136" viewBox="0 0 911 136">
+  <title>ryft-experiments</title>
+  <desc>A satin wave and two rising bubbles inside a flask. The ryft-experiments wordmark appears alongside.</desc>
+  <g transform="translate(16.93333 10.93333) scale(0.89167)">
+    <g transform="translate(0 0) scale(0.5)">
+      <clipPath id="experimentsbody">
+        <path d="M84 44C64 44 60 12 84 12H172C196 12 192 44 172 44V84Q172 95 179 106L236 193C253 222 237 244 206 244H50C19 244 3 222 20 193L77 106Q84 95 84 84Z"/>
+      </clipPath>
+      <defs>
+        <linearGradient id="experimentsp1" gradientUnits="userSpaceOnUse" x1="40" y1="171" x2="183" y2="17">
+          <stop offset="0" stop-color="#3610A7"/>
+          <stop offset="0.29" stop-color="#7845FB"/>
+          <stop offset="0.7" stop-color="#246BFF"/>
+          <stop offset="1" stop-color="#00BDDF"/>
+        </linearGradient>
+        <linearGradient id="experimentsp2" gradientUnits="userSpaceOnUse" x1="86" y1="141" x2="137" y2="205">
+          <stop offset="0" stop-color="#B65DFC"/>
+          <stop offset="0.33333" stop-color="#CE53E3"/>
+          <stop offset="0.66667" stop-color="#743AF6"/>
+          <stop offset="1" stop-color="#4729CB"/>
+        </linearGradient>
+        <linearGradient id="experimentsp3" gradientUnits="userSpaceOnUse" x1="48" y1="236" x2="207" y2="164">
+          <stop offset="0" stop-color="#803AF3"/>
+          <stop offset="0.27" stop-color="#AC58F4"/>
+          <stop offset="0.65" stop-color="#FC66A5"/>
+          <stop offset="1" stop-color="#FF8D6B"/>
+        </linearGradient>
+        <radialGradient id="experimentsp4" gradientUnits="userSpaceOnUse" cx="212" cy="245" r="103">
+          <stop offset="0" stop-color="#FF638F" stop-opacity="0.78"/>
+          <stop offset="1" stop-color="#FF638F" stop-opacity="0"/>
+        </radialGradient>
+        <linearGradient id="experimentsp5" gradientUnits="userSpaceOnUse" x1="110" y1="115" x2="128" y2="136">
+          <stop offset="0" stop-color="#FF8A6F"/>
+          <stop offset="1" stop-color="#FF638F"/>
+        </linearGradient>
+        <linearGradient id="experimentsp6" gradientUnits="userSpaceOnUse" x1="143" y1="94" x2="142" y2="106">
+          <stop offset="0" stop-color="#FF8A6F"/>
+          <stop offset="1" stop-color="#FF638F"/>
+        </linearGradient>
+      </defs>
+      <g fill-rule="evenodd">
+        <path fill="url(#experimentsp1)" d="M84 44C64 44 60 12 84 12H172C196 12 192 44 172 44V84Q172 95 179 106L236 193C253 222 237 244 206 244H50C19 244 3 222 20 193L77 106Q84 95 84 84ZM110 44H146V83C146 100 151 107 162 124L209 199Q214 213 197 213H59Q42 213 51 199L95 124Q110 102 110 84Z"/>
+      </g>
+      <g clip-path="url(#experimentsbody)">
+        <path fill="url(#experimentsp2)" d="M0 142C97 104 109 198 234 141L260 253H0Z"/>
+        <path fill="url(#experimentsp3)" d="M5 193C76 254 151 102 232 160L255 250H0Z"/>
+        <path fill="url(#experimentsp4)" d="M5 193C76 254 151 102 232 160L255 250H0Z"/>
+      </g>
+      <circle cx="122" cy="120" r="11" fill="url(#experimentsp5)"/>
+      <circle cx="134" cy="91" r="6.5" fill="url(#experimentsp6)"/>
+    </g>
+  </g>
+  <g transform="translate(148 19) scale(0.86)" fill="#0B0B12">
+    <path d="M0 84V54Q0 25 28 25Q36 25 42 26Q43.5 26.5 43.2 28L42 35Q41.7 36.5 40 36Q35 35 29 35Q12 35 12 54V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path d="M48 27Q47 25 49.4 25H58.6Q60 25 60.8 26.6L82.5 72.5L102.6 27Q103.5 25 105 25H113Q115.4 25 114.6 27L88 88Q76.5 115 53.5 115Q46 115 39 113Q37 112.5 37.5 111L39 104Q39.5 102 41.5 102.7Q48 104.5 53.5 104.5Q68.4 104.5 76.6 85Z"/>
+    <path d="M125 84V35H118Q116 35 116 33V27Q116 25 118 25H125V23Q125 0 147 0Q152.5 0 157 1.5Q159 2 158.5 3.8L157 10Q156.5 12 154.8 11.4Q151 10.2 147.5 10.2Q137 10.2 137 23V25H154Q156 25 156 27V33Q156 35 154 35H137V84Q137 86 135 86H127Q125 86 125 84Z"/>
+    <path d="M167 25V9Q167 7 169 7H177Q179 7 179 9V25H196Q198 25 198 27V33Q198 35 196 35H179V64Q179 76.5 190 76.5Q194 76.5 198 75.5Q200 75 200 77L200.5 83Q200.5 85 199 85.5Q194 87 188 87Q167 87 167 65V35H162Q160 35 160 33V27Q160 25 162 25Z"/>
+  </g>
+  <g transform="translate(344 19) scale(0.86)" fill="#626979" fill-rule="evenodd">
+    <path transform="translate(0 0)" d="M12 59C13 72 20 77 33 77Q42 77 50 74Q52 73 52.5 75L54 81.5Q54.5 83.5 52 84Q44 87 32 87C11 87 0 76 0 55.5C0 35 11 24 29 24Q56 24 56 53V57Q56 59 54 59ZM12 50H44Q43.5 33.5 29 33.5Q14 33.5 12 50Z"/>
+    <path transform="translate(61 0)" d="M1.5 27Q0 25 2.5 25H12.5Q14.5 25 15.5 26.5L29 46.5L42.5 26.5Q43.5 25 45.5 25H55Q57.5 25 56 27L35.5 54.5L57 84Q58.5 86 56 86H45.5Q43.5 86 42.5 84.5L28.5 63L14 84.5Q13 86 11 86H1.5Q-1 86 .5 84L22 55Z"/>
+    <path transform="translate(126 0)" d="M12 79V112Q12 114 10 114H2Q0 114 0 112V55C0 35 10 24 30 24C49 24 59 36 59 55.5C59 76 48.5 87 31.5 87Q19 87 12 79ZM12 55.5C12 69 18 77 30 77C42 77 47 69 47 55.5C47 42 42 34 30 34C18 34 12 42 12 55.5Z"/>
+    <path transform="translate(192 0)" d="M12 59C13 72 20 77 33 77Q42 77 50 74Q52 73 52.5 75L54 81.5Q54.5 83.5 52 84Q44 87 32 87C11 87 0 76 0 55.5C0 35 11 24 29 24Q56 24 56 53V57Q56 59 54 59ZM12 50H44Q43.5 33.5 29 33.5Q14 33.5 12 50Z"/>
+    <path transform="translate(256 0)" d="M0 84V54Q0 25 28 25Q36 25 42 26Q43.5 26.5 43.2 28L42 35Q41.7 36.5 40 36Q35 35 29 35Q12 35 12 54V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(309 0)" d="M0 7A7 7 0 1 1 14 7A7 7 0 1 1 0 7ZM1 27Q1 25 3 25H11Q13 25 13 27V84Q13 86 11 86H3Q1 86 1 84Z"/>
+    <path transform="translate(334 0)" d="M0 84V51Q0 24 24.5 24Q37 24 43 33Q49 24 61.5 24Q86 24 86 51V84Q86 86 84 86H76Q74 86 74 84V51Q74 34 61.5 34Q49 34 49 51V84Q49 86 47 86H39Q37 86 37 84V51Q37 34 24.5 34Q12 34 12 51V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(428 0)" d="M12 59C13 72 20 77 33 77Q42 77 50 74Q52 73 52.5 75L54 81.5Q54.5 83.5 52 84Q44 87 32 87C11 87 0 76 0 55.5C0 35 11 24 29 24Q56 24 56 53V57Q56 59 54 59ZM12 50H44Q43.5 33.5 29 33.5Q14 33.5 12 50Z"/>
+    <path transform="translate(492 0)" d="M0 84V52Q0 24 27 24Q54 24 54 52V84Q54 86 52 86H44Q42 86 42 84V52Q42 34 27 34Q12 34 12 52V84Q12 86 10 86H2Q0 86 0 84Z"/>
+    <path transform="translate(393 0)" d="M167 25V9Q167 7 169 7H177Q179 7 179 9V25H196Q198 25 198 27V33Q198 35 196 35H179V64Q179 76.5 190 76.5Q194 76.5 198 75.5Q200 75 200 77L200.5 83Q200.5 85 199 85.5Q194 87 188 87Q167 87 167 65V35H162Q160 35 160 33V27Q160 25 162 25Z"/>
+    <path transform="translate(599.5 0)" d="M46.5 29L45 35Q44.5 37 42.5 36Q35 33.5 26 33.5Q13 33.5 13 41Q13 47 25 49.5C41 53 48 57 48 68C48 80 39 87 22 87Q10 87 1.5 83.5Q0 83 0.5 81L2 74.5Q2.5 72.5 4.5 73.5Q13 77.5 22 77.5Q36 77.5 36 69Q36 63 23 60C8 56.5 1 52 1 41.5C1 30 10 24 26 24Q37 24 45 26.5Q47 27 46.5 29Z"/>
+  </g>
+</svg>
