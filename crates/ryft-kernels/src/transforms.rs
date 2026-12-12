@@ -713,19 +713,17 @@ impl<V: Value<Type = ArrayIrType>> KernelBatch<V> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Batches a [`RegionRef`] containing [`KernelOperation`]s for [`KernelDefinition::batched_unverified`].
 trait RegionRefKernelBatchingExtension {
     /// Kernel extension used by the operations in this region.
     type Extension: KernelExtension;
 
     /// Returns the batched program for this region and one entry per output in region order. An output that forwards
-    /// a mapped reference gets `Some(axis)` with that reference's batch axis. All other outputs get `None`.
+    /// a mapped reference gets `Some(axis)` with that reference's batch axis. All other outputs get [`None`].
     ///
-    /// For each `Some(axis)` in `mapped_inputs`, the array referenced by that input gains a dimension of extent 1
-    /// at `axis`. Reference accesses and window masks select index 0 along that dimension. Only the entry region
-    /// receives the batch coordinate through `extra_input_types`.
+    /// For each `Some(axis)` in `mapped_inputs`, the array referenced by that input gains a dimension of extent 1 at
+    /// `axis`. Reference accesses and window masks select index 0 along that dimension. Only the entry region receives
+    /// the batch coordinate through `extra_input_types`.
     ///
     /// Recursively batches [`ConditionOperation`](ryft_core::ConditionOperation) and
     /// [`WhileOperation`](ryft_core::WhileOperation) regions, reusing a program from `batched_regions` when the
@@ -772,11 +770,14 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                 r#type = ArrayIrType::Reference(ReferenceType::new(referent));
                 mapped.insert(original, axis);
             }
+
             atoms[original.index()] = Some(builder.add_input(r#type));
         }
+
         for r#type in extra_input_types {
             builder.add_input(r#type.clone());
         }
+
         for (index, atom) in self.atoms().iter().enumerate() {
             if let Atom::Constant(value) = atom {
                 atoms[index] = Some(builder.add_constant(value.clone()));
@@ -836,8 +837,8 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                     child_outputs.push(outputs.clone());
                 }
 
-                // Every possible source of an output must agree on its axis, including an unmapped source. A
-                // loop can also return its entering reference without executing the body.
+                // Every possible source of an output must agree on its axis, including an unmapped source.
+                // A loop can also return its entering reference without executing the body.
                 let mut instruction_mapped_outputs = Vec::with_capacity(instruction.outputs().len());
                 for output_index in 0..instruction.outputs().len() {
                     let entering = operation
@@ -852,9 +853,9 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                     if sources.any(|other| other != axis) {
                         return Err(KernelTransformError::Unsupported {
                             message: format!(
-                                "operation `{}` forwards incompatible mapped reference axes through output \
-                                 {output_index}",
+                                "operation `{}` forwards incompatible mapped reference axes through output {}",
                                 operation.name(),
+                                output_index,
                             ),
                         });
                     }
@@ -873,6 +874,7 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                         mapped.insert(original, axis);
                     }
                 }
+
                 continue;
             }
 
@@ -881,12 +883,14 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                     if mapped.contains_key(input) {
                         return Err(KernelTransformError::Unsupported {
                             message: format!(
-                                "operation `{}` uses mapped reference input {input_index} outside a reference access",
+                                "operation `{}` uses mapped reference input {} outside a reference access",
                                 instruction.operation().name(),
+                                input_index,
                             ),
                         });
                     }
                 }
+
                 let operation = if let Some(&axis) = instruction.inputs().first().and_then(|input| mapped.get(input)) {
                     let mut transforms =
                         vec![ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }];
@@ -895,13 +899,16 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                 } else {
                     instruction.operation().clone()
                 };
+
                 let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
                 let outputs = builder
                     .add_instruction(operation, vec![], inputs, Some(instruction.provenance().clone()))
                     .map_err(KernelError::from)?;
+
                 for (&original, &output) in instruction.outputs().iter().zip(outputs) {
                     atoms[original.index()] = Some(output);
                 }
+
                 continue;
             }
 
@@ -929,8 +936,9 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
                 let descriptor =
                     descriptors[input_index].as_ref().ok_or_else(|| KernelTransformError::Unsupported {
                         message: format!(
-                            "operation `{}` uses mapped reference input {input_index} outside a reference access",
+                            "operation `{}` uses mapped reference input {} outside a reference access",
                             instruction.operation().name(),
+                            input_index,
                         ),
                     })?;
                 let mut transforms =
@@ -946,6 +954,7 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
             let outputs = builder
                 .add_instruction(rewritten.operation().clone(), attached, inputs, Some(rewritten.provenance().clone()))
                 .map_err(KernelError::from)?;
+
             for (&original, &output) in instruction.outputs().iter().zip(outputs) {
                 atoms[original.index()] = Some(output);
             }
@@ -959,6 +968,7 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
         let program = builder
             .build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])
             .map_err(KernelError::from)?;
+
         Ok((program, mapped_outputs))
     }
 }
@@ -984,13 +994,16 @@ fn validate_batch_size<V: Value<Type = ArrayIrType>>(
                 message: "kernel batching requires a static extent for the batch grid axis".to_owned(),
             });
         };
+
         if let Some(expected) = size
             && expected != actual
         {
             return Err(BatchingError::MismatchedBatchSizes { expected, actual });
         }
+
         size = Some(actual);
     }
+
     Ok(size)
 }
 
@@ -1000,6 +1013,7 @@ mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ASSERT_OPERATION_NAME, AddOperation, ArrayReference, ArrayReferenceDischarge, ArraySliceAxis, AssertOperation,
         AssertionError, AttachedRegions, Axis, Batch, BatchAxisSpecification, BatchedProgram, BatchingTracer,
