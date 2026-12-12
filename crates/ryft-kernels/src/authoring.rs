@@ -966,8 +966,6 @@ where
     Ok(())
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Stages a [`MaskedLoadOperation`] that loads the elements of `reference` that `mask` selects and returns `other`
 /// for every other element. `mask` is a Boolean array with the shape of the referent, and `other` is converted to the
 /// referent element type and staged as a rank-0 constant that a [`BroadcastOperation`] expands to the referent type, so
@@ -1223,13 +1221,16 @@ where
         } else {
             value.clone()
         };
+
         let operation =
             ArrayIrOperation::ReferenceAddUpdate(ReferenceAddUpdateOperation::new().with_transforms(transforms));
         let mut inputs = Vec::with_capacity(2 + bindings.len());
         inputs.extend([reference.root().clone(), value]);
         inputs.extend(bindings);
+
         let outputs = context.bind(operation, vec![], &inputs)?;
         check_count!("output", outputs, 0, ProgramError);
+
         return Ok(());
     }
 
@@ -1255,13 +1256,15 @@ where
     check_count!("output", outputs, 1, ProgramError);
     let sum = outputs.remove(0);
 
-    // Reuse the resolved path and its bindings. The load takes [root, mask, other, ...bindings] and the store
-    // takes [root, value, mask, ...bindings].
+    // Reuse the resolved path and its bindings. The load takes `[root, mask, other, ...bindings]` and the store
+    // takes `[root, value, mask, ...bindings]`.
     let store = MaskedStoreOperation::new().with_transforms(transforms);
     inputs.swap(1, 2);
     inputs[1] = sum;
+
     let outputs = context.bind(store, vec![], &inputs)?;
     check_count!("output", outputs, 0, ProgramError);
+
     Ok(())
 }
 
@@ -1294,8 +1297,8 @@ where
     Ok(outputs.remove(0))
 }
 
-/// Stages an [`AsyncCopyOperation`] that starts copying `source` into `destination` and returns its completion token,
-/// which a [`wait`] in the same region must consume. Until then, `source` may be read but not changed, and
+/// Stages an [`AsyncCopyOperation`] that starts copying `source` into `destination` and returns its completion
+/// token, which a [`wait`] in the same region must consume. Until then, `source` may be read but not changed, and
 /// `destination` may not be accessed.
 ///
 /// # Errors
@@ -1342,9 +1345,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`ProgramError::Custom`] containing a [`ryft_core::DimensionError`] when `constant` exceeds
-/// [`MAX_DIMENSION_EXTENT`], [`ProgramError::Type`] when `dimension` is not a dimension, and the errors of lifting
-/// or binding otherwise.
+/// Returns [`ProgramError::Custom`] containing a [`DimensionError`] when `constant` exceeds [`MAX_DIMENSION_EXTENT`],
+/// [`ProgramError::Type`] when `dimension` is not a dimension, and the errors of lifting or binding otherwise.
 pub fn compare_dimension<C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
     context: &C,
     dimension: &C::Value,
@@ -1384,6 +1386,7 @@ pub fn reference_slice<V: Value<Type = ArrayIrType>>(
 ) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
     let StaticReference { root, transforms, bindings, dimensions, .. } =
         StaticReference::new(reference, ReferenceAccessMode::Read)?;
+
     if ranges.len() != dimensions.len() {
         return Err(TypeError::invalid(format!(
             "kernel slice has {} ranges but its reference has rank {}",
@@ -1392,6 +1395,7 @@ pub fn reference_slice<V: Value<Type = ArrayIrType>>(
         ))
         .into());
     }
+
     let axes = ranges
         .iter()
         .zip(&dimensions)
@@ -1414,14 +1418,16 @@ pub fn reference_slice<V: Value<Type = ArrayIrType>>(
         }
         view = view.with_bound_transform(transform, transform_bindings)?;
     }
+
     if bindings.next().is_some() {
         return Err(TypeError::invalid("reference target has trailing transform bindings").into());
     }
+
     view.with_bound_transform(ArrayReferenceTransform::Slice { axes }, vec![])
 }
 
-/// Stages a bounded range loop with explicit carried values through a [`WhileOperation`], whose condition compares the
-/// index with the end of the range through a [`CompareOperation`] and whose body increments the index through an
+/// Stages a bounded range loop with explicit carried values through a [`WhileOperation`], whose condition compares
+/// the index with the end of the range through a [`CompareOperation`] and whose body increments the index through an
 /// [`AddOperation`]. The body is traced exactly once even for an empty range. Its index is an ordinary signed 64-bit
 /// scalar array, so callers use a [`DimensionFromScalarOperation`] when an indexing operation needs a dimension value.
 ///
@@ -1500,7 +1506,11 @@ where
         &state,
     )?;
     check_count!("output", outputs, state.len(), ProgramError);
+
+    // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index
+    // so `for_loop` returns only the caller's carried values.
     outputs.remove(0);
+
     Ok(outputs)
 }
 
@@ -1571,8 +1581,8 @@ where
     broadcast_scalar(context, value, r#type)
 }
 
-/// Constructs a statically shaped tile with the canonical element type of `T` whose elements count up from zero along
-/// `axis` and are constant along every other axis, through the ordinary [`IotaOperation`]. For example,
+/// Constructs a statically shaped tile with the canonical element type of `T` whose elements count up from zero
+/// along `axis` and are constant along every other axis, through the ordinary [`IotaOperation`]. For example,
 /// `iota::<i32, _>(context, [n], 0)` stages the vector `[0, 1, ..., n - 1]`.
 ///
 /// # Errors
@@ -1603,9 +1613,12 @@ where
 /// # Errors
 ///
 /// Returns the [`ProgramError`] of [`Dot::dot`].
+#[inline]
 pub fn dot<V: Dot>(left: &V, right: &V) -> Result<V, ProgramError> {
     left.dot(right, &DotDimensionNumbers::matmul())
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns one static array extent for generated shape metadata after checking the axis index and static extent.
 ///
