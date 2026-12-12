@@ -219,7 +219,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// Use a safe, synchronous, non-generic Rust function without a return type, `const`, an explicit ABI, or a `where`
 /// clause. The body writes its results through at least one `output` or `inout` parameter. For a kernel with no
 /// arguments, specify the value type when calling it (e.g., `zero::<Array>()`). To stage such a kernel in an explicit
-/// context, pass its definition to `call_kernel_in` in the kernel namespace.
+/// context, import `KernelCallContext` from the [kernel namespace](#kernel-namespace) and call
+/// `context.call_projected_kernel(&definition, &[])`.
 ///
 /// All arguments of the attribute are optional.
 ///

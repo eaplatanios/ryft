@@ -705,8 +705,7 @@ pub(super) mod tests {
         ReferenceRead, ReferenceWrite, Sharding, ShardingDimension, StagedFunction, Typed,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelOperation as PortableKernelOperation, KernelParameterAccess,
-        whole_array_parameter,
+        Grid, KernelCallOperation, KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiBufferType, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiOutput, FfiTypeId,
@@ -793,8 +792,8 @@ pub(super) mod tests {
         let add_one_call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(vector, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -823,7 +822,10 @@ pub(super) mod tests {
     fn custom_call_definition(effect: EffectClass) -> KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::empty(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let mut builder = ProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
@@ -1166,7 +1168,7 @@ pub(super) mod tests {
         let vector = ArrayType::new_static(DataType::F32, [2]);
         let zero_input_call = KernelCallOperation::new(
             Grid::empty(),
-            vec![whole_array_parameter(vector.clone(), KernelParameterAccess::WriteOnly).unwrap()],
+            vec![KernelParameter::whole_array(vector.clone(), KernelParameterAccess::WriteOnly).unwrap()],
         )
         .unwrap();
         let zero_input_definition: KernelDefinition = KernelDefinition::trace(zero_input_call, |(references, _)| {

@@ -1230,7 +1230,7 @@ mod tests {
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
-        KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call, whole_array_parameter,
+        KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
@@ -1312,7 +1312,10 @@ mod tests {
     fn definition() -> KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         KernelDefinition::trace(call, |(references, _)| {
@@ -1756,8 +1759,8 @@ mod tests {
             let call = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
                 vec![
-                    whole_array_parameter(array.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                    whole_array_parameter(array.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+                    KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                    KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadWrite).unwrap(),
                 ],
             )
             .unwrap();
@@ -1857,7 +1860,7 @@ mod tests {
             let array = ArrayType::new_static(DataType::I32, [2, 3]).with_layout(layout.clone());
             let call = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
-                vec![whole_array_parameter(array.clone(), KernelParameterAccess::WriteOnly).unwrap()],
+                vec![KernelParameter::whole_array(array.clone(), KernelParameterAccess::WriteOnly).unwrap()],
             )
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
@@ -2274,7 +2277,10 @@ mod tests {
         ] {
             let logical = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
-                vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly).unwrap()],
+                vec![
+                    KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly)
+                        .unwrap(),
+                ],
             )
             .unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<CoreArray>, KernelOperation>::new();
@@ -2331,7 +2337,8 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_custom_call_buffer_types() {
         let boolean_declaration =
-            whole_array_parameter(ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly).unwrap();
+            KernelParameter::whole_array(ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly)
+                .unwrap();
         let boolean_call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![boolean_declaration]).unwrap();
         let boolean_definition: KernelDefinition = KernelDefinition::trace(boolean_call, |_| Ok(())).unwrap();
         let boolean_verified = boolean_definition.verify().unwrap();
@@ -2346,7 +2353,7 @@ mod tests {
             (ArrayType::scalar(DataType::F6E2M3FN), "CUDA FFI cannot represent element type `f6e2m3fn`"),
             (ArrayType::new_static(DataType::I32, [0]), "CUDA pointer arguments require non-empty arrays"),
         ] {
-            let declaration = whole_array_parameter(array, KernelParameterAccess::ReadOnly).unwrap();
+            let declaration = KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap();
             let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![declaration]).unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
             let verified = definition.verify().unwrap();

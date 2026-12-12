@@ -557,8 +557,8 @@ mod tests {
         ProgramBuilder, ReferenceRead, ReferenceWrite, StridedLayout, TiledLayout,
     };
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, MappingExpression,
-        ParameterWindow, mapped_call, whole_array_parameter,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
+        MappingExpression, ParameterWindow, mapped_call,
     };
     use ryft_macros::kernel;
     use ryft_xla::{CompiledKernel, Platform, RuntimeExtensions};
@@ -579,7 +579,10 @@ mod tests {
     fn definition() -> KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         KernelDefinition::trace(call, |(references, _)| {
@@ -790,9 +793,9 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(empty, KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type, KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(empty, KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap(),
             ],
         )
         .unwrap();

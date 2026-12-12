@@ -954,7 +954,7 @@ impl KernelCodeGenerator {
             let parameters = self.references().map(|parameter| {
                 let r#type = r#type(parameter);
                 let access = parameter.access.generate(kernels);
-                quote!(#kernels::whole_array_parameter(#r#type, #access)?)
+                quote!(#kernels::KernelParameter::whole_array(#r#type, #access)?)
             });
             return Ok(quote!({
                 let __kernel_parameters = ::std::vec![#(#parameters),*];
@@ -3408,11 +3408,11 @@ mod tests {
                         .with_memory(input.memory());
                         let __kernel_operation = {
                             let __kernel_parameters = ::std::vec![
-                                kernels::whole_array_parameter(
+                                kernels::KernelParameter::whole_array(
                                     input.clone(),
                                     kernels::KernelParameterAccess::ReadOnly
                                 )?,
-                                kernels::whole_array_parameter(
+                                kernels::KernelParameter::whole_array(
                                     __kernel_output_type,
                                     kernels::KernelParameterAccess::WriteOnly
                                 )?
@@ -4170,9 +4170,12 @@ mod tests {
             generator.generate_operation().unwrap().to_string(),
             quote!({
                 let __kernel_parameters = ::std::vec![
-                    kernels::whole_array_parameter(left.clone(), kernels::KernelParameterAccess::ReadOnly)?,
-                    kernels::whole_array_parameter(indices.clone(), kernels::KernelParameterAccess::ReadOnly)?,
-                    kernels::whole_array_parameter(__kernel_output_type, kernels::KernelParameterAccess::WriteOnly)?
+                    kernels::KernelParameter::whole_array(left.clone(), kernels::KernelParameterAccess::ReadOnly)?,
+                    kernels::KernelParameter::whole_array(indices.clone(), kernels::KernelParameterAccess::ReadOnly)?,
+                    kernels::KernelParameter::whole_array(
+                        __kernel_output_type,
+                        kernels::KernelParameterAccess::WriteOnly
+                    )?
                 ];
                 kernels::KernelCallOperation::new(kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
             })

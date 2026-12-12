@@ -121,8 +121,8 @@ mod tests {
         ReferenceWrite,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameterAccess, ParameterWindow,
-        mapped_call, whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameter, KernelParameterAccess,
+        ParameterWindow, mapped_call,
     };
     use ryft_pjrt::Version;
     use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
@@ -187,8 +187,11 @@ mod tests {
         let mismatched_parameter_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [2, 4]), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [2, 4]),
+                    KernelParameterAccess::ReadWrite,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -208,8 +211,11 @@ mod tests {
         let mismatched_body_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [2, 3]), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [2, 3]),
+                    KernelParameterAccess::ReadWrite,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -230,8 +236,10 @@ mod tests {
         let dimension_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(ArrayType::scalar(DataType::U32), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(ArrayType::scalar(DataType::I64), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(DataType::U32), KernelParameterAccess::ReadOnly)
+                    .unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
             ],
         )
         .unwrap();

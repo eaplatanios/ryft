@@ -451,7 +451,7 @@ mod tests {
     use ryft_core::{Context, InstructionId, ReferenceRead, ReferenceRoot, RegionId};
     use ryft_kernels::{
         AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelOperation,
-        KernelParameterAccess, ScratchOperation, WaitOperation, whole_array_parameter,
+        KernelParameter, KernelParameterAccess, ScratchOperation, WaitOperation,
     };
 
     use crate::kernels::gpu::GpuOperation;
@@ -665,7 +665,7 @@ mod tests {
             };
             let operation = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
-                vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
+                vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
             )
             .unwrap();
             KernelDefinition::<GpuOperation>::trace(operation, |(references, _)| {

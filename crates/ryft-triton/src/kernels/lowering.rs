@@ -2091,7 +2091,7 @@ mod tests {
     use ryft_kernels::{
         BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition,
         KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation, mapped_call, masked_load,
-        masked_load_or, masked_store, masked_swap, whole_array_parameter, window_mask,
+        masked_load_or, masked_store, masked_swap, window_mask,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::CmpiOperation;
@@ -2440,7 +2440,10 @@ mod tests {
     fn condition_write_definition() -> ryft_kernels::KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let mut condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
@@ -2501,10 +2504,16 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [2]), KernelParameterAccess::WriteOnly)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [4]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [2]),
+                    KernelParameterAccess::WriteOnly,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -2545,9 +2554,12 @@ mod tests {
         let untaken_branch = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(source.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [2]), KernelParameterAccess::WriteOnly)
-                    .unwrap(),
+                KernelParameter::whole_array(source.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [2]),
+                    KernelParameterAccess::WriteOnly,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -2625,9 +2637,9 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -4759,7 +4771,7 @@ mod tests {
         assert_eq!(rejection(&untaken_branch), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = builder.add_input(
-            whole_array_parameter(ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly)
+            KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly)
                 .unwrap()
                 .body_type(),
         );
@@ -5828,9 +5840,10 @@ mod tests {
             let call = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
                 vec![
-                    whole_array_parameter(source_type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                    whole_array_parameter(source_type, KernelParameterAccess::ReadOnly).unwrap(),
-                    whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap(),
+                    KernelParameter::whole_array(source_type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                    KernelParameter::whole_array(source_type, KernelParameterAccess::ReadOnly).unwrap(),
+                    KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly)
+                        .unwrap(),
                 ],
             )
             .unwrap();

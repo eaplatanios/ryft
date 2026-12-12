@@ -541,7 +541,7 @@ mod tests {
     use ryft_kernels::{
         AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
         KernelDefinition, KernelInitializationError, KernelParameter, KernelParameterAccess, ScratchOperation,
-        WaitOperation, whole_array_parameter,
+        WaitOperation,
     };
 
     use super::*;
@@ -576,7 +576,7 @@ mod tests {
         let r#type = ArrayType::new_static(DataType::F32, [64]);
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
+            vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
         )
         .unwrap();
         let scratch = ScratchOperation::new(r#type, 16).unwrap();
@@ -597,7 +597,10 @@ mod tests {
     fn tmem_definition(columns: &[u16]) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
@@ -635,8 +638,11 @@ mod tests {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(ArrayType::new_static(data_type, [128, 1]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(data_type, [128, 1]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -861,7 +867,7 @@ mod tests {
     #[test]
     fn test_plan_new_counts_each_literal_element() {
         for (operation_constant, required) in [(false, 5), (true, 6)] {
-            let parameter = ryft_kernels::whole_array_parameter(
+            let parameter = KernelParameter::whole_array(
                 ArrayType::new_static(DataType::I32, [4]),
                 KernelParameterAccess::WriteOnly,
             )

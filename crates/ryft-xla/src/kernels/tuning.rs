@@ -1308,8 +1308,8 @@ mod tests {
         ReferenceRead, ReferenceWrite, Sharding, ShardingDimension, TypeError,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelOperation as PortableKernelOperation, KernelParameterAccess,
-        whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelOperation as PortableKernelOperation, KernelParameter,
+        KernelParameterAccess,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiCallFrame, FfiHandler, FfiHandlerTraits, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
@@ -1644,9 +1644,9 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap(),
-                whole_array_parameter(scalar, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+                KernelParameter::whole_array(scalar, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2432,7 +2432,8 @@ mod tests {
             let logical = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
                 vec![
-                    whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap(),
+                    KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
+                        .unwrap(),
                 ],
             )
             .unwrap();
@@ -2465,7 +2466,7 @@ mod tests {
         let vector_type = ArrayType::new_static(DataType::F32, [2]);
         let vector_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(vector_type, KernelParameterAccess::ReadWrite).unwrap()],
+            vec![KernelParameter::whole_array(vector_type, KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         let vector_definition: KernelDefinition = KernelDefinition::trace(vector_call, |(references, _)| {
@@ -2558,7 +2559,10 @@ mod tests {
         // reference leaves a pure custom call with no outputs, which XLA can remove.
         let read_only = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let unused: KernelDefinition = KernelDefinition::trace(read_only.clone(), |_| Ok(())).unwrap();
@@ -2572,7 +2576,7 @@ mod tests {
         let empty = ArrayType::new_static(DataType::F32, [0]);
         let write_only = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(empty.clone(), KernelParameterAccess::WriteOnly).unwrap()],
+            vec![KernelParameter::whole_array(empty.clone(), KernelParameterAccess::WriteOnly).unwrap()],
         )
         .unwrap();
         let empty_result = KernelDefinition::trace(write_only, |(references, _)| {
@@ -2829,7 +2833,10 @@ mod tests {
         // A kernel with only a `WriteOnly` parameter has no outer inputs and tunes cleanly.
         let write_only_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let write_only_definition: KernelDefinition = KernelDefinition::trace(write_only_call, |(references, _)| {

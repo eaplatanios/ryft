@@ -165,8 +165,8 @@ mod tests {
         DimensionFromScalarOperation, DimensionVariable, ReferenceRead, ReferenceWrite,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, NoKernelExtension,
-        whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
+        NoKernelExtension,
     };
     use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
 
@@ -178,7 +178,10 @@ mod tests {
     fn definition() -> KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         KernelDefinition::trace(call, |(references, _)| {
@@ -269,7 +272,10 @@ mod tests {
     fn test_mosaic_gpu_custom_call_adapter_custom_call_preserves_assertions() {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let definition = KernelDefinition::<NoKernelExtension>::trace(call, |(references, _)| {
@@ -304,7 +310,10 @@ mod tests {
         let verified = definition.verify().unwrap();
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let other = KernelDefinition::<NoKernelExtension>::trace(call, |(references, _)| {

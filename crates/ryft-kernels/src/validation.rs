@@ -599,8 +599,7 @@ mod tests {
         RematerializeOperation, ResidualPolicyReference, ScanOperation, TypeError, WhileOperation,
     };
 
-    use crate::authoring::whole_array_parameter;
-    use crate::calls::KernelCallOperation;
+    use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::Grid;
     use crate::memory::{ScratchOperation, WINDOW_MASK_OPERATION_NAME, WindowMaskOperation};
     use crate::operations::KernelOperation;
@@ -1902,8 +1901,10 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly)
+                    .unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
             ],
         )
         .unwrap();

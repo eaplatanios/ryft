@@ -939,7 +939,7 @@ pub(crate) mod tests {
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
         KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelOperation as PortableKernelOperation,
-        KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call, whole_array_parameter,
+        KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiUserData, XLA_FFI_Handler, XLA_FFI_InternalExtension,
@@ -1136,7 +1136,7 @@ pub(crate) mod tests {
     /// A scalar identity with a functional read-write alias and no external reference slot.
     pub(super) fn definition() -> KernelDefinition {
         let parameter =
-            whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap();
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
     }
@@ -1529,7 +1529,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_accepts_reordered_aliases() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let parameter = whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap();
+        let parameter = KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter; 2]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             references[0].write(&references[0].read()?)?;
@@ -2327,8 +2327,8 @@ pub(crate) mod tests {
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2345,8 +2345,11 @@ pub(crate) mod tests {
         let aliased_operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone().with_layout(row_major.clone()), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    vector.clone().with_layout(row_major.clone()),
+                    KernelParameterAccess::ReadWrite,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();

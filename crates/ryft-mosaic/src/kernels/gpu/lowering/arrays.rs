@@ -669,7 +669,7 @@ mod tests {
         ReferenceWrite, SaturatingSubOperation,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
     };
     use ryft_mlir::{Context as MlirContext, Operation as MlirOperation, WalkOrder, WalkResult};
 
@@ -689,9 +689,9 @@ mod tests {
         let output_type = operation.infer_output_types(&input_types[..used], &[]).unwrap().remove(0);
         let mut parameters = input_types
             .into_iter()
-            .map(|r#type| whole_array_parameter(r#type, KernelParameterAccess::ReadOnly).unwrap())
+            .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
             .collect::<Vec<_>>();
-        parameters.push(whole_array_parameter(output_type, KernelParameterAccess::WriteOnly).unwrap());
+        parameters.push(KernelParameter::whole_array(output_type, KernelParameterAccess::WriteOnly).unwrap());
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let input_count = references.len() - 1;

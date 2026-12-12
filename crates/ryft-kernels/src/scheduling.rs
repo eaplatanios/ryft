@@ -754,8 +754,8 @@ mod tests {
         SubOperation, TypeError,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
-    use crate::calls::KernelCallOperation;
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::GridAxis;
     use crate::memory::{
         AsyncCopyOperation, MaskedAtomicAddUpdateOperation, SCRATCH_OPERATION_NAME, ScratchOperation, WaitOperation,
@@ -1113,7 +1113,10 @@ mod tests {
     fn scalar_output_call() -> KernelCallOperation {
         KernelCallOperation::new(
             Grid::empty(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
+            ],
         )
         .unwrap()
     }
@@ -1241,8 +1244,8 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(ArrayType::scalar(data_type), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(ArrayType::scalar(data_type), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(data_type), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(data_type), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -1797,7 +1800,7 @@ mod tests {
     fn test_kernel_definition_interpret_interleavings_rejects_masked_vector_atomics() {
         // The selected view has two elements even though only one mask element is active.
         let vector = ArrayType::new_static(DataType::F32, [2]);
-        let parameter = whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap();
+        let parameter = KernelParameter::whole_array(vector, KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
@@ -1817,7 +1820,8 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_rejects_vector_atomics() {
         let input = Array::vector(vec![0.0f32, 0.0]).unwrap();
-        let parameter = whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+        let parameter =
+            KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let update = references[0].context().lift(TestValue::Array(Array::vector(vec![1.0f32, 1.0])?))?;

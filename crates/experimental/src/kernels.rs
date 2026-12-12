@@ -19,8 +19,8 @@ use ryft_core::{
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
 use ryft_kernels::{
-    AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, ScratchOperation,
-    WaitOperation, whole_array_parameter,
+    AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess,
+    ScratchOperation, WaitOperation,
 };
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_xla::{
@@ -275,13 +275,22 @@ fn attention_definition(data_type: DataType, rows: usize, columns: usize, depth:
     let call = KernelCallOperation::new(
         Grid::new(vec![]).unwrap(),
         vec![
-            whole_array_parameter(ArrayType::new_static(data_type, [rows, depth]), KernelParameterAccess::ReadOnly)
-                .unwrap(),
-            whole_array_parameter(ArrayType::new_static(data_type, [depth, columns]), KernelParameterAccess::ReadOnly)
-                .unwrap(),
-            whole_array_parameter(ArrayType::new_static(data_type, [columns, depth]), KernelParameterAccess::ReadOnly)
-                .unwrap(),
-            whole_array_parameter(output_type, KernelParameterAccess::WriteOnly).unwrap(),
+            KernelParameter::whole_array(
+                ArrayType::new_static(data_type, [rows, depth]),
+                KernelParameterAccess::ReadOnly,
+            )
+            .unwrap(),
+            KernelParameter::whole_array(
+                ArrayType::new_static(data_type, [depth, columns]),
+                KernelParameterAccess::ReadOnly,
+            )
+            .unwrap(),
+            KernelParameter::whole_array(
+                ArrayType::new_static(data_type, [columns, depth]),
+                KernelParameterAccess::ReadOnly,
+            )
+            .unwrap(),
+            KernelParameter::whole_array(output_type, KernelParameterAccess::WriteOnly).unwrap(),
         ],
     )
     .unwrap();
@@ -469,8 +478,8 @@ fn async_copy_case(shape: &[usize]) -> KernelCase {
     let operation = KernelCallOperation::new(
         Grid::new(vec![]).unwrap(),
         vec![
-            whole_array_parameter(input_type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-            whole_array_parameter(input_type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+            KernelParameter::whole_array(input_type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(input_type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
         ],
     )
     .unwrap();
@@ -589,9 +598,9 @@ fn highest_precision_case() -> KernelCase {
     let call = KernelCallOperation::new(
         Grid::new(vec![]).unwrap(),
         vec![
-            whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-            whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-            whole_array_parameter(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+            KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap(),
         ],
     )
     .unwrap();
@@ -1279,10 +1288,10 @@ mod gpu {
                     let mut parameters = input_types
                         .iter()
                         .cloned()
-                        .map(|r#type| whole_array_parameter(r#type, KernelParameterAccess::ReadOnly).unwrap())
+                        .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
                         .collect::<Vec<_>>();
                     parameters.push(
-                        whole_array_parameter(
+                        KernelParameter::whole_array(
                             ArrayType::new_static(DataType::F32, [rows, columns]),
                             KernelParameterAccess::WriteOnly,
                         )
@@ -1513,7 +1522,7 @@ mod gpu {
                 let r#type = ArrayType::new_static(DataType::F32, [128]);
                 let call = KernelCallOperation::new(
                     Grid::new(vec![]).unwrap(),
-                    vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
+                    vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
                 )
                 .unwrap();
                 let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
@@ -1697,7 +1706,7 @@ mod gpu {
                 let r#type = ArrayType::new_static(DataType::F32, [1]);
                 let operation = KernelCallOperation::new(
                     Grid::new(vec![]).unwrap(),
-                    vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
+                    vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
                 )
                 .unwrap();
                 let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
@@ -1800,7 +1809,7 @@ mod cutile {
         let r#type = ArrayType::new_static(DataType::F32, [67]);
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         let ones = Array::from_elements(r#type.clone(), &[1.0f32; 67]).unwrap();
@@ -2071,7 +2080,8 @@ mod cutile {
                                     KernelCallOperation::new(
                                         Grid::new(vec![]).unwrap(),
                                         vec![
-                                            whole_array_parameter(physical, KernelParameterAccess::ReadWrite).unwrap(),
+                                            KernelParameter::whole_array(physical, KernelParameterAccess::ReadWrite)
+                                                .unwrap(),
                                         ],
                                     )
                                     .unwrap(),
@@ -2152,10 +2162,13 @@ mod cutile {
     ) -> KernelCase {
         let mut parameters = inputs
             .iter()
-            .map(|input| whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap())
+            .map(|input| {
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap()
+            })
             .collect::<Vec<_>>();
-        parameters
-            .push(whole_array_parameter(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap());
+        parameters.push(
+            KernelParameter::whole_array(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
+        );
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
         let definition = KernelDefinition::trace(call, |(references, _)| {
             let (output, inputs) = references.split_last().unwrap();
@@ -2174,8 +2187,8 @@ mod cutile {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2238,10 +2251,10 @@ mod cutile {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(fill.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(mask.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(fill.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(mask.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2520,7 +2533,7 @@ mod cutile {
         let r#type = ArrayType::scalar(DataType::I64);
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(r#type, KernelParameterAccess::ReadWrite).unwrap()],
+            vec![KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {

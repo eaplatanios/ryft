@@ -2209,7 +2209,7 @@ mod tests {
         TypeError, WhileOperation, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
     use crate::grids::{GridAxis, GridError};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
@@ -3421,7 +3421,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_checks_each_call() {
-        let output = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
+        let output =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![output.clone()]).unwrap();
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let zero = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
@@ -4068,8 +4069,8 @@ mod tests {
             let call = KernelCallOperation::new(
                 Grid::empty(),
                 vec![
-                    whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                    whole_array_parameter(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+                    KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                    KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap(),
                 ],
             )
             .unwrap();
@@ -5781,7 +5782,7 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_reads_precede_instruction_writes() {
         // Copying an uninitialized scalar into itself must fail in either declaration order.
         let parameter =
-            whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         for source_first in [false, true] {
             let body = build_body(&call, |builder, inputs| {

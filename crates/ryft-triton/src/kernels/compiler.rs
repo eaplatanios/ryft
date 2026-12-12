@@ -576,7 +576,7 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayIrType, ArrayType, DataType, ReferenceRead, ReferenceWrite};
-    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter};
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_macros::kernel;
 
     use super::*;
@@ -852,8 +852,8 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(item, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(item, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();

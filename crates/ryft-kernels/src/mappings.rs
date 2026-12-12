@@ -338,8 +338,8 @@ impl BlockMapping {
     ///
     /// This covers the checks that follow the mapping program and not failures of the program itself (e.g.,
     /// a division by zero), which the effects of the program declare. For example, the whole array windows of
-    /// [`whole_array_parameter`](crate::whole_array_parameter) and the tiles `i * 2` of a `[4]` array over a grid
-    /// of two programs pass, while the same tiles over a grid of three programs pass only when masked.
+    /// [`KernelParameter::whole_array`](crate::KernelParameter::whole_array) and the tiles `i * 2` of a `[4]` array
+    /// over a grid of two programs pass, while the same tiles over a grid of three programs pass only when masked.
     #[inline]
     pub fn has_total_windows(&self, array_shape: &Shape) -> bool {
         self.boundary_policy.has_total_windows(&self.program.output_types(), &self.block_shape, array_shape)

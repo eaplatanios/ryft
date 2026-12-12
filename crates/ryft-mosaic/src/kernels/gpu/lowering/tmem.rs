@@ -907,8 +907,8 @@ mod tests {
     fn test_tmem_native_lifetime() {
         use ryft_core::{Context as CoreContext, ReferenceRead, ReferenceWrite};
         use ryft_kernels::{
-            Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess, KernelSchedule,
-            whole_array_parameter,
+            Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
+            KernelSchedule,
         };
         use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
 
@@ -920,14 +920,17 @@ mod tests {
             let call = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
                 vec![
-                    whole_array_parameter(
+                    KernelParameter::whole_array(
                         ArrayType::new_static(data_type, [rows, 16]),
                         KernelParameterAccess::ReadOnly,
                     )
                     .unwrap(),
-                    whole_array_parameter(ArrayType::new_static(data_type, [16, 32]), KernelParameterAccess::ReadOnly)
-                        .unwrap(),
-                    whole_array_parameter(
+                    KernelParameter::whole_array(
+                        ArrayType::new_static(data_type, [16, 32]),
+                        KernelParameterAccess::ReadOnly,
+                    )
+                    .unwrap(),
+                    KernelParameter::whole_array(
                         ArrayType::new_static(DataType::F32, [rows, 32]),
                         KernelParameterAccess::WriteOnly,
                     )
@@ -1045,8 +1048,8 @@ mod tests {
             ReferenceWrite,
         };
         use ryft_kernels::{
-            Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess, KernelSchedule,
-            whole_array_parameter,
+            Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
+            KernelSchedule,
         };
         use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
 
@@ -1078,7 +1081,7 @@ mod tests {
                     .into_iter()
                     .enumerate()
                     .map(|(index, r#type)| {
-                        whole_array_parameter(
+                        KernelParameter::whole_array(
                             r#type,
                             if index == 4 { KernelParameterAccess::WriteOnly } else { KernelParameterAccess::ReadOnly },
                         )

@@ -378,7 +378,7 @@ mod tests {
 
     use ryft_core::{ArrayIrOperation, ArrayOperation, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
     };
     use ryft_mlir::{Context, Operation, Value, WalkOrder, WalkResult};
 
@@ -465,12 +465,21 @@ mod tests {
     fn test_lowering_wgmma() {
         for (data_type, stages) in [(DataType::F16, 1), (DataType::BF16, 1), (DataType::F16, 2), (DataType::F16, 8)] {
             let parameters = [
-                whole_array_parameter(ArrayType::new_static(data_type, [64, 32]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(ArrayType::new_static(data_type, [32, 8]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [64, 8]), KernelParameterAccess::WriteOnly)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(data_type, [64, 32]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(data_type, [32, 8]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [64, 8]),
+                    KernelParameterAccess::WriteOnly,
+                )
+                .unwrap(),
             ];
             let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters.to_vec()).unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
@@ -582,7 +591,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, r#type)| {
-                whole_array_parameter(
+                KernelParameter::whole_array(
                     r#type,
                     if index == 4 { KernelParameterAccess::WriteOnly } else { KernelParameterAccess::ReadOnly },
                 )

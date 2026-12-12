@@ -5,15 +5,14 @@
 //! of its values and adds no operation semantics or host evaluation path of its own, so explicit builders, generated
 //! code, and ordinary program replay all see the same operation payloads.
 //!
-//!   - [`KernelCallOperationFamily`], [`KernelCallContext`], [`call_kernel_in`], and [`KernelCall`] invoke or stage a
-//!     portable [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend
-//!     execution and compilation domains. Staging first validates the definition with
-//!     [`KernelDefinition::validate_for_staging`].
+//!   - [`KernelCallOperationFamily`], [`KernelCallContext`], and [`KernelCall`] invoke or stage a portable
+//!     [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend execution
+//!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
 //!   - [`mapped_call`] constructs a [`KernelCallOperation`] from a [`Grid`], one [`ParameterWindow`] per parameter, and
 //!     the types of its scalar prefetch values. A window is the whole array or a block whose starts are
 //!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions, which this function lowers into
-//!     the [`BlockMapping`] of the parameter. [`whole_array_parameter`] declares a single [`KernelParameter`] whose
-//!     window is its whole array, for a call with no grid axes and no scalar prefetch values.
+//!     the [`BlockMapping`] of the parameter. For calls without grid axes or scalar prefetch values,
+//!     [`KernelParameter::whole_array`] creates a parameter whose window covers the entire array.
 //!   - [`KernelReferenceTarget`] unifies whole kernel reference values with [`ReferenceView`] selections across memory
 //!     and tile operations.
 //!   - [`tile_load`] and [`tile_store`] load a masked tile with a [`TileLoadOperation`] and store a dynamically
@@ -151,6 +150,34 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
         definition: &KernelDefinition,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError>;
+
+    /// Binds or executes `definition` on projected array `inputs` in this context and projects the outputs back to
+    /// array values. Use this method for zero-input calls, where [`KernelCall::call_kernel`] has no input from which
+    /// to recover the context.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::call_kernel`], [`ProgramError::InvalidOutputCount`] when the context returns the
+    /// wrong number of outputs, or [`ProgramError::Type`] when an output is not an array.
+    fn call_projected_kernel(
+        &self,
+        definition: &KernelDefinition,
+        inputs: &[ProjectedValue<ArrayType, Self::Value>],
+    ) -> Result<Vec<ProjectedValue<ArrayType, Self::Value>>, ProgramError> {
+        let inputs = inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>();
+        let outputs = self.call_kernel(definition, &inputs)?;
+        check_count!("output", outputs, definition.operation().parameter_output_types().count(), ProgramError);
+        outputs
+            .into_iter()
+            .map(|value| {
+                let r#type = value.r#type().into_owned();
+                let ArrayIrType::Array(r#type) = r#type else {
+                    return Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result")));
+                };
+                Ok(ProjectedValue::new(value, r#type))
+            })
+            .collect()
+    }
 }
 
 impl<C: Context<Type = ArrayIrType>> KernelCallContext for C
@@ -168,39 +195,6 @@ where
     }
 }
 
-/// Binds or executes `definition` in `context` over projected array values, including zero-input kernel calls that
-/// have no input from which [`KernelCall::call_kernel`] could recover `context`.
-///
-/// # Parameters
-///
-///   - `context`: Target [`KernelCallContext`] that binds or executes the call.
-///   - `definition`: Portable [`KernelDefinition`] to invoke.
-///   - `inputs`: Projected array inputs to pass to the call.
-///
-/// # Errors
-///
-/// Returns the errors of [`KernelCallContext::call_kernel`], [`ProgramError::InvalidOutputCount`] when the context
-/// returns the wrong number of results, or [`ProgramError::Type`] when a result is not an array.
-pub fn call_kernel_in<C: KernelCallContext>(
-    context: &C,
-    definition: &KernelDefinition,
-    inputs: &[ProjectedValue<ArrayType, C::Value>],
-) -> Result<Vec<ProjectedValue<ArrayType, C::Value>>, ProgramError> {
-    let inputs = inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>();
-    let outputs = context.call_kernel(definition, &inputs)?;
-    check_count!("output", outputs, definition.operation().parameter_output_types().count(), ProgramError);
-    outputs
-        .into_iter()
-        .map(|value| {
-            let r#type = value.r#type().into_owned();
-            let ArrayIrType::Array(r#type) = r#type else {
-                return Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result")));
-            };
-            Ok(ProjectedValue::new(value, r#type))
-        })
-        .collect()
-}
-
 /// Functional kernel invocation capability for array values. Concrete host arrays use the qualified reference
 /// interpreter, and projected symbolic arrays bind the [`KernelCallOperation`] of the definition with its immutable
 /// body into their [`KernelCallContext`]. Backend array families may implement this capability through their own
@@ -216,9 +210,8 @@ pub trait KernelCall: Clone + Typed<Type = ArrayType> {
     /// # Errors
     ///
     /// Returns the [`ProgramError`] of [`KernelDefinition::interpret`] for concrete host [`Array`] inputs, or of
-    /// [`call_kernel_in`] for symbolic [`ProjectedValue`] inputs. Symbolic [`ProjectedValue`] calls with empty `inputs`
-    /// fail with [`ProgramError::Type`] because no context can be recovered from `inputs`, so callers should use
-    /// [`call_kernel_in`] instead.
+    /// [`KernelCallContext::call_projected_kernel`] for symbolic [`ProjectedValue`] inputs. A symbolic call with empty
+    /// `inputs` fails with [`ProgramError::Type`] because it has no input from which to recover the context.
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError>;
 }
 
@@ -240,50 +233,18 @@ where
                 "symbolic zero-input kernel calls require an explicit context and definition binding",
             ))
         })?;
-        call_kernel_in(&first.value().domain(), definition, inputs)
+        first.value().domain().call_projected_kernel(definition, inputs)
     }
-}
-
-// TODO(eaplatanios): Review from here onwards.
-
-/// Declares one [`KernelParameter`] whose window is its whole array, using a [`BlockMapping`] with no inputs that
-/// returns zero starts, which suits a rank-0 logical grid. Generated tiled definitions use explicit mappings instead,
-/// and this helper does not infer a tiled partition or bypass canonical slice validation.
-///
-/// # Parameters
-///
-///   - `r#type`: Full [`ArrayType`] of the parameter, which must have a static shape.
-///   - `access`: Declared [`KernelParameterAccess`] mode of the parameter.
-///
-/// # Errors
-///
-/// Returns [`KernelError::Type`] when `r#type` has no static shape, and otherwise the errors of [`BlockMapping::new`]
-/// and [`KernelParameter::new`].
-pub fn whole_array_parameter(r#type: ArrayType, access: KernelParameterAccess) -> Result<KernelParameter, KernelError> {
-    let dimensions = r#type
-        .static_dimensions()
-        .ok_or_else(|| KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape")))?;
-    let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-
-    // All axes share one zero start. A scalar has no axes and needs no constant.
-    let outputs = if dimensions.is_empty() {
-        vec![]
-    } else {
-        let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
-        vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
-    };
-    let program = builder.build(outputs, vec![], vec![Placeholder; dimensions.len()])?;
-    KernelParameter::new(r#type, access, BlockMapping::new(program, dimensions, BoundaryPolicy::InBounds)?)
 }
 
 /// Dimension arithmetic over the grid coordinates and the scalar prefetched dimensions of a kernel call, which
 /// [`mapped_call`] lowers into the [`BlockMapping`] of a parameter. Every operation lowers to the checked dimension
 /// operation of `ryft-core` with the same name (e.g., [`DimensionAddOperation`] for [`MappingExpression::Add`]), so
-/// evaluating a mapping reports overflow, underflow of a plain subtraction, and division by zero as errors instead of
-/// wrapping.
+/// evaluating a mapping reports overflow, underflow of a plain subtraction, and division by zero as errors instead
+/// of wrapping.
 ///
-/// Expressions combine with the `+`, `-`, `*`, `/`, and `%` operators and with [`Self::min`], [`Self::max`], and
-/// [`Self::saturating_sub`], so a start such as `i * 32 + offset` is written as
+/// Expressions combine with the `+`, `-`, `*`, `/`, and `%` operators and with [`Self::min`], [`Self::max`],
+/// and [`Self::saturating_sub`], so a start such as `i * 32 + offset` is written as
 /// `MappingExpression::GridCoordinate(0) * MappingExpression::Constant(32) + MappingExpression::Prefetch(0)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MappingExpression {
@@ -324,16 +285,19 @@ pub enum MappingExpression {
 
 impl MappingExpression {
     /// Returns the difference of this expression and `right`, clamped at zero.
+    #[inline]
     pub fn saturating_sub(self, right: Self) -> Self {
         Self::SaturatingSub(Box::new(self), Box::new(right))
     }
 
     /// Returns the minimum of this expression and `right`.
+    #[inline]
     pub fn min(self, right: Self) -> Self {
         Self::Min(Box::new(self), Box::new(right))
     }
 
     /// Returns the maximum of this expression and `right`.
+    #[inline]
     pub fn max(self, right: Self) -> Self {
         Self::Max(Box::new(self), Box::new(right))
     }
@@ -350,7 +314,8 @@ impl MappingExpression {
             Self::GridCoordinate(axis) => {
                 return coordinates.get(*axis).copied().ok_or_else(|| {
                     TypeError::invalid(format!(
-                        "kernel mapping expression references grid axis {axis}, but the grid has rank {}",
+                        "kernel mapping expression references grid axis {}, but the grid has rank {}",
+                        axis,
                         coordinates.len(),
                     ))
                     .into()
@@ -359,8 +324,9 @@ impl MappingExpression {
             Self::Prefetch(index) => {
                 return prefetches.get(*index).copied().ok_or_else(|| {
                     TypeError::invalid(format!(
-                        "kernel mapping expression references scalar prefetch {index}, but the call has {} scalar \
+                        "kernel mapping expression references scalar prefetch {}, but the call has {} scalar \
                          prefetch values",
+                        index,
                         prefetches.len(),
                     ))
                     .into()
@@ -405,6 +371,7 @@ impl MappingExpression {
 impl std::ops::Add for MappingExpression {
     type Output = Self;
 
+    #[inline]
     fn add(self, right: Self) -> Self {
         Self::Add(Box::new(self), Box::new(right))
     }
@@ -413,6 +380,7 @@ impl std::ops::Add for MappingExpression {
 impl std::ops::Sub for MappingExpression {
     type Output = Self;
 
+    #[inline]
     fn sub(self, right: Self) -> Self {
         Self::Sub(Box::new(self), Box::new(right))
     }
@@ -421,6 +389,7 @@ impl std::ops::Sub for MappingExpression {
 impl std::ops::Mul for MappingExpression {
     type Output = Self;
 
+    #[inline]
     fn mul(self, right: Self) -> Self {
         Self::Mul(Box::new(self), Box::new(right))
     }
@@ -429,6 +398,7 @@ impl std::ops::Mul for MappingExpression {
 impl std::ops::Div for MappingExpression {
     type Output = Self;
 
+    #[inline]
     fn div(self, right: Self) -> Self {
         Self::Div(Box::new(self), Box::new(right))
     }
@@ -437,10 +407,13 @@ impl std::ops::Div for MappingExpression {
 impl std::ops::Rem for MappingExpression {
     type Output = Self;
 
+    #[inline]
     fn rem(self, right: Self) -> Self {
         Self::Rem(Box::new(self), Box::new(right))
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Window of one parameter of a call that [`mapped_call`] constructs, which determines the [`BlockMapping`] of that
 /// parameter.
@@ -2104,7 +2077,7 @@ mod tests {
     /// Declares a single write-only `i32[2]` output on a rank-0 grid.
     fn vector_output_call() -> KernelCallOperation {
         let vector = ArrayType::new_static(DataType::I32, [2]);
-        let output = whole_array_parameter(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
         KernelCallOperation::new(Grid::empty(), vec![output]).unwrap()
     }
 
@@ -2167,8 +2140,8 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(vector, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2284,7 +2257,7 @@ mod tests {
     /// Declares the single output of the constant tile tests.
     fn tile_output_call(data_type: DataType) -> KernelCallOperation {
         let tile = ArrayType::new_static(data_type, [2, 3]);
-        let output = whole_array_parameter(tile, KernelParameterAccess::WriteOnly).unwrap();
+        let output = KernelParameter::whole_array(tile, KernelParameterAccess::WriteOnly).unwrap();
         KernelCallOperation::new(Grid::empty(), vec![output]).unwrap()
     }
 
@@ -2701,28 +2674,31 @@ mod tests {
     }
 
     #[test]
-    fn test_call_kernel_in() {
+    fn test_kernel_call_context_call_projected_kernel() {
         let eager = TestEagerContext::new();
         let input = Array::vector(vec![3i32, 7]).unwrap();
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let projected = ProjectedValue::new(TestValue::Array(input), vector);
-        assert_eq!(call_kernel_in(&eager, &copy_definition(), std::slice::from_ref(&projected)), Ok(vec![projected]));
         assert_eq!(
-            call_kernel_in(&eager, &unwritten_output_definition(), &[]),
+            eager.call_projected_kernel(&copy_definition(), std::slice::from_ref(&projected)),
+            Ok(vec![projected]),
+        );
+        assert_eq!(
+            eager.call_projected_kernel(&unwritten_output_definition(), &[]),
             Err(ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 })),
         );
     }
 
     #[test]
-    fn test_call_kernel_in_multiple_outputs() {
-        // The read-write input contributes a result before the scalar write-only output.
+    fn test_kernel_call_context_call_projected_kernel_multiple_outputs() {
+        // The read-write input contributes an output before the scalar write-only output.
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let scalar = ArrayType::scalar(DataType::F32);
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadWrite).unwrap(),
-                whole_array_parameter(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2733,13 +2709,13 @@ mod tests {
         let input = ProjectedValue::new(TestValue::Array(Array::vector(vec![3i32, 7]).unwrap()), vector);
         let output = ProjectedValue::new(TestValue::Array(Array::scalar(1f32).unwrap()), scalar);
         assert_eq!(
-            call_kernel_in(&TestEagerContext::new(), &definition, std::slice::from_ref(&input)),
+            TestEagerContext::new().call_projected_kernel(&definition, std::slice::from_ref(&input)),
             Ok(vec![input, output]),
         );
     }
 
     #[test]
-    fn test_call_kernel_in_staging() {
+    fn test_kernel_call_context_call_projected_kernel_staging() {
         // The first call has no input tracer. Both calls attach their bodies to the supplied context.
         let fill = filled_output_definition(vector_output_call());
         let copy = copy_definition();
@@ -2747,9 +2723,9 @@ mod tests {
         let input_type = ArrayIrType::Array(vector_type.clone());
         let (_, program) = TestContext::trace_with_context_and_named_axes(
             |context, input: Tracer<_>| {
-                let first = call_kernel_in(context, &fill, &[])?.remove(0);
+                let first = context.call_projected_kernel(&fill, &[])?.remove(0);
                 let input = ProjectedValue::new(input, vector_type);
-                let copied = call_kernel_in(context, &copy, &[input])?.remove(0);
+                let copied = context.call_projected_kernel(&copy, &[input])?.remove(0);
                 Ok(vec![first.into_value(), copied.into_value()])
             },
             input_type,
@@ -2807,7 +2783,7 @@ mod tests {
     }
 
     #[test]
-    fn test_call_kernel_in_invalid_outputs() {
+    fn test_kernel_call_context_call_projected_kernel_invalid_outputs() {
         /// Returns the supplied outputs from each binding to exercise the checks before and during projection.
         #[derive(Clone)]
         struct OutputContext(Vec<TestValue>);
@@ -2860,18 +2836,18 @@ mod tests {
         let definition = filled_output_definition(vector_output_call());
         let dimension = TestValue::Dimension(DimensionValue::constant(0).unwrap());
         assert_eq!(
-            call_kernel_in(&OutputContext(vec![]), &definition, &[]),
+            OutputContext(vec![]).call_projected_kernel(&definition, &[]),
             Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }),
         );
 
         // A count mismatch takes precedence even if projecting the first value would fail.
         let extra = OutputContext(vec![dimension.clone(), dimension.clone()]);
         assert_eq!(
-            call_kernel_in(&extra, &definition, &[]),
+            extra.call_projected_kernel(&definition, &[]),
             Err(ProgramError::InvalidOutputCount { expected: 1, actual: 2 }),
         );
         assert_eq!(
-            call_kernel_in(&OutputContext(vec![dimension]), &definition, &[]),
+            OutputContext(vec![dimension]).call_projected_kernel(&definition, &[]),
             Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result"))),
         );
     }
@@ -2921,34 +2897,6 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].r#type().as_ref(), &ArrayType::new_static(DataType::I32, [2]));
         assert_eq!(outputs[0].value().batch(), &batch);
-    }
-
-    #[test]
-    fn test_whole_array_parameter() {
-        let scalar_type = ArrayType::scalar(DataType::I32);
-        let scalar_parameter = whole_array_parameter(scalar_type.clone(), KernelParameterAccess::WriteOnly).unwrap();
-        assert_eq!(scalar_parameter.r#type().as_ref(), &scalar_type);
-        assert_eq!(scalar_parameter.access(), KernelParameterAccess::WriteOnly);
-        assert_eq!(scalar_parameter.mapping().block_shape(), &[] as &[usize]);
-        assert_eq!(scalar_parameter.mapping().evaluate(&[], &[]).unwrap().starts(), &[] as &[usize]);
-
-        let r#type = ArrayType::new_static(DataType::F32, [2, 3]);
-        let parameter = whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap();
-        assert_eq!(parameter.r#type().as_ref(), &r#type);
-        assert_eq!(parameter.mapping().block_shape(), &[2, 3]);
-        assert_eq!(parameter.mapping().evaluate(&[], &[2, 3]).unwrap().starts(), &[0, 0]);
-    }
-
-    #[test]
-    fn test_whole_array_parameter_rejects_dynamic_shape() {
-        let dynamic = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![DimensionVariable::new("n", DimensionBounds::unbounded()).into()]),
-        );
-        assert_eq!(
-            whole_array_parameter(dynamic, KernelParameterAccess::ReadOnly),
-            Err(KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape"))),
-        );
     }
 
     #[test]
@@ -5647,12 +5595,21 @@ mod tests {
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [2, 3]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [3, 2]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::F32, [2, 2]), KernelParameterAccess::WriteOnly)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [2, 3]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [3, 2]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [2, 2]),
+                    KernelParameterAccess::WriteOnly,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();

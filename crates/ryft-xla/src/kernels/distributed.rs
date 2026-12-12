@@ -1043,7 +1043,7 @@ mod tests {
         ArrayType, DataType, Error as CoreError, LogicalMesh, Memory, MeshAxis, MeshAxisType, ProgramError,
         ReferenceRead, ReferenceWrite,
     };
-    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter};
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_pjrt::load_cpu_plugin;
 
     use crate::distributed::tests::{run_cpu_processes, test_process};
@@ -1086,8 +1086,8 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();

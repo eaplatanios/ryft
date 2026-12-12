@@ -443,7 +443,7 @@ mod tests {
         ArrayIrOperation, ArrayOperation, Context as CoreContext, DataType, DimensionBounds,
         DimensionFromScalarOperation, DimensionVariable, Memory, ReferenceRead, ReferenceWrite, SqrtOperation,
     };
-    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter};
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
@@ -454,7 +454,7 @@ mod tests {
     fn copy_definition(r#type: ArrayType) -> KernelDefinition {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(r#type, KernelParameterAccess::ReadWrite).unwrap()],
+            vec![KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
@@ -473,7 +473,10 @@ mod tests {
     fn sqrt_definition() -> KernelDefinition {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
@@ -848,7 +851,10 @@ mod tests {
     fn test_compiler_compile_assertion_slots() {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {

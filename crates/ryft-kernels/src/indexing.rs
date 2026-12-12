@@ -1076,8 +1076,8 @@ mod tests {
         ScatterReductionKind, SelectOperation, StridedLayout, check_operation_type_inference,
     };
 
-    use crate::authoring::{tiled_call, whole_array_parameter};
-    use crate::calls::{KernelCallOperation, KernelDefinition};
+    use crate::authoring::tiled_call;
+    use crate::calls::{KernelCallOperation, KernelDefinition, KernelParameter};
     use crate::grids::Grid;
     use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
     use crate::mappings::BlockMappingError;
@@ -1096,17 +1096,23 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(source_type, access).unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [2, 1]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [1, 3]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-                whole_array_parameter(
+                KernelParameter::whole_array(source_type, access).unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [2, 1]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [1, 3]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(
                     ArrayType::new_static(DataType::Boolean, [2, 3]),
                     KernelParameterAccess::ReadOnly,
                 )
                 .unwrap(),
-                whole_array_parameter(query_type, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(query_type, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -1677,10 +1683,16 @@ mod tests {
             let call = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
                 vec![
-                    whole_array_parameter(ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly)
-                        .unwrap(),
-                    whole_array_parameter(ArrayType::new_static(DataType::F32, [1]), KernelParameterAccess::WriteOnly)
-                        .unwrap(),
+                    KernelParameter::whole_array(
+                        ArrayType::new_static(DataType::F32, [4]),
+                        KernelParameterAccess::ReadOnly,
+                    )
+                    .unwrap(),
+                    KernelParameter::whole_array(
+                        ArrayType::new_static(DataType::F32, [1]),
+                        KernelParameterAccess::WriteOnly,
+                    )
+                    .unwrap(),
                 ],
             )
             .unwrap();

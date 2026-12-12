@@ -1021,7 +1021,7 @@ mod tests {
 
     use crate::authoring::{
         KernelCall, MappingExpression, ParameterWindow, accumulate, compare_dimension, dot, for_loop, mapped_call,
-        scratch, tile_load, tile_store, whole_array_parameter, zeros,
+        scratch, tile_load, tile_store, zeros,
     };
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
     use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
@@ -1091,10 +1091,10 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(item.clone(), KernelParameterAccess::WriteOnly).unwrap(),
-                whole_array_parameter(item, KernelParameterAccess::ReadWrite).unwrap(),
+                KernelParameter::whole_array(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(item.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(item, KernelParameterAccess::ReadWrite).unwrap(),
             ],
         )
         .unwrap();
@@ -1110,8 +1110,8 @@ mod tests {
         KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(item, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(item, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap()
@@ -1125,7 +1125,7 @@ mod tests {
 
     /// Declares a single write-only output whose initialization must be proved after batching.
     fn output_call(item: ArrayType) -> KernelCallOperation {
-        let output = whole_array_parameter(item, KernelParameterAccess::WriteOnly).unwrap();
+        let output = KernelParameter::whole_array(item, KernelParameterAccess::WriteOnly).unwrap();
         KernelCallOperation::new(Grid::empty(), vec![output]).unwrap()
     }
 
@@ -1146,8 +1146,8 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::ReadWrite).unwrap(),
             ],
         )
         .unwrap();
@@ -1293,9 +1293,9 @@ mod tests {
     /// constant, copies a read-only input to a separate output, or updates its input in place.
     fn asserting_vector_definition(access: KernelParameterAccess) -> KernelDefinition {
         let vector = ArrayType::new_static(DataType::I32, [2]);
-        let mut parameters = vec![whole_array_parameter(vector.clone(), access).unwrap()];
+        let mut parameters = vec![KernelParameter::whole_array(vector.clone(), access).unwrap()];
         if access == KernelParameterAccess::ReadOnly {
-            parameters.push(whole_array_parameter(vector, KernelParameterAccess::WriteOnly).unwrap());
+            parameters.push(KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap());
         }
         let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
@@ -1895,7 +1895,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_batched_shared_condition_branches() {
         let vector = ArrayType::new_static(DataType::I32, [2]);
-        let output = whole_array_parameter(vector.clone(), KernelParameterAccess::WriteOnly).unwrap();
+        let output = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![output.clone(), output]).unwrap();
         let mut builder = TestBuilder::new();
         let rows = builder.add_input(call.parameters()[0].body_type());
@@ -1955,9 +1955,13 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [3]), KernelParameterAccess::ReadOnly)
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [3]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly)
                     .unwrap(),
-                whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2043,9 +2047,9 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadWrite).unwrap(),
-                whole_array_parameter(vector, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -2086,7 +2090,7 @@ mod tests {
         ));
 
         let item = ArrayType::scalar(DataType::I32);
-        let parameter = whole_array_parameter(item, KernelParameterAccess::ReadWrite).unwrap();
+        let parameter = KernelParameter::whole_array(item, KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(call.clone(), |(references, _)| references[0].write(&references[0].read()?))
@@ -2168,7 +2172,7 @@ mod tests {
     fn test_kernel_definition_batched_rejects_mapped_layout() {
         let tiled_type = ArrayType::new_static(DataType::I32, [2, 2])
             .with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
-        let parameter = whole_array_parameter(tiled_type, KernelParameterAccess::ReadWrite).unwrap();
+        let parameter = KernelParameter::whole_array(tiled_type, KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(call, |(references, _)| references[0].write(&references[0].read()?)).unwrap();
@@ -2656,8 +2660,8 @@ mod tests {
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap(),
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::ReadWrite).unwrap(),
             ],
         )
         .unwrap();
@@ -3422,7 +3426,7 @@ mod tests {
     fn test_kernel_batch_new_invalid_explicit_axis_sharding() {
         // Validate the context's sharding even without broadcasts or write-only outputs.
         let item = ArrayType::new_static(DataType::F32, [2]);
-        let parameter = whole_array_parameter(item, KernelParameterAccess::ReadWrite).unwrap();
+        let parameter = KernelParameter::whole_array(item, KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(call, |(references, _)| references[0].write(&references[0].read()?)).unwrap();

@@ -71,13 +71,13 @@ use ryft_core::programs::serialization::{
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis,
     ArrayType, Context, DataType, Dimension, DimensionBounds, DimensionError, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionType, DimensionVariable, EagerContext, EffectClass, EffectClasses, Effects,
-    EffectsSummary, FlatProgram, InputRegionProvenance, Instruction, InstructionId, LogicalMesh, MAX_DIMENSION_EXTENT,
-    Operation, OperationFormatter, PadOperation, PartialEvaluationContext, PartialEvaluationDriver,
-    PartialEvaluationValue, PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, ProgramKey,
-    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceType, RegionInterface,
-    RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType, SerializedDimension, ShardableType, Sharding,
-    Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
+    DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable, EagerContext, EffectClass,
+    EffectClasses, Effects, EffectsSummary, FlatProgram, InputRegionProvenance, Instruction, InstructionId,
+    LogicalMesh, MAX_DIMENSION_EXTENT, Operation, OperationFormatter, PadOperation, PartialEvaluationContext,
+    PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation, Placeholder, ProgramBuilder,
+    ProgramError, ProgramKey, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceType,
+    RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType, SerializedDimension,
+    ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
 };
 
 use crate::grids::{Grid, GridError, SerializedGridAxis};
@@ -259,6 +259,39 @@ impl KernelParameter {
         Ok(Self { r#type, access, mapping, body_type: ReferenceType::new(referent) })
     }
 
+    /// Creates a parameter whose window covers the entire array. Its [`BlockMapping`] starts at zero along every
+    /// axis and uses [`BoundaryPolicy::InBounds`]. The mapping takes no inputs, so the call must have no grid axes
+    /// or scalar prefetch values. For calls with either, use [`mapped_call`](crate::mapped_call) with
+    /// [`ParameterWindow::WholeArray`](crate::ParameterWindow::WholeArray).
+    ///
+    /// # Parameters
+    ///
+    ///   - `r#type`: Full [`ArrayType`] of the parameter, which must have a static shape.
+    ///   - `access`: Declared [`KernelParameterAccess`] mode of the parameter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Type`] when `r#type` has a dynamic shape and [`KernelError::Program`] if building the
+    /// mapping program fails. Propagates the errors of [`BlockMapping::new`] and [`Self::new`].
+    pub fn whole_array(r#type: ArrayType, access: KernelParameterAccess) -> Result<Self, KernelError> {
+        let dimensions = r#type
+            .static_dimensions()
+            .ok_or_else(|| TypeError::invalid("whole array kernel parameters require a static shape"))?;
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+
+        // All axes share one zero start. A scalar has no axes and needs no constant.
+        let outputs = if dimensions.is_empty() {
+            vec![]
+        } else {
+            let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
+            vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
+        };
+
+        let program = builder.build(outputs, vec![], vec![Placeholder; dimensions.len()])?;
+
+        Self::new(r#type, access, BlockMapping::new(program, dimensions, BoundaryPolicy::InBounds)?)
+    }
+
     /// Returns a parameter with `type` as its full array type and the same access and window mapping, recomputing its
     /// canonical body reference type.
     ///
@@ -371,15 +404,15 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// input is the local shard that one device can run the kernel on is decided where a kernel is compiled for a backend
 /// and not here.
 ///
-/// The effects of a call describe a qualified definition. Staging through
-/// [`KernelCallOperationFamily::stage_kernel_call`](crate::KernelCallOperationFamily::stage_kernel_call),
-/// and therefore through [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
-/// [`call_kernel_in`](crate::call_kernel_in), first calls [`KernelDefinition::validate_for_staging`] to reject
-/// static qualification failures (e.g., a write-only output that the body never writes). A builder that inserts a
-/// [`KernelCallOperation`] or [`KernelDefinition`] directly into a program must perform the same validation because
-/// the call declares no effect for such a failure. On a verified definition, the call declares an
-/// [`EffectClass::OrderedAssertion`] of its own whenever any of the following conditions may cause specialization,
-/// launch qualification, or window evaluation to fail:
+/// The effects of a call describe a qualified definition. Both
+/// [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
+/// [`KernelCallContext::call_projected_kernel`](crate::KernelCallContext::call_projected_kernel) stage calls through
+/// [`KernelCallOperationFamily::stage_kernel_call`](crate::KernelCallOperationFamily::stage_kernel_call), which first
+/// calls [`KernelDefinition::validate_for_staging`] to reject static qualification failures (e.g., a write-only
+/// output that the body never writes). A builder that inserts a [`KernelCallOperation`] or [`KernelDefinition`]
+/// directly into a program must perform the same validation because the call declares no effect for such a failure.
+/// On a verified definition, the call declares an [`EffectClass::OrderedAssertion`] of its own whenever any of the
+/// following conditions may cause specialization, launch qualification, or window evaluation to fail:
 ///
 ///   - A mapping program has an assertion effect (e.g., a division by a prefetched dimension that may be zero).
 ///   - A scalar prefetched value is converted to a dimension, which fails for a negative or out-of-bounds value even
@@ -1694,14 +1727,14 @@ mod tests {
     use ryft_core::{
         Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, ConditionOperation,
         DIMENSION_DIV_OPERATION_NAME, DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionAddOperation, DimensionOperation,
-        DimensionValue, Layout, Memory, MeshAxis, MeshAxisType, PartialEvaluationOutput, PartialTracer, PartialValue,
-        PrintOperation, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceFreezeOperation,
-        ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, RegionId,
-        SHARD_MAP_OPERATION_NAME, SerializedDimensionVariable, Shape, ShardMapBoundary, ShardMapOperation,
-        ShardingDimension, ShardingError, StagingContext, StridedLayout, TiledLayout, ZeroOperation,
+        Layout, Memory, MeshAxis, MeshAxisType, PartialEvaluationOutput, PartialTracer, PartialValue, PrintOperation,
+        REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceFreezeOperation, ReferenceRead,
+        ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, RegionId, SHARD_MAP_OPERATION_NAME,
+        SerializedDimensionVariable, Shape, ShardMapBoundary, ShardMapOperation, ShardingDimension, ShardingError,
+        StagingContext, StridedLayout, TiledLayout, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
     use crate::grids::GridAxis;
     use crate::initialization::KernelInitializationError;
     use crate::memory::{ScratchOperation, WindowMaskOperation};
@@ -2253,6 +2286,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(masked.referent_type(), &tile);
+    }
+
+    #[test]
+    fn test_kernel_parameter_whole_array() {
+        let scalar_type = ArrayType::scalar(DataType::I32);
+        let scalar_parameter =
+            KernelParameter::whole_array(scalar_type.clone(), KernelParameterAccess::WriteOnly).unwrap();
+        assert_eq!(scalar_parameter.r#type().as_ref(), &scalar_type);
+        assert_eq!(scalar_parameter.access(), KernelParameterAccess::WriteOnly);
+        assert_eq!(scalar_parameter.mapping().block_shape(), &[] as &[usize]);
+        assert_eq!(scalar_parameter.mapping().evaluate(&[], &[]).unwrap().starts(), &[] as &[usize]);
+
+        let r#type = ArrayType::new_static(DataType::F32, [2, 3]);
+        let parameter = KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        assert_eq!(parameter.r#type().as_ref(), &r#type);
+        assert_eq!(parameter.mapping().block_shape(), &[2, 3]);
+        assert_eq!(parameter.mapping().boundary_policy(), BoundaryPolicy::InBounds);
+        assert_eq!(parameter.mapping().evaluate(&[], &[2, 3]).unwrap().starts(), &[0, 0]);
+    }
+
+    #[test]
+    fn test_kernel_parameter_whole_array_rejects_dynamic_shape() {
+        let dynamic = ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![DimensionVariable::new("n", DimensionBounds::unbounded()).into()]),
+        );
+        assert_eq!(
+            KernelParameter::whole_array(dynamic, KernelParameterAccess::ReadOnly),
+            Err(KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape"))),
+        );
     }
 
     #[test]
@@ -2955,7 +3018,7 @@ mod tests {
             ArrayType::new_static(DataType::I32, [4]).with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         let laid_out_call = KernelCallOperation::new(
             Grid::empty(),
-            vec![whole_array_parameter(laid_out_vector.clone(), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![KernelParameter::whole_array(laid_out_vector.clone(), KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         let sharded_vector = laid_out_vector
@@ -2969,8 +3032,11 @@ mod tests {
         let vector_call = KernelCallOperation::new(
             Grid::empty(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [4]),
+                    KernelParameterAccess::ReadOnly,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -4786,9 +4852,11 @@ mod tests {
     #[test]
     fn test_kernel_definition_new_keeps_instruction_order() {
         // The mask declares no access. Moving it to its first use would inspect the scratch after it was frozen.
-        let parameter =
-            whole_array_parameter(ArrayType::new_static(DataType::Boolean, [2]), KernelParameterAccess::WriteOnly)
-                .unwrap();
+        let parameter = KernelParameter::whole_array(
+            ArrayType::new_static(DataType::Boolean, [2]),
+            KernelParameterAccess::WriteOnly,
+        )
+        .unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let mut builder = TestBuilder::new();
         let output = builder.add_input(operation.parameters()[0].body_type());

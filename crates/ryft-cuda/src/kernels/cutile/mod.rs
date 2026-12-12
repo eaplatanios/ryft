@@ -917,9 +917,7 @@ pub(crate) mod tests {
         DotOperation, Layout, LogicalMesh, MeshAxis, ReferenceRead, ReferenceWrite, Shape, Sharding, ShardingError,
         TiledLayout,
     };
-    use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter,
-    };
+    use ryft_kernels::{Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
     use crate::{CudaKernelParameterType, CudaScalarType};
 
@@ -945,8 +943,11 @@ pub(crate) mod tests {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(ArrayType::new_static(DataType::I32, [2, 3]), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [2, 3]),
+                    KernelParameterAccess::ReadWrite,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -1020,9 +1021,9 @@ pub(crate) mod tests {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
@@ -1369,7 +1370,10 @@ pub(crate) mod tests {
     fn test_compiled_kernel_from_manifest_scalar_abi() {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {

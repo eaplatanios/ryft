@@ -364,8 +364,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayType, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess, KernelSchedule,
-        whole_array_parameter,
+        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
+        KernelSchedule,
     };
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_pass_manager;
     use ryft_mlir::{Context, DialectHandle, WalkOrder, WalkResult};
@@ -392,11 +392,14 @@ mod tests {
         }
         let mut parameters = input_types
             .into_iter()
-            .map(|r#type| whole_array_parameter(r#type, KernelParameterAccess::ReadOnly).unwrap())
+            .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
             .collect::<Vec<_>>();
         parameters.push(
-            whole_array_parameter(ArrayType::new_static(DataType::F32, [16, 8]), KernelParameterAccess::WriteOnly)
-                .unwrap(),
+            KernelParameter::whole_array(
+                ArrayType::new_static(DataType::F32, [16, 8]),
+                KernelParameterAccess::WriteOnly,
+            )
+            .unwrap(),
         );
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| {

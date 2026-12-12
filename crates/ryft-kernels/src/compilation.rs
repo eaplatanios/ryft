@@ -359,8 +359,8 @@ mod tests {
 
     use ryft_core::{Array, ArrayType, DataType, EffectClass, ReferenceRead, ReferenceWrite};
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
-    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation};
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelParameter};
     use crate::grids::{Grid, GridAxis};
     use crate::mappings::BoundaryPolicy;
     use crate::validation::KernelParameterAccess;
@@ -433,8 +433,10 @@ mod tests {
 
     /// Traces a scalar copy whose only effects are the reference accesses in its body.
     fn copy_definition() -> KernelDefinition {
-        let input = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly).unwrap();
-        let output = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
+        let input =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly).unwrap();
+        let output =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
             references[1].write(&references[0].read()?)?;

@@ -75,9 +75,9 @@
 //! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
 //! tracers in `ryft-xla`, where the compilation options of the XLA session select the compiler adapter that compiles
-//! the kernel). Zero-input kernels can also be staged explicitly through [`call_kernel_in`]. The `definition` function
-//! takes the logical types of the inputs, checks them against the input annotations and the `requires` constraint, and
-//! returns the inspectable [`KernelDefinition`] that the body traces into.
+//! the kernel). Use [`KernelCallContext::call_projected_kernel`] to stage a zero-input kernel in an explicit context.
+//! The `definition` function takes the logical types of the inputs, checks them against the input annotations and
+//! the `requires` constraint, and returns the inspectable [`KernelDefinition`] that the body traces into.
 //!
 //! When staging into `ryft-xla`, for example, `stage_kernel` in the `kernels` module of `ryft-xla` also
 //! accepts an explicit [`KernelDefinition`] directly, and `stage_kernel_with_jvp`, `stage_kernel_with_vjp`,
@@ -287,9 +287,9 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelFill, KernelReferenceTarget, MappingExpression,
-    ParameterWindow, accumulate, async_copy, call_kernel_in, compare_dimension, dot, for_loop, full, iota, mapped_call,
+    ParameterWindow, accumulate, async_copy, compare_dimension, dot, for_loop, full, iota, mapped_call,
     masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch,
-    tile_load, tile_store, wait, whole_array_parameter, window_mask, zeros,
+    tile_load, tile_store, wait, window_mask, zeros,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
