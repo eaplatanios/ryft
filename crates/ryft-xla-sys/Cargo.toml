@@ -22,9 +22,9 @@ include = [
     "README.md",
     "MODULE.bazel",
     "MODULE.bazel.lock",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
 ]
 
 authors.workspace = true

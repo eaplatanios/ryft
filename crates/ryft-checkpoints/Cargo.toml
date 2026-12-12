@@ -4,21 +4,13 @@ version = "0.0.1"
 readme = "README.md"
 description = "Modular and customizable checkpointing support for Ryft."
 keywords = ["ryft", "checkpoints", "safetensors", "serialization", "machine-learning"]
-include = [
-    "src/**/*",
-    "Cargo.toml",
-    "CHANGELOG.md",
-    "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
-]
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [

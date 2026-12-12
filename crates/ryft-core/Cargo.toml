@@ -3,15 +3,6 @@ name = "ryft-core"
 version = "0.0.3"
 readme = "README.md"
 description = "Core abstractions of the Ryft library."
-include = [
-    "src/**/*",
-    "Cargo.toml",
-    "CHANGELOG.md",
-    "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
-]
 
 authors.workspace = true
 edition.workspace = true
@@ -19,6 +10,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [

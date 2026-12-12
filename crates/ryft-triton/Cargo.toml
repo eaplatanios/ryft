@@ -3,11 +3,13 @@ name = "ryft-triton"
 version = "0.0.1"
 description = "Direct Triton compiler adapters for Ryft kernels."
 readme = "README.md"
+
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [dependencies]
 ryft-core.workspace = true

@@ -1094,8 +1094,6 @@ impl<'o> ScheduledReplay<'o> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Internal configuration for one host kernel execution after scalar prefetch specialization.
 struct KernelExecutionOptions<'o> {
     /// Qualification budget passed to [`RegionRefKernelInitializationExtension::validate_kernel_initialization`]
@@ -1161,9 +1159,9 @@ struct KernelTraceState {
     coordinate_filter: Option<Vec<usize>>,
 }
 
-/// Private replay authority created only after the entire attached body passes initialization qualification.
-/// Portable eager rules remain unchanged, and their child region driver (i.e., [`QualifiedKernelDriver`]) retains
-/// this authority across recursion.
+/// Private replay authority created only after the entire attached body passes initialization qualification. Portable
+/// eager rules remain unchanged, and their child region driver (i.e., [`QualifiedKernelDriver`]) retains this authority
+/// across recursion.
 #[derive(Clone)]
 struct QualifiedKernelContext<Extension: Operation<Type = ArrayIrType>> {
     /// Canonical eager arithmetic and reference semantics.
@@ -1210,6 +1208,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             let ArrayIrValue::Array(array) = array else {
                 continue;
             };
+
             let data_type = array.r#type().data_type();
             if !data_type.is_floating_point() && !data_type.is_complex() {
                 continue;
@@ -1221,10 +1220,12 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             } else {
                 (array.promoted_to(DataType::F64)?.elements::<f64>()?, Vec::new())
             };
+
             for (element, scalar) in real.into_iter().map(Complex::from).chain(complex).enumerate() {
                 if active_mask.is_some_and(|mask| !mask[element]) {
                     continue;
                 }
+
                 if self.state.nan_checks && (scalar.re.is_nan() || scalar.im.is_nan()) {
                     return Err(ProgramError::custom(KernelInterpretationError::NaN {
                         operation,
@@ -1236,6 +1237,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         provenance: self.state.provenance.current(),
                     }));
                 }
+
                 if self.state.infinity_checks && (scalar.re.is_infinite() || scalar.im.is_infinite()) {
                     return Err(ProgramError::custom(KernelInterpretationError::Infinity {
                         operation,
@@ -1266,14 +1268,17 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             let Some(reference) = selected_references.get(&input_index) else {
                 continue;
             };
+
             let Some(&access) = self.state.parameter_roots.get(&reference.id()) else {
                 continue;
             };
+
             if mode.is_consuming() {
                 return Err(ProgramError::MalformedProgram(format!(
                     "`{reported_name}` cannot consume a kernel parameter reference",
                 )));
             }
+
             match access {
                 ParameterRootAccess::ReadOnly => {
                     if mode != ReferenceAccessMode::Read {
@@ -1300,6 +1305,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 ParameterRootAccess::Mutable => {}
             }
         }
+
         Ok(())
     }
 
@@ -1314,6 +1320,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         if !self.state.scheduled {
             return Ok(());
         }
+
         for (input_index, mode) in effects.reference_accesses() {
             let reference = &selected_references[&input_index];
             if asynchronous && self.state.parameter_roots.get(&reference.id()) == Some(&ParameterRootAccess::AtomicOnly)
@@ -1322,6 +1329,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     reason: "asynchronous extension atomic-only parameter accesses",
                 }));
             }
+
             if mode == ReferenceAccessMode::AtomicAccumulate
                 && reference.r#type().referent().element_count()?.is_none_or(|count| count > 1)
             {
@@ -1330,6 +1338,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 }));
             }
         }
+
         Ok(())
     }
 
@@ -1393,6 +1402,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             if completion_input_index == Some(input_index) {
                 continue;
             }
+
             if let ArrayIrValue::Reference(reference) = input
                 && pending_copies.contains_key(&reference.id())
             {
@@ -1407,6 +1417,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             if completion_input_index == Some(input_index) {
                 continue;
             }
+
             let Some(reference) = selected_references.get(&input_index) else {
                 continue;
             };
@@ -1417,6 +1428,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     if *reserved_id != reference.id() {
                         continue;
                     }
+
                     let conflicts = if mode.is_consuming() {
                         true
                     } else if (*reserved_mode == ReferenceAccessMode::Read && mode == ReferenceAccessMode::Read)
@@ -1437,6 +1449,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     } else {
                         true
                     };
+
                     if conflicts {
                         return Err(ProgramError::custom(KernelInterpretationError::PendingCopyAccess {
                             operation: reported_name,
@@ -1454,8 +1467,9 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
     /// during static reference analysis. A nested region can borrow its parent's storage but cannot consume it.
     fn validate_consumption_scope(&self, operation: &'static str, id: ReferenceId) -> Result<(), ProgramError> {
         let scope = self.state.region_scope.get();
-        // Scheduled replay steps the body directly at scope zero. Like a region entered through
-        // `replay_region`, it owns only its local allocations, even when a rule supplies a previously unseen handle.
+
+        // Scheduled replay steps the body directly at scope zero. Like a region entered through `replay_region`,
+        // it owns only its local allocations, even when a rule supplies a previously unseen handle.
         if (scope != 0 || self.state.scheduled)
             && !self
                 .state
@@ -1468,6 +1482,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 "`{operation}` cannot consume a reference allocated in an enclosing region",
             )));
         }
+
         Ok(())
     }
 
@@ -1501,6 +1516,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         let Some(mask) = initialization.get(&reference.id()) else {
             return Ok(());
         };
+
         let axes = reference.root_slice_axes().ok_or_else(|| TypeError::invalid(INVALID_ROOT_SLICE))?;
         let mut offset = 0;
         for range in mask.addressing.logical_element_ranges(&axes)? {
@@ -1509,11 +1525,14 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 Some(active) => initialized.iter().zip(&active[offset..]).all(|(&ready, &active)| ready || !active),
                 None => !initialized.contains(&false),
             };
+
             if !valid {
                 return Err(ProgramError::custom(KernelInterpretationError::UninitializedRead { operation }));
             }
+
             offset += initialized.len();
         }
+
         Ok(())
     }
 
@@ -1536,10 +1555,12 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         let Some(validity) = self.state.validity.get(&reference.id()) else {
             return Ok(None);
         };
+
         let mut selected = validity.clone();
         for transform in reference.path().transforms() {
             selected = selected.with_transform(transform.clone())?;
         }
+
         selected.read().map(Some)
     }
 
@@ -1571,14 +1592,16 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 token: token.id(),
             }));
         }
+
         drop(pending_copies);
 
         drop(token.lock_storage()?);
+
         Ok(())
     }
 
-    /// Lifts the reservations of a validated wait while the rule publishes its writes. If publication fails,
-    /// the caller reinstates this record so the token remains pending.
+    /// Lifts the reservations of a validated wait while the rule publishes its writes. If publication fails, the caller
+    /// reinstates this record so the token remains pending.
     fn take_pending_copy(&self, token: ReferenceId) -> Result<PendingCopy, ProgramError> {
         self.state
             .pending_copies
@@ -1587,8 +1610,8 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             .ok_or_else(|| ProgramError::custom(KernelInterpretationError::UnknownCopyToken { token }))
     }
 
-    /// Checks an extension rule's output count, types, and values, then verifies that its commit token and
-    /// all other reference inputs that must survive the rule are still live before recording any effects.
+    /// Checks an extension rule's output count, types, and values, then verifies that its commit token and all other
+    /// reference inputs that must survive the rule are still live before recording any effects.
     fn validate_extension_outputs<'o>(
         &self,
         operation: &'static str,
@@ -1599,20 +1622,27 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
         if outputs.len() != expected_types.len() {
             return Err(ProgramError::MalformedProgram(format!(
-                "`{operation}` returned {} outputs but inferred {} output types",
+                "`{}` returned {} outputs but inferred {} output types",
+                operation,
                 outputs.len(),
                 expected_types.len(),
             )));
         }
+
         for (output_index, (output, expected_type)) in outputs.iter().zip(expected_types).enumerate() {
             if output.r#type().as_ref() != expected_type {
                 return Err(ProgramError::MalformedProgram(format!(
-                    "`{operation}` output {output_index} has type `{}` instead of inferred type `{expected_type}`",
+                    "`{}` output {} has type `{}` instead of inferred type `{}`",
+                    operation,
+                    output_index,
                     output.r#type(),
+                    expected_type,
                 )));
             }
         }
+
         self.validate_numerical(operation, "output", &outputs, None)?;
+
         if let Some(token) = commit_token
             && token.lock_storage().is_err()
         {
@@ -1620,6 +1650,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 "`{operation}` cannot consume its completion token reference",
             )));
         }
+
         for (input_index, reference) in live_inputs {
             if validate_live_reference(reference, reference).is_err() {
                 return Err(ProgramError::MalformedProgram(format!(
@@ -1627,6 +1658,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 )));
             }
         }
+
         Ok(outputs)
     }
 
@@ -1647,8 +1679,8 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
     }
 
     /// Executes `operation` against `inputs` and `regions` after tracing, step charging, view resolution, and input
-    /// numerical checks have succeeded, reporting diagnostics under `reported_name`. `verified_regions` records
-    /// whether `regions` belong to the verified body of this invocation rather than a program built by a rule.
+    /// numerical checks have succeeded, reporting diagnostics under `reported_name`. `verified_regions` records whether
+    /// `regions` belong to the verified body of this invocation rather than a program built by a rule.
     fn execute(
         &self,
         operation: &KernelOperation<Extension>,
@@ -1673,9 +1705,11 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 self.state.seen_roots.borrow_mut().insert(reference.id());
             }
         }
+
         operation.validate_region_interfaces(&regions.region_interfaces())?;
-        // Portable rules check their own input types. Collect them only for operations that need
-        // kernel-specific validation before calling the rule.
+
+        // Portable rules check their own input types. Collect them only for operations that need kernel-specific
+        // validation before calling the rule.
         let input_types = inputs.iter().map(|input| input.r#type().into_owned());
         let effects = operation.effects();
         let driver =
@@ -1690,6 +1724,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         ),
                     });
                 }
+
                 if let ArrayIrOperation::While(while_operation) = portable
                     && while_operation.iteration_bound().is_none()
                 {
@@ -1697,6 +1732,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         "`{reported_name}` inside a kernel body requires an iteration bound",
                     )));
                 }
+
                 self.validate_parameter_accesses(&effects, reported_name, selected_references)?;
                 self.validate_unmasked_window_accesses(&effects, reported_name, selected_references)?;
                 self.validate_scheduled_accesses(&effects, selected_references, false)?;
@@ -1744,17 +1780,22 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             }),
             KernelOperation::Scratch(scratch) => {
                 scratch.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
+
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
+
                 let storage = Array::uninitialized(scratch.referent().clone())?;
                 let reference = ArrayReference::new(storage);
                 let weak = reference.downgrade().unwrap();
+
                 self.state.seen_roots.borrow_mut().insert(reference.id());
                 self.register_uninitialized(reference.id(), scratch.referent())?;
                 self.state.region_allocations.borrow_mut().push((self.state.region_scope.get(), weak, true));
+
                 Ok(vec![ArrayIrValue::Reference(reference)])
             }
             KernelOperation::TileLoad(tile_load) => {
                 tile_load.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
+
                 self.validate_parameter_accesses(&effects, reported_name, selected_references)?;
                 self.validate_unmasked_window_accesses(&effects, reported_name, selected_references)?;
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
@@ -1768,6 +1809,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             }
             KernelOperation::TileStore(tile_store) => {
                 tile_store.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
+
                 self.validate_parameter_accesses(&effects, reported_name, selected_references)?;
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
 
@@ -1787,6 +1829,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             }
             KernelOperation::AsyncCopy(_) => {
                 operation.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
+
                 self.validate_parameter_accesses(&effects, reported_name, selected_references)?;
                 self.validate_unmasked_window_accesses(&effects, reported_name, selected_references)?;
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
@@ -1801,11 +1844,14 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     (source.id(), source_axes, ReferenceAccessMode::Read),
                     (destination.id(), destination_axes, ReferenceAccessMode::Write),
                 ];
+
                 validate_disjoint_reservations(reported_name, &reservations)?;
                 self.validate_initialized(reported_name, source, None)?;
 
                 let captured = source.read()?;
+
                 validate_live_reference(destination_base, destination)?;
+
                 let token = ArrayReference::new(Array::new(ArrayType::scalar(DataType::Token), vec![])?);
                 self.state.seen_roots.borrow_mut().insert(token.id());
                 self.state.pending_copies.borrow_mut().insert(
@@ -1818,6 +1864,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         copy: Some((captured, destination.clone())),
                     },
                 );
+
                 Ok(vec![ArrayIrValue::Reference(token)])
             }
             KernelOperation::Wait(_) => {
@@ -1904,14 +1951,18 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 // The mask is the recorded validity of the tile that the reference views, restricted to that view,
                 // and every element of a live reference without recorded validity is valid.
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
+
                 let output_types = window_mask.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
                 let (ArrayIrValue::Reference(base_reference), [ArrayIrType::Array(output_type)]) =
                     (&inputs[0], output_types.as_slice())
                 else {
                     unreachable!("`{WINDOW_MASK_OPERATION_NAME}` type inference admits only array references");
                 };
+
                 let reference = base_reference.with_transforms(window_mask.transforms(), &inputs[1..])?;
+
                 validate_live_reference(base_reference, &reference)?;
+
                 let mask = match self.window_validity(&reference)? {
                     Some(validity) => Array::from_logical_bytes(output_type.clone(), &validity.logical_bytes())?,
                     None => {
@@ -1919,6 +1970,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         Array::from_elements(output_type.clone(), &vec![true; count])?
                     }
                 };
+
                 Ok(vec![ArrayIrValue::Array(mask)])
             }
             KernelOperation::Extension(extension) => self.execute_extension(
@@ -1932,8 +1984,8 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         }
     }
 
-    /// Runs an extension rule under its declared memory semantics. A rule can bind operations dynamically,
-    /// so replay checks its declarations and live handles even when the enclosing body passed qualification.
+    /// Runs an extension rule under its declared memory semantics. A rule can bind operations dynamically, so replay
+    /// checks its declarations and live handles even when the enclosing body passed qualification.
     fn execute_extension(
         &self,
         extension: &Extension,
@@ -1959,6 +2011,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 "extension `{reported_name}` cannot carry nested regions inside a kernel body",
             )));
         }
+
         let expected_output_types = extension.infer_output_types(input_types, &[])?;
         let semantics = extension.memory_semantics()?;
 
@@ -1977,6 +2030,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          semantics",
                     )));
                 }
+
                 for (output_index, output_type, input_index) in aliases {
                     let (ArrayIrType::Reference(output), Some(ArrayIrType::Reference(input))) =
                         (output_type, input_types.get(input_index))
@@ -1986,6 +2040,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                              must both be array references",
                         )));
                     };
+
                     let output = output.referent();
                     let input = input.referent();
                     if output.data_type() == DataType::Token || input.data_type() == DataType::Token {
@@ -1994,12 +2049,14 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                              semantics",
                         )));
                     }
+
                     if output.data_type() == DataType::Zero || input.data_type() == DataType::Zero {
                         return Err(ProgramError::MalformedProgram(format!(
                             "extension `{reported_name}` cannot alias zero references with synchronous memory \
                              semantics",
                         )));
                     }
+
                     if output.shape() != input.shape() {
                         return Err(ProgramError::MalformedProgram(format!(
                             "extension `{reported_name}` reference alias output {output_index} and input {input_index} \
@@ -2015,11 +2072,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          accesses or aliases",
                     )));
                 }
+
                 let Some(ArrayIrType::Reference(reference)) = expected_output_types.get(output_index) else {
                     return Err(ProgramError::MalformedProgram(format!(
                         "extension `{reported_name}` allocation output {output_index} must be an array reference",
                     )));
                 };
+
                 if matches!(reference.referent().data_type(), DataType::Token | DataType::Zero)
                     || ArrayAddressing::new(reference.referent().clone()).is_err()
                 {
@@ -2039,6 +2098,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          without consuming or aliasing references",
                     )));
                 }
+
                 if !matches!(
                     expected_output_types.get(completion_output_index),
                     Some(ArrayIrType::Reference(reference))
@@ -2060,6 +2120,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          aliases",
                     )));
                 }
+
                 if extension
                     .reference_access_descriptor(completion_input_index)
                     .is_none_or(|descriptor| !descriptor.transforms().is_empty())
@@ -2068,6 +2129,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         "extension `{reported_name}` commit completion access cannot apply reference transforms",
                     )));
                 }
+
                 if !matches!(
                     input_types.get(completion_input_index),
                     Some(ArrayIrType::Reference(reference))
@@ -2090,6 +2152,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          aliases",
                     )));
                 }
+
                 if matches!(semantics, KernelExtensionMemorySemantics::Wait { .. })
                     && !matches!(
                         input_types.get(input_index),
@@ -2120,12 +2183,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             self.validate_parameter_accesses(effects, reported_name, selected_references)?;
             self.validate_unmasked_window_accesses(effects, reported_name, selected_references)?;
         }
+
         if self.state.scheduled {
             validate_extension_replay_cost(extension).map_err(ProgramError::custom)?;
         }
 
-        // Commit checks its token separately. Wait and release may consume their declared input. Every other
-        // reference must be live on entry and survive the rule, including references without declared accesses.
+        // Commit checks its token separately. Wait and release may consume their declared input. Every other reference
+        // must be live on entry and survive the rule, including references without declared accesses.
         let mut reservations = Vec::new();
         let excluded_input = match semantics {
             KernelExtensionMemorySemantics::Synchronous => {
@@ -2150,8 +2214,10 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         Ok((reference.id(), axes, mode))
                     })
                     .collect::<Result<Vec<_>, ProgramError>>()?;
+
                 validate_disjoint_reservations(reported_name, &reservations)?;
                 self.validate_unmasked_inputs(effects, reported_name, selected_references)?;
+
                 None
             }
             KernelExtensionMemorySemantics::Commit { completion_input_index, protocol }
@@ -2161,11 +2227,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         "`{reported_name}` has no completion reference input {completion_input_index}",
                     )));
                 };
+
                 if selected_references.get(&completion_input_index).is_some_and(|view| !view.is_storage_root()) {
                     return Err(ProgramError::MalformedProgram(format!(
                         "`{reported_name}` completion token must be a storage root reference",
                     )));
                 }
+
                 self.validate_reservations(
                     effects,
                     reported_name,
@@ -2174,8 +2242,11 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     Some(completion_input_index),
                     None,
                 )?;
+
                 let commit = matches!(semantics, KernelExtensionMemorySemantics::Commit { .. });
+
                 self.validate_completion(reported_name, token, Some(protocol), commit)?;
+
                 Some(completion_input_index)
             }
             KernelExtensionMemorySemantics::Release { input_index } => {
@@ -2184,12 +2255,14 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         "`{reported_name}` has no released reference input {input_index}",
                     )));
                 };
+
                 let selected = selected_references.get(&input_index).unwrap_or(allocation);
                 if !allocation.is_storage_root() || !selected.is_storage_root() {
                     return Err(ProgramError::MalformedProgram(format!(
                         "`{reported_name}` released reference must be a storage root reference",
                     )));
                 }
+
                 if self.state.parameter_roots.contains_key(&allocation.id()) {
                     return Err(ProgramError::MalformedProgram(format!(
                         "`{reported_name}` cannot release a kernel parameter reference",
@@ -2198,11 +2271,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
 
                 self.validate_reservations(effects, reported_name, inputs, selected_references, None, None)?;
                 self.validate_consumption_scope(reported_name, allocation.id())?;
+
                 if matches!(allocation.r#type().referent().data_type(), DataType::Token | DataType::Zero) {
                     return Err(ProgramError::MalformedProgram(format!(
                         "extension `{reported_name}` release requires a physical non-token allocation",
                     )));
                 }
+
                 for (other_index, input) in inputs.iter().enumerate() {
                     if other_index != input_index
                         && let ArrayIrValue::Reference(other) = input
@@ -2213,14 +2288,18 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         )));
                     }
                 }
+
                 drop(allocation.lock_storage()?);
+
                 Some(input_index)
             }
         };
+
         let live_inputs = inputs.iter().enumerate().filter_map(|(index, input)| match input {
             ArrayIrValue::Reference(reference) if Some(index) != excluded_input => Some((index, reference)),
             _ => None,
         });
+
         for (index, reference) in live_inputs.clone() {
             validate_live_reference(reference, selected_references.get(&index).unwrap_or(reference))?;
         }
@@ -2234,11 +2313,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     let Some(input_index) = extension.reference_output_identity_input(output_index) else {
                         continue;
                     };
+
                     let (ArrayIrValue::Reference(output_reference), ArrayIrValue::Reference(input_reference)) =
                         (output, &inputs[input_index])
                     else {
                         unreachable!("validated synchronous alias pairs reference inputs and outputs");
                     };
+
                     if output_reference.id() != input_reference.id()
                         || output_reference.path() != input_reference.path()
                     {
@@ -2254,6 +2335,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         self.mark_initialized(&selected_references[&input_index], None)?;
                     }
                 }
+
                 Ok(outputs)
             }
             KernelExtensionMemorySemantics::Allocation { output_index } => {
@@ -2264,6 +2346,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         "`{reported_name}` has no allocated reference output {output_index}",
                     )));
                 };
+
                 let referent = allocation.r#type().referent().clone();
                 if !allocation.is_storage_root() || matches!(referent.data_type(), DataType::Token | DataType::Zero) {
                     return Err(ProgramError::MalformedProgram(format!(
@@ -2271,6 +2354,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          array reference",
                     )));
                 }
+
                 ArrayAddressing::new(referent.clone())?;
                 if allocation.lock_storage().is_err() {
                     return Err(ProgramError::MalformedProgram(format!(
@@ -2278,6 +2362,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                          reference",
                     )));
                 }
+
                 let allocation_id = allocation.id();
                 let allocation_weak = allocation.downgrade().unwrap();
                 if self.state.parameter_roots.contains_key(&allocation_id)
@@ -2293,6 +2378,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
 
                 let outputs =
                     self.validate_extension_outputs(reported_name, outputs, &expected_output_types, live_inputs, None)?;
+
                 self.state.seen_roots.borrow_mut().insert(allocation_id);
                 self.register_uninitialized(allocation_id, &referent)?;
                 self.state.region_allocations.borrow_mut().push((
@@ -2300,6 +2386,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     allocation_weak,
                     false,
                 ));
+
                 Ok(outputs)
             }
             KernelExtensionMemorySemantics::Asynchronous { completion_output_index, protocol } => {
@@ -2309,18 +2396,21 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         "`{reported_name}` has no completion reference output {completion_output_index}",
                     )));
                 };
+
                 if !token.is_storage_root() || token.r#type().referent() != &ArrayType::scalar(DataType::Token) {
                     return Err(ProgramError::MalformedProgram(format!(
                         "`{reported_name}` completion output {completion_output_index} must be a storage root \
                          scalar token reference",
                     )));
                 }
+
                 if token.lock_storage().is_err() {
                     return Err(ProgramError::MalformedProgram(format!(
                         "`{reported_name}` completion output {completion_output_index} must be a live token \
                          reference",
                     )));
                 }
+
                 let token_id = token.id();
                 if self.state.parameter_roots.contains_key(&token_id)
                     || self.state.initialization.borrow().contains_key(&token_id)
@@ -2335,8 +2425,10 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
 
                 let outputs =
                     self.validate_extension_outputs(reported_name, outputs, &expected_output_types, live_inputs, None)?;
+
                 // The rule may have started another copy through its driver since the initial check.
                 self.validate_reservations(effects, reported_name, inputs, selected_references, None, None)?;
+
                 self.state.seen_roots.borrow_mut().insert(token_id);
                 self.state.pending_copies.borrow_mut().insert(
                     token_id,
@@ -2348,6 +2440,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         copy: None,
                     },
                 );
+
                 Ok(outputs)
             }
             KernelExtensionMemorySemantics::Commit { completion_input_index, protocol }
@@ -2355,6 +2448,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 let ArrayIrValue::Reference(token) = &inputs[completion_input_index] else {
                     unreachable!("the completion input was validated before running the rule");
                 };
+
                 let commit = matches!(semantics, KernelExtensionMemorySemantics::Commit { .. });
                 if commit {
                     let outputs = extension.interpret(&self.eager, driver, inputs)?;
@@ -2365,13 +2459,16 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         live_inputs,
                         Some(token),
                     )?;
+
                     // A nested binding may have completed the token or observed a required commit.
                     self.validate_completion(reported_name, token, Some(protocol), true)?;
+
                     let mut pending = self.state.pending_copies.borrow_mut();
                     let copy = pending.get_mut(&token.id()).ok_or_else(|| {
                         ProgramError::custom(KernelInterpretationError::UnknownCopyToken { token: token.id() })
                     })?;
                     copy.committed = true;
+
                     return Ok(outputs);
                 }
 
@@ -2384,11 +2481,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         live_inputs,
                         None,
                     )?;
+
                     if let Err(error) = token.freeze()
                         && error.downcast_custom::<ReferenceError>() != Some(&ReferenceError::Frozen)
                     {
                         return Err(error);
                     }
+
                     Ok(outputs)
                 }) {
                     Ok(outputs) => outputs,
@@ -2405,23 +2504,29 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         mask.mark_initialized(reserved_axes, None)?;
                     }
                 }
+
                 Ok(outputs)
             }
             KernelExtensionMemorySemantics::Release { input_index } => {
                 let ArrayIrValue::Reference(allocation) = &inputs[input_index] else {
                     unreachable!("the released input was validated before running the rule");
                 };
+
                 let outputs = extension.interpret(&self.eager, driver, inputs)?;
                 let outputs =
                     self.validate_extension_outputs(reported_name, outputs, &expected_output_types, live_inputs, None)?;
+
                 // A nested binding may now hold a reservation on the allocation.
                 self.validate_reservations(effects, reported_name, inputs, selected_references, None, None)?;
+
                 if let Err(error) = allocation.freeze()
                     && error.downcast_custom::<ReferenceError>() != Some(&ReferenceError::Frozen)
                 {
                     return Err(error);
                 }
+
                 self.retire_allocation(allocation.id());
+
                 Ok(outputs)
             }
         }
@@ -2448,6 +2553,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         let enclosing_instruction = self.state.instruction.get();
         let enclosing_scope = self.state.region_scope.get();
         let current_scope = self.state.next_region_scope.get() + 1;
+
         self.state.next_region_scope.set(current_scope);
         self.state.region_scope.set(current_scope);
 
@@ -2466,16 +2572,19 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             current_scope,
             result.as_ref().ok().map(|outputs| (enclosing_scope, outputs.as_slice())),
         );
+
         self.state.instruction.set(enclosing_instruction);
         self.state.region_scope.set(enclosing_scope);
+
         let outputs = result?;
         release_result?;
+
         Ok(outputs)
     }
 
-    /// Transfers returned allocations to the enclosing scope and freezes any other surviving handles. Weak
-    /// references let unused storage drop during replay. We retain identities supplied by extensions so that
-    /// later loop iterations and grid points cannot reuse them.
+    /// Transfers returned allocations to the enclosing scope and freezes any other surviving handles. Weak references
+    /// let unused storage drop during replay. We retain identities supplied by extensions so that later loop iterations
+    /// and grid points cannot reuse them.
     fn release_region_allocations(
         &self,
         exited_scope: usize,
@@ -2489,11 +2598,13 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 }
             }
         }
+
         let mut first_error = None;
         self.state.region_allocations.borrow_mut().retain_mut(|(scope, allocation, reclaim_seen_root)| {
             if *scope != exited_scope {
                 return true;
             }
+
             let id = allocation.id();
             if let Some((enclosing_scope, _)) = enclosing
                 && returned.contains(&id)
@@ -2501,17 +2612,22 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 *scope = enclosing_scope;
                 return true;
             }
+
             if let Err(error) = allocation.freeze()
                 && first_error.is_none()
             {
                 first_error = Some(error);
             }
+
             self.state.initialization.borrow_mut().remove(&id);
+
             if *reclaim_seen_root {
                 self.state.seen_roots.borrow_mut().remove(&id);
             }
+
             false
         });
+
         first_error.map_or(Ok(()), |error| Err(ProgramError::custom(error)))
     }
 }
@@ -2525,6 +2641,7 @@ impl<Extension: Operation<Type = ArrayIrType>> Domain for QualifiedKernelContext
 
 impl<Extension> Context for QualifiedKernelContext<Extension>
 where
+    Extension: KernelExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
     Self: Domain<
             Type = ArrayIrType,
             Value = ArrayIrValue<Array>,
@@ -2537,8 +2654,8 @@ where
             Constant = ArrayIrValue<Array>,
             Operation = KernelOperation<Extension>,
         >,
-    Extension: KernelExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
 {
+    #[inline]
     fn lift(&self, constant: Self::Constant) -> Result<Self::Value, ProgramError> {
         Ok(constant)
     }
@@ -2565,20 +2682,22 @@ where
             && instruction.and_then(|instruction| self.state.references.swap_lowering(instruction))
                 == Some(KernelSwapLowering::Store);
 
-        // Qualification and diagnostics inspect the same selection that ordinary access interpretation will apply.
-        // Keep the original inputs for that interpretation so paths are never applied twice. Resolving a selection
-        // can fail (e.g., for a dynamic index into an empty axis, or for a binding that a rule attempts with a
-        // malformed reference access layout), and that failure is reported only after the attempted binding is traced
+        // Qualification and diagnostics inspect the same selection that ordinary access interpretation will apply. Keep
+        // the original inputs for that interpretation so paths are never applied twice. Resolving a selection can fail
+        // (e.g., for a dynamic index into an empty axis, or for a binding that a rule attempts with a malformed
+        // reference access layout), and that failure is reported only after the attempted binding is traced
         // with the selections resolved before it and charged one replay step.
         let mut selected_references = BTreeMap::new();
         let (descriptors, mut selection) = match validated_reference_access_descriptors(&operation, inputs.len()) {
             Ok(descriptors) => (descriptors, Ok(())),
             Err(error) => (Vec::new(), Err(error)),
         };
+
         for (input_index, descriptor) in descriptors.iter().enumerate() {
             let Some(descriptor) = descriptor else {
                 continue;
             };
+
             let Some(ArrayIrValue::Reference(reference)) = inputs.get(input_index) else {
                 selection = Err(TypeError::invalid(format!(
                     "`{reported_name}` input {input_index} must be an array reference",
@@ -2586,6 +2705,7 @@ where
                 .into());
                 break;
             };
+
             match reference.with_transforms(descriptor.transforms(), &inputs[descriptor.bindings()]) {
                 Ok(reference) => {
                     selected_references.insert(input_index, reference);
@@ -2610,11 +2730,13 @@ where
                         accesses.push(KernelTraceAccess { input, mode, root, path });
                     }
                 }
+
                 let mut pending_copies = Vec::new();
                 for token in self.state.pending_copies.borrow().keys() {
                     let next = trace.roots.len();
                     pending_copies.push(*trace.roots.entry(*token).or_insert(next));
                 }
+
                 pending_copies.sort_unstable();
                 trace.entries.push(KernelTraceEntry {
                     coordinate: self.state.coordinate.clone(),
@@ -2627,16 +2749,20 @@ where
         }
 
         self.charge_step(reported_name)?;
+
         selection?;
+
         self.validate_numerical(reported_name, "input", inputs, None)?;
 
         if !store {
             let outputs =
                 self.execute(&operation, reported_name, &regions, inputs, &selected_references, verified_regions)?;
+
             // Extension rules validate their outputs before committing their memory effects.
             if !matches!(operation, KernelOperation::Extension(_)) {
                 self.validate_numerical(reported_name, "output", &outputs, None)?;
             }
+
             return Ok(outputs);
         }
 
@@ -2647,6 +2773,7 @@ where
             &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
             &regions.region_interfaces(),
         )?;
+
         match &operation {
             KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(swap)) => {
                 let write = ReferenceWriteOperation::new().with_transforms(swap.transforms().to_vec());
@@ -2683,26 +2810,33 @@ where
             .collect()
     }
 
+    #[inline]
     fn is_eager(&self) -> bool {
         true
     }
 
+    #[inline]
     fn provenance(&self) -> Provenance {
         self.state.provenance.current()
     }
 
+    #[inline]
     fn resolve(&self, value: &Self::Value) -> ValueResolution<Self::Constant> {
         ValueResolution::Constant(value.clone())
     }
 
+    #[inline]
     fn invoke_with_provenance_origin<R, F: FnOnce() -> R>(&self, origin: Provenance, function: F) -> R {
         self.state.provenance.invoke_with_origin(origin, function)
     }
 
+    #[inline]
     fn invoke_with_provenance_scope<R, F: FnOnce() -> R>(&self, scope: ProvenanceScope, function: F) -> R {
         self.state.provenance.invoke_with_scope(scope, function)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Shared configuration and mutable replay state owned by a [`QualifiedKernelContext`]. Consolidating these fields in
 /// one allocation keeps nested region entry to a single reference-counted pointer clone.

@@ -5,21 +5,13 @@ readme = "README.md"
 publish = false
 description = "End-to-end training and evaluation experiments built on Ryft."
 keywords = ["ryft", "experiments", "training", "xla", "machine-learning"]
-include = [
-    "src/**/*",
-    "Cargo.toml",
-    "CHANGELOG.md",
-    "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
-]
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [

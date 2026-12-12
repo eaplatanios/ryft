@@ -4,21 +4,13 @@ version = "0.0.1"
 readme = "README.md"
 description = "Composable gradient-based optimizers for Ryft."
 keywords = ["ryft", "optimizers", "adam", "training", "machine-learning"]
-include = [
-    "src/**/*",
-    "Cargo.toml",
-    "CHANGELOG.md",
-    "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
-]
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [

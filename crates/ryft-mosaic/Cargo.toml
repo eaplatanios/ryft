@@ -3,6 +3,18 @@ name = "ryft-mosaic"
 version = "0.0.1"
 description = "Mosaic compiler adapters for Ryft kernels."
 readme = "README.md"
+include = [
+    "src/**/*",
+    "tools/*.py",
+    "tools/README.md",
+    "Cargo.toml",
+    "CHANGELOG.md",
+    "README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
+]
+
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true

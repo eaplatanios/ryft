@@ -10,9 +10,9 @@ include = [
     "Cargo.toml",
     "CHANGELOG.md",
     "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
 ]
 
 authors.workspace = true
