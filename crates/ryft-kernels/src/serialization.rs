@@ -61,12 +61,9 @@ use crate::calls::{
 };
 use crate::operations::{KernelExtension, KernelOperation};
 
-// TODO(eaplatanios): Review this module.
-
-/// Errors admitting or reconstructing a portable serialized kernel.
-///
-/// The kernel envelope owns the schema version. A [`SerializationError`] from `ryft-core` retains its category,
-/// with type errors wrapped in [`ProgramError::Type`] and reported as [`Self::Program`].
+/// Errors admitting or reconstructing a portable serialized kernel. The kernel envelope owns the schema version.
+/// A [`SerializationError`] from `ryft-core` retains its category, with type errors wrapped in [`ProgramError::Type`]
+/// and reported as [`Self::Program`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelSerializationError {
     #[error("unsupported kernel source schema version {version}")]
@@ -108,12 +105,10 @@ pub const KERNEL_SOURCE_VERSION: u32 = 1;
 /// version is independent of [`KERNEL_SOURCE_VERSION`] and of adapter artifact and executable persistence versions.
 pub const KERNEL_KEY_VERSION: u32 = 1;
 
-/// Versioned wire representation of one [`KernelDefinition`].
-///
-/// [`KernelDefinition::to_source`] produces a source. Deserialization checks the record structure and limits the
-/// size of individual record collections. It places no limit on raw literal bytes. [`KernelDefinition::from_source`]
-/// checks the schema version, resolves identities, and enforces the cumulative record and literal storage budgets
-/// across the call, its mappings, and the body.
+/// Versioned wire representation of one [`KernelDefinition`]. [`KernelDefinition::to_source`] produces a source.
+/// Deserialization checks the record structure and limits the size of individual record collections. It places no limit
+/// on raw literal bytes. [`KernelDefinition::from_source`] checks the schema version, resolves identities, and enforces
+/// the cumulative record and literal storage budgets across the call, its mappings, and the body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelSource {
@@ -156,11 +151,11 @@ impl KernelDefinition {
     /// # Errors
     ///
     /// Returns [`KernelSerializationError::Schema`] when the source has a different schema version,
-    /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds, an
-    /// instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
+    /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds,
+    /// an instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
     /// [`KernelSerializationError::Unsupported`] when it describes a payload outside the transport schema, and
-    /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical reconstruction or
-    /// kernel boundary validation fails.
+    /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical
+    /// reconstruction or kernel boundary validation fails.
     pub fn from_source(source: KernelSource) -> Result<Self, KernelSerializationError> {
         if source.version != KERNEL_SOURCE_VERSION {
             return Err(KernelSerializationError::Schema { version: source.version });
@@ -277,6 +272,8 @@ mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+    use serde_json::{Value, json};
+
     use ryft_core::programs::serialization::{
         MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES,
     };
@@ -299,7 +296,6 @@ mod tests {
         TypedProgram, UnreducedKind, ZeroOperation, bf16, f8e4m3fn, i4,
     };
     use ryft_macros::kernel;
-    use serde_json::{Value, json};
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelParameter};
