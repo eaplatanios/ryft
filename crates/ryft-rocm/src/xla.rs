@@ -558,7 +558,7 @@ mod tests {
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
-        MappingExpression, ParameterWindow, mapped_call,
+        MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_xla::{CompiledKernel, Platform, RuntimeExtensions};
@@ -763,7 +763,7 @@ mod tests {
     fn test_rocm_kernel_custom_call_adapter_custom_call_empty_grid() {
         // An empty parallel axis after large extents flattens to zero programs (`[1, 1, 1]`) without overflowing.
         let r#type = ArrayType::new_static(DataType::F32, [256]);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![
                 GridAxis::parallel(32_768usize),
                 GridAxis::parallel(65_536usize),
@@ -849,7 +849,7 @@ mod tests {
 
         // Boundary assertions are also rejected even when the body itself has no assertion effect.
         let coordinate = MappingExpression::GridCoordinate(0);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::F32, [2]),

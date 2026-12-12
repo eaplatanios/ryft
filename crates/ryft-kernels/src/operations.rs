@@ -896,7 +896,7 @@ pub(crate) mod tests {
         TypeIdentityRenaming, Typed, check_count, check_operation_partial_evaluation, check_operation_type_inference,
     };
 
-    use crate::authoring::{ParameterWindow, mapped_call};
+    use crate::authoring::ParameterWindow;
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, KernelTracer};
     use crate::grids::Grid;
     use crate::mappings::BoundaryPolicy;
@@ -1355,7 +1355,7 @@ pub(crate) mod tests {
     /// Copies a scalar between local references so that outer discharge must keep both accesses inside the call.
     fn scalar_copy_definition() -> KernelDefinition {
         let scalar = ArrayType::scalar(DataType::F32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (scalar.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),

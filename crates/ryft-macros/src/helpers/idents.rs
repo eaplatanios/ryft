@@ -26,30 +26,24 @@ mod private {
     impl Sealed for syn::Signature {}
 }
 
-/// Defines helper functions for working with [`syn::Ident`]s.
+/// Defines helper functions for working with [`syn::Ident`](struct@syn::Ident)s.
 pub trait IdentHelpers: private::Sealed {
-    /// Returns the [`syn::Ident`] of this instance. Note that if this instance is not equivalent to a single
-    /// [`syn::Ident`] (e.g., if we have a [`syn::Path`] with multiple segments), then this function will return
-    /// [`None`]. Otherwise, it will return the [`syn::Ident`] that is equivalent to this instance (e.g., when
-    /// converted to code using [`quote::quote`]).
+    /// Returns the [`syn::Ident`](struct@syn::Ident) represented by this syntax node, or [`None`] if it has no
+    /// single identifier (e.g., a [`syn::Path`] with multiple segments).
     fn ident(&self) -> Option<&syn::Ident>;
 
-    /// Returns [`true`] if the provided [`syn::Ident`] matches this instance. This function will only return
-    /// [`true`] for instances that match the provided [`syn::Ident`] *exactly*. For example, a [`syn::TypePath`]
-    /// will match only if it has no [`syn::TypePath::qself`] and contains a single segment that matches the
-    /// provided [`syn::Ident`].
+    /// Returns `true` if [`Self::ident`] matches the given [`syn::Ident`](struct@syn::Ident) exactly. For example,
+    /// a [`syn::TypePath`] matches only if it has no [`syn::TypePath::qself`] and consists of a single matching
+    /// identifier.
     fn matches_ident(&self, ident: &syn::Ident) -> bool {
         self.ident() == Some(ident)
     }
 
-    /// Returns [`true`] if this instance references the provided [`syn::Ident`]. Note that this function specifically
-    /// checks for references of the [`syn::Ident`] that are not ambiguous. For example, if a [`syn::PathSegment`] in
-    /// the middle of a long [`syn::Path`] matches the provided [`syn::Ident`], then that will not be counted as a
-    /// reference. Typically, `ident` will be the [`syn::Ident`] of a [`syn::GenericParam`] and this function can be
-    /// used to determine whether e.g., a specific [`syn::Type`] references that [`syn::GenericParam`].
+    /// Returns `true` if this syntax node references the given [`syn::Ident`](struct@syn::Ident). For example, when
+    /// checking whether a [`syn::Type`] references a [`syn::GenericParam`] named `T`, the leading segment in
+    /// `T::Item` counts as a reference. A [`syn::PathSegment`] in the middle of a [`syn::Path`] does not.
     ///
-    /// Note that macro paths are not going to be considered by this function and so any type parameters that appear
-    /// in macro paths will be ignored. For example, `T!()` in the following structure will be ignored:
+    /// The check ignores macro paths, including `T!()` in the following example.
     ///
     /// ```no_run
     /// # use std::marker::PhantomData;
@@ -62,8 +56,8 @@ pub trait IdentHelpers: private::Sealed {
     /// ```
     fn references_ident(&self, ident: &syn::Ident) -> bool;
 
-    /// Replaces [`syn::Ident`] in this instance with [`syn::Path`]. This is meant to be used
-    /// for replacing generic parameter identifiers in [`syn::Generic`]s and [`syn::Type`]s.
+    /// Replaces references to the given [`syn::Ident`](struct@syn::Ident) with a [`syn::Path`], for example when
+    /// substituting a generic parameter in [`syn::Generics`] or a [`syn::Type`].
     fn replace_ident(&mut self, ident: &syn::Ident, replacement: &syn::Path);
 }
 

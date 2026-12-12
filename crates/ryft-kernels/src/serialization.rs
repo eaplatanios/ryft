@@ -297,7 +297,7 @@ mod tests {
     };
     use ryft_macros::kernel;
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelParameter};
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
@@ -425,7 +425,7 @@ mod tests {
         let first = DimensionVariable::new(name, DimensionBounds::non_negative(Some(upper)).unwrap());
         let second = if shared { first.clone() } else { DimensionVariable::new(name, first.bounds()) };
         let grid = Grid::new(vec![GridAxis::parallel(first), GridAxis::parallel(second)]).unwrap();
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             grid,
             vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
             vec![],
@@ -454,7 +454,7 @@ mod tests {
     /// Reads one prefetched block and adds its block index to each element.
     fn prefetch_definition() -> KernelDefinition {
         let grid = Grid::new(vec![GridAxis::parallel(1)]).unwrap();
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             grid,
             vec![
                 (

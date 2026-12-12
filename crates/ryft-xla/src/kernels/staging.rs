@@ -2269,7 +2269,7 @@ mod tests {
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
         KERNEL_CALL_OPERATION_NAME, KernelCallContext, KernelCompilationError, KernelInitializationError,
-        KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel, mapped_call, scratch,
+        KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel, scratch,
     };
     use sha2::{Digest, Sha256};
 
@@ -3618,7 +3618,7 @@ mod tests {
         // whose logical inputs are therefore `[i32[4], i32[]]`.
         let data_type = ArrayType::new_static(DataType::I32, vec![4]);
         let prefetch_type = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (
@@ -5842,7 +5842,7 @@ mod tests {
             } else {
                 (2, MappingExpression::GridCoordinate(0))
             };
-            let call = mapped_call(
+            let call = KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
                 vec![(
                     vector.clone(),

@@ -214,8 +214,9 @@ impl KernelCodeGenerator {
     /// ```
     ///
     /// A kernel with a `grid(...)` argument, a block window, or a `#[prefetch]` parameter constructs its call with
-    /// `mapped_call` instead and binds each grid axis name to `__kernel_coordinates[axis]` and each prefetch parameter
-    /// to `__kernel_prefetched[position]` in the traced body. A callable with several results returns them as a tuple.
+    /// `KernelCallOperation::from_windows` and binds each grid axis name to `__kernel_coordinates[axis]` and each
+    /// prefetch parameter to `__kernel_prefetched[position]` in the traced body. A callable with several results
+    /// returns them as a tuple.
     pub(crate) fn generate_kernel_impl(attributes: TokenStream, item: TokenStream) -> TokenStream {
         Self::generate(attributes, item).unwrap_or_else(syn::Error::into_compile_error)
     }
@@ -913,8 +914,8 @@ impl KernelCodeGenerator {
     /// Generates the kernel call operation. A tiled output uses the `tiled_call` shorthand (i.e., a parallel grid
     /// over the output tiles with whole array inputs), and a kernel without a grid, block windows, and `prefetch`
     /// parameters runs a single program over whole array parameters. Every other kernel constructs its call with
-    /// `mapped_call` over its grid, with one window per reference parameter and the types of its `prefetch`
-    /// parameters. The generated expression uses the `definition` function parameters and the
+    /// `KernelCallOperation::from_windows` over its grid, with one window per reference parameter and the types
+    /// of its `prefetch` parameters. The generated expression uses the `definition` function parameters and the
     /// `__kernel_<output>_type` bindings.
     fn generate_operation(&self) -> syn::Result<TokenStream> {
         let kernels = &self.kernels;
@@ -1017,7 +1018,7 @@ impl KernelCodeGenerator {
             .collect::<syn::Result<Vec<_>>>()?;
         let prefetches = self.prefetches().map(|parameter| &parameter.name);
         Ok(quote! {
-            #kernels::mapped_call(
+            #kernels::KernelCallOperation::from_windows(
                 #kernels::Grid::new(::std::vec![#(#axes),*])?,
                 ::std::vec![#(#parameters),*],
                 ::std::vec![#(#prefetches.clone()),*],
@@ -4186,7 +4187,7 @@ mod tests {
         assert_eq!(
             mapped_generator().generate_operation().unwrap().to_string(),
             quote! {
-                kernels::mapped_call(
+                kernels::KernelCallOperation::from_windows(
                     kernels::Grid::new(::std::vec![
                         kernels::GridAxis::new(
                             kernels::__private::core::Dimension::Static(

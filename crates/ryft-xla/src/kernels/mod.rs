@@ -939,7 +939,7 @@ pub(crate) mod tests {
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
         KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelOperation as PortableKernelOperation,
-        KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call,
+        KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiUserData, XLA_FFI_Handler, XLA_FFI_InternalExtension,
@@ -1674,7 +1674,7 @@ pub(crate) mod tests {
         // verified, which a pure custom call for the verified kernel need not implement.
         let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         for programs in [maximum, maximum + 1] {
-            let call = mapped_call(
+            let call = KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::U8, vec![programs]),

@@ -754,7 +754,7 @@ mod tests {
         SubOperation, TypeError,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::GridAxis;
     use crate::memory::{
@@ -1055,7 +1055,7 @@ mod tests {
     /// Each program adds a large value with sign determined by its last coordinate, then adds one. Rounding
     /// absorbs unit updates that precede cancellation of the large values.
     fn atomic_definition(axes: Vec<GridAxis>) -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(axes).unwrap(),
             vec![(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray)],
             vec![],
@@ -1096,7 +1096,7 @@ mod tests {
 
     /// Two unordered programs write the same scalar without an atomic operation.
     fn racing_definition() -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray)],
             vec![],
@@ -1124,7 +1124,7 @@ mod tests {
     /// Both programs see the whole vector but each atomic update selects just one element. A dynamic index
     /// uses the executing program's coordinate.
     fn indexed_atomic_definition(index: ArrayReferenceTransformIndex) -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::F32, [2]),
@@ -1151,7 +1151,7 @@ mod tests {
 
     /// Two parallel programs each add `update` once to the same scalar.
     fn constant_atomic_definition(update: f32, boundary: BoundaryPolicy) -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::scalar(DataType::F32),
@@ -1211,7 +1211,7 @@ mod tests {
         initial_write: Option<i32>,
         dynamic: bool,
     ) -> KernelDefinition<SchedulingAccessExtension> {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             grid,
             vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray)],
             vec![],
@@ -1498,7 +1498,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_partial_order() {
         // Program 0 precedes programs 1 and 2, which can interleave in six ways before program 3 starts.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2), GridAxis::sequential(2)]).unwrap(),
             vec![
                 (
@@ -1666,7 +1666,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_prefetch_placement() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(scalar.clone(), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray)],
             vec![scalar.clone()],
@@ -1763,7 +1763,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_masked_atomic_add_update() {
         // Both programs target a single element. Only the mask at point zero enables the update.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::F32, [1]),
@@ -1867,7 +1867,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_asynchronous_extension_disjoint_windows() {
         // Both grid points read the same parameter and write disjoint one-element windows.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![
                 (
@@ -1909,7 +1909,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_asynchronous_extension_scratch() {
         // Each point can reserve its private scratch destination independently.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
             vec![],
@@ -2213,7 +2213,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_interleavings_continues_after_failure() {
         // Point zero adds `MAX` to the initial `MAX`, which overflows unless point one first cancels the initial value.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![
                 (ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray),

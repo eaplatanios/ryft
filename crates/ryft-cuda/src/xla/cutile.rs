@@ -122,7 +122,7 @@ mod tests {
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameter, KernelParameterAccess,
-        ParameterWindow, mapped_call,
+        ParameterWindow,
     };
     use ryft_pjrt::Version;
     use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
@@ -274,7 +274,7 @@ mod tests {
         assert!(dimension_decoded.assertions());
 
         // Unspecialized scalar prefetch is rejected during kernel verification before custom call adaptation.
-        let unspecialized_call = mapped_call(
+        let unspecialized_call = KernelCallOperation::from_windows(
             Grid::new(vec![]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [2, 3]),

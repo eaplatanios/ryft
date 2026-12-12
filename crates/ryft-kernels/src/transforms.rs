@@ -1020,8 +1020,8 @@ mod tests {
     };
 
     use crate::authoring::{
-        KernelCall, MappingExpression, ParameterWindow, accumulate, compare_dimension, dot, for_loop, mapped_call,
-        scratch, tile_load, tile_store, zeros,
+        KernelCall, MappingExpression, ParameterWindow, accumulate, compare_dimension, dot, for_loop, scratch,
+        tile_load, tile_store, zeros,
     };
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
     use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
@@ -1053,7 +1053,7 @@ mod tests {
     /// Returns a kernel of `programs` grid points that copies an `f32` vector in place, one element per grid point in
     /// reverse order. This order has no affine proof, so qualification enumerates the grid.
     fn reversed_copy_definition(programs: usize) -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::F32, [programs]),
@@ -1407,7 +1407,7 @@ mod tests {
         // write-only parameters have no call input slot and mutated read-write inputs (i.e., atomic or non-atomic)
         // report `true`.
         let scalar = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (scalar.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -1501,7 +1501,7 @@ mod tests {
     fn test_kernel_definition_batched_tile_load_and_store() {
         // Each item keeps its dynamic tile starts and the masked final tile after the static batch selection.
         let vector = ArrayType::new_static(DataType::I32, [3]);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2)]).unwrap(),
             vec![
                 (vector.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -1696,7 +1696,7 @@ mod tests {
             boundary: BoundaryPolicy::Masked,
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![
                 (vector.clone(), KernelParameterAccess::ReadOnly, window.clone()),
@@ -1809,7 +1809,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: axes.into_iter().map(MappingExpression::GridCoordinate).collect(),
         };
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             grid,
             vec![
                 (ArrayType::new_static(DataType::F32, [2, 4]), KernelParameterAccess::ReadOnly, window([0, 2])),
@@ -2139,7 +2139,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_batched_scalar_prefetch() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(scalar.clone(), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray)],
             vec![scalar],

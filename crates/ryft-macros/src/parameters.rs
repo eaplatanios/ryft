@@ -27,9 +27,9 @@ const FIELD_ATTRIBUTE_ERROR: &str = "\
   the `#[ryft(...)]` attribute is only supported at the top level \
   for structs and enums. It is not supported for fields or variants";
 
-/// [`ParameterizedCodeGenerator`] are used to generate implementations of the [`Parameterized`] trait via the
-/// `#[derive(Parameterized)]` macro. Refer to the documentation of the [`Parameterized`] trait for information
-/// on how to use that macro.
+/// Generates the trait implementations for the [`Parameter`](crate::Parameter) and
+/// [`Parameterized`](crate::Parameterized) derives. See [`Self::generate_parameterized_impl`] for an example
+/// of the generated code.
 pub(crate) struct ParameterizedCodeGenerator {
     /// [`syn::Path`] that represents the root `ryft` library path (e.g., `ryft`). This is customizable via the
     /// `#[ryft(crate = "...")]` attribute and it is meant to support libraries that build on top of `ryft` and may
@@ -38,42 +38,30 @@ pub(crate) struct ParameterizedCodeGenerator {
     /// information.
     ryft_crate: syn::Path,
 
-    /// [`syn::Lifetime`] that represents the macro-internal lifetime that is used when we need to introduce one.
-    /// This should not conflict with any identifiers that already appear in the scope in which the corresponding
-    /// code will be generated. It defaults to [`DEFAULT_MACRO_PARAMETER_LIFETIME`].
+    /// [`syn::Lifetime`](struct@syn::Lifetime) introduced by the macro. It defaults to
+    /// [`DEFAULT_MACRO_PARAMETER_LIFETIME`] and must not conflict with names in the surrounding scope.
     macro_parameter_lifetime: syn::Lifetime,
 
-    /// [`syn::Ident`] that represents the macro-internal type parameter that is used to represent the parameter type
-    /// when we need to introduce a new one (e.g., for an associated type that takes a parameter type as one of its
-    /// arguments). This should not conflict with any identifiers that already appear in the scope in which the
-    /// corresponding code will be generated. It defaults to [`DEFAULT_MACRO_PARAMETER_TYPE`].
+    /// [`syn::Ident`](struct@syn::Ident) for a parameter type introduced by the macro (e.g., in a generic
+    /// associated type). It defaults to [`DEFAULT_MACRO_PARAMETER_TYPE`] and must not conflict with names in
+    /// the surrounding scope.
     macro_parameter_type: syn::Ident,
 
-    /// [`syn::Ident`] that represents the macro-internal iterator type parameter used by generated reconstruction
-    /// methods. This should not conflict with any identifiers that already appear in the scope in which the
-    /// corresponding code will be generated. It defaults to [`DEFAULT_MACRO_ITERATOR_TYPE`].
+    /// [`syn::Ident`](struct@syn::Ident) for the iterator type parameter in generated reconstruction functions.
+    /// It defaults to [`DEFAULT_MACRO_ITERATOR_TYPE`] and must not conflict with names in the surrounding scope.
     macro_iterator_type: syn::Ident,
 
-    /// [`syn::Ident`] that represents the parameter type in the container on which our macros operate. This must match
-    /// one of the generic type parameters of that container. This [`syn::Ident`] is always inferred from the
-    /// [`syn::Generics`] of the provided [`syn::DeriveInput`]. It is set to the generic type parameter that is bounded
-    /// by [`ryft::Parameter`]. There must be exactly one such type parameter and an error will be generated if there
-    /// are zero or more than one such generic type parameters.
+    /// [`syn::Ident`](struct@syn::Ident) of the container's parameter type. [`Self::extract_parameter_type`] requires
+    /// exactly one type parameter in the input's [`syn::Generics`] to have a `Parameter` bound.
     parameter_type: syn::Ident,
 
-    /// [`syn::Generics`] that are used for code generation. These [`syn::Generics`] are extracted from the provided
-    /// [`syn::DeriveInput`] and post-processed, adding the necessary bounds for the [`Parameterized`] implementation.
-    /// Specifically, they include [`Clone`] bounds for non-parameter [`Field`] types in the underlying [`Data`]
-    /// (that is because these bounds are required by the [`Parameterized::parameter_structure`] implementation) and
-    /// [`Parameterized`] bounds for all parameter [`Field`] types. Note that for the latter, the actual bounds that
-    /// it adds look as follows (abusing notation a bit and representing the field type as `FieldType<P>` where `P`
-    /// is the parameter type since at this point we know that these types are generic with respect to `P`):
-    /// `ParameterStructure = FieldType<ryft::Placeholder>`.
+    /// [`syn::Generics`] from the [`syn::DeriveInput`] with the bounds added by [`Self::extract_generics`].
+    /// Non-parameter fields need [`Clone`] for the generated `parameter_structure` function. Parameter fields need
+    /// a `Parameterized` bound that fixes their structure, e.g., `ParameterStructure = FieldType<ryft::Placeholder>`
+    /// for a field of type `FieldType<P>`.
     generics: syn::Generics,
 
-    /// [`Data`] that is used for the code generation and which is extracted from the provided [`syn::DeriveInput`].
-    /// This [`Data`] instance represents the type for which this [`ParameterizedCodeGenerator`] will generate a
-    /// [`Parameterized`] trait implementation for.
+    /// [`Data`] extracted from the [`syn::DeriveInput`] for the [`Parameterized`](crate::Parameterized) derive.
     data: Data,
 
     /// Errors accumulated in this [`ParameterizedCodeGenerator`]. The way error handling works in this code generator
@@ -85,9 +73,8 @@ pub(crate) struct ParameterizedCodeGenerator {
 }
 
 impl ParameterizedCodeGenerator {
-    /// Generates an implementation of [`Parameter`] for the provided input. Note that [`Parameter`] is an empty trait
-    /// and so the [`Parameter`] derive macro is mainly used for convenience and consistency in the recommended way to
-    /// work with ryft traits.
+    /// Implements the [`Parameter`](crate::Parameter) derive by emitting an empty marker trait implementation
+    /// with the input's generics and `where` clause.
     pub(crate) fn generate_parameter_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         let input = syn::parse_macro_input!(input as syn::DeriveInput);
         let ident = &input.ident;
@@ -95,10 +82,8 @@ impl ParameterizedCodeGenerator {
         quote!(impl #impl_generics Parameter for #ident #ty_generics #where_clause {}).into()
     }
 
-    /// Generates an implementation of [`Parameterized`] for the provided input. This function also checks for any
-    /// errors on the provided input and will generate a [`TokenStream`] that contains a call to [`compile_error!`]
-    /// if any errors are encountered. Refer to the documentation of the [`Parameterized`] trait for information on
-    /// how to use this macro.
+    /// Implements the [`Parameterized`](crate::Parameterized) derive. If validation fails, the returned [`TokenStream`]
+    /// contains [`compile_error!`] invocations for the errors found in the input.
     ///
     /// As an example, the generated code typically looks something like this:
     ///
@@ -279,11 +264,8 @@ impl ParameterizedCodeGenerator {
         }
     }
 
-    /// Extracts the generic parameter type identifier which is the [`Parameter`] type for the [`Parameterized`]
-    /// implementation that will be derived. This function also checks if there are more than one generic type
-    /// parameters bounded by [`Parameter`] or if there are none, and reports errors as needed. Note that this
-    /// function inspects the bounds on the generic type parameters themselves, as well as any corresponding
-    /// where bounds.
+    /// Finds the type parameter for the [`Parameterized`](crate::Parameterized) derive. Checks both declarations
+    /// and `where` predicates and reports an error unless exactly one type parameter has a `Parameter` bound.
     fn extract_parameter_type(&mut self, input: &syn::DeriveInput) {
         let generics = &input.generics;
 
@@ -377,8 +359,7 @@ impl ParameterizedCodeGenerator {
         ///   - `generator`: [`ParameterizedCodeGenerator`] from within which this function is called. We need to pass
         ///     it as an additional argument because Rust functions do not capture the surrounding generator.
         ///   - `field_index`: Index of the [`Field`] in the container in which it belongs.
-        ///   - `field_ident`: Optional [`syn::Ident`] of the [`Field`]. This must be set to [`None`] for anonymous
-        ///     fields (e.g., the fields/elements of a tuple).
+        ///   - `field_ident`: [`syn::Ident`](struct@syn::Ident) of the [`Field`], or [`None`] for an unnamed field.
         ///   - `field_ty`: [`syn::Type`] of the [`Field`].
         ///   - `field_attrs`: Optional [`syn::Attribute`]s attached to the [`Field`].
         fn extract_field(
@@ -526,7 +507,7 @@ impl ParameterizedCodeGenerator {
             }));
         }
 
-        /// Adds [`Parameterized`] bounds for the provided [`Field`]'s [`syn::Type`], if it references the
+        /// Adds `Parameterized` bounds for the provided [`Field`]'s [`syn::Type`], if it references the
         /// [`ParameterizedCodeGenerator::parameter_type`]. If it does not, then this function will not do anything.
         fn add_parameterized_bounds(
             generator: &ParameterizedCodeGenerator,
@@ -656,7 +637,7 @@ impl ParameterizedCodeGenerator {
         });
     }
 
-    /// Adds the [`Clone`] bound required by [`Parameterized::ParameterStructure`] to the provided [`syn::Generics`].
+    /// Adds the [`Clone`] bound on `Parameterized::ParameterStructure` to the given [`syn::Generics`].
     fn add_parameter_structure_clone_bound(&self, generics: &mut syn::Generics) {
         let parameter_structure = self.parameterized_family_type();
         let mut bounds = syn::punctuated::Punctuated::new();
@@ -676,27 +657,18 @@ impl ParameterizedCodeGenerator {
         }));
     }
 
-    /// Generates the associated iterator type portion for the provided [`Field`]s. This includes both unnamed
-    /// iterators (i.e., [`Parameterized::ParameterIterator`], [`Parameterized::ParameterIteratorMut`], and
-    /// [`Parameterized::ParameterIntoIterator`]) and named iterators (i.e., [`Parameterized::NamedParameterIterator`],
-    /// [`Parameterized::NamedParameterIteratorMut`], and [`Parameterized::NamedParameterIntoIterator`]). The resulting
-    /// [`TokenStream`] contains an expression that evaluates to the appropriate type and that can be nested directly
-    /// within the generic arguments of other types (e.g., for nested tuples), which is also why both the
-    /// associated-type declarations and the generated iterator expressions (whose `Option` field closures are cast to
-    /// the exact `fn` pointer types spelled here), call this method. It is the responsibility of the caller to nest
-    /// this appropriately within other types, if needed, and to generate the surrounding code for the appropriate
-    /// associated type declaration.
+    /// Generates the iterator type for the provided [`Field`]s. The returned [`TokenStream`] can appear inside
+    /// another type's generic arguments (e.g., for nested tuples). The caller supplies the surrounding declaration.
+    /// Both [`Self::generate_assoc_types`] and [`Self::generate_parameters_functions`] use this function so that
+    /// closures for [`Option`] fields can be cast to the exact `fn` pointer types in the associated types.
     ///
     /// # Parameters
     ///
     ///   - `fields`: List of [`Field`]s for which to generate code.
-    ///   - `iter_type`: [`IterType`] that specifies which variant among [`Parameterized::ParameterIterator`],
-    ///     [`Parameterized::ParameterIteratorMut`], [`Parameterized::ParameterIntoIterator`],
-    ///     [`Parameterized::NamedParameterIterator`], [`Parameterized::NamedParameterIteratorMut`],
-    ///     and [`Parameterized::NamedParameterIntoIterator`] to generate code for.
-    ///   - `iter_parameter_type`: [`syn::Ident`] that represents the item type of the resulting iterator type.
-    ///     This is necessary as due to parameter renames that take place in certain cases, we cannot just
-    ///     directly use [`ParameterizedCodeGenerator::parameter_type`].
+    ///   - `iter_type`: Selects the named or unnamed iterator and whether it yields shared references, mutable
+    ///     references, or owned values. See [`IterType::parameters_assoc_type_name`] for the associated type names.
+    ///   - `iter_parameter_type`: [`syn::Ident`](struct@syn::Ident) for the parameter type in the iterator. Renaming
+    ///     can make it differ from [`Self::parameter_type`].
     fn generate_assoc_iter_type_for_fields(
         &self,
         fields: &[Field],
@@ -805,10 +777,8 @@ impl ParameterizedCodeGenerator {
             })
     }
 
-    /// Generates the associated [`Parameterized::Family`], [`Parameterized::To`],
-    /// [`Parameterized::ParameterStructure`], [`Parameterized::ParameterIterator`],
-    /// [`Parameterized::ParameterIteratorMut`], and [`Parameterized::ParameterIntoIterator`] type declarations for the
-    /// [`Data`] owned by the provided [`ParameterizedCodeGenerator`]. This function returns two [`TokenStream`]s:
+    /// Generates the `Family`, `To`, `ParameterStructure`, and [iterator](IterType::parameters_assoc_type_name)
+    /// associated types for the [`Parameterized`](crate::Parameterized) derive. Returns two [`TokenStream`]s.
     ///
     ///   1. The first [`TokenStream`] contains all the associated type declarations without the surrounding `impl`
     ///      block. For example, the generated code may look something like this (with `...` substituted for generated
@@ -931,17 +901,16 @@ impl ParameterizedCodeGenerator {
     ///
     ///      This is intended to cover cases where the parameter iterators cannot be defined in terms of existing types
     ///      and the macro may want to synthesize custom iterator types in order to not sacrifice efficiency. This is
-    ///      the case, for example, for derived [`Parameterized`] implementations for enum types. This [`TokenStream`]
-    ///      must not be placed inside the [`Parameterized`] `impl` block that this [`ParameterizedCodeGenerator`]
-    ///      produces. It must instead be placed adjacent to it. That is taken care of by
-    ///      [`ParameterizedCodeGenerator::generate_parameterized_impl`].
+    ///      the case, for example, for derived `Parameterized` implementations for enum types.
+    ///      [`Self::generate_parameterized_impl`] places this [`TokenStream`] next to the generated `impl` block
+    ///      because the iterator types must be declared outside it.
     fn generate_assoc_types(&self) -> (TokenStream, TokenStream) {
         /// Helper that generates one associated parameter-iterator type declaration for the [`Data`]
         /// owned by the provided [`ParameterizedCodeGenerator`]. This includes both unnamed iterators (i.e.,
-        /// [`Parameterized::ParameterIterator`], [`Parameterized::ParameterIteratorMut`],
-        /// and [`Parameterized::ParameterIntoIterator`]) and named iterators (i.e.,
-        /// [`Parameterized::NamedParameterIterator`], [`Parameterized::NamedParameterIteratorMut`],
-        /// and [`Parameterized::NamedParameterIntoIterator`]). Note that this function returns a [`TokenStream`] with
+        /// `Parameterized::ParameterIterator`, `Parameterized::ParameterIteratorMut`,
+        /// and `Parameterized::ParameterIntoIterator`) and named iterators (i.e.,
+        /// `Parameterized::NamedParameterIterator`, `Parameterized::NamedParameterIteratorMut`,
+        /// and `Parameterized::NamedParameterIntoIterator`). Note that this function returns a [`TokenStream`] with
         /// the complete type declaration but without the surrounding `impl` block. For example, the generated code may
         /// look something like this (with `...` substituted for generated code, of course, and the `ryft` crate
         /// possibly substituted as well):
@@ -954,14 +923,7 @@ impl ParameterizedCodeGenerator {
         /// # Parameters
         ///
         ///   - `generator`: [`ParameterizedCodeGenerator`] from within which this function is being called.
-        ///   - `fields`: List of [`Field`]s for which to generate code.
-        ///   - `iter_type`: [`IterType`] that specifies which variant among [`Parameterized::ParameterIterator`],
-        ///     [`Parameterized::ParameterIteratorMut`], [`Parameterized::ParameterIntoIterator`],
-        ///     [`Parameterized::NamedParameterIterator`], [`Parameterized::NamedParameterIteratorMut`],
-        ///     and [`Parameterized::NamedParameterIntoIterator`] to generate code for.
-        ///   - `iter_parameter_type`: [`syn::Ident`] that represents the item type of the resulting iterator type.
-        ///     This is necessary as due to parameter renames that take place in certain cases, we cannot just directly
-        ///     use [`ParameterizedCodeGenerator::parameter_type`].
+        ///   - `iter_type`: Selects the associated type to declare. See [`IterType::parameters_assoc_type_name`].
         fn generate_assoc_iter_type(generator: &ParameterizedCodeGenerator, iter_type: &IterType) -> TokenStream {
             let ryft = &generator.ryft_crate;
             let macro_parameter_lifetime = &generator.macro_parameter_lifetime;
@@ -1032,10 +994,10 @@ impl ParameterizedCodeGenerator {
 
         /// Helper that generates any custom iterator types and their corresponding [`Iterator`] `impl` blocks that may
         /// be necessary for the corresponding unnamed iterator declarations (i.e.,
-        /// [`Parameterized::ParameterIterator`], [`Parameterized::ParameterIteratorMut`], and
-        /// [`Parameterized::ParameterIntoIterator`]) and named iterator declarations (i.e.,
-        /// [`Parameterized::NamedParameterIterator`], [`Parameterized::NamedParameterIteratorMut`], and
-        /// [`Parameterized::NamedParameterIntoIterator`]). Note that this function returns a [`TokenStream`] with the
+        /// `Parameterized::ParameterIterator`, `Parameterized::ParameterIteratorMut`, and
+        /// `Parameterized::ParameterIntoIterator`) and named iterator declarations (i.e.,
+        /// `Parameterized::NamedParameterIterator`, `Parameterized::NamedParameterIteratorMut`, and
+        /// `Parameterized::NamedParameterIntoIterator`). Note that this function returns a [`TokenStream`] with the
         /// complete type declarations and corresponding `impl` blocks that must be placed outside of any other `impl`
         /// blocks that this [`ParameterizedCodeGenerator`] may produce. For example, the generated code may look
         /// something like this (with `...` substituted for generated code, of course, and the `ryft` crate possibly
@@ -1234,7 +1196,7 @@ impl ParameterizedCodeGenerator {
         (parameter_iterator_assoc_types, parameter_iterator_types_and_impls)
     }
 
-    /// Generates an implementation for the [`Parameterized::parameter_count`] for the [`Data`] owned by this
+    /// Generates an implementation for the `Parameterized::parameter_count` for the [`Data`] owned by this
     /// [`ParameterizedCodeGenerator`]. Note that this function returns a [`TokenStream`] with the complete function
     /// declaration and implementation but without the surrounding `impl` block. For example, the generated code may
     /// look something like this (with `...` substituted for generated code, of course, and the `ryft` crate possibly
@@ -1244,7 +1206,7 @@ impl ParameterizedCodeGenerator {
     /// fn parameter_count(&self) -> usize { ... }
     /// ```
     fn generate_parameter_count_function(&self) -> TokenStream {
-        /// Helper that generates the body portion of the [`Parameterized::parameter_count`] function for the provided
+        /// Helper that generates the body portion of the `Parameterized::parameter_count` function for the provided
         /// [`Field`]s. The resulting [`TokenStream`] contains an expression that evaluates to the appropriate [`usize`]
         /// and that can be nested directly within the body of the owning function. It is the responsibility of the
         /// caller to surround this [`TokenStream`] with braces and/or parenthesis and to generate the rest of the
@@ -1296,7 +1258,7 @@ impl ParameterizedCodeGenerator {
         quote!(fn parameter_count(&self) -> usize { #body })
     }
 
-    /// Generates an implementation for the [`Parameterized::parameter_structure`] for the [`Data`] owned by this
+    /// Generates an implementation for the `Parameterized::parameter_structure` for the [`Data`] owned by this
     /// [`ParameterizedCodeGenerator`]. Note that this function returns a [`TokenStream`] with the complete function
     /// declaration and implementation but without the surrounding `impl` block. For example, the generated code may
     /// look something like this (with `...` substituted for generated code, of course, and the `ryft` crate possible
@@ -1306,7 +1268,7 @@ impl ParameterizedCodeGenerator {
     /// fn parameter_structure(&self) -> Self::To<ryft::Placeholder> { ... }
     /// ```
     fn generate_parameter_structure_function(&self) -> TokenStream {
-        /// Helper that generates the body portion of the [`Parameterized::parameter_structure`] function for the
+        /// Helper that generates the body portion of the `Parameterized::parameter_structure` function for the
         /// provided [`Field`]s. The resulting [`TokenStream`] contains an expression that evaluates to the appropriate
         /// structure and that can be nested directly within the body of the owning function. It is the responsibility
         /// of the caller to surround this [`TokenStream`] with braces and/or parenthesis and to generate the rest of
@@ -1371,9 +1333,9 @@ impl ParameterizedCodeGenerator {
         quote!(fn parameter_structure(&self) -> Self::To<#ryft::Placeholder> { #body })
     }
 
-    /// Generates implementations for the [`Parameterized::parameters`], [`Parameterized::parameters_mut`],
-    /// [`Parameterized::into_parameters`], [`Parameterized::named_parameters`],
-    /// [`Parameterized::named_parameters_mut`], and [`Parameterized::into_named_parameters`] functions for the [`Data`]
+    /// Generates implementations for the `Parameterized::parameters`, `Parameterized::parameters_mut`,
+    /// `Parameterized::into_parameters`, `Parameterized::named_parameters`,
+    /// `Parameterized::named_parameters_mut`, and `Parameterized::into_named_parameters` functions for the [`Data`]
     /// owned by this [`ParameterizedCodeGenerator`]. Note that this function returns a [`TokenStream`] with the
     /// complete function declarations and implementations but without the surrounding `impl` block. For example, the
     /// generated code may look something like this (with `...` substituted for generated code, of course, and the
@@ -1389,9 +1351,9 @@ impl ParameterizedCodeGenerator {
     /// ```
     fn generate_parameters_functions(&self) -> TokenStream {
         /// Helper that generates the body of one iterator-returning traversal function. This includes
-        /// both unnamed traversals (i.e., [`Parameterized::parameters`], [`Parameterized::parameters_mut`], and
-        /// [`Parameterized::into_parameters`]) and named traversals (i.e., [`Parameterized::named_parameters`],
-        /// [`Parameterized::named_parameters_mut`], and [`Parameterized::into_named_parameters`]). The resulting
+        /// both unnamed traversals (i.e., `Parameterized::parameters`, `Parameterized::parameters_mut`, and
+        /// `Parameterized::into_parameters`) and named traversals (i.e., `Parameterized::named_parameters`,
+        /// `Parameterized::named_parameters_mut`, and `Parameterized::into_named_parameters`). The resulting
         /// [`TokenStream`] contains an expression that evaluates to the appropriate iterator and should be used as
         /// the body of the owning function. It is the responsibility of the caller to surround this [`TokenStream`]
         /// with braces and to generate the function signature/declaration.
@@ -1399,10 +1361,10 @@ impl ParameterizedCodeGenerator {
         /// # Parameters
         ///
         ///   - `generator`: [`ParameterizedCodeGenerator`] from within which this function is being called.
-        ///   - `iter_type`: [`IterType`] that specifies which variant among [`Parameterized::parameters`],
-        ///     [`Parameterized::parameters_mut`], [`Parameterized::into_parameters`],
-        ///     [`Parameterized::named_parameters`], [`Parameterized::named_parameters_mut`],
-        ///     and [`Parameterized::into_named_parameters`], to generate code for.
+        ///   - `iter_type`: [`IterType`] that specifies which variant among `Parameterized::parameters`,
+        ///     `Parameterized::parameters_mut`, `Parameterized::into_parameters`,
+        ///     `Parameterized::named_parameters`, `Parameterized::named_parameters_mut`,
+        ///     and `Parameterized::into_named_parameters`, to generate code for.
         fn generate_body(generator: &ParameterizedCodeGenerator, iter_type: &IterType) -> TokenStream {
             match &generator.data {
                 Data::Struct(StructData { fields, .. }) => {
@@ -1440,10 +1402,10 @@ impl ParameterizedCodeGenerator {
         }
 
         /// Helper that generates the field-level body portion of one iterator-returning traversal function
-        /// for the provided [`Field`]s. This includes both unnamed traversals (i.e., [`Parameterized::parameters`],
-        /// [`Parameterized::parameters_mut`], and [`Parameterized::into_parameters`]) and named traversals
-        /// (i.e., [`Parameterized::named_parameters`], [`Parameterized::named_parameters_mut`], and
-        /// [`Parameterized::into_named_parameters`]). The resulting [`TokenStream`] contains an expression that
+        /// for the provided [`Field`]s. This includes both unnamed traversals (i.e., `Parameterized::parameters`,
+        /// `Parameterized::parameters_mut`, and `Parameterized::into_parameters`) and named traversals
+        /// (i.e., `Parameterized::named_parameters`, `Parameterized::named_parameters_mut`, and
+        /// `Parameterized::into_named_parameters`). The resulting [`TokenStream`] contains an expression that
         /// evaluates to the appropriate iterator and that can be nested directly within the body of the owning
         /// function. It is the responsibility of the caller to surround this [`TokenStream`] with braces and/or
         /// parentheses and to generate the rest of the surrounding code.
@@ -1455,10 +1417,10 @@ impl ParameterizedCodeGenerator {
         ///   - `receiver`: Optional [`TokenStream`] that represents the "owner" of the provided [`Field`]s. Note that
         ///     the owner may be a tuple, a struct, or the variant of an enum. This is used to generate expressions that
         ///     access values of the provided [`Field`]s by invoking [`Field::member`].
-        ///   - `iter_type`: [`IterType`] that specifies which variant among [`Parameterized::parameters`],
-        ///     [`Parameterized::parameters_mut`], [`Parameterized::into_parameters`],
-        ///     [`Parameterized::named_parameters`], [`Parameterized::named_parameters_mut`],
-        ///     and [`Parameterized::into_named_parameters`], to generate code for.
+        ///   - `iter_type`: [`IterType`] that specifies which variant among `Parameterized::parameters`,
+        ///     `Parameterized::parameters_mut`, `Parameterized::into_parameters`,
+        ///     `Parameterized::named_parameters`, `Parameterized::named_parameters_mut`,
+        ///     and `Parameterized::into_named_parameters`, to generate code for.
         fn generate_body_for_fields(
             generator: &ParameterizedCodeGenerator,
             fields: &[Field],
@@ -1589,7 +1551,7 @@ impl ParameterizedCodeGenerator {
         }
     }
 
-    /// Generates an implementation for the [`Parameterized::paths`] for the [`Data`] owned by this
+    /// Generates an implementation for the `Parameterized::paths` for the [`Data`] owned by this
     /// [`ParameterizedCodeGenerator`]. Note that this function returns a [`TokenStream`] with the complete function
     /// declaration and implementation but without the surrounding `impl` block. For example, the generated code may
     /// look something like this (with `...` substituted for generated code, of course, and the `ryft` crate possibly
@@ -1602,16 +1564,15 @@ impl ParameterizedCodeGenerator {
     /// Every node returns its own path (i.e., the root path, which its ancestors extend with their segments), followed
     /// by the node paths of its children. The children of a struct, an enum variant, a nested tuple, or a [`Some`]
     /// value of a nested [`Option`] are its parameter [`Field`]s, each with the same
-    /// [`ParameterPathSegment`](ryft::ParameterPathSegment) that the generated [`Parameterized::named_parameters`]
-    /// adds for it, and an enum value has its variant as its only child, with a
-    /// [`ParameterPathSegment::Variant`](ryft::ParameterPathSegment::Variant) segment. Non-parameter fields are not
-    /// nodes, and so a node without parameter fields (e.g., an enum variant without parameter fields or a [`None`]
-    /// value of a nested [`Option`]) returns only its own path.
+    /// `ParameterPathSegment` that [`Self::generate_parameters_functions`] emits for `Parameterized::named_parameters`.
+    /// An enum value has its variant as its only child, with a `ParameterPathSegment::Variant` segment.
+    /// Non-parameter fields are not nodes, so a node without parameter fields (e.g., an enum variant without
+    /// parameter fields or a [`None`] value of a nested [`Option`]) returns only its own path.
     fn generate_paths_function(&self) -> TokenStream {
         /// Helper that wraps `paths`, an expression that evaluates to a `Vec<ryft::ParameterPath>`, into an expression
         /// that evaluates to an iterator over the same paths with `segment` added on their root side. This adds the
         /// segment in the same way as the generated named parameter iterators, i.e., via
-        /// [`PathPrefixedParameterIterator`](ryft::PathPrefixedParameterIterator).
+        /// `ryft::PathPrefixedParameterIterator`.
         fn generate_prefixed_paths(ryft: &syn::Path, paths: TokenStream, segment: TokenStream) -> TokenStream {
             quote! {
                 #ryft::PathPrefixedParameterIterator::new(#paths.into_iter().map(|path| (path, ())), #segment)
@@ -1619,7 +1580,7 @@ impl ParameterizedCodeGenerator {
             }
         }
 
-        /// Helper that generates the body portion of the [`Parameterized::paths`] function for the owner
+        /// Helper that generates the body portion of the `Parameterized::paths` function for the owner
         /// of the provided [`Field`]s. The resulting [`TokenStream`] contains an expression that evaluates to a
         /// `Vec<ryft::ParameterPath>` with the root path (i.e., the path of the owner) followed by the node paths
         /// of its parameter [`Field`]s, and that can be nested directly within the body of the owning function.
@@ -1711,7 +1672,7 @@ impl ParameterizedCodeGenerator {
         quote!(fn paths(&self) -> ::std::vec::Vec<#ryft::ParameterPath> { #body })
     }
 
-    /// Generates an implementation for the [`Parameterized::from_parameters_with_remainder`] for the [`Data`] owned by
+    /// Generates an implementation for the `Parameterized::from_parameters_with_remainder` for the [`Data`] owned by
     /// this [`ParameterizedCodeGenerator`]. Note that this function returns a [`TokenStream`] with the complete
     /// function declaration and implementation but without the surrounding `impl` block. For example, the generated
     /// code may look something like this (with `...` substituted for generated code, of course, and the `ryft` crate
@@ -1727,9 +1688,9 @@ impl ParameterizedCodeGenerator {
     /// }
     /// ```
     fn generate_from_parameters_with_remainder(&self) -> TokenStream {
-        /// Helper that generates the body portion of the [`Parameterized::from_parameters_with_remainder`] function for
+        /// Helper that generates the body portion of the `Parameterized::from_parameters_with_remainder` function for
         /// the provided [`Field`]s. The resulting [`TokenStream`] contains a comma-separated list of expressions that
-        /// compute the result of [`Parameterized::from_parameters_with_remainder`] for each of the provided [`Field`]s.
+        /// compute the result of `Parameterized::from_parameters_with_remainder` for each of the provided [`Field`]s.
         /// It is the responsibility of the caller to surround this [`TokenStream`] with braces and/or parenthesis and
         /// to generate the rest of the surrounding code.
         ///
@@ -1737,9 +1698,9 @@ impl ParameterizedCodeGenerator {
         ///
         ///   - `generator`: [`ParameterizedCodeGenerator`] from within which this function is being called.
         ///   - `fields`: List of [`Field`]s for which to generate code.
-        ///   - `structure`: Optional [`TokenStream`] that represents the [`Parameterized`] structure of the "owner" of
+        ///   - `structure`: Optional [`TokenStream`] that represents the `Parameterized` structure of the "owner" of
         ///     the provided [`Field`]s. Note that the owner may be a tuple, a struct, or the variant of an enum. This
-        ///     is used to obtain the [`Parameterized`] structure that corresponds to each [`Field`] in the provided
+        ///     is used to obtain the `Parameterized` structure that corresponds to each [`Field`] in the provided
         ///     list by invoking [`Field::member`] to construct the appropriate accessor.
         fn generate_body(
             generator: &ParameterizedCodeGenerator,
@@ -1831,9 +1792,8 @@ impl ParameterizedCodeGenerator {
         }
     }
 
-    /// Returns a clone of the extracted [`syn::Generics`] that is filtered down to only the set of
-    /// [`syn::GenericParam`]s that are referenced by the provided [`Field`]s. This is useful for constructing
-    /// [`syn::Generics`]s for types that e.g., only involve [`Parameterized`] [`Field`]s.
+    /// Returns a copy of the extracted [`syn::Generics`] containing only the [`syn::GenericParam`]s referenced
+    /// by parameter [`Field`]s in `fields`.
     fn generics_for_fields<'s, I: IntoIterator<Item = &'s Field>>(&'s self, fields: I) -> syn::Generics {
         let field_types = fields.into_iter().filter(|f| f.is_parameter).map(|f| &f.ty).collect::<Vec<_>>();
         let parameters_to_remove = self
@@ -1845,8 +1805,8 @@ impl ParameterizedCodeGenerator {
         self.generics.without_params(parameters_to_remove)
     }
 
-    /// Returns the type used as [`Parameterized::Family`] and [`Parameterized::ParameterStructure`]
-    /// for the container currently being derived.
+    /// Returns the type that [`Self::generate_assoc_types`] uses for `Parameterized::Family` and
+    /// `Parameterized::ParameterStructure`.
     fn parameterized_family_type(&self) -> syn::Type {
         let ident = self.data.ident();
         let parameter_type = &self.parameter_type;
@@ -1934,7 +1894,7 @@ enum NestedFields {
 
 /// Parsed [`syn::Field`] from a container that was annotated with `#[derive(Parameterized)]`.
 struct Field {
-    /// Indicates whether the [`syn::Type`] of this [`Field`] should be bounded by [`Parameterized`].
+    /// Indicates whether the [`syn::Type`] of this [`Field`] should be bounded by `Parameterized`.
     /// This is determined by whether this [`Field`]'s type references [`ParameterizedCodeGenerator::parameter_type`].
     is_parameter: bool,
 
@@ -1948,9 +1908,9 @@ struct Field {
     ty: syn::Type,
 
     /// Nested [`Field`]s of this [`Field`]. This is optional because it is only relevant for tuple and [`Option`]
-    /// wrappers. When a [`ParameterizedCodeGenerator`] synthesizes [`Parameterized`] implementations it needs to
-    /// recurse into nested tuple types (this is due to the fact that providing [`Parameterized`] implementations for
-    /// all possible tuple types with arbitrary combinations of [`Parameter`] and non-[`Parameter`] fields is too
+    /// wrappers. When a [`ParameterizedCodeGenerator`] synthesizes `Parameterized` implementations it needs to
+    /// recurse into nested tuple types (this is due to the fact that providing `Parameterized` implementations for
+    /// all possible tuple types with arbitrary combinations of `Parameter` and non-`Parameter` fields is too
     /// expensive; the number of such combinations grows exponentially with the tuple size), and into nested [`Option`]
     /// payloads to support optional mixed fields without requiring a global container-level
     /// `impl Parameterized<P> for Option<T>`, which is problematic because we also already have
@@ -2018,9 +1978,9 @@ impl IterType {
         matches!(self, IterType::NamedIter | IterType::NamedIterMut | IterType::NamedIntoIter)
     }
 
-    /// Returns the name of the associated type of [`Parameterized`] that corresponds to this [`IterType`];
-    /// namely, one of `ParameterIterator`, `ParameterIteratorMut`, `ParameterIntoIterator`, `NamedParameterIterator`,
-    /// `NamedParameterIteratorMut`, and `NamedParameterIntoIterator`.
+    /// Returns the associated type name emitted by the [`Parameterized`](crate::Parameterized) derive for this
+    /// [`IterType`]. The six names are `ParameterIterator`, `ParameterIteratorMut`, `ParameterIntoIterator`,
+    /// `NamedParameterIterator`, `NamedParameterIteratorMut`, and `NamedParameterIntoIterator`.
     fn parameters_assoc_type_name(&self) -> syn::Ident {
         match &self {
             IterType::Iter => syn::Ident::new("ParameterIterator", Span::call_site()),

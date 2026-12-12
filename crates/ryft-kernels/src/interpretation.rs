@@ -3215,7 +3215,7 @@ mod tests {
         WHILE_OPERATION_NAME, WhileOperation, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, zeros};
+    use crate::authoring::{MappingExpression, ParameterWindow, zeros};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelError};
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
@@ -4828,7 +4828,7 @@ mod tests {
                 (r#type, access, window)
             })
             .collect();
-        mapped_call(grid, parameters, vec![]).unwrap()
+        KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap()
     }
 
     /// Replaces one element per grid point and optionally publishes the old value to keep the swap output live.
@@ -4878,7 +4878,7 @@ mod tests {
 
     /// Increments pairs of elements using masked tile loads and stores. The last tile has one padding element.
     fn masked_tile_definition() -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Static(3), GridExecution::Sequential)]).unwrap(),
             vec![
                 (
@@ -5051,7 +5051,7 @@ mod tests {
     /// Stages two parallel grid points, each with an outer allocation and an allocation in a nested condition.
     fn scheduled_scratch_definition(fail_second: bool) -> (KernelDefinition<ReplayExtension>, Rc<ScheduledScratch>) {
         let state = Rc::new(ScheduledScratch { fail_second, ..Default::default() });
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [2]),
@@ -5311,7 +5311,7 @@ mod tests {
 
     /// Checks a dynamic mutation on a shared scalar during ordinary replay and both possible interleavings.
     fn assert_dynamic_mutation(extension: BindingExtension, expected: Result<Vec<Array>, ProgramError>) {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray)],
             vec![],
@@ -5840,7 +5840,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_rejects_dynamic_grid() {
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(4)).unwrap());
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Dynamic(tiles), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [4]),
@@ -5878,7 +5878,7 @@ mod tests {
             starts: vec![MappingExpression::GridCoordinate(0) + MappingExpression::Constant(0)],
         };
         let r#type = ArrayType::new_static(DataType::I32, [2]);
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![
                 (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
@@ -5919,7 +5919,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::Constant(0)],
         };
-        let read = mapped_call(
+        let read = KernelCallOperation::from_windows(
             grid.clone(),
             vec![
                 (matrix.clone(), KernelParameterAccess::ReadOnly, diagonal.clone()),
@@ -5936,7 +5936,9 @@ mod tests {
         assert_eq!(read.interpret(vec![input], 0), Ok(vec![Array::matrix(3, 1, vec![1i32, 5, 9]).unwrap()]));
 
         // A write-only matrix requires enumeration, which reveals the missing off-diagonal elements.
-        let write = mapped_call(grid, vec![(matrix, KernelParameterAccess::WriteOnly, diagonal)], vec![]).unwrap();
+        let write =
+            KernelCallOperation::from_windows(grid, vec![(matrix, KernelParameterAccess::WriteOnly, diagonal)], vec![])
+                .unwrap();
         let write: KernelDefinition = KernelDefinition::trace(write, |(references, _)| {
             let zero = zeros::<i32, _>(references[0].context(), [1, 1])?;
             references[0].write(&zero)
@@ -6441,7 +6443,7 @@ mod tests {
             .unwrap();
         let unsharded_placed_type = placed_type.clone().with_sharding(None).unwrap();
         let unsharded_mask_output_type = mask_output_type.clone().with_sharding(None).unwrap();
-        let placed_call = mapped_call(
+        let placed_call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![
                 (
@@ -6597,7 +6599,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_masked_atomic_add_update() {
         // Overlapping masked windows across parallel grid points intersect their explicit mask with window validity.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
@@ -7023,7 +7025,7 @@ mod tests {
     fn test_kernel_definition_interpret_with_trace_zero_steps() {
         let mut trace = vec![scoped_read_entry()];
         let zero_steps = KernelDebugOptions::new().with_maximum_steps(0);
-        let empty_call = mapped_call(
+        let empty_call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(0)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [0]),
@@ -7826,7 +7828,7 @@ mod tests {
 
     #[test]
     fn test_kernel_parameter_window_transform() {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(3usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [2]),

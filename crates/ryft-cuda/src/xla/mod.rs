@@ -1230,7 +1230,7 @@ mod tests {
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
-        KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call,
+        KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
@@ -2306,7 +2306,7 @@ mod tests {
 
         // Boundary assertions must also be rejected unless `with_assertions(true)` is enabled.
         let coordinate = MappingExpression::GridCoordinate(0);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [2]),

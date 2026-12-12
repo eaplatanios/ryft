@@ -16,9 +16,9 @@ use core_alias::{
     TypeError, Typed, bf16, f16,
 };
 use kernels_alias::{
-    BoundaryPolicy, Grid, GridAxis, GridExecution, KernelDefinition, KernelError, KernelOperation,
+    BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelDefinition, KernelError, KernelOperation,
     KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare_dimension, dot, for_loop, full,
-    mapped_call, masked_load_or, ones, scratch, tile_load, wait, window_mask, zeros,
+    masked_load_or, ones, scratch, tile_load, wait, window_mask, zeros,
 };
 
 /// Adds two vectors. This is the only kernel that names its namespace with a leading `::`.
@@ -1111,9 +1111,9 @@ fn matmul_case(rows: usize, depth: usize, columns: usize) -> (Array, Array, Arra
 }
 
 /// Builds the definition of a matrix product of `f32[m, k]` and `f32[k, n]` inputs with blocks of 2 by 2 elements over
-/// the grid `(i, j, k)`, where only `k` is sequential, through `mapped_call` and the authoring functions, in the form
-/// that [`carried_matmul`] and [`masked_carried_matmul`] generate. Like every generated condition, the first step
-/// condition carries the references and the grid coordinates.
+/// the grid `(i, j, k)`, where only `k` is sequential. It uses [`KernelCallOperation::from_windows`] and the authoring
+/// functions to reproduce the definition that [`carried_matmul`] and [`masked_carried_matmul`] generate. Like every
+/// generated condition, the first step condition carries the references and the grid coordinates.
 fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> KernelDefinition {
     type BranchTracer = Tracer<NestedTracingContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>>;
     let [m, k, n] = shape;
@@ -1128,7 +1128,7 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
         GridAxis::new(k.div_ceil(2), GridExecution::Sequential).with_name("k").unwrap(),
     ])
     .unwrap();
-    let operation = mapped_call(
+    let operation = KernelCallOperation::from_windows(
         grid,
         vec![
             (ArrayType::new_static(DataType::F32, [m, k]), KernelParameterAccess::ReadOnly, window([0, 2])),
@@ -1557,7 +1557,7 @@ fn test_kernel_two_outputs() {
         boundary: BoundaryPolicy::InBounds,
         indices: vec![MappingExpression::GridCoordinate(0)],
     };
-    let operation = mapped_call(
+    let operation = KernelCallOperation::from_windows(
         Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly, window()),
@@ -1591,7 +1591,7 @@ fn test_kernel_inout() {
     let generated =
         count::definition(&ArrayType::new_static(DataType::I32, [3]), &ArrayType::scalar(DataType::I32)).unwrap();
     assert_eq!(generated.operation().aliases(), vec![(0, 0), (1, 1)]);
-    let operation = mapped_call(
+    let operation = KernelCallOperation::from_windows(
         Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
@@ -1640,7 +1640,7 @@ fn test_kernel_window_mask() {
         boundary,
         indices: vec![MappingExpression::GridCoordinate(0)],
     };
-    let operation = mapped_call(
+    let operation = KernelCallOperation::from_windows(
         Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
@@ -1718,7 +1718,7 @@ fn test_kernel_prefetch() {
 
     let generated =
         gather::definition(&ArrayType::scalar(DataType::I32), &ArrayType::new_static(DataType::I32, [8])).unwrap();
-    let operation = mapped_call(
+    let operation = KernelCallOperation::from_windows(
         Grid::new(vec![GridAxis::new(1usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
@@ -1749,7 +1749,7 @@ fn test_kernel_element_starts() {
     );
 
     let generated = reverse_blocks::definition(&ArrayType::new_static(DataType::I32, [6])).unwrap();
-    let operation = mapped_call(
+    let operation = KernelCallOperation::from_windows(
         Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (

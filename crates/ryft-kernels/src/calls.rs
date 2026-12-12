@@ -261,7 +261,7 @@ impl KernelParameter {
 
     /// Creates a parameter whose window covers the entire array. Its [`BlockMapping`] starts at zero along every
     /// axis and uses [`BoundaryPolicy::InBounds`]. The mapping takes no inputs, so the call must have no grid axes
-    /// or scalar prefetch values. For calls with either, use [`mapped_call`](crate::mapped_call) with
+    /// or scalar prefetch values. For calls with either, use [`KernelCallOperation::from_windows`] with
     /// [`ParameterWindow::WholeArray`](crate::ParameterWindow::WholeArray).
     ///
     /// # Parameters
@@ -1734,7 +1734,7 @@ mod tests {
         StagingContext, StridedLayout, TiledLayout, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::grids::GridAxis;
     use crate::initialization::KernelInitializationError;
     use crate::memory::{ScratchOperation, WindowMaskOperation};
@@ -1857,7 +1857,7 @@ mod tests {
     /// Read-only call with no results and an empty body whose single window starts at `start`, a mapping expression
     /// over one signed scalar prefetched value.
     fn prefetch_mapping_definition(start: MappingExpression) -> KernelDefinition {
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -1903,7 +1903,7 @@ mod tests {
 
     /// Distinct array types and asymmetric slots make dropped, reordered, or reversed aliases observable.
     fn mixed_call() -> KernelCallOperation {
-        mapped_call(
+        KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![
                 (ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
@@ -3344,7 +3344,7 @@ mod tests {
         assert_eq!(division.operation().effects().as_ref(), &assertion);
         let offset = prefetch_mapping_definition(MappingExpression::Prefetch(0));
         assert_eq!(offset.operation().effects().as_ref(), &assertion);
-        let coordinate = mapped_call(
+        let coordinate = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -3506,7 +3506,7 @@ mod tests {
                 BlockMappingError::WindowLimitOverflow { axis: 0, start: MAX_DIMENSION_EXTENT, block_extent: 1 },
             ),
         ] {
-            let operation = mapped_call(
+            let operation = KernelCallOperation::from_windows(
                 Grid::empty(),
                 vec![(
                     ArrayType::new_static(DataType::I32, vec![4]),
@@ -3539,7 +3539,7 @@ mod tests {
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
         // Three blocks of two elements exceed an `i32[4]` unless they are masked.
         let tiled = |extent: usize, boundary: BoundaryPolicy| {
-            mapped_call(
+            KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::parallel(extent)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::I32, vec![4]),
@@ -3557,7 +3557,7 @@ mod tests {
         assert_eq!(tiled(2, BoundaryPolicy::InBounds).effects().as_ref(), Effects::empty());
         assert_eq!(tiled(3, BoundaryPolicy::InBounds).effects().as_ref(), &assertion);
         assert_eq!(tiled(3, BoundaryPolicy::Masked).effects().as_ref(), Effects::empty());
-        let whole = mapped_call(
+        let whole = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -3588,7 +3588,7 @@ mod tests {
         assert_eq!(specialized.operation().effects().as_ref(), Effects::empty());
 
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
-        let dynamic_tiled = mapped_call(
+        let dynamic_tiled = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(tiles)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -3613,7 +3613,7 @@ mod tests {
         // An empty grid with a non-empty write-only output always fails launch qualification, so simplification must
         // retain the call, whereas an empty write-only output or a read-only input needs no assertion.
         let empty_grid = Grid::new(vec![GridAxis::parallel(0)]).unwrap();
-        let uncovered = mapped_call(
+        let uncovered = KernelCallOperation::from_windows(
             empty_grid.clone(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -3628,7 +3628,7 @@ mod tests {
         let program = unused_call_program(&uncovered_definition);
         assert_eq!(program.clone().into_simplified().unwrap().to_string(), program.to_string());
 
-        let empty_output = mapped_call(
+        let empty_output = KernelCallOperation::from_windows(
             empty_grid.clone(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![0]),
@@ -3640,7 +3640,7 @@ mod tests {
         .unwrap();
         assert_eq!(empty_output.effects().as_ref(), Effects::empty());
 
-        let read_only_empty = mapped_call(
+        let read_only_empty = KernelCallOperation::from_windows(
             empty_grid,
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -3660,7 +3660,7 @@ mod tests {
         // Every grid point selects the element after its coordinate, which leaves the first element out, so no
         // separable tiling proof describes the windows and qualifying a write-only output enumerates the grid.
         let shifted = |programs: usize, access: KernelParameterAccess| {
-            mapped_call(
+            KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::I32, vec![programs + 1]),
@@ -4166,7 +4166,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_partial_evaluation_unqualified_specialization() {
         // The body never initializes its write-only output. Prefetch defers qualification until launch.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(
                 ArrayType::new_static(DataType::I32, [4]),
@@ -4215,7 +4215,7 @@ mod tests {
     fn test_kernel_call_operation_partial_evaluation_qualification_limit() {
         // The offset prevents a tiling proof, so qualification must enumerate more than the default budget allows.
         let programs = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS + 1;
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [programs + 1]),
@@ -4398,7 +4398,7 @@ mod tests {
     fn test_kernel_call_operation_partial_evaluation_data_inputs() {
         let data_type = ArrayType::new_static(DataType::I32, [4]);
         let prefetch_type = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (
@@ -4509,7 +4509,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_partial_evaluation_mixed_prefetch_inputs() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(scalar.clone(), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray)],
             vec![scalar.clone(); 2],
@@ -4667,7 +4667,7 @@ mod tests {
     fn test_kernel_call_operation_partial_evaluation_varying_data_and_prefetch() {
         // The data already makes the result vary along the same axis. Preserving the result type alone
         // cannot justify replacing the prefetch with one constant across devices.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -5365,7 +5365,7 @@ mod tests {
     fn test_kernel_definition_specialize_prefetch_rebuilds_mappings() {
         // The table window starts at the prefetched block index times the block extent, which may overflow for an
         // unbounded index and so requires a runtime assertion before specialization.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![
                 (

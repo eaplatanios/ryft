@@ -1717,8 +1717,7 @@ mod tests {
     use ryft_kernels::{
         AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition,
         KernelParameter, KernelParameterAccess, MappingExpression, MaskedLoadOperation, ParameterWindow,
-        ScratchOperation, TileLoadOperation, WaitOperation, accumulate, compare_dimension, mapped_call, masked_store,
-        window_mask,
+        ScratchOperation, TileLoadOperation, WaitOperation, accumulate, compare_dimension, masked_store, window_mask,
     };
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
     use ryft_mlir::{BlockArgumentRef, OperationResultRef, Region, WalkOrder, WalkResult};
@@ -1817,7 +1816,7 @@ mod tests {
     /// the second runs it in the untaken branch of a condition whose other branch returns the padding value.
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
-        let empty_grid = mapped_call(
+        let empty_grid = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -2229,7 +2228,7 @@ mod tests {
     #[test]
     fn test_module_window_mask() {
         // The second window has one valid element, and a store under the window mask initializes the masked output.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
@@ -2284,7 +2283,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![index],
         };
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             grid,
             vec![
                 (
@@ -2731,7 +2730,7 @@ mod tests {
         // The bounds of `i - i` cannot prove that the subtraction never underflows, so it carries a runtime assertion,
         // which admission rejects in a block mapping exactly as lowering does.
         let coordinate = || Box::new(MappingExpression::GridCoordinate(0));
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::F32, [2]),
@@ -2761,7 +2760,7 @@ mod tests {
         // its own and when combined with a body assertion.
         for body_assertion in [false, true] {
             let coordinate = MappingExpression::GridCoordinate(0);
-            let call = mapped_call(
+            let call = KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::I32, [2]),
@@ -3215,7 +3214,7 @@ mod tests {
     fn test_module_while_preserves_dimension_captures() {
         for replace_coordinate in [false, true] {
             let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
-            let operation = mapped_call(
+            let operation = KernelCallOperation::from_windows(
                 grid,
                 vec![(
                     ArrayType::new_static(DataType::Boolean, [2]),

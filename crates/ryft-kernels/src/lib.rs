@@ -203,11 +203,11 @@
 //! ```
 //!
 //! [`KernelDefinition::trace`] gives explicit control over the [`Grid`], the [`KernelParameter`]s, and their
-//! [`BlockMapping`]s, and the functions of [`authoring`] stage the same operations that the macro uses. [`mapped_call`]
-//! constructs a call from a grid and one [`ParameterWindow`] per parameter, whose block indices or element starts are
-//! [`MappingExpression`]s over the grid coordinates and the scalar prefetch values, so explicit builders need not
-//! construct mapping programs themselves. Within a body, [`WindowMaskOperation`] returns which elements of a window
-//! are valid, and a [`MaskedStoreOperation`] under that mask initializes a masked output window completely. The
+//! [`BlockMapping`]s, and the functions of [`authoring`] stage the same operations that the macro uses.
+//! [`KernelCallOperation::from_windows`] constructs a call from a grid and one [`ParameterWindow`] per parameter.
+//! It builds the mapping programs from block indices or element starts expressed as [`MappingExpression`]s over
+//! the grid coordinates and scalar prefetch values. Within a body, [`WindowMaskOperation`] identifies the valid
+//! elements of a window. A [`MaskedStoreOperation`] under that mask initializes a masked output window completely. The
 //! [`indexing`] and [`memory`] modules also provide dynamically positioned tile loads and stores, scratch storage,
 //! masked loads, swaps, and atomic updates, and asynchronous copies, which [`tile_load`], [`tile_store`],
 //! [`masked_load`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`], [`window_mask`], [`accumulate`],
@@ -287,9 +287,9 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelFill, KernelReferenceTarget, MappingExpression,
-    ParameterWindow, accumulate, async_copy, compare_dimension, dot, for_loop, full, iota, mapped_call,
-    masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch,
-    tile_load, tile_store, wait, window_mask, zeros,
+    ParameterWindow, accumulate, async_copy, compare_dimension, dot, for_loop, full, iota, masked_atomic_accumulate,
+    masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch, tile_load, tile_store,
+    wait, window_mask, zeros,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,

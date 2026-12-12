@@ -12,18 +12,15 @@ mod private {
 /// [`syn::Generics`] in order to provide convenient dot-notation for these helpers, making them appear as if they are
 /// already part of the [`syn::Generics`] interface.
 pub trait GenericsHelpers: private::Sealed {
-    /// Returns `true` if the generic parameter with the specified [`syn::Ident`] is bounded (either with simple bounds
-    /// or with where clauses). Note that this function does not check whether any of the [`syn::GenericParam`]s in this
-    /// instance have a matching [`syn::Ident`] to the provided one. If none do, it simply returns `false`, same as if
-    /// parameter with a matching identifier is not bounded.
+    /// Returns `true` if a lifetime or type parameter with the given [`syn::Ident`](struct@syn::Ident) has bounds
+    /// on its declaration or if a [`syn::WherePredicate`] references `ident`. The latter check does not require
+    /// `ident` to name a declared parameter.
     fn is_param_bounded(&self, ident: &syn::Ident) -> bool;
 
-    /// Returns `true` if the provided [`syn::Ident`] matches the identifiers of any of the [`syn::GenericParam`]s
-    /// of this [`syn::Generics`] instance.
+    /// Returns `true` if the given [`syn::Ident`](struct@syn::Ident) names one of these [`syn::GenericParam`]s.
     fn matches_any_param(&self, ident: &syn::Ident) -> bool;
 
-    /// Returns `true` if the provided [`syn::Lifetime`] references any of the [`syn::GenericParam`]s
-    /// of this [`syn::Generics`] instance.
+    /// Returns `true` if the [`syn::Lifetime`](struct@syn::Lifetime) references one of these [`syn::GenericParam`]s.
     fn referenced_by_lifetime(&self, lifetime: &syn::Lifetime) -> bool;
 
     /// Returns `true` if the provided [`syn::Type`] references any of the [`syn::GenericParam`]s of this
@@ -84,8 +81,8 @@ pub trait GenericsHelpers: private::Sealed {
         bounds: B,
     ) -> Self;
 
-    /// Constructs a [`syn::Generics`] instance that is a clone of this instance except that it includes the
-    /// provided [`syn::WherePredicates`] in addition to any [`syn::WherePredicates`] it may have already included.
+    /// Returns a copy of these [`syn::Generics`] with the given [`syn::WherePredicate`]s appended to the `where`
+    /// clause, creating the clause if necessary.
     fn with_where_predicates(&self, predicates: &[syn::WherePredicate]) -> Self;
 
     /// Constructs a [`syn::Generics`] instance that is a clone of this instance except that it has all of its defaults

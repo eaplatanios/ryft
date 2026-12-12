@@ -1762,7 +1762,7 @@ mod cutile {
     use ryft_cuda::xla::CuTileCustomCallAdapter;
     use ryft_kernels::{
         BoundaryPolicy, GridAxis, KernelCompilationError, KernelCompiler, KernelSchedule, MappingExpression,
-        MaskedLoadOperation, ParameterWindow, mapped_call,
+        MaskedLoadOperation, ParameterWindow,
     };
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
@@ -2222,7 +2222,7 @@ mod cutile {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
             vec![
                 (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),

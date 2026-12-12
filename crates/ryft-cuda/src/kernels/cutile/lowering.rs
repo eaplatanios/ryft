@@ -2557,8 +2557,8 @@ mod tests {
         Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameter,
         KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow, ScratchOperation,
         TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
-        WindowMaskOperation, accumulate, compare_dimension, dot, for_loop, mapped_call, masked_load_or, masked_store,
-        masked_swap, window_mask, zeros,
+        WindowMaskOperation, accumulate, compare_dimension, dot, for_loop, masked_load_or, masked_store, masked_swap,
+        window_mask, zeros,
     };
 
     use super::*;
@@ -2585,7 +2585,7 @@ mod tests {
         };
         let parameters =
             vec![(r#type.clone(), source, ParameterWindow::WholeArray), (r#type, target, ParameterWindow::WholeArray)];
-        let operation = mapped_call(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
             references[1].write(&references[0].read()?)?;
             if round_trip {
@@ -2623,7 +2623,7 @@ mod tests {
     /// Every window has three elements, so the second window of a five-element array has one padding element, and its
     /// physical tile has four elements.
     fn tiled_call(parameters: Vec<(ArrayType, KernelParameterAccess, BoundaryPolicy)>) -> KernelCallOperation {
-        mapped_call(
+        KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             parameters
                 .into_iter()
@@ -2935,7 +2935,7 @@ mod tests {
             (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
             (r#type, KernelParameterAccess::ReadWrite, window),
         ];
-        let operation = mapped_call(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
         assert_eq!(lowered(&definition).grid(), [6, 1, 1]);
@@ -3001,7 +3001,7 @@ mod tests {
             whole(&matrix, KernelParameterAccess::WriteOnly),
             whole(&vector, KernelParameterAccess::WriteOnly),
         ];
-        let operation = mapped_call(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let definition = KernelDefinition::trace(operation, |(references, _)| {
             references[2].write(&references[0].read()?)?;
             references[3].write(&references[1].read()?)
@@ -3275,7 +3275,7 @@ mod tests {
             (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
             (r#type, KernelParameterAccess::WriteOnly, window),
         ];
-        let operation = mapped_call(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
         let input = Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
@@ -3517,7 +3517,7 @@ mod tests {
             (ArrayType::new_static(DataType::F32, [4, 2]), KernelParameterAccess::ReadOnly, window([2, 1])),
             (ArrayType::new_static(DataType::F32, [2, 2]), KernelParameterAccess::WriteOnly, window([0, 1])),
         ];
-        let operation = mapped_call(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
             let context = references[0].context();
             let first = compare_dimension(context, &coordinates[2], ComparisonDirection::Equal, 0)?;
@@ -3906,7 +3906,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             grid,
             vec![
                 (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
@@ -4008,7 +4008,7 @@ mod tests {
         ));
 
         // Unspecialized scalar prefetch is rejected during kernel verification before cuTile lowering.
-        let unspecialized_call = mapped_call(
+        let unspecialized_call = KernelCallOperation::from_windows(
             Grid::new(vec![]).unwrap(),
             vec![whole(&ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)],
             vec![ArrayType::scalar(DataType::I32)],
@@ -4025,7 +4025,7 @@ mod tests {
         // Runtime checks in block mappings that enumerate cleanly still retain `OrderedAssertion` on the call boundary
         // and are rejected before lowering.
         let coordinate = MappingExpression::GridCoordinate(0);
-        let unchecked_mapping = mapped_call(
+        let unchecked_mapping = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [2]),
@@ -4080,7 +4080,7 @@ mod tests {
             boundary: BoundaryPolicy::Masked,
             starts: vec![MappingExpression::GridCoordinate(0) * MappingExpression::Constant(65536)],
         };
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(32769usize)]).unwrap(),
             vec![(ArrayType::new_static(DataType::I32, [1]), KernelParameterAccess::ReadOnly, window)],
             vec![],
@@ -4139,7 +4139,7 @@ mod tests {
     #[test]
     fn test_lower_dimension_64_bit_literals_and_extrema() {
         let vector_type = ArrayType::new_static(DataType::I32, [3]);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(1usize)]).unwrap(),
             vec![
                 (vector_type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -4657,7 +4657,7 @@ mod tests {
             whole(&r#type, KernelParameterAccess::ReadWrite),
             whole(&r#type, KernelParameterAccess::WriteOnly),
         ];
-        let operation = mapped_call(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let predicate = references[0].read()?;
             predicate.condition(
@@ -4930,7 +4930,7 @@ mod tests {
     fn test_lower_condition_dimension_and_reference_outputs() {
         // A condition can return dimension values and pass unchanged reference views through statically, while two
         // branches that select different reference windows or use a batched predicate are rejected.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(8usize)]).unwrap(),
             vec![
                 (ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -5135,7 +5135,7 @@ mod tests {
             whole(&r#type, KernelParameterAccess::ReadOnly),
             whole(&r#type, KernelParameterAccess::ReadWrite),
         ];
-        let operation = mapped_call(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
+        let operation = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let inputs =
@@ -5817,7 +5817,7 @@ mod tests {
         // Admission cannot tell whether an in-bounds load runs, so it rejects the load even in an empty grid or an
         // untaken branch.
         let source = ArrayType::new_static(DataType::F32, [4]);
-        let empty_grid = mapped_call(
+        let empty_grid = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),

@@ -359,7 +359,7 @@ mod tests {
 
     use ryft_core::{Array, ArrayType, DataType, EffectClass, ReferenceRead, ReferenceWrite};
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelParameter};
     use crate::grids::{Grid, GridAxis};
     use crate::mappings::BoundaryPolicy;
@@ -449,7 +449,7 @@ mod tests {
     /// bounds of the mapping alone still require a launch assertion.
     fn checked_definition() -> KernelDefinition {
         let coordinate = MappingExpression::GridCoordinate(0);
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [2]),
@@ -717,7 +717,7 @@ mod tests {
         // until verification with a larger budget can rule out a qualification failure.
         let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         let programs = maximum + 1;
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::U8, [programs]),

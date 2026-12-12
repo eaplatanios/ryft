@@ -2209,7 +2209,7 @@ mod tests {
         TypeError, WhileOperation, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
+    use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
     use crate::grids::{GridAxis, GridError};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
@@ -3458,10 +3458,16 @@ mod tests {
             (input_type, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
             (ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
         ];
-        let prefetched =
-            mapped_call(Grid::empty(), parameters.clone(), vec![ArrayType::scalar(DataType::I32)]).unwrap();
+        let prefetched = KernelCallOperation::from_windows(
+            Grid::empty(),
+            parameters.clone(),
+            vec![ArrayType::scalar(DataType::I32)],
+        )
+        .unwrap();
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
-        let dynamic = mapped_call(Grid::new(vec![GridAxis::parallel(tiles)]).unwrap(), parameters, vec![]).unwrap();
+        let dynamic =
+            KernelCallOperation::from_windows(Grid::new(vec![GridAxis::parallel(tiles)]).unwrap(), parameters, vec![])
+                .unwrap();
 
         for (call, boundary) in [(prefetched, "unspecialized scalar prefetch"), (dynamic, "grid extents")] {
             let disallowed = build_body::<NoKernelExtension>(&call, |builder, inputs| {
@@ -3893,7 +3899,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_masked_atomic_add_update_affine_overlap() {
         // Neighboring windows share one element. A zero enumeration budget forces the affine proof.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(16)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [20]),
@@ -6223,7 +6229,7 @@ mod tests {
                 },
             )
         });
-        let call = mapped_call(grid, parameters.to_vec(), vec![]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters.to_vec(), vec![]).unwrap();
         let carry_axes = two_axis_accumulation(&call, [0, 1]);
         carry_axes.entry_region_ref().validate_kernel_initialization(&call, 4).unwrap();
         assert_eq!(
@@ -6255,7 +6261,7 @@ mod tests {
                 starts: vec![MappingExpression::GridCoordinate(0)],
             },
         );
-        let call = mapped_call(grid, vec![parameter; 2], vec![]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, vec![parameter; 2], vec![]).unwrap();
         let body = two_axis_accumulation(&call, [1, 1]);
         body.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
         assert_eq!(
@@ -6982,7 +6988,7 @@ mod tests {
                     )
                 })
                 .collect();
-            mapped_call(grid.clone(), parameters, vec![]).unwrap()
+            KernelCallOperation::from_windows(grid.clone(), parameters, vec![]).unwrap()
         };
 
         let empty = carried_axes_call(0);
@@ -7001,7 +7007,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_enumeration_limit() {
         // The addition prevents the tiling proof, so even a single write-only window requires enumeration.
-        let non_empty = mapped_call(
+        let non_empty = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![1]),
@@ -7054,7 +7060,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_separable_and_repeated_axes() {
         let writes = |grid, column_axis| {
-            let call = mapped_call(
+            let call = KernelCallOperation::from_windows(
                 grid,
                 vec![(
                     ArrayType::new_static(DataType::I32, vec![2, 2]),
@@ -7100,7 +7106,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_affine_windows_incomparable_coordinates() {
         // The constant start selects the same element at (0, 1) and (1, 0). Neither point precedes the other.
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2), GridAxis::sequential(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -7127,7 +7133,7 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_affine_windows_clipped_at_boundary() {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![2]),
@@ -7200,7 +7206,7 @@ mod tests {
         // Neighboring parallel points may read overlapping halos. Their writes are separated by a stride of four,
         // and the sequential axis orders writes to the same window.
         let programs = 100_000;
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs), GridAxis::sequential(2)]).unwrap(),
             vec![
                 (
@@ -7242,7 +7248,7 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_enumerated_read_write_columns() {
         // Visiting columns in reverse order requires enumeration. Each column selects a separate interval per row.
         let columns = |column_count, width| {
-            let call = mapped_call(
+            let call = KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::I32, vec![3, column_count]),
@@ -7315,7 +7321,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_overlap_precedes_incomplete_output() {
         // Both parallel points write the first two elements. The race takes precedence over missing coverage.
-        let overlapping = mapped_call(
+        let overlapping = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -7542,7 +7548,7 @@ mod tests {
         };
 
         // Non-separable `WriteOnly` mappings always require enumeration above `maximum_programs`.
-        let non_separable_write_only = mapped_call(
+        let non_separable_write_only = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
@@ -7558,7 +7564,7 @@ mod tests {
 
         // The same windows defer qualification until the launch is fully specialized.
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
-        let dynamic_call = mapped_call(
+        let dynamic_call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(tiles)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![16]),
@@ -7570,7 +7576,7 @@ mod tests {
         .unwrap();
         assert!(!dynamic_call.may_exceed_qualification_limit(0));
 
-        let prefetched_call = mapped_call(
+        let prefetched_call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(4)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![8]),
@@ -7583,7 +7589,7 @@ mod tests {
         assert!(!prefetched_call.may_exceed_qualification_limit(0));
 
         // Empty static grids run no programs and analyze no carry cases.
-        let empty_call = mapped_call(
+        let empty_call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(0), GridAxis::sequential(4), GridAxis::sequential(4)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![2]),
@@ -7599,7 +7605,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_may_exceed_qualification_limit_affine_windows() {
         // Affine `ReadOnly` windows and separated affine `ReadWrite` windows qualify at `maximum_programs = 0`.
-        let separated_affine = mapped_call(
+        let separated_affine = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(100), GridAxis::sequential(2)]).unwrap(),
             vec![
                 (
@@ -7634,7 +7640,7 @@ mod tests {
 
         // Unordered non-empty affine `ReadWrite` windows require enumeration above `maximum_programs`, whereas empty
         // windows do not.
-        let unordered_affine_read_write = mapped_call(
+        let unordered_affine_read_write = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(4)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![8]),
@@ -7681,7 +7687,7 @@ mod tests {
         assert!(shared.may_exceed_qualification_limit(1));
         assert!(!shared.may_exceed_qualification_limit(2));
 
-        let two_carries = mapped_call(
+        let two_carries = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2); 2]).unwrap(),
             vec![
                 (

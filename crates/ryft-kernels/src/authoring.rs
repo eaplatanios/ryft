@@ -8,10 +8,10 @@
 //!   - [`KernelCallOperationFamily`], [`KernelCallContext`], and [`KernelCall`] invoke or stage a portable
 //!     [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend execution
 //!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
-//!   - [`mapped_call`] constructs a [`KernelCallOperation`] from a [`Grid`], one [`ParameterWindow`] per parameter, and
-//!     the types of its scalar prefetch values. A window is the whole array or a block whose starts are
-//!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions, which this function lowers into
-//!     the [`BlockMapping`] of the parameter. For calls without grid axes or scalar prefetch values,
+//!   - [`KernelCallOperation::from_windows`] constructs a call from a [`Grid`], one [`ParameterWindow`] per parameter,
+//!     and the types of its scalar prefetch values. A window is the whole array or a block whose starts are
+//!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor lowers each
+//!     window into a [`BlockMapping`]. For calls without grid axes or scalar prefetch values,
 //!     [`KernelParameter::whole_array`] creates a parameter whose window covers the entire array.
 //!   - [`KernelReferenceTarget`] unifies whole kernel reference values with [`ReferenceView`] selections across memory
 //!     and tile operations.
@@ -237,11 +237,11 @@ where
     }
 }
 
-/// Dimension arithmetic over the grid coordinates and the scalar prefetched dimensions of a kernel call, which
-/// [`mapped_call`] lowers into the [`BlockMapping`] of a parameter. Every operation lowers to the checked dimension
-/// operation of `ryft-core` with the same name (e.g., [`DimensionAddOperation`] for [`MappingExpression::Add`]), so
-/// evaluating a mapping reports overflow, underflow of a plain subtraction, and division by zero as errors instead
-/// of wrapping.
+/// Dimension arithmetic over the grid coordinates and the scalar prefetched dimensions of a kernel call.
+/// [`KernelCallOperation::from_windows`] lowers these expressions into the [`BlockMapping`] of each parameter.
+/// Every operation lowers to the checked dimension operation of `ryft-core` with the same name (e.g.,
+/// [`DimensionAddOperation`] for [`MappingExpression::Add`]), so evaluating a mapping reports overflow, underflow
+/// of a plain subtraction, and division by zero as errors instead of wrapping.
 ///
 /// Expressions combine with the `+`, `-`, `*`, `/`, and `%` operators and with [`Self::min`], [`Self::max`],
 /// and [`Self::saturating_sub`], so a start such as `i * 32 + offset` is written as
@@ -413,19 +413,17 @@ impl std::ops::Rem for MappingExpression {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Window of one parameter of a call that [`mapped_call`] constructs, which determines the [`BlockMapping`] of that
-/// parameter.
+/// Window of one kernel parameter. [`KernelCallOperation::from_windows`] lowers this declaration into the
+/// parameter's [`BlockMapping`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ParameterWindow {
     /// Whole array at every grid point, which requires a static array shape. Every element start is a constant zero
     /// and the boundary policy is [`BoundaryPolicy::InBounds`].
     WholeArray,
 
-    /// Block whose element start along each axis is a block index times the block extent of that axis. A constant
-    /// index becomes a constant start, and every other index is multiplied by a constant equal to the block extent, so
-    /// for positive block extents a grid coordinate or prefetched dimension produces the form that
+    /// Block whose element start along each axis is a block index times the block extent of that axis. A constant index
+    /// becomes a constant start, and every other index is multiplied by a constant equal to the block extent, so for
+    /// positive block extents a grid coordinate or prefetched dimension produces the form that
     /// [`BlockMapping::tiling_axes`] recognizes.
     BlockIndices {
         /// Static extents of the block, including any elements that a masked window must exclude.
@@ -453,148 +451,154 @@ pub enum ParameterWindow {
     },
 }
 
-/// Constructs a [`KernelCallOperation`] over `grid` whose parameters have the given full array types, accesses, and
-/// windows, followed by the scalar prefetch values with the rank-0 integer types `prefetch_types`. Each window is
-/// lowered into a [`BlockMapping`] whose inputs are the grid coordinates followed by the prefetched dimensions. Those
-/// input types are shared by all parameters, and each admits every coordinate that `grid` may execute, so they
-/// satisfy the identity and bound checks of [`KernelCallOperation::new_with_prefetch`]. Parameters, grid
-/// coordinates, and prefetch values keep their order in the body inputs.
-///
-/// # Parameters
-///
-///   - `grid`: Logical [`Grid`] over which the kernel body executes.
-///   - `parameters`: Ordered `(type, access, window)` declarations for each array parameter.
-///   - `prefetch_types`: Rank-0 integer [`ArrayType`]s of the trailing scalar prefetch inputs.
-///
-/// # Errors
-///
-/// Returns [`KernelError::Type`] when a whole array window has a type without a static shape, when an expression
-/// references a grid axis or prefetch value that does not exist, or when a constant block index times its block
-/// extent overflows [`MAX_DIMENSION_EXTENT`]. [`KernelError::Mapping`] carries [`BlockMappingError::RankMismatch`]
-/// when a window's block rank differs from its parameter's array rank, [`BlockMappingError::OutputCountMismatch`] when
-/// the number of indices or starts differs from the block rank, or [`BlockMappingError::InvalidBlockExtent`] when a
-/// block extent exceeds [`MAX_DIMENSION_EXTENT`]. An unrepresentable dimension constant or a dimension operation
-/// that rejects its inputs returns [`KernelError::Program`]. Propagates the errors of [`BlockMapping::new`],
-/// [`KernelParameter::new`], and [`KernelCallOperation::new_with_prefetch`].
-pub fn mapped_call(
-    grid: Grid,
-    parameters: Vec<(ArrayType, KernelParameterAccess, ParameterWindow)>,
-    prefetch_types: Vec<ArrayType>,
-) -> Result<KernelCallOperation, KernelError> {
-    let mut input_types = grid
-        .axes()
-        .iter()
-        .enumerate()
-        .map(|(index, axis)| {
-            // The largest possible extent is the exclusive upper bound on coordinates. A dynamic extent's
-            // own upper bound is exclusive too. Even an empty axis needs a nonempty type to trace the body.
-            let maximum = match axis.extent() {
-                Dimension::Static(extent) => *extent,
-                Dimension::Dynamic(variable) => {
-                    variable
-                        .bounds()
-                        .upper()
-                        .ok_or_else(|| DimensionError::Unbounded { dimension: variable.name().to_owned() })?
-                        - 1
-                }
-            };
-            let name = axis.name().map_or_else(|| format!("grid_axis_{index}"), str::to_string);
-            Ok(DimensionType::new(name, DimensionBounds::non_negative(Some(maximum.max(1)))?))
-        })
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-    input_types.extend(
-        (0..prefetch_types.len())
-            .map(|index| DimensionType::new(format!("prefetch_{index}"), DimensionBounds::unbounded())),
-    );
-
-    let grid_rank = grid.rank();
-    let parameters = parameters
-        .into_iter()
-        .enumerate()
-        .map(|(parameter, (r#type, access, window))| {
-            // Validate both block window forms before lowering expressions. Zipping indices with block extents
-            // would otherwise silently discard extra indices or leave axes without a start.
-            if let ParameterWindow::BlockIndices { block_shape, indices: expressions, .. }
-            | ParameterWindow::ElementStarts { block_shape, starts: expressions, .. } = &window
-            {
-                let block_rank = block_shape.len();
-                let array_rank = r#type.rank();
-                if block_rank != array_rank {
-                    return Err(BlockMappingError::RankMismatch { block_rank, array_rank }.into());
-                }
-                BlockMapping::validate_block_shape(block_shape, expressions.len())?;
-            }
-
-            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-            let inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
-
-            let (coordinates, prefetches) = inputs.split_at(grid_rank);
-            let (block_shape, boundary, starts) = match window {
-                ParameterWindow::WholeArray => {
-                    let dimensions = r#type.static_dimensions().ok_or_else(|| {
-                        TypeError::invalid(format!(
-                            "kernel parameter {parameter} with a whole array window requires a static shape",
-                        ))
-                    })?;
-                    let starts = if dimensions.is_empty() {
-                        vec![]
-                    } else {
-                        let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
-                        vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
-                    };
-                    (dimensions, BoundaryPolicy::InBounds, starts)
-                }
-                ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
-                    let starts = indices
-                        .iter()
-                        .zip(&block_shape)
-                        .map(|(index, &block)| {
-                            if let MappingExpression::Constant(index) = index {
-                                let start = index
-                                    .checked_mul(block)
-                                    .filter(|&start| start <= MAX_DIMENSION_EXTENT)
-                                    .ok_or_else(|| {
-                                        TypeError::invalid(format!(
-                                            "kernel parameter {parameter} block index {index} times block extent \
-                                             {block} overflows",
-                                        ))
-                                    })?;
-                                // A zero extent can hide an index that cannot itself be represented as a dimension.
-                                if block == 0 {
-                                    DimensionValue::constant(*index).map_err(ProgramError::from)?;
-                                }
-                                let start = DimensionValue::constant(start).map_err(ProgramError::from)?;
-                                return Ok(builder.add_constant(ArrayIrValue::Dimension(start)));
+impl KernelCallOperation {
+    /// Creates a call over `grid` from one [`ParameterWindow`] per array parameter and the types of the scalar prefetch
+    /// inputs. Each window becomes a [`BlockMapping`] whose inputs are the grid coordinates followed by the prefetched
+    /// dimensions. All mappings share the same input types, which admit every coordinate that `grid` may execute and
+    /// satisfy the identity and bound checks of [`Self::new_with_prefetch`]. Parameters, grid coordinates, and prefetch
+    /// values keep their order in the body inputs.
+    ///
+    /// # Parameters
+    ///
+    ///   - `grid`: Logical [`Grid`] over which the kernel body executes.
+    ///   - `parameters`: Ordered `(type, access, window)` declarations for each array parameter.
+    ///   - `prefetch_types`: Rank-0 integer [`ArrayType`]s of the trailing scalar prefetch inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Type`] when a whole array window has a type without a static shape, when an expression
+    /// references a grid axis or prefetch value that does not exist, or when a constant block index times its block
+    /// extent overflows [`MAX_DIMENSION_EXTENT`]. [`KernelError::Mapping`] carries [`BlockMappingError::RankMismatch`]
+    /// when the block and array ranks differ, [`BlockMappingError::OutputCountMismatch`] when the number of indices
+    /// or starts differs from the block rank, or [`BlockMappingError::InvalidBlockExtent`] when a block extent
+    /// exceeds [`MAX_DIMENSION_EXTENT`]. An unrepresentable dimension constant or a dimension operation that
+    /// rejects its inputs returns [`KernelError::Program`]. Propagates the errors of [`BlockMapping::new`],
+    /// [`KernelParameter::new`], and [`Self::new_with_prefetch`].
+    pub fn from_windows(
+        grid: Grid,
+        parameters: Vec<(ArrayType, KernelParameterAccess, ParameterWindow)>,
+        prefetch_types: Vec<ArrayType>,
+    ) -> Result<Self, KernelError> {
+        let mut input_types =
+            grid.axes()
+                .iter()
+                .enumerate()
+                .map(|(index, axis)| {
+                    // The largest possible extent is the exclusive upper bound on coordinates. A dynamic extent's
+                    // own upper bound is exclusive too. Even an empty axis needs a nonempty type to trace the body.
+                    let maximum =
+                        match axis.extent() {
+                            Dimension::Static(extent) => *extent,
+                            Dimension::Dynamic(variable) => {
+                                variable.bounds().upper().ok_or_else(|| DimensionError::Unbounded {
+                                    dimension: variable.name().to_owned(),
+                                })? - 1
                             }
+                        };
+                    let name = axis.name().map_or_else(|| format!("grid_axis_{index}"), str::to_string);
+                    Ok(DimensionType::new(name, DimensionBounds::non_negative(Some(maximum.max(1)))?))
+                })
+                .collect::<Result<Vec<_>, ProgramError>>()?;
+        input_types.extend(
+            (0..prefetch_types.len())
+                .map(|index| DimensionType::new(format!("prefetch_{index}"), DimensionBounds::unbounded())),
+        );
 
-                            let index = index.lower(&mut builder, coordinates, prefetches)?;
-                            let scale = DimensionValue::constant(block).map_err(ProgramError::from)?;
-                            let index_type = builder.atoms()[index.index()].r#type();
-                            let operation =
-                                DimensionMulOperation::new(index_type.as_dimension_type()?, &scale.r#type())
-                                    .map_err(ProgramError::from)?;
-                            let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
-                            Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
-                        })
-                        .collect::<Result<Vec<_>, KernelError>>()?;
-                    (block_shape, boundary, starts)
+        let grid_rank = grid.rank();
+        let parameters = parameters
+            .into_iter()
+            .enumerate()
+            .map(|(parameter, (r#type, access, window))| {
+                // Validate both block window forms before lowering expressions. Zipping indices with block extents
+                // would otherwise silently discard extra indices or leave axes without a start.
+                if let ParameterWindow::BlockIndices { block_shape, indices: expressions, .. }
+                | ParameterWindow::ElementStarts { block_shape, starts: expressions, .. } = &window
+                {
+                    let block_rank = block_shape.len();
+                    let array_rank = r#type.rank();
+                    if block_rank != array_rank {
+                        return Err(BlockMappingError::RankMismatch { block_rank, array_rank }.into());
+                    }
+                    BlockMapping::validate_block_shape(block_shape, expressions.len())?;
                 }
-                ParameterWindow::ElementStarts { block_shape, boundary, starts } => {
-                    let starts = starts
-                        .iter()
-                        .map(|start| start.lower(&mut builder, coordinates, prefetches))
-                        .collect::<Result<Vec<_>, KernelError>>()?;
-                    (block_shape, boundary, starts)
-                }
-            };
 
-            let rank = starts.len();
-            let program = builder.build(starts, vec![Placeholder; inputs.len()], vec![Placeholder; rank])?;
-            KernelParameter::new(r#type, access, BlockMapping::new(program, block_shape, boundary)?)
-        })
-        .collect::<Result<Vec<_>, KernelError>>()?;
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+                let inputs =
+                    input_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
 
-    KernelCallOperation::new_with_prefetch(grid, parameters, prefetch_types)
+                let (coordinates, prefetches) = inputs.split_at(grid_rank);
+                let (block_shape, boundary, starts) = match window {
+                    ParameterWindow::WholeArray => {
+                        let dimensions = r#type.static_dimensions().ok_or_else(|| {
+                            TypeError::invalid(format!(
+                                "kernel parameter {parameter} with a whole array window requires a static shape",
+                            ))
+                        })?;
+
+                        let starts = if dimensions.is_empty() {
+                            vec![]
+                        } else {
+                            let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
+                            vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
+                        };
+
+                        (dimensions, BoundaryPolicy::InBounds, starts)
+                    }
+                    ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
+                        let starts = indices
+                            .iter()
+                            .zip(&block_shape)
+                            .map(|(index, &block)| {
+                                if let MappingExpression::Constant(index) = index {
+                                    let start = index
+                                        .checked_mul(block)
+                                        .filter(|&start| start <= MAX_DIMENSION_EXTENT)
+                                        .ok_or_else(|| {
+                                            TypeError::invalid(format!(
+                                                "kernel parameter {parameter} block index {index} times block extent \
+                                                 {block} overflows",
+                                            ))
+                                        })?;
+
+                                    // A zero extent can hide an index that cannot itself be represented as a dimension.
+                                    if block == 0 {
+                                        DimensionValue::constant(*index).map_err(ProgramError::from)?;
+                                    }
+                                    let start = DimensionValue::constant(start).map_err(ProgramError::from)?;
+
+                                    return Ok(builder.add_constant(ArrayIrValue::Dimension(start)));
+                                }
+
+                                let index = index.lower(&mut builder, coordinates, prefetches)?;
+                                let scale = DimensionValue::constant(block).map_err(ProgramError::from)?;
+                                let index_type = builder.atoms()[index.index()].r#type();
+                                let operation =
+                                    DimensionMulOperation::new(index_type.as_dimension_type()?, &scale.r#type())
+                                        .map_err(ProgramError::from)?;
+                                let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
+                                Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
+                            })
+                            .collect::<Result<Vec<_>, KernelError>>()?;
+
+                        (block_shape, boundary, starts)
+                    }
+                    ParameterWindow::ElementStarts { block_shape, boundary, starts } => {
+                        let starts = starts
+                            .iter()
+                            .map(|start| start.lower(&mut builder, coordinates, prefetches))
+                            .collect::<Result<Vec<_>, KernelError>>()?;
+                        (block_shape, boundary, starts)
+                    }
+                };
+
+                let rank = starts.len();
+                let program = builder.build(starts, vec![Placeholder; inputs.len()], vec![Placeholder; rank])?;
+                KernelParameter::new(r#type, access, BlockMapping::new(program, block_shape, boundary)?)
+            })
+            .collect::<Result<Vec<_>, KernelError>>()?;
+
+        Self::new_with_prefetch(grid, parameters, prefetch_types)
+    }
 }
 
 /// Reference value or [`ReferenceView`] selection targeted by a kernel tile or memory authoring function.
@@ -651,6 +655,53 @@ impl<V: Value<Type = ArrayIrType>, R: Typed + KernelReferenceTarget<V>> KernelRe
         bindings
     }
 }
+
+/// Fill value of a masked kernel tile or memory access (i.e., [`tile_load`], [`masked_load`], [`masked_load_or`], and
+/// [`masked_swap`]), which the access converts to the element data type of its referent. Every [`ArrayElement`] is a
+/// fill value.
+pub trait KernelFill {
+    /// Returns this fill value as a rank-0 host array. The access checks the rank and converts the result to
+    /// the referent element type `data_type`. A one-element vector is not a scalar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError`] if constructing the rank-0 [`Array`] fails, such as [`ProgramError::Type`] when this
+    /// fill value is invalid or out of range for `data_type`.
+    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError>;
+}
+
+impl<T: ArrayElement> KernelFill for T {
+    #[inline]
+    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
+        let _ = data_type;
+        Array::scalar(self)
+    }
+}
+
+/// Unsuffixed scalar literal of an annotated kernel body. It holds the value that the source spells,
+/// because the element data type that represents it is only known where the kernel is staged (e.g., once
+/// [`scalar_literal_for_type`] sees the other input of its operation). [`scalar_literal_for_data_type`]
+/// is the only conversion of such a literal to an element data type.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScalarLiteral {
+    /// Integer literal as its decimal spelling without digit separators, which may be negated. The spelling is kept
+    /// because a floating-point element type represents integers that no Rust integer type holds.
+    Integer(&'static str),
+
+    /// Floating-point literal as its decimal spelling without digit separators, which may be negated. The spelling is
+    /// kept because rounding it to `f64` first would round a literal that takes a narrower format twice.
+    FloatingPoint(&'static str),
+}
+
+impl KernelFill for ScalarLiteral {
+    #[inline]
+    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
+        scalar_literal_for_data_type(self, data_type)
+    }
+}
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Stages a [`TileLoadOperation`] that loads one masked tile of the reference `source`, translating tile indices into
 /// checked element starts with [`DimensionMulOperation`]s. The elements of the tile that lie outside `source` take the
@@ -772,28 +823,6 @@ where
     let outputs = context.bind(operation, vec![], &inputs)?;
     check_count!("output", outputs, 0, ProgramError);
     Ok(())
-}
-
-/// Fill value of a masked kernel tile or memory access (i.e., [`tile_load`], [`masked_load`], [`masked_load_or`], and
-/// [`masked_swap`]), which the access converts to the element data type of its referent. Every [`ArrayElement`] is a
-/// fill value.
-pub trait KernelFill {
-    /// Returns this fill value as a rank-0 host array. The access checks the rank and converts the result to
-    /// the referent element type `data_type`. A one-element vector is not a scalar.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProgramError`] if constructing the rank-0 [`Array`] fails, such as [`ProgramError::Type`] when this
-    /// fill value is invalid or out of range for `data_type`.
-    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError>;
-}
-
-impl<T: ArrayElement> KernelFill for T {
-    #[inline]
-    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
-        let _ = data_type;
-        Array::scalar(self)
-    }
 }
 
 /// Stages a [`MaskedLoadOperation`] that loads the elements of `reference` that `mask` selects and returns `other` for
@@ -1457,14 +1486,15 @@ pub fn static_extent(r#type: &ArrayType, axis: usize) -> Result<usize, KernelErr
 /// Constructs a [`KernelCallOperation`] on a parallel grid with one point per output tile, with read-only inputs whose
 /// windows are their whole arrays and a write-only output whose mapped windows are disjoint. Every mapping consumes the
 /// same canonical grid coordinate signature. Input mappings ignore those coordinates, so the full input references
-/// remain available for dynamically selected loads inside the body. The call is constructed by [`mapped_call`], with
-/// the grid coordinates as the block indices of the output. The output is the parameter at `output_index` and the
-/// inputs keep their order around it, so the body references of an annotated kernel follow its declaration order.
+/// remain available for dynamically selected loads inside the body. This function calls
+/// [`KernelCallOperation::from_windows`] with the grid coordinates as the block indices of the output. The output
+/// is the parameter at `output_index` and the inputs keep their order around it, so the body references of an
+/// annotated kernel follow its declaration order.
 ///
 /// # Errors
 ///
 /// Returns [`KernelError::Type`] for an invalid output position, a dynamic output shape, a block of the wrong
-/// rank, or a zero block extent. Propagates the errors of [`Grid::new`] and [`mapped_call`].
+/// rank, or a zero block extent. Propagates the errors of [`Grid::new`] and [`KernelCallOperation::from_windows`].
 #[doc(hidden)]
 pub fn tiled_call(
     input_types: &[ArrayType],
@@ -1499,7 +1529,7 @@ pub fn tiled_call(
     let indices = (0..grid.rank()).map(MappingExpression::GridCoordinate).collect();
     let window = ParameterWindow::BlockIndices { block_shape, boundary, indices };
     parameters.insert(output_index, (output_type, KernelParameterAccess::WriteOnly, window));
-    mapped_call(grid, parameters, vec![])
+    KernelCallOperation::from_windows(grid, parameters, vec![])
 }
 
 /// Returns the ceiling of `extent` divided by `divisor` for static kernel shape metadata.
@@ -1541,29 +1571,6 @@ pub fn shape_arithmetic(left: usize, operator: char, right: usize) -> Result<usi
             "kernel shape metadata arithmetic `{left} {operator} {right}` {failure}",
         )))
     })
-}
-
-/// Unsuffixed scalar literal of an annotated kernel body. It holds the value that the source spells, because the
-/// element data type that represents it is only known where the kernel is staged (e.g., once
-/// [`scalar_literal_for_type`] sees the other input of its operation). [`scalar_literal_for_data_type`] is the only
-/// conversion of such a literal to an element data type.
-#[doc(hidden)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ScalarLiteral {
-    /// Integer literal as its decimal spelling without digit separators, which may be negated. The spelling is kept
-    /// because a floating-point element type represents integers that no Rust integer type holds.
-    Integer(&'static str),
-
-    /// Floating-point literal as its decimal spelling without digit separators, which may be negated. The spelling is
-    /// kept because rounding it to `f64` first would round a literal that takes a narrower format twice.
-    FloatingPoint(&'static str),
-}
-
-impl KernelFill for ScalarLiteral {
-    #[inline]
-    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
-        scalar_literal_for_data_type(self, data_type)
-    }
 }
 
 /// Converts the unsuffixed scalar `literal` of an annotated kernel body to the element data type, memory placement,
@@ -2098,7 +2105,7 @@ mod tests {
     /// Maps a dynamic number of two-element tiles onto a four-element output.
     fn dynamic_output_call() -> KernelCallOperation {
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
-        mapped_call(
+        KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(Dimension::Dynamic(tiles))]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [4]),
@@ -2117,7 +2124,7 @@ mod tests {
     /// Reverse indexing requires enumeration. The staging budget runs out before qualification reaches the
     /// missing write, so the staged call must preserve that check for the consumer.
     fn reversed_output_definition(programs: usize) -> KernelDefinition {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [programs]),
@@ -2183,9 +2190,9 @@ mod tests {
         assert_eq!(program.interpret(vec![input.clone()]), Ok(vec![input]));
     }
 
-    /// `(i, j, k)`, where only `k` is sequential, through [`mapped_call`] and the body functions of this module. The
-    /// body zeroes its write-only output tile at `k == 0` and then accumulates one tile product into it at every `k`.
-    /// Masked tiles are loaded with a zero fill and accumulated through masked accesses.
+    /// Builds a tiled matrix product with [`KernelCallOperation::from_windows`] over a grid `(i, j, k)` where only
+    /// `k` is sequential. The body zeroes its write-only output tile at `k == 0` and then accumulates one tile product
+    /// into it at every `k`. Masked tiles are loaded with a zero fill and accumulated through masked accesses.
     fn carried_matmul_definition(shape: [usize; 3], block: usize, boundary: BoundaryPolicy) -> KernelDefinition {
         type BranchTracer = Tracer<NestedTracingContext<TestContext>>;
         let [m, k, n] = shape;
@@ -2200,7 +2207,7 @@ mod tests {
             GridAxis::new(k.div_ceil(block), GridExecution::Sequential).with_name("k").unwrap(),
         ])
         .unwrap();
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             grid,
             vec![
                 (ArrayType::new_static(DataType::F32, [m, k]), KernelParameterAccess::ReadOnly, window([0, 2])),
@@ -2327,7 +2334,7 @@ mod tests {
 
     /// Reads a partial window into a full output so that both inactive and padded elements expose `fill`.
     fn masked_load_definition(fill: impl KernelFill) -> Result<KernelDefinition, KernelError> {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1usize)]).unwrap(),
             vec![
                 (
@@ -2407,7 +2414,7 @@ mod tests {
     /// Adds `value` to two consecutive windows. The masked case has only one valid element in the final window.
     fn accumulation_definition(boundary: BoundaryPolicy, value: Array) -> Result<KernelDefinition, KernelError> {
         let extent = if boundary == BoundaryPolicy::InBounds { 4 } else { 3 };
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [extent]),
@@ -2426,7 +2433,7 @@ mod tests {
 
     /// Declares a single program that copies a whole array into a write-only output of the same type.
     fn memory_copy_call(r#type: ArrayType) -> KernelCallOperation {
-        mapped_call(
+        KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -2546,7 +2553,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_validate_for_staging_scalar_prefetch() {
-        let call = mapped_call(
+        let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [4]),
@@ -2999,10 +3006,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call() {
+    fn test_kernel_call_operation_from_windows() {
         // A whole array window, a tiled block, and an element offset window over a grid with one named axis.
         let grid = Grid::new(vec![GridAxis::parallel(3).with_name("i").unwrap(), GridAxis::sequential(2)]).unwrap();
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             grid,
             vec![
                 (
@@ -3066,8 +3073,8 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_whole_array() {
-        let call = mapped_call(
+    fn test_kernel_call_operation_from_windows_whole_array() {
+        let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (
@@ -3098,7 +3105,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_dynamic_grid() {
+    fn test_kernel_call_operation_from_windows_dynamic_grid() {
         // Dynamic grid axes derive coordinate upper bounds from their maximum extent (i.e., `upper - 1`), clamped to
         // at least `1` when an axis admits only zero.
         let dynamic_grid = Grid::new(vec![
@@ -3114,7 +3121,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        let dynamic_operation = mapped_call(
+        let dynamic_operation = KernelCallOperation::from_windows(
             dynamic_grid,
             vec![
                 (
@@ -3154,7 +3161,7 @@ mod tests {
             GridExecution::Parallel,
         )])
         .unwrap();
-        let zero_operation = mapped_call(
+        let zero_operation = KernelCallOperation::from_windows(
             zero_grid,
             vec![(
                 ArrayType::new_static(DataType::F32, [2]),
@@ -3173,7 +3180,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_carried_matmul() {
+    fn test_kernel_call_operation_from_windows_carried_matmul() {
         // Every output tile is zeroed at `k == 0` and then accumulates along the sequential axis `k`.
         let definition = carried_matmul_definition([4, 4, 4], 2, BoundaryPolicy::InBounds);
         let left = Array::matrix(4, 4, (1..=16).map(|value| value as f32).collect()).unwrap();
@@ -3188,7 +3195,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_carried_matmul_masked_edges() {
+    fn test_kernel_call_operation_from_windows_carried_matmul_masked_edges() {
         // Every step after the first loads the valid elements that the previous step published into its fresh tile.
         let definition = carried_matmul_definition([3, 4, 3], 2, BoundaryPolicy::Masked);
         let left = Array::matrix(3, 4, (1..=12).map(|value| value as f32).collect()).unwrap();
@@ -3198,13 +3205,13 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_element_starts() {
+    fn test_kernel_call_operation_from_windows_element_starts() {
         // The input windows run backwards through the input, which no separable tiling proof describes, so
         // qualification enumerates the grid.
         let grid = Grid::new(vec![GridAxis::parallel(3)]).unwrap();
         let reversed =
             MappingExpression::Constant(4) - MappingExpression::GridCoordinate(0) * MappingExpression::Constant(2);
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             grid,
             vec![
                 (
@@ -3244,12 +3251,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_element_starts_arithmetic() {
+    fn test_kernel_call_operation_from_windows_element_starts_arithmetic() {
         // Each start applies one dimension operation to the grid coordinate `g` and the prefetched dimension `p`.
         let coordinate = || MappingExpression::GridCoordinate(0);
         let prefetch = || MappingExpression::Prefetch(0);
         let constant = MappingExpression::Constant;
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(8)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [64; 8]),
@@ -3282,14 +3289,14 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_element_starts_checked_division() {
+    fn test_kernel_call_operation_from_windows_element_starts_checked_division() {
         // The divisor can be zero, so the mapping must retain the check until the grid coordinate is known.
         let window = ParameterWindow::ElementStarts {
             block_shape: vec![1],
             boundary: BoundaryPolicy::InBounds,
             starts: vec![MappingExpression::Constant(4) / MappingExpression::GridCoordinate(0)],
         };
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(ArrayType::new_static(DataType::I32, [8]), KernelParameterAccess::ReadOnly, window)],
             vec![],
@@ -3308,9 +3315,9 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_prefetch() {
+    fn test_kernel_call_operation_from_windows_prefetch() {
         // The input window starts at the block whose index is the prefetched scalar.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![
                 (
@@ -3346,10 +3353,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_two_outputs() {
+    fn test_kernel_call_operation_from_windows_two_outputs() {
         // One input tile produces an element type conversion and a thresholded copy in two outputs.
         let window = vector_window(2, BoundaryPolicy::InBounds);
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![
                 (ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly, window.clone()),
@@ -3376,10 +3383,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_read_write() {
+    fn test_kernel_call_operation_from_windows_read_write() {
         // Each grid point increments its own element of the first parameter and atomically increments the whole second
         // parameter, whose windows overlap across the parallel grid.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(3)]).unwrap(),
             vec![
                 (
@@ -3410,7 +3417,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_invalid_expression_inputs() {
+    fn test_kernel_call_operation_from_windows_invalid_expression_inputs() {
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         let vector = ArrayType::new_static(DataType::I32, [4]);
         let window = |indices: Vec<MappingExpression>| ParameterWindow::BlockIndices {
@@ -3419,7 +3426,7 @@ mod tests {
             indices,
         };
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 grid.clone(),
                 vec![(
                     vector.clone(),
@@ -3433,7 +3440,7 @@ mod tests {
             ))),
         );
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 grid,
                 vec![(vector, KernelParameterAccess::ReadOnly, window(vec![MappingExpression::Prefetch(0)]))],
                 vec![],
@@ -3445,12 +3452,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_invalid_window_shape() {
+    fn test_kernel_call_operation_from_windows_invalid_window_shape() {
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         let vector = ArrayType::new_static(DataType::I32, [4]);
         // Both window forms validate the block rank before counting the expressions that select its starts.
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 grid.clone(),
                 vec![(
                     vector.clone(),
@@ -3466,7 +3473,7 @@ mod tests {
             Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 1 })),
         );
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 grid.clone(),
                 vec![(
                     vector.clone(),
@@ -3482,7 +3489,7 @@ mod tests {
             Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 1 })),
         );
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 grid,
                 vec![(
                     vector,
@@ -3500,7 +3507,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_block_index_overflow() {
+    fn test_kernel_call_operation_from_windows_block_index_overflow() {
         let vector = ArrayType::new_static(DataType::I32, [4]);
         let window = |indices| ParameterWindow::BlockIndices {
             block_shape: vec![2],
@@ -3509,7 +3516,7 @@ mod tests {
         };
         for index in [MAX_DIMENSION_EXTENT, usize::MAX] {
             assert_eq!(
-                mapped_call(
+                KernelCallOperation::from_windows(
                     Grid::empty(),
                     vec![(
                         vector.clone(),
@@ -3526,13 +3533,13 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_rejects_dynamic_whole_array() {
+    fn test_kernel_call_operation_from_windows_rejects_dynamic_whole_array() {
         let dynamic = ArrayType::new(
             DataType::I32,
             Shape::new(vec![DimensionVariable::new("extent", DimensionBounds::non_negative(Some(4)).unwrap()).into()]),
         );
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 Grid::empty(),
                 vec![(dynamic, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
                 vec![],
@@ -3544,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_oversized_constant_index_with_empty_block() {
+    fn test_kernel_call_operation_from_windows_oversized_constant_index_with_empty_block() {
         let Some(index) = MAX_DIMENSION_EXTENT.checked_add(1) else { return };
         let window = ParameterWindow::BlockIndices {
             block_shape: vec![0],
@@ -3553,7 +3560,11 @@ mod tests {
         };
         let input = ArrayType::new_static(DataType::I32, [4]);
         assert_eq!(
-            mapped_call(Grid::empty(), vec![(input, KernelParameterAccess::ReadOnly, window)], vec![]),
+            KernelCallOperation::from_windows(
+                Grid::empty(),
+                vec![(input, KernelParameterAccess::ReadOnly, window)],
+                vec![]
+            ),
             Err(KernelError::Program(ProgramError::custom(DimensionError::ExtentExceedsBackendWidth {
                 value: index,
                 maximum: MAX_DIMENSION_EXTENT,
@@ -3562,7 +3573,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_rejects_oversized_block_extent() {
+    fn test_kernel_call_operation_from_windows_rejects_oversized_block_extent() {
         if let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) {
             // The declared extent must be diagnosed before it is used to scale the grid coordinate.
             let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
@@ -3572,7 +3583,7 @@ mod tests {
                 indices: vec![MappingExpression::Constant(0), MappingExpression::GridCoordinate(0)],
             };
             assert_eq!(
-                mapped_call(
+                KernelCallOperation::from_windows(
                     grid,
                     vec![(ArrayType::new_static(DataType::I32, [2, 4]), KernelParameterAccess::ReadOnly, window)],
                     vec![],
@@ -3586,7 +3597,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mapped_call_invalid_prefetch_index() {
+    fn test_kernel_call_operation_from_windows_invalid_prefetch_index() {
         // The prefetch index is checked against the prefetch suffix, so it cannot overflow into the grid coordinates.
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         let window = ParameterWindow::BlockIndices {
@@ -3595,7 +3606,7 @@ mod tests {
             indices: vec![MappingExpression::Prefetch(usize::MAX)],
         };
         assert_eq!(
-            mapped_call(
+            KernelCallOperation::from_windows(
                 grid,
                 vec![(ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::ReadOnly, window)],
                 vec![ArrayType::scalar(DataType::I32)],
@@ -4536,7 +4547,7 @@ mod tests {
 
     #[test]
     fn test_masked_load_or() {
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![
                 (
@@ -4656,7 +4667,7 @@ mod tests {
     #[test]
     fn test_masked_store() {
         // A store under the validity mask of its own window initializes the masked write-only output.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
@@ -4681,7 +4692,7 @@ mod tests {
         // The swap replaces only the selected valid elements and returns `other` for every other element.
         let window = vector_window(4, BoundaryPolicy::Masked);
         let r#type = ArrayType::new_static(DataType::I32, [5]);
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![
                 (r#type.clone(), KernelParameterAccess::ReadWrite, window.clone()),
@@ -4807,7 +4818,7 @@ mod tests {
     #[test]
     fn test_window_mask() {
         // The input window of the second grid point has one valid element, and every output window is in bounds.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![
                 (
@@ -4836,7 +4847,7 @@ mod tests {
 
     #[test]
     fn test_accumulate() {
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(3usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
@@ -4870,7 +4881,7 @@ mod tests {
     #[test]
     fn test_accumulate_masked() {
         // The edge window of the second grid point loads, adds, and publishes only its one valid element.
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
@@ -5124,7 +5135,7 @@ mod tests {
     fn test_async_copy_dynamic_views() {
         // The source and destination bind different rows. Only the selected row of the destination is overwritten.
         let matrix = ArrayType::new_static(DataType::I32, [2, 2]);
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (matrix.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -5213,7 +5224,7 @@ mod tests {
         // The comparison of a grid coordinate with a constant stays a staged instruction over a constant atom, whose
         // result the body writes.
         let output = ArrayType::scalar(DataType::Boolean);
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(2)]).unwrap(),
             vec![(output, KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray)],
             vec![],
@@ -5255,7 +5266,7 @@ mod tests {
 
     #[test]
     fn test_reference_slice() {
-        let operation = mapped_call(
+        let operation = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
                 (

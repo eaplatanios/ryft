@@ -2090,8 +2090,8 @@ mod tests {
     };
     use ryft_kernels::{
         BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition,
-        KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation, mapped_call, masked_load,
-        masked_load_or, masked_store, masked_swap, window_mask,
+        KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation, masked_load, masked_load_or,
+        masked_store, masked_swap, window_mask,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::CmpiOperation;
@@ -2105,7 +2105,7 @@ mod tests {
     /// Every window has three elements, so the window of a two element array has one padding element, and its physical
     /// tile has four elements.
     fn tiled_call(parameters: Vec<(ArrayType, KernelParameterAccess, BoundaryPolicy)>) -> KernelCallOperation {
-        mapped_call(
+        KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(1usize)]).unwrap(),
             parameters
                 .into_iter()
@@ -2534,7 +2534,7 @@ mod tests {
     /// the second runs it in the untaken branch of a condition whose other branch returns the padding value.
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
-        let empty_grid = mapped_call(
+        let empty_grid = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
@@ -4550,7 +4550,7 @@ mod tests {
         // window start carries a boundary assertion that lowering rejects both alone and alongside a body assertion.
         for body_assertion in [false, true] {
             let coordinate = MappingExpression::GridCoordinate(0);
-            let call = mapped_call(
+            let call = KernelCallOperation::from_windows(
                 Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::F32, [2]),
