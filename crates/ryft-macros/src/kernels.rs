@@ -92,15 +92,14 @@ const UNARY_FUNCTIONS: [(&str, &str); 17] = [
     ("tanh", "Tanh"),
 ];
 
-/// Elementwise binary capability functions of kernel body values (e.g., `left.max(right)`), each paired with the
-/// corresponding value capability in `ryft-core`.
-const BINARY_FUNCTIONS: [(&str, &str); 6] = [
-    ("atan2", "Atan2"),
-    ("log_add_exp", "LogAddExp"),
-    ("max", "Max"),
-    ("min", "Min"),
-    ("pow", "Pow"),
-    ("saturating_sub", "SaturatingSub"),
+/// Binary capability functions on kernel body values (e.g., `left.max(right)`) and the input kinds they accept.
+const BINARY_FUNCTIONS: [(&str, BinaryFunction); 6] = [
+    ("atan2", BinaryFunction::Array("Atan2")),
+    ("log_add_exp", BinaryFunction::Array("LogAddExp")),
+    ("max", BinaryFunction::ArrayOrDimension("Max")),
+    ("min", BinaryFunction::ArrayOrDimension("Min")),
+    ("pow", BinaryFunction::Pow),
+    ("saturating_sub", BinaryFunction::ArrayOrDimension("SaturatingSub")),
 ];
 
 /// Reduction capability functions of kernel body values (e.g., `value.reduce_max([0])`), each paired with the
@@ -961,28 +960,46 @@ impl KernelCodeGenerator {
 
     /// Generates the lowering of one kernel body statement, which may declare bindings in `scope`.
     fn generate_statement(&self, statement: &syn::Stmt, scope: &mut Scope) -> syn::Result<TokenStream> {
-        match statement {
+        let expression = match statement {
             syn::Stmt::Local(local @ syn::Local { pat: syn::Pat::Slice(pattern), .. }) => {
-                self.generate_tile_coordinates(local, pattern, scope)
+                return self.generate_tile_coordinates(local, pattern, scope);
             }
-            syn::Stmt::Local(local) => self.generate_local(local, scope),
-            syn::Stmt::Expr(expression, _) => match unparen(expression) {
-                syn::Expr::Assign(assignment) => self.generate_assignment(&assignment.left, &assignment.right, scope),
-                syn::Expr::Binary(binary) if let Some(operator) = assignment_operator(&binary.op) => {
+            syn::Stmt::Local(local) => return self.generate_local(local, scope),
+            syn::Stmt::Expr(expression, _) => expression,
+            _ => return Err(syn::Error::new_spanned(statement, "kernel statements cannot contain items or macros")),
+        };
+
+        match unparen(expression) {
+            syn::Expr::Assign(assignment) => {
+                return self.generate_assignment(&assignment.left, &assignment.right, scope);
+            }
+            syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
+            syn::Expr::If(condition) => return self.generate_condition(condition, scope),
+            syn::Expr::Binary(binary) => {
+                let span = binary.op.span();
+                let operator = match binary.op {
+                    syn::BinOp::AddAssign(_) => Some(syn::BinOp::Add(syn::token::Plus(span))),
+                    syn::BinOp::SubAssign(_) => Some(syn::BinOp::Sub(syn::token::Minus(span))),
+                    syn::BinOp::MulAssign(_) => Some(syn::BinOp::Mul(syn::token::Star(span))),
+                    syn::BinOp::DivAssign(_) => Some(syn::BinOp::Div(syn::token::Slash(span))),
+                    syn::BinOp::RemAssign(_) => Some(syn::BinOp::Rem(syn::token::Percent(span))),
+                    syn::BinOp::BitXorAssign(_) => Some(syn::BinOp::BitXor(syn::token::Caret(span))),
+                    syn::BinOp::BitAndAssign(_) => Some(syn::BinOp::BitAnd(syn::token::And(span))),
+                    syn::BinOp::BitOrAssign(_) => Some(syn::BinOp::BitOr(syn::token::Or(span))),
+                    _ => None,
+                };
+                if let Some(op) = operator {
                     // Reuse the parsed inputs to preserve both their spans and the grouping of the right-hand side
                     // (e.g., `value *= first + second` multiplies by the entire sum).
-                    let value = syn::Expr::Binary(syn::ExprBinary { op: operator, ..binary.clone() });
-                    self.generate_assignment(&binary.left, &value, scope)
+                    let value = syn::Expr::Binary(syn::ExprBinary { op, ..binary.clone() });
+                    return self.generate_assignment(&binary.left, &value, scope);
                 }
-                syn::Expr::ForLoop(loop_expression) => self.generate_loop(loop_expression, scope),
-                syn::Expr::If(condition) => self.generate_condition(condition, scope),
-                _ => {
-                    let value = self.generate_value(expression, scope)?;
-                    Ok(quote!(#value;))
-                }
-            },
-            _ => Err(syn::Error::new_spanned(statement, "kernel statements cannot contain items or macros")),
+            }
+            _ => {}
         }
+
+        let value = self.generate_value(expression, scope)?;
+        Ok(quote!(#value;))
     }
 
     /// Generates the lowering of `let [row, column] = output.tile_index();`, which binds the coordinates of the output
@@ -1323,8 +1340,8 @@ impl KernelCodeGenerator {
         Ok(quote! {
             let __kernel_predicate = #predicate;
             let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
-                use #core::Condition as _;
-                __kernel_predicate.condition(
+                #core::Condition::condition(
+                    &__kernel_predicate,
                     |__kernel_values| {
                         let __kernel_context = __kernel_values[0].context().clone();
                         #initialization
@@ -1384,8 +1401,8 @@ impl KernelCodeGenerator {
         let tokens = quote! {
             {
                 let __kernel_predicate = #predicate;
-                use #core::Condition as _;
-                __kernel_predicate.condition(
+                #core::Condition::condition(
+                    &__kernel_predicate,
                     |__kernel_values| {
                         let __kernel_context = __kernel_values[0].context().clone();
                         #initialization
@@ -1505,9 +1522,10 @@ impl KernelCodeGenerator {
         }
 
         if call.args.len() != arity {
+            let unit = if arity == 1 { "argument" } else { "arguments" };
             return Err(syn::Error::new_spanned(
                 call,
-                format!("kernel capability `{}` takes {} but received {}", name, arguments(arity), call.args.len()),
+                format!("kernel capability `{name}` takes {arity} {unit} but received {}", call.args.len()),
             ));
         }
 
@@ -1530,8 +1548,8 @@ impl KernelCodeGenerator {
                 self.generate_reference_access(call, access, receiver, scope)?
             }
             (KernelMethod::Slice, _) | (_, Some(_)) => return Err(syn::Error::new_spanned(call, SLICE_ACCESSES_ERROR)),
-            (KernelMethod::Binary(capability), None) => {
-                return self.generate_binary((&name, capability), &call.receiver, &call.args[0], scope);
+            (KernelMethod::Binary(function), None) => {
+                return self.generate_binary((&name, function), &call.receiver, &call.args[0], scope);
             }
             (KernelMethod::Capability(capability), None) => {
                 let receiver = self.generate_value(&call.receiver, scope)?;
@@ -1931,9 +1949,10 @@ impl KernelCodeGenerator {
         };
 
         if call.args.len() != arity {
+            let unit = if arity == 1 { "argument" } else { "arguments" };
             return Err(syn::Error::new_spanned(
                 call,
-                format!("kernel `{}` takes {} but received {}", name, arguments(arity), call.args.len()),
+                format!("kernel `{name}` takes {arity} {unit} but received {}", call.args.len()),
             ));
         }
 
@@ -1975,15 +1994,16 @@ impl KernelCodeGenerator {
 
                 match element {
                     None => Ok(quote!(#kernels::KernelContextExtension::full(&__kernel_context, #shape, #value)?)),
-                    Some(element) if is_primitive_type(element) => Ok(
-                        quote!(#kernels::KernelContextExtension::full::<#element>(&__kernel_context, #shape, #value)?),
-                    ),
                     Some(element) => {
-                        let converted = self.generate_converted_scalar(&quote!(#element), value);
+                        let value = if scalar_type_name(element).is_some_and(|name| {
+                            ELEMENT_TYPES.iter().any(|(_, rust, primitive)| *primitive && name == rust)
+                        }) {
+                            quote!(#value)
+                        } else {
+                            self.generate_converted_scalar(&quote!(#element), value)
+                        };
                         Ok(quote! {
-                            #kernels::KernelContextExtension::full::<#element>(
-                                &__kernel_context, #shape, #converted
-                            )?
+                            #kernels::KernelContextExtension::full::<#element>(&__kernel_context, #shape, #value)?
                         })
                     }
                 }
@@ -2075,14 +2095,14 @@ impl KernelCodeGenerator {
     /// `Dimension`. `&&` and `||` are rejected, because both inputs of a staged predicate are always evaluated.
     fn generate_arithmetic(&self, binary: &syn::ExprBinary, scope: &Scope) -> syn::Result<GeneratedValue> {
         let function = match binary.op {
-            syn::BinOp::Add(_) => ("add", "Add"),
-            syn::BinOp::Sub(_) => ("sub", "Sub"),
-            syn::BinOp::Mul(_) => ("mul", "Mul"),
-            syn::BinOp::Div(_) => ("div", "Div"),
-            syn::BinOp::Rem(_) => ("rem", "Rem"),
-            syn::BinOp::BitAnd(_) => ("and", "And"),
-            syn::BinOp::BitOr(_) => ("or", "Or"),
-            syn::BinOp::BitXor(_) => ("xor", "Xor"),
+            syn::BinOp::Add(_) => ("add", BinaryFunction::ArrayOrDimension("Add")),
+            syn::BinOp::Sub(_) => ("sub", BinaryFunction::ArrayOrDimension("Sub")),
+            syn::BinOp::Mul(_) => ("mul", BinaryFunction::ArrayOrDimension("Mul")),
+            syn::BinOp::Div(_) => ("div", BinaryFunction::ArrayOrDimension("Div")),
+            syn::BinOp::Rem(_) => ("rem", BinaryFunction::ArrayOrDimension("Rem")),
+            syn::BinOp::BitAnd(_) => ("and", BinaryFunction::Array("And")),
+            syn::BinOp::BitOr(_) => ("or", BinaryFunction::Array("Or")),
+            syn::BinOp::BitXor(_) => ("xor", BinaryFunction::Array("Xor")),
             syn::BinOp::And(_) => {
                 return Err(syn::Error::new_spanned(
                     binary.op,
@@ -2104,46 +2124,49 @@ impl KernelCodeGenerator {
     /// dimensions or integer literals. All other inputs use the corresponding elementwise array operation.
     fn generate_binary(
         &self,
-        (method, capability): (&str, &str),
+        (method, binary): (&str, BinaryFunction),
         left: &syn::Expr,
         right: &syn::Expr,
         scope: &Scope,
     ) -> syn::Result<GeneratedValue> {
         let left_value = self.generate_value(left, scope)?;
         let right_value = self.generate_value(right, scope)?;
-        let dimension = match (left_value.kind, right_value.kind) {
-            (ValueKind::Dimension, ValueKind::Dimension) => true,
-            (ValueKind::Dimension, _) => is_integer_literal(right),
-            (_, ValueKind::Dimension) => is_integer_literal(left),
-            _ => false,
-        };
-
         let core = &self.core;
+        let kinds = (left_value.kind, right_value.kind);
+        let (capability, dimension) = match binary {
+            BinaryFunction::Array(name) => (name, false),
+            BinaryFunction::ArrayOrDimension(name) => {
+                let dimension = match kinds {
+                    (ValueKind::Dimension, ValueKind::Dimension) => true,
+                    (ValueKind::Dimension, _) => is_integer_literal(right),
+                    (_, ValueKind::Dimension) => is_integer_literal(left),
+                    _ => false,
+                };
+                (name, dimension)
+            }
+            BinaryFunction::Pow if kinds == (ValueKind::Dimension, ValueKind::Dimension) => {
+                // Bind the array operation directly so that it reports the usual type error.
+                let tokens = quote! {
+                    __kernel_context.bind(
+                        #core::ArrayOperation::Pow(#core::PowOperation::new()),
+                        ::std::vec![],
+                        &[#left_value, #right_value],
+                    )?.remove(0)
+                };
+                return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
+            }
+            BinaryFunction::Pow => ("Pow", false),
+        };
         let function = format_ident!("{method}");
         let capability = format_ident!("{capability}");
 
         let generate =
             |[left, right]: [TokenStream; 2]| quote!(<_ as #core::#capability>::#function(&(#left), &(#right))?);
 
-        // Lift literals as dimensions and remember the result kind for subsequent expressions. The capability
-        // dispatches on the traced input types and computes the bounds of a dimension result.
-        if dimension && matches!(method, "add" | "sub" | "mul" | "div" | "rem" | "min" | "max" | "saturating_sub") {
+        if dimension {
             let left = self.generate_dimension_input(left, left_value)?;
             let right = self.generate_dimension_input(right, right_value)?;
             return Ok(GeneratedValue { tokens: generate([left, right]), kind: ValueKind::Dimension });
-        }
-
-        // The core `Pow` capability also accepts a pair of dimensions. Kernel powers require array inputs, so retain
-        // the array operation's type check for that pair.
-        if method == "pow" && left_value.kind == ValueKind::Dimension && right_value.kind == ValueKind::Dimension {
-            let tokens = quote! {
-                __kernel_context.bind(
-                    #core::ArrayOperation::Pow(#core::PowOperation::new()),
-                    ::std::vec![],
-                    &[#left_value, #right_value],
-                )?.remove(0)
-            };
-            return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
         }
 
         let tokens = self.generate_inputs([(left, left_value), (right, right_value)], generate);
@@ -2256,21 +2279,39 @@ impl KernelCodeGenerator {
     fn generate_cast(&self, cast: &syn::ExprCast, scope: &Scope) -> syn::Result<TokenStream> {
         let core = &self.core;
         let value = self.generate_value(&cast.expr, scope)?;
-        let target = cast_data_type(&cast.ty);
-        let data_type =
-            if value.kind == ValueKind::Dimension && scalar_type_name(&cast.ty).is_some_and(|name| name == "usize") {
-                quote!(if ::core::primitive::usize::BITS == 64 {
-                    #core::DataType::U64
-                } else {
-                    #core::DataType::U32
-                })
+        let element = scalar_type_name(&cast.ty);
+
+        let target = if let Some(name) = &element {
+            ELEMENT_TYPES.iter().find(|(_, rust, _)| name == rust).map(|(data_type, _, _)| *data_type)
+        } else if let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = unparen_type(&cast.ty)
+            && let Some(segment) = path.segments.last()
+            && segment.ident == "Complex"
+            && let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments
+            && arguments.args.len() == 1
+            && let Some(syn::GenericArgument::Type(component)) = arguments.args.first()
+        {
+            match scalar_type_name(component) {
+                Some(name) if name == "f32" => Some("C64"),
+                Some(name) if name == "f64" => Some("C128"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let data_type = if value.kind == ValueKind::Dimension && element.is_some_and(|name| name == "usize") {
+            quote!(if ::core::primitive::usize::BITS == 64 {
+                #core::DataType::U64
             } else {
-                let Some(data_type) = target else {
-                    return Err(syn::Error::new_spanned(&cast.ty, "kernel casts require a Rust scalar element type"));
-                };
-                let variant = format_ident!("{data_type}");
-                quote!(#core::DataType::#variant)
+                #core::DataType::U32
+            })
+        } else {
+            let Some(data_type) = target else {
+                return Err(syn::Error::new_spanned(&cast.ty, "kernel casts require a Rust scalar element type"));
             };
+            let variant = format_ident!("{data_type}");
+            quote!(#core::DataType::#variant)
+        };
 
         if unsuffixed_literal(&cast.expr).is_some() {
             let scalar = self.generate_scalar(&cast.expr, &data_type);
@@ -3290,7 +3331,7 @@ struct SliceView {
 enum KernelMethod {
     Reference(ReferenceAccess),
     Slice,
-    Binary(&'static str),
+    Binary(BinaryFunction),
     Capability(Capability),
 }
 
@@ -3310,8 +3351,8 @@ impl KernelMethod {
             "atomic_accumulate" => (Self::Reference(ReferenceAccess::AtomicAccumulate), 1),
             "atomic_accumulate_where" => (Self::Reference(ReferenceAccess::AtomicAccumulateWhere), 2),
             "slice" => (Self::Slice, 1),
-            _ if let Some((_, capability)) = BINARY_FUNCTIONS.iter().find(|(function, _)| *function == name) => {
-                (Self::Binary(capability), 1)
+            _ if let Some(&(_, function)) = BINARY_FUNCTIONS.iter().find(|(method, _)| *method == name) => {
+                (Self::Binary(function), 1)
             }
             "window_mask" => (Self::Capability(Capability::WindowMask), 0),
             "copy_to" => (Self::Capability(Capability::CopyTo), 1),
@@ -3351,6 +3392,16 @@ enum ReferenceAccess {
     AtomicAccumulateWhere,
 }
 
+/// How a binary operator or function dispatches to its `ryft-core` capability. Dimension operations lift integer
+/// literals as dimensions and propagate that kind to subsequent expressions. Powers need a separate rule because
+/// kernels require array inputs even though the core `Pow` capability also accepts a pair of dimensions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BinaryFunction {
+    Array(&'static str),
+    ArrayOrDimension(&'static str),
+    Pow,
+}
+
 /// Methods on staged values whose receivers are evaluated before their arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capability {
@@ -3370,22 +3421,6 @@ enum Capability {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Returns the binary operator of a supported compound assignment, preserving the source location of the operator.
-fn assignment_operator(operator: &syn::BinOp) -> Option<syn::BinOp> {
-    let span = operator.span();
-    match operator {
-        syn::BinOp::AddAssign(_) => Some(syn::BinOp::Add(syn::token::Plus(span))),
-        syn::BinOp::SubAssign(_) => Some(syn::BinOp::Sub(syn::token::Minus(span))),
-        syn::BinOp::MulAssign(_) => Some(syn::BinOp::Mul(syn::token::Star(span))),
-        syn::BinOp::DivAssign(_) => Some(syn::BinOp::Div(syn::token::Slash(span))),
-        syn::BinOp::RemAssign(_) => Some(syn::BinOp::Rem(syn::token::Percent(span))),
-        syn::BinOp::BitXorAssign(_) => Some(syn::BinOp::BitXor(syn::token::Caret(span))),
-        syn::BinOp::BitAndAssign(_) => Some(syn::BinOp::BitAnd(syn::token::And(span))),
-        syn::BinOp::BitOrAssign(_) => Some(syn::BinOp::BitOr(syn::token::Or(span))),
-        _ => None,
-    }
-}
-
 /// Extracts an explicit array of `usize` integer literals from `expression`, naming `kind` in diagnostics.
 fn extract_literal_axes(expression: &syn::Expr, kind: &str) -> syn::Result<Vec<usize>> {
     let syn::Expr::Array(axes) = unparen(expression) else {
@@ -3398,42 +3433,6 @@ fn extract_literal_axes(expression: &syn::Expr, kind: &str) -> syn::Result<Vec<u
             _ => Err(syn::Error::new_spanned(axis, format!("kernel {kind} require integer literals"))),
         })
         .collect()
-}
-
-/// Returns the `DataType` variant name corresponding to the scalar element type `r#type` in a `value as T` cast, or
-/// [`None`] when `r#type` is not a supported scalar element type.
-fn cast_data_type(r#type: &syn::Type) -> Option<&'static str> {
-    if let Some(element) = scalar_type_name(r#type) {
-        return ELEMENT_TYPES.iter().find(|(_, rust, _)| element == rust).map(|(data_type, _, _)| *data_type);
-    }
-    let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = unparen_type(r#type) else {
-        return None;
-    };
-    let segment = path.segments.last()?;
-    if segment.ident != "Complex" {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments { args, .. }) = &segment.arguments
-    else {
-        return None;
-    };
-    let Some(syn::GenericArgument::Type(component)) = args.first().filter(|_| args.len() == 1) else {
-        return None;
-    };
-    let component = scalar_type_name(component)?;
-    if component == "f32" {
-        Some("C64")
-    } else if component == "f64" {
-        Some("C128")
-    } else {
-        None
-    }
-}
-
-/// Returns `true` if `r#type` names a primitive Rust scalar element type.
-fn is_primitive_type(r#type: &syn::Type) -> bool {
-    scalar_type_name(r#type)
-        .is_some_and(|element| ELEMENT_TYPES.iter().any(|(_, rust, primitive)| *primitive && element == rust))
 }
 
 /// Returns the unqualified scalar name or the primitive named through `core::primitive` or `std::primitive`.
@@ -3461,11 +3460,6 @@ fn scalar_type_name(r#type: &syn::Type) -> Option<syn::Ident> {
 /// Returns `true` if `expression` is a non-negative integer literal.
 fn is_integer_literal(expression: &syn::Expr) -> bool {
     matches!(unparen(expression), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_), .. }))
-}
-
-/// Returns `count` followed by "argument" or "arguments", for diagnostics.
-fn arguments(count: usize) -> String {
-    if count == 1 { "1 argument".to_string() } else { format!("{count} arguments") }
 }
 
 /// Returns `true` if `expression` is a scalar literal, which may be negated.
@@ -4468,13 +4462,21 @@ mod tests {
             statement(parse_quote!(accumulator = accumulator * left.load() + left.load();)),
         );
         for (compound, expanded) in [
+            (parse_quote!(accumulator += left.load();), parse_quote!(accumulator = accumulator + (left.load());)),
+            (parse_quote!(accumulator -= left.load();), parse_quote!(accumulator = accumulator - (left.load());)),
             (parse_quote!(accumulator %= left.load();), parse_quote!(accumulator = accumulator % (left.load());)),
             (parse_quote!(accumulator &= left.load();), parse_quote!(accumulator = accumulator & (left.load());)),
             (parse_quote!(accumulator |= left.load();), parse_quote!(accumulator = accumulator | (left.load());)),
             (parse_quote!(accumulator ^= left.load();), parse_quote!(accumulator = accumulator ^ (left.load());)),
         ] {
-            assert_eq!(statement(compound), statement(expanded));
+            assert_eq!(statement(compound), Ok(statement(expanded).unwrap()));
         }
+        let comparison = scoped(quote! {
+            <_ as kernels::__private::core::Compare>::compare(
+                &(#accumulator), &(#load), kernels::__private::core::ComparisonDirection::Equal,
+            )?
+        });
+        assert_eq!(statement(parse_quote!(accumulator == left.load();)), Ok(quote!(#comparison;).to_string()));
 
         // Parentheses and forwarded expressions do not change a statement into a value expression.
         for expression in [
@@ -4864,8 +4866,8 @@ mod tests {
             quote! {
                 let __kernel_predicate = #predicate;
                 let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
-                    use kernels::__private::core::Condition as _;
-                    __kernel_predicate.condition(
+                    kernels::__private::core::Condition::condition(
+                        &__kernel_predicate,
                         |__kernel_values| {
                             #initialization
                             accumulator = #load;
@@ -4889,7 +4891,7 @@ mod tests {
             if indices.load() { let row = left.load(); } else if left.load() { let row = left.load(); }
         };
         let condition = generator.generate_statement(&nested, &mut scope).unwrap();
-        assert_eq!(condition.to_string().matches("__kernel_predicate . condition").count(), 2);
+        assert_eq!(condition.to_string().matches("Condition :: condition").count(), 2);
         assert!(scope.binding(&format_ident!("row")).is_none());
         assert_eq!(
             generator.generate_value(&parse_quote!(row), &scope).unwrap_err().to_string(),
@@ -5669,6 +5671,10 @@ mod tests {
         for (expression, expected) in [
             (parse_quote!(i + 1), quote!(<_ as #core::Add>::add(&(#coordinate), &(#constant))?)),
             (parse_quote!(1 - i), quote!(<_ as #core::Sub>::sub(&(#constant), &(#coordinate))?)),
+            (parse_quote!(i * 1), quote!(<_ as #core::Mul>::mul(&(#coordinate), &(#constant))?)),
+            (parse_quote!(i / 1), quote!(<_ as #core::Div>::div(&(#coordinate), &(#constant))?)),
+            (parse_quote!(i % 1), quote!(<_ as #core::Rem>::rem(&(#coordinate), &(#constant))?)),
+            (parse_quote!(i.min(1)), quote!(<_ as #core::Min>::min(&(#coordinate), &(#constant))?)),
             (parse_quote!(i.max(1)), quote!(<_ as #core::Max>::max(&(#coordinate), &(#constant))?)),
             (
                 parse_quote!(i.saturating_sub(1)),
@@ -5804,7 +5810,8 @@ mod tests {
             cast(parse_quote!(left as (std::primitive::i32))),
             Ok(convert(left.clone(), data_type(quote!(I32))))
         );
-        assert_eq!(cast(parse_quote!(left as Complex<f32>)), Ok(convert(left, data_type(quote!(C64)))));
+        assert_eq!(cast(parse_quote!(left as Complex<f32>)), Ok(convert(left.clone(), data_type(quote!(C64)))));
+        assert_eq!(cast(parse_quote!(left as Complex<f64>)), Ok(convert(left, data_type(quote!(C128)))));
         assert_eq!(
             cast(parse_quote!(left as Complex<::core::primitive::f32>)),
             cast(parse_quote!(left as Complex<f32>))
@@ -5842,6 +5849,10 @@ mod tests {
         assert_eq!(dimension_cast(parse_quote!(i as i32)), convert(scalar.clone(), data_type(quote!(I32))));
         assert_eq!(dimension_cast(parse_quote!(i as usize)), convert(scalar, pointer_type));
         assert_eq!(cast(parse_quote!(left as usize)).unwrap_err(), "kernel casts require a Rust scalar element type");
+        assert_eq!(
+            cast(parse_quote!(left as Complex<i32>)).unwrap_err(),
+            "kernel casts require a Rust scalar element type",
+        );
         assert_eq!(
             cast(parse_quote!(left as std::f32)).unwrap_err(),
             "kernel casts require a Rust scalar element type",
@@ -6481,8 +6492,8 @@ mod tests {
         assert_eq!(KernelMethod::parse("swap_where"), Some((KernelMethod::Reference(ReferenceAccess::SwapWhere), 3)));
         assert_eq!(KernelMethod::parse("slice"), Some((KernelMethod::Slice, 1)));
         assert_eq!(KernelMethod::parse("copy_to"), Some((KernelMethod::Capability(Capability::CopyTo), 1)));
-        for (name, capability) in BINARY_FUNCTIONS {
-            assert_eq!(KernelMethod::parse(name), Some((KernelMethod::Binary(capability), 1)));
+        for (name, function) in BINARY_FUNCTIONS {
+            assert_eq!(KernelMethod::parse(name), Some((KernelMethod::Binary(function), 1)));
         }
         for (name, capability) in UNARY_FUNCTIONS {
             assert_eq!(KernelMethod::parse(name), Some((KernelMethod::Capability(Capability::Unary(capability)), 0)));
@@ -6501,39 +6512,13 @@ mod tests {
     }
 
     #[test]
-    fn test_assignment_operator() {
-        for (assignment, operator) in [
-            (quote!(+=), "+"),
-            (quote!(-=), "-"),
-            (quote!(*=), "*"),
-            (quote!(/=), "/"),
-            (quote!(%=), "%"),
-            (quote!(^=), "^"),
-            (quote!(&=), "&"),
-            (quote!(|=), "|"),
-        ] {
-            assert_eq!(assignment_operator(&parse_quote!(#assignment)).unwrap().to_compact_string(), operator);
-        }
-        assert!(assignment_operator(&parse_quote!(==)).is_none());
-    }
-
-    #[test]
     fn test_scalar_type_name() {
         for element in [parse_quote!(i32), parse_quote!((::core::primitive::i32)), parse_quote!(std::primitive::i32)] {
             assert_eq!(scalar_type_name(&element).unwrap(), "i32");
-            assert!(is_primitive_type(&element));
         }
         for element in [parse_quote!(other::i32), parse_quote!(std::i32), parse_quote!(core::primitive::bf16)] {
             assert!(scalar_type_name(&element).is_none());
         }
-        assert!(!is_primitive_type(&parse_quote!(bf16)));
-    }
-
-    #[test]
-    fn test_arguments() {
-        assert_eq!(arguments(0), "0 arguments");
-        assert_eq!(arguments(1), "1 argument");
-        assert_eq!(arguments(3), "3 arguments");
     }
 
     #[test]

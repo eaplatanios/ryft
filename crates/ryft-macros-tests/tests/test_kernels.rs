@@ -6,14 +6,14 @@ use pretty_assertions::assert_eq;
 
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2,
-    BROADCAST_OPERATION_NAME, CONCATENATE_OPERATION_NAME, Ceil, Clamp, Compare, ComparisonDirection, Condition,
-    Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType, Dimension, DimensionBounds, DimensionVariable, Dot,
-    DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis,
-    MeshAxisType, Min, NestedTracingContext, Operation, Pow, ProgramError, ProjectedValue, REDUCE_OPERATION_NAME,
-    REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME,
-    Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Reshape, Round, Rsqrt, Select,
-    Shape, Sharding, Sign, Sin, Sqrt, TRANSPOSE_OPERATION_NAME, Tan, Tanh, Tracer, TracingContext, TypeError, Typed,
-    bf16, f16,
+    BROADCAST_OPERATION_NAME, CONCATENATE_OPERATION_NAME, CONDITION_OPERATION_NAME, Ceil, Clamp, Compare,
+    ComparisonDirection, Condition, Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType, Dimension,
+    DimensionBounds, DimensionVariable, Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp,
+    LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, NestedTracingContext, Operation, Pow,
+    ProgramError, ProjectedValue, REDUCE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
+    RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead,
+    ReferenceWrite, Reshape, Round, Rsqrt, Select, Shape, Sharding, Sign, Sin, Sqrt, TRANSPOSE_OPERATION_NAME, Tan,
+    Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
 };
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelContextExtension, KernelDefinition,
@@ -861,7 +861,9 @@ fn forwarded_coordinate(#[output(data_type = I32, shape = [3], block = [1], inde
 
 /// Kernels that apply one capability function of kernel body values to vectors, each named after that function.
 mod capabilities {
-    use core_alias::RoundingMethod;
+    use core_alias::{Array, RoundingMethod, Typed};
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
 
     /// Defines one kernel per unary elementwise capability function.
     macro_rules! unary {
@@ -941,6 +943,96 @@ mod capabilities {
 
     reduction!(F32: reduce_sum, reduce_product, reduce_mean, reduce_log_sum_exp, reduce_max, reduce_min);
     reduction!(Boolean: reduce_any, reduce_all);
+
+    /// Ordinary method lookup prefers this caller's by-value receiver over a borrowed receiver.
+    mod owned {
+        use core_alias::ProgramError;
+        use kernels_alias::KernelTracer;
+
+        /// Competes with built-in capabilities during method lookup.
+        #[expect(dead_code)]
+        trait CallerMath: Sized {
+            /// Has the same name as the capability that stages both forms of `if`.
+            fn condition(self) {}
+
+            /// Returns the input unchanged.
+            fn exp(self) -> Result<Self, ProgramError> {
+                Ok(self)
+            }
+
+            /// Returns the input unchanged.
+            fn exp_m1(self) -> Result<Self, ProgramError> {
+                Ok(self)
+            }
+
+            /// Returns only the first input.
+            fn log_add_exp(self, other: &Self) -> Result<Self, ProgramError> {
+                let _ = other;
+                Ok(self)
+            }
+        }
+
+        impl CallerMath for KernelTracer {}
+
+        unary!(exp, exp_m1);
+        binary!(log_add_exp);
+
+        /// Stages a value-producing condition followed by a conditional assignment.
+        #[ryft_macros::kernel(crate = "kernels_alias")]
+        pub(super) fn branches(
+            #[input(data_type = Boolean, rank = 0)] flag: &Array,
+            #[output(data_type = I32, shape = [])] output: &mut Array,
+        ) {
+            let predicate = flag.load();
+            let mut result = if predicate { 1 } else { 2 };
+            if predicate {
+                result += 2;
+            }
+            output.store(result);
+        }
+    }
+
+    /// An explicit borrow still leaves two candidates when the caller's receiver is also borrowed.
+    mod borrowed {
+        use core_alias::ProgramError;
+        use kernels_alias::KernelTracer;
+
+        /// Competes with the built-in exponential during method lookup.
+        #[expect(dead_code)]
+        trait CallerExp: Clone {
+            /// Returns the input unchanged.
+            fn exp(&self) -> Result<Self, ProgramError> {
+                Ok(self.clone())
+            }
+        }
+
+        impl CallerExp for KernelTracer {}
+
+        unary!(exp);
+    }
+
+    #[test]
+    fn test_kernel_capabilities_caller_method_collisions() {
+        assert_eq!(owned::branches(&Array::scalar(true).unwrap()), Ok(Array::scalar(3i32).unwrap()));
+        assert_eq!(owned::branches(&Array::scalar(false).unwrap()), Ok(Array::scalar(2i32).unwrap()));
+
+        let input = Array::vector(vec![0f32, 1.0]).unwrap();
+        assert_eq!(owned::exp(&input), exp(&input));
+        assert_eq!(borrowed::exp(&input), exp(&input));
+        assert_eq!(owned::exp_m1(&input), exp_m1(&input));
+        assert_eq!(owned::log_add_exp(&input, &input), log_add_exp(&input, &input));
+
+        let r#type = input.r#type();
+        let expected = indoc! {"
+            lambda %0:ref<f32[2]>, %1:ref<f32[2]> .
+            let %2:f32[2] = reference_read %0
+                %3:f32[2] = exp %2
+                () = reference_write %1 %3
+            in ()"
+        };
+        assert_eq!(owned::exp::definition(&r#type).unwrap().body().to_string(), expected);
+        assert_eq!(borrowed::exp::definition(&r#type).unwrap().body().to_string(), expected);
+    }
 }
 
 const BF16_TILE: usize = 2;
@@ -1763,6 +1855,21 @@ fn test_kernel_carried_matmul_masked_edges() {
 }
 
 #[test]
+fn test_kernel_carried_output_mirrored_comparison() {
+    /// Initializes the output only on the first sequential step, with the coordinate on the right.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(k = sequential(2)))]
+    fn count(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        if 0 == k {
+            output.store(zeros::<i32>([]));
+        }
+        output.accumulate(ones::<i32>([]));
+    }
+
+    count::definition().unwrap().verify().unwrap();
+    assert_eq!(count::<Array>(), Ok(Array::scalar(2i32).unwrap()));
+}
+
+#[test]
 fn test_kernel_two_outputs() {
     // Several results are returned as a tuple in declaration order.
     assert_eq!(
@@ -2359,9 +2466,9 @@ fn test_kernel_coordinate_arithmetic() {
     assert_eq!(offsets::<Array>(), Ok(Array::vector(vec![0i32, 1, 2, 2, 3]).unwrap()));
 
     /// Applies the array-only kernel power operation to a pair of grid coordinates.
-    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 2))]
-    fn power(#[output(data_type = I32, shape = [2], block = [1], index = [i])] output: &mut Array) {
-        output.store((i.pow(i) as i32).broadcast([1], []));
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 2, j = 2))]
+    fn power(#[output(data_type = I32, shape = [2, 2], block = [1, 1], index = [i, j])] output: &mut Array) {
+        output.store((i.pow(j) as i32).broadcast([1, 1], []));
     }
 
     let error = TypeError::invalid("expected array type but got dimension type");
@@ -2371,6 +2478,34 @@ fn test_kernel_coordinate_arithmetic() {
 #[test]
 fn test_kernel_coordinate_cast_after_condition() {
     assert_eq!(forwarded_coordinate::<Array>(), Ok(Array::vector(vec![0i32, 1, 2]).unwrap()));
+
+    /// Carries the result of dimension arithmetic through a condition before combining it with another dimension.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 3, j = 2))]
+    fn joined(#[output(data_type = I32, shape = [3, 2], block = [1, 1], index = [i, j])] output: &mut Array) {
+        let offset = (i + 1) + (1 + i);
+        let coordinate = if i == 0 {
+            let first = offset;
+            first
+        } else {
+            offset
+        };
+        output.store(((coordinate + i.max(j)) as i32).broadcast([1, 1], []));
+    }
+
+    assert_eq!(joined::<Array>(), Ok(Array::matrix(3, 2, vec![2i32, 3, 5, 5, 8, 8]).unwrap()));
+
+    /// Equal bounds alone do not make two different dimension expressions the same branch result type.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 3))]
+    fn mismatched(#[output(data_type = I32, shape = [3], block = [1], index = [i])] output: &mut Array) {
+        let coordinate = if i == 0 { i + 1 } else { 1 + i };
+        output.store((coordinate as i32).broadcast([1], []));
+    }
+
+    let error = TypeError::invalid(format!(
+        "`{CONDITION_OPERATION_NAME}` branch output type signature mismatch: expected [dimension<program_0 + 1 ∈ [1, 4)>] \
+         but got [dimension<1 + program_0 ∈ [1, 4)>]",
+    ));
+    assert_eq!(mismatched::definition().map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
 }
 
 #[test]

@@ -590,20 +590,26 @@ pub fn validate_kernel_buffer(
 }
 
 /// Compiles a verified kernel and builds the custom call shared by direct and staged XLA compilation.
-trait VerifiedKernelCompilationExtension<Extension: PortableKernelExtension> {
+trait VerifiedKernelCompilationExtension {
+    /// Kernel extension used by the operations in this verified kernel.
+    type Extension: PortableKernelExtension;
+
     /// Compiles against a configuration captured by the caller. A compiler can discover a different tool version during
     /// compilation, in which case the output cannot be cached under the original key.
-    fn compile_with_expected_configuration<C: KernelCompiler<Extension, Error: 'static + Send + Sync>>(
+    fn compile_with_expected_configuration<E, C>(
         &self,
         compiler: &C,
         target: &C::Target,
         options: &C::Options,
         schedule: &KernelSchedule,
         configuration: &[u8],
-    ) -> Result<C::Output, KernelCallError>;
+    ) -> Result<C::Output, KernelCallError>
+    where
+        E: 'static + std::error::Error + Send + Sync,
+        C: KernelCompiler<Self::Extension, Error = E>;
 
     /// Adapts `output` under the identity captured by the direct caller or by the [`KernelCompilerBinding`].
-    fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Extension>>(
+    fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Self::Extension>>(
         &self,
         configuration: &[u8],
         output: &Output,
@@ -612,17 +618,21 @@ trait VerifiedKernelCompilationExtension<Extension: PortableKernelExtension> {
     ) -> Result<CustomCallOperation, KernelCallError>;
 }
 
-impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension<Extension>
-    for VerifiedKernel<'_, Extension>
-{
-    fn compile_with_expected_configuration<C: KernelCompiler<Extension, Error: 'static + Send + Sync>>(
+impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for VerifiedKernel<'_, Extension> {
+    type Extension = Extension;
+
+    fn compile_with_expected_configuration<E, C>(
         &self,
         compiler: &C,
         target: &C::Target,
         options: &C::Options,
         schedule: &KernelSchedule,
         configuration: &[u8],
-    ) -> Result<C::Output, KernelCallError> {
+    ) -> Result<C::Output, KernelCallError>
+    where
+        E: 'static + std::error::Error + Send + Sync,
+        C: KernelCompiler<Self::Extension, Error = E>,
+    {
         let output = self
             .compile(compiler, target, options, schedule)
             .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
@@ -637,7 +647,7 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension<Exte
         Ok(output)
     }
 
-    fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Extension>>(
+    fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Self::Extension>>(
         &self,
         configuration: &[u8],
         output: &Output,
