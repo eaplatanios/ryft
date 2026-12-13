@@ -106,3 +106,14 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).
+
+## README Files
+
+- Choose a crate README's opening example by looking at how real callers use its defining abstractions. Give the
+  reader a concrete task that exercises them. Follow the same values through the design, explaining what the crate
+  creates, what it owns, and where responsibility passes to another layer. Show a small change whose outcome the
+  reader can predict from that explanation. Keep supporting tasks such as inspection or setup in proportion to their
+  role. Use the [kernel README](../crates/ryft-kernels/README.md) as a model for this progression.
+- Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
+  uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
+  imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.

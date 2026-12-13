@@ -1,18 +1,17 @@
 //! Low-level StableHLO matrix multiplication example.
 //!
-//! Constructs a small StableHLO module that multiplies a `2x3` matrix by a `3x2` matrix using
-//! `dot_general`, compiles it through PJRT, runs it on the CPU plugin, and verifies the output. This
-//! intentionally uses the low-level [`ryft::mlir`] and [`ryft::pjrt`] APIs directly; once `ryft-core`
-//! lands its higher-level frontend, the same computation will be expressible with much less boilerplate.
+//! This example shows how a matrix product expressed with [`ryft::Dot::dot`] maps to StableHLO. It uses [`ryft::mlir`]
+//! to build a `dot_general` operation for a `2 × 3` matrix and a `3 × 2` matrix, then uses [`ryft::pjrt`] to compile
+//! the module, run it on the CPU and check the four entries of the result.
 //!
-//! Run with:
+//! Run the example from the workspace root:
 //!
 //! ```sh
 //! cargo run -p ryft --example stable_hlo_matmul
 //! ```
 //!
-//! To target CUDA 13 instead of the CPU plugin, enable the `cuda-13` feature on `ryft` and replace
-//! [`load_cpu_plugin`] below with [`load_cuda_13_plugin`].
+//! To run on CUDA 13, enable the `cuda-13` feature on `ryft` and replace [`load_cpu_plugin`]
+//! with `load_cuda_13_plugin`.
 
 use std::sync::Arc;
 

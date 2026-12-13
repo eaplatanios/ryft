@@ -9,119 +9,148 @@
   </picture>
 </h1>
 
-`ryft-mlir` lets you build, inspect, and transform [MLIR](https://mlir.llvm.org/docs/LangRef/) programs from Rust.
-You can start with a program written as text or construct it one operation at a time. Either way, you can ask the same
-questions about its operations, their inputs, and the types of their results.
+`ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/),
+a compiler intermediate representation. You can combine typed operations from several _dialects_ in one program.
+Each dialect supplies the vocabulary for a particular task, such as tensor arithmetic or GPU execution. They share
+a representation of operations and the values that flow between them, so compiler passes can work across dialects.
 
 ## Example
 
-A signal processor squares three samples at a time. Before compiling it, check that the multiplication produces three
-32-bit floats. You can check this without choosing a device or providing any sample values.
+Suppose you're writing a compiler for a signal processor. It needs a function that squares three samples at a time.
+You know the shape and type of the samples. Can you build the function and check its result type before you have
+any data?
 
 The only dependency is [`ryft`](../ryft). Its default `xla` feature exposes `ryft::mlir`. The first build may download
 the [native library](../ryft-xla-sys/README.md#example), which includes MLIR and the StableHLO dialect.
 
 ```rust
-use ryft::mlir::{Context, DialectHandle, Error, Operation, WalkOrder, WalkResult};
+use ryft::mlir::dialects::{builtin, func, stable_hlo};
+use ryft::mlir::{Block, Context, Error, Operation, Size};
 
 fn main() -> Result<(), Error> {
     let context = Context::new();
-    context.load_dialect(DialectHandle::func()?)?;
-    context.load_dialect(DialectHandle::stable_hlo()?)?;
-    let module = context.parse_module(
-        r#"
-        module {
-          func.func @square(%samples: tensor<3xf32>) -> tensor<3xf32> {
-            %squares = stablehlo.multiply %samples, %samples : tensor<3xf32>
-            return %squares : tensor<3xf32>
-          }
-        }
-        "#,
-    )?;
+    let location = context.unknown_location();
+    let vector = context.tensor_type(context.float32_type(), &[Size::Static(3)], None, location)?;
+
+    let mut block = context.block(&[(vector, location)]);
+    let samples = block.argument(0)?;
+    let product = block.append_operation(stable_hlo::multiply(samples, samples, location)?)?;
+    assert_eq!(product.result_type(0)?, vector);
+    block.append_operation(func::r#return(&[product.result(0)?], location)?)?;
+
+    let signature =
+        func::FuncAttributes { arguments: vec![vector.into()], results: vec![vector.into()], ..Default::default() };
+    let function = func::func("main", signature, block.try_into()?, location)?;
+    let module = context.module(location)?;
+    module.body()?.append_operation(function)?;
     assert!(module.verify()?);
 
-    let multiply = context.identifier("stablehlo.multiply");
-    let mut product = None;
-    module.as_operation()?.walk(WalkOrder::PreOrder, |op| {
-        if op.name() == multiply {
-            product = Some(op);
-            return WalkResult::Interrupt;
-        }
-        WalkResult::Advance
-    });
-
-    let product = product.ok_or_else(|| Error::invalid_argument("missing multiplication"))?;
-    assert_eq!(product.result_type(0)?, context.parse_type("tensor<3xf32>")?);
+    let mut passes = context.pass_manager()?;
+    passes.add_pass(builtin::create_transforms_canonicalizer_pass()?);
+    assert!(passes.run(&module.as_operation()?).is_success());
+    print!("{module}");
     Ok(())
 }
 ```
 
-`module.verify()?` checks that the program follows the rules of its operations. A valid program could still multiply
-four samples at a time. The second assertion checks the specific property we care about. Result 0 of the multiplication
-must have type `tensor<3xf32>`, a rank-1 array with three 32-bit floating-point elements.
+`samples` represents the argument of the function you're building. Passing it twice to `stable_hlo::multiply` squares
+each sample. MLIR infers the result type from the inputs. The example checks that type, verifies the module, and runs
+a simplification pass. Here is what `print!("{module}")` produces:
 
-## How Module Inspection Works
-
-### Reading the Program
-
-A [context](src/context.rs) owns the types, attributes, and identifiers used throughout a program. A _dialect_
-defines a family of operations. Here [`func`](src/dialects/func) supplies functions and returns, and
-[`stablehlo`](src/dialects/stable_hlo) supplies the [multiplication](https://openxla.org/stablehlo/spec#multiply).
-Loading both dialects lets the parser recognize their syntax and the verifier check their rules.
-
-`%samples` names the function argument. The multiplication reads that value twice and defines a new value, `%squares`.
-For an input of `[-2, 0, 3]` the result would be `[4, 0, 9]`. The function returns a vector of three squares. Summing
-them to get the energy would require another operation.
-
-### Finding the Multiplication
-
-A [module](src/modules.rs) contains a body block. The block in this example contains one function. That function has its
-own region with one [block](src/blocks.rs), which holds two operations in order.
-
-```text
-`builtin.module`
-└── body block
-    └── `func.func @square`
-        └── entry block with argument `%samples`
-            ├── `%squares = stablehlo.multiply %samples, %samples`
-            └── `func.return %squares`
+```mlir
+module {
+  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+    %0 = stablehlo.multiply %arg0, %arg0 : tensor<3xf32>
+    return %0 : tensor<3xf32>
+  }
+}
 ```
 
-`module.as_operation()?` gives the [walker](src/operations/operation.rs) a starting point. `WalkOrder::PreOrder` visits
-a parent before its children. The callback advances past the module and function and stops at the first operation named
-`stablehlo.multiply`. It would find the same operation if the text used `%0` in place of `%squares`.
+The printer calls the argument `%arg0` and the product `%0`. Each is one value of type `tensor<3xf32>`, a vector of
+three 32-bit floats. When a caller supplies `[-2, 0, 3]`, the function will return `[4, 0, 9]`. The
+[PJRT example](../ryft-pjrt/README.md#example) runs this program.
 
-The multiplication has one [result](src/values.rs), so `product.result_type(0)?` asks for the type of the whole vector.
-The index counts results of the operation. All three samples belong to that one result.
+## How an MLIR Program Works
 
-Try changing every `3xf32` inside the module to `4xf32` while leaving the assertion alone. Verification still succeeds
-because the function and its operations agree on the new type. The type comparison fails because the Rust program still
-expects three samples.
+### Where Operations Live and How They Exchange Values
 
-### Who Owns the Operations?
+You can read the program in two ways. **Containment** tells you which operations belong to the function.
+**Data flow** tells you what the function computes.
 
-The [parser](src/modules.rs) returns an owning `Module`. The `OperationRef` saved in `product` borrows the operation
-inside that module. Copying the reference leaves the operation where it is. The module must stay alive while you inspect
-the operation, and the context must outlive the module.
+```text
+Containment                                                Data Flow
 
-When constructing a program in Rust, a [typed constructor](src/dialects/stable_hlo/operations/arithmetic.rs) such as
-`stable_hlo::multiply` returns a detached operation that you own. Appending it to a block transfers ownership and gives
-you a reference to the inserted operation. You can then pass its result to the next operation.
+`builtin.module`                                            `%arg0`
+└── Body region and block                                 ┌────┴────┐
+    └── `func.func @main`                                 ▼         ▼
+        └── Body region                               `stablehlo.multiply`
+            └── Entry block                                    │
+                ├── `stablehlo.multiply`                       ▼ `%0`
+                └── `func.return`                        `func.return`
+```
 
-Keep the walk read-only. The callback runs while the context is borrowed, and trying to mutate the context there can
-panic. To transform the program, finish inspecting it, run a [pass manager](src/passes/pass_manager.rs), then verify the
-module and look up the results again. A pass can replace or remove operations.
+An [operation](src/operations/operation.rs) can contain [regions](src/regions.rs), each made up of
+[blocks](src/blocks.rs). A block has arguments and an ordered sequence of operations. Here the module's body block
+contains one function. The function's entry block contains the multiplication and the return. A [value](src/values.rs)
+comes from a block argument or an operation result. `block.argument(0)?` gives you `%arg0`. Both inputs of the
+multiplication refer to that same value. `product.result(0)?` gives you the entire vector `%0`, which `func::r#return`
+passes back to the caller. The index counts results of the operation.
+
+### How Dialects Fit Together
+
+The [`func` dialect](src/dialects/func) defines functions and returns. [StableHLO](src/dialects/stable_hlo) defines the
+[elementwise multiplication](https://openxla.org/stablehlo/spec#multiply). Both dialects use the built-in tensor type,
+so they can exchange a value directly.
+
+The [`stable_hlo::multiply` constructor](src/dialects/stable_hlo/operations/arithmetic.rs) loads the dialect and uses
+the generic `OperationBuilder` to request type inference. The typed operation exposes `lhs()` and `rhs()` through
+`MultiplyOperation`. The common `Operation` interface lets a tool visit operations and read their inputs, results,
+and attributes across dialects.
+
+### Who Owns the Program?
+
+The [`Context`](src/context.rs) owns shared objects such as types, attributes, and locations. `vector` is a reference
+to a type in that context. `unknown_location()` lets us construct operations without a source file or line number.
+
+`stable_hlo::multiply` creates a detached operation that you own. `append_operation` moves it into the block and returns
+an `OperationRef` to the inserted operation. Copying that reference leaves the operation in place. `block.try_into()?`
+moves the block into a region, `func::func` takes the region, and the [module](src/modules.rs) takes the function.
+The context must outlive the module.
+
+### Transforming the Program
+
+A _pass_ analyzes or rewrites the program. The [pass manager](src/passes/pass_manager.rs) runs a sequence
+of passes on an operation. Here `module.as_operation()?` gives it the entire module. We run one
+[canonicalization pass](src/dialects/builtin/passes.rs), which can remove unused computations.
+
+Try replacing `product.result(0)?` with `samples` in the call to `func::r#return`. The module still verifies because
+both values have the declared result type. The function now returns its input unchanged.
+
+```mlir
+module {
+  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+    return %arg0 : tensor<3xf32>
+  }
+}
+```
+
+The multiplication disappeared. Nothing uses its result, and it has no side effects. This is why you should look up
+operations again after a pass that can replace or remove them.
+
+Ryft uses these interfaces at different stages of compilation. [`ryft-xla`](../ryft-xla/src/lowering) translates Ryft
+programs into StableHLO. [`ryft-mosaic`](../ryft-mosaic/src/kernels/gpu/lowering/module.rs) uses passes to extract GPU
+kernels into functions and prepare them for serialization.
 
 ## Further Examples
 
-- The [StableHLO matrix multiplication example](../ryft/examples/stable_hlo_matmul.rs) constructs a module using typed
-  Rust functions, serializes it to MLIR bytecode, and uses [`ryft-pjrt`](../ryft-pjrt) to compile and run it on the CPU.
-- The [pass manager tests](src/passes/pass_manager.rs) build a pipeline, enable verification, and run passes on a
-  module. The [built-in passes](src/dialects/builtin/passes.rs) include common subexpression elimination and
-  canonicalization.
-- The [dialect registry examples](src/dialects/registry.rs) show how to make dialects available to a context before
-  loading them. The [dialect modules](src/dialects/mod.rs) list the bindings, including [Shardy](src/dialects/shardy)
-  for describing how to partition arrays.
+- [StableHLO matrix multiplication](../ryft/examples/stable_hlo_matmul.rs) builds a function with two arguments,
+  serializes it with `module.as_operation()?.bytecode()`, and hands it to PJRT for compilation and execution.
+- The [operation traversal tests](src/operations/operation.rs) show how to inspect a module in different orders.
+  You can start with `context.parse_module` when you already have MLIR text. Keep `walk` callbacks read-only.
+  Mutating the context during the walk can panic.
+- The [pass manager tests](src/passes/pass_manager.rs) build a pipeline and enable verification between passes.
+  The [dialect registry](src/dialects/registry.rs) lets you choose which [dialects](src/dialects/mod.rs) a
+  context can load.
 
 #### License
 

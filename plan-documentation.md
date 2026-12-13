@@ -76,16 +76,23 @@ sample. The table shows why the final load returns `[5, 0]` and the final store 
 time the reader reaches the diagram, they already know what the verifier has to check. The compiler and host
 interpreter are two ways to execute a definition they understand.
 
-Choose an example with that much explanatory value. Each README should read as a short lesson about its own
-crate. Reuse the progression and the visual style. Give the explanatory headings names that describe the
-actual computation, resource or transition.
+Start with the crate's public API and a real caller. Identify the work the caller delegates to the crate and
+the abstraction that makes it possible. Choose a small example that exercises that abstraction. A reader
+should be able to follow one value through the design and predict the result of a change. For example,
+building a function shows how MLIR operations exchange values. Changing which value the function returns
+then shows why a well-formed program can still compute the wrong answer.
+
+Use the kernel README's progression and visual style. Give the explanatory headings names that describe
+the computation, resource or transition. During review, read the example and walkthrough on their own.
+Could a reader explain what the crate is for and how it works? If the answer describes only a supporting
+task, such as inspecting one operation, choose a more representative example.
 
 | Order | What to write | What a reviewer checks |
 |---|---|---|
 | Wordmark and opening | Retain the centered theme-aware `<picture>`, meaningful alt text and existing proportions. Explain what the reader can do, what Ryft does for them and what they need. | The first paragraph stands on its own with images disabled. Any warning affects the task at hand. |
 | `## Example` | Name a concrete problem. State the exact dependencies, feature choices and prerequisites. Give one complete program with a visible result or assertion. | A new consumer can paste the example into `src/main.rs` and run it. A hardware requirement is visible before the code. |
 | Immediately after the code | Explain the surprising call, return value or annotation in the example's own names. | The reader can identify what they supplied and what Ryft produced. |
-| `## How … Works` | Follow the same input through two or three short subsections. Work through a boundary case, then reveal the implementation and its checks. | Every new term answers a question raised by the program. The reader can predict what changes for a different input. |
+| `## How … Works` | Follow the same input through the relevant abstractions. Explain who owns each resource, how the pieces compose and what the next layer receives. | Each new term answers a question raised by the program. The reader can predict what changes when one input, operation or configuration changes. |
 | `## Further Examples` | Offer a small number of annotated links. Say what each changes or teaches. Include the relevant guide or rustdoc entry when available. | Links are specific, live and useful to the reader who has just finished the example. |
 | `#### License` | Preserve the existing dual-license and contribution text, including the links and small-print formatting. | Both licenses resolve in the repository and the package contains the required files. Retain the root acknowledgements. |
 
@@ -95,11 +102,16 @@ takeaway in prose so a narrow screen or screen reader does not depend on the dia
 only one of these devices. Link to nearby source where it explains a public name. Introduce an extension trait
 at the point where the example needs another implementation.
 
-Put essential setup next to the code. Keep detailed ABI, build, troubleshooting, ownership and qualification
-material in clearly named sections between the explanation and Further Examples, or link to its authoritative
-home. Preserve existing native contracts. Keep navigation lists, feature inventories and crate maps off the
-path to the first program. The [native bindings](crates/ryft-xla-sys/README.md) and internal tools can teach a
-complete command with an observable outcome in place of a Rust program.
+Write each README for someone using crates.io. Prefer `ryft` and name the features the example uses. For
+example, the default `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`. Use a published subcrate
+directly when it fits the task, as with `ryft-optimizers`. Match the imports to the dependencies and keep
+local checkout paths out of the setup.
+
+Put essential setup next to the code. Explain ownership where the example transfers or borrows a resource.
+Keep detailed ABI, build, troubleshooting and qualification material in clearly named sections between the
+explanation and Further Examples, or link to its authoritative home. Preserve existing native contracts.
+Keep navigation lists, feature inventories and crate maps off the path to the first program. For a command-line
+tool, show a complete command with an observable outcome.
 
 ### A worked README outline for `ryft-optimizers`
 
@@ -132,17 +144,19 @@ with one update taking the place of one tile.
 
 ### What each README teaches
 
-The table names the example and the reasoning it should support. Each row is a brief for one README. Use the
-source links to choose the smallest real program and keep setup local. The public examples are checked as
-[downstream consumers](#6-executable-examples), including examples that intentionally import the facade.
+The table names the example and the reasoning it should support. Each row is a brief for one README. Every
+example stands on its own and is checked as a [downstream consumer](#6-executable-examples). When two crates
+share a computation, show the handoff explicitly. The core and XLA examples share the definition of `energy`.
+The MLIR example prints the function the PJRT example runs. Keep that function in both pages so readers can
+start with either one.
 
 | Package | Example and observable result | Walkthrough and further examples |
 |---|---|---|
 | [`ryft`](README.md) | Train the [XOR model](#3-the-first-training-example) with built-in arrays and Adam. Check all four signs and values. | Trace shapes, gradients and one update. Link to the XLA variant, the larger MLP and the extension map. |
-| [`ryft-core`](crates/ryft-core/README.md) | Differentiate a sum of squares on a small vector and check each component against `2x`. | Follow values into a [traced program](crates/ryft-core/src/tracing.rs) and back to a gradient. Contrast reducing a batch with computing one gradient per item. |
+| [`ryft-core`](crates/ryft-core/README.md) | Evaluate, trace, differentiate and batch one sum of squares. Check the replay on a new vector and the gradient against `2x`. | Explain how capability bounds let arrays and tracers use the same function. Compare reducing a matrix directly with mapping over its rows. |
 | [`ryft-macros`](crates/ryft-macros/README.md) | Derive `Parameterized` on a two-field layer via `ryft` and inspect its leaf paths. | Show which traversal the derive supplies and how the same structure holds gradients. Link to [operation and kernel macros](crates/ryft-macros/src/lib.rs). |
 | [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/cutile_kernel.rs) and [paged attention](crates/ryft/examples/paged_decode.rs). |
-| [`ryft-xla`](crates/ryft-xla/README.md) | Place a small array on the CPU plugin, compile a function, call it twice and check the returned values. | Show the [compilation lifecycle](crates/ryft-xla/src/compilation/mod.rs), initial specialization, reuse and the readback boundary. Then change an input shape. |
+| [`ryft-xla`](crates/ryft-xla/README.md) | Place three recordings on the CPU and run `energy` through one dispatcher. Change the data, then the shape. Check energies, hits and misses. | Follow the array and the [compiled function](crates/ryft-xla/src/compilation/mod.rs) to the same device. Explain placement, lowering, specialization, session caching and readback. |
 | [`ryft-optimizers`](crates/ryft-optimizers/README.md) | Minimize the existing quadratic with AdamW and check how close both parameters get to three. | Follow gradient, update, parameters and optimizer state through one step. Link to [schedules](crates/ryft-optimizers/src/schedules.rs) and the training loop. |
 | [`ryft-checkpoints`](crates/ryft-checkpoints/README.md) | Save and reload a small parameter structure in a temporary directory and assert equality. List `tempfile` and the chosen array and format dependencies. | Show paths, leaves and what a successful save commits. Follow with [training checkpoints](crates/ryft-checkpoints/src/training) and the optional [remote importer](crates/ryft-checkpoints/examples/hugging_face.rs). |
 | [`ryft-models`](crates/ryft-models/README.md) | Use a seeded [reduced decoder](crates/ryft-models/src/inkling2/configuration.rs) and check the logits for a short sequence. | Follow token IDs through repeated layer visits to a prediction. Distinguish a reduced fixture from [importing the release](crates/ryft-models/examples/inkling2_import.rs). |
@@ -150,9 +164,9 @@ source links to choose the smallest real program and keep setup local. The publi
 | [`ryft-triton`](crates/ryft-triton/README.md) | Define and verify a complete kernel before selecting a target. Show exactly which operation requires a compiler-enabled archive. | Trace admission, lowering, artifact validation and runtime selection. Keep native compiler and deployment limitations visible. |
 | [`ryft-mosaic`](crates/ryft-mosaic/README.md) | Use a small supported [GPU kernel](crates/ryft-mosaic/src/kernels/gpu) and inspect its lowering at the last boundary testable on the host. | Show what the extension adds, what the verifier covers and which steps require a compatible device. Mark experimental support. |
 | [`ryft-rocm`](crates/ryft-rocm/README.md) | Validate [launch dimensions](crates/ryft-rocm/src/artifacts.rs) and demonstrate rejection of a zero grid. | Explain artifact metadata, HSACO and module lifetimes. Separate host validation from AMD device qualification. |
-| [`ryft-mlir`](crates/ryft-mlir/README.md) | Parse a tiny module, verify it and inspect a result type using `ryft_mlir`. | Explain context, module, block, operation and borrowed value lifetimes. Link to [StableHLO matrix multiplication](crates/ryft/examples/stable_hlo_matmul.rs). |
-| [`ryft-pjrt`](crates/ryft-pjrt/README.md) | Create a CPU client, upload a short vector and check its contents after copying it back. | Follow plugin, client, device, buffer and [completion event](crates/ryft-pjrt/src/events.rs). Use the same matrix multiplication example to show the next step. |
-| [`ryft-xla-sys`](crates/ryft-xla-sys/README.md) | Show a supported host build and how to recognize the selected native archive. | Explain [selection and overrides](crates/ryft-xla-sys/build.rs), plugins, release assets and fallback. Direct application developers to the safe wrappers. |
+| [`ryft-mlir`](crates/ryft-mlir/README.md) | Build a function with typed `func` and StableHLO operations, check the inferred product type, verify the module and run the canonicalizer. | Follow containment, value flow and ownership transfer. Show how returning the argument keeps the function valid and lets the pass remove the unused product. |
+| [`ryft-pjrt`](crates/ryft-pjrt/README.md) | Compile the printed function with the CPU client, place a recording on the executable's device, run it and check the squares on the host. | Follow the program and input buffers to one launch. Distinguish a buffer's readiness, whole-execution completion and the [copy event](crates/ryft-pjrt/src/events.rs). |
+| [`ryft-xla-sys`](crates/ryft-xla-sys/README.md) | Load the StableHLO dialect and the CPU plugin through the Rust wrappers. Identify the native library that supplies both. | Trace the calls through the bindings. Explain why enabling a GPU plugin can leave the static archive unchanged. Preserve [selection and overrides](crates/ryft-xla-sys/build.rs), native contracts and release procedures. |
 
 For [`ryft-experiments`](crates/ryft-experiments/README.md), show a bounded CPU training command, a loss
 record and a save/resume check against the [training binary](crates/ryft-experiments/src/bin/inkling2_training.rs).
@@ -163,15 +177,15 @@ in the contributor path.
 
 ### Corrections to make with the examples
 
-- Replace the root and core forecasts and the XLA placeholder with concrete supported tasks. Correct the
-  facade inventory, including the dependencies enabled by `xla` and the separate `cutile` feature.
+- Introduce the root example through a supported task. Keep the facade inventory accurate, including the
+  dependencies enabled by `xla` and the separate `cutile` feature.
   Include Mosaic, Triton and ROCm in the crate map. Preserve the wordmarks, project name explanation and
   credits. Move the long StableHLO walkthrough to Low-Level Bindings and align the header in its source example.
 - In the macros README, use the current `ArrayType` contract, replace the ignored example and point to the
   full macro index in rustdoc. In the models README, account for the
   [direct macro dependency](crates/ryft-models/Cargo.toml).
-- Give the optimizer, checkpoint and PJRT examples complete fallible entry points. Supply the missing kernel
-  definition in the Triton example. Make imports in the MLIR example agree with the stated dependency.
+- Give the optimizer and checkpoint examples complete fallible entry points. Supply the missing kernel
+  definition in the Triton example.
   Keep downloads and hardware out of the first runnable example when a host demonstration is available.
 - Replace the missing `plan-pallas.md` references in Mosaic and the experimental package with the substantive
   qualification rules and tests. Preserve the constraints they referred to. Keep the kernel README's accurate
@@ -189,19 +203,12 @@ layer gives the model a nonlinear way to combine its inputs.
 
 ### Example
 
-The root README shows the built-in version in full. For a local checkout named `ryft`, run
-`cargo new --edition 2024 xor` from its parent. In `xor/Cargo.toml`, replace the empty dependencies section
-with the following entries. Disabling the default features of `ryft` keeps the example free of XLA.
+The root README shows the built-in version in full. Its dependencies are `ryft` and `ryft-optimizers`.
+Set `default-features = false` on `ryft` to run the example without XLA. Put the program in `src/main.rs`
+and run `cargo run`.
 
-```toml
-[dependencies]
-ryft = { path = "../ryft/crates/ryft", default-features = false }
-ryft-optimizers = { path = "../ryft/crates/ryft-optimizers" }
-```
-
-Put this program in `xor/src/main.rs` and run `cargo run` from `xor`. The book offers both versions, with a
-complete copy action and a [tested manifest](#6-executable-examples) for each. Use pinned Git dependencies
-in the development book and registry versions in released instructions.
+The book offers both versions, each with a complete copy action and a [tested manifest](#6-executable-examples).
+Use pinned Git dependencies in the development book and registry versions in released instructions.
 
 ```rust
 use ryft::{
@@ -666,8 +673,8 @@ ending normalization and a final newline. Offer an explicit local synchronizatio
    Check the actual clipboard value in a browser. Catch hidden rustdoc lines, lost generics, stale imports,
    indentation changes, duplicated `main` functions and examples silently omitted by a preprocessor.
 4. **Test as a consumer.** Materialize a fresh Rust 2024 binary with an empty `[workspace]`, just the advertised
-   dependencies and the complete program as `src/main.rs`. For a proposed change use local paths to the
-   checkout. Resolve a lockfile for the new manifest, then use `--locked`. Save the resolved versions.
+   dependencies and the complete program as `src/main.rs`. For a proposed change, apply local dependency
+   overrides only in the test project. Resolve a lockfile, then use `--locked`. Save the resolved versions.
    Reuse a target directory across compatible cases, with separate directories for different native inputs
    and documentation mode. Run cases separately. Check the built-in graph with `cargo tree` for accidental
    `ryft-xla-sys` or platform dependencies. Never add a dev dependency to rescue a consumer example.
@@ -678,7 +685,9 @@ ending normalization and a final newline. Offer an explicit local synchronizatio
    shapes, integer values and errors. Declare tolerances for floating-point checks per example. Capture stable
    output into an included text file, and check its relationship to the assertions. Normalize only specified
    variable fields, such as paths. For rendered programs, assert the important operations and types and
-   normalize unstable identifiers. Review changes to expected output as part of the same change.
+   normalize unstable identifiers. Check the shared `energy` definition across core and XLA. Compare the MLIR
+   program printed by the builder with the module embedded in the PJRT example, ignoring indentation, then
+   run that program and check the resulting squares. Review changes to expected output as part of the same change.
 
 ### What counts as evidence
 
@@ -968,7 +977,7 @@ bundle for rollback. A failed build leaves the last good site live.
 
 The default site identifies the verified `main` commit it documents. Generate pre-release Git dependencies
 with that same full revision for every Ryft crate. Test the generated manifest from a clean consumer.
-Use the checkout for repository examples and link the README to the verified installation recipe. Avoid
+Keep README examples on crates.io dependencies and link to the verified installation recipe. Avoid
 embedding a commit's own hash in a tracked file. If an archive for new native inputs is unavailable, retain
 the previous deployment. Never pair new guide text with an older executable revision.
 
