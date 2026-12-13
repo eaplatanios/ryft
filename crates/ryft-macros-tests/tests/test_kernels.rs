@@ -1061,13 +1061,14 @@ fn checked_shape_limits(
     output.store(input.load().sum([0, 1, 2]));
 }
 
-/// Counts the rows left over after grouping a matrix's rows into square blocks.
+/// Sums the elements left over after splitting a matrix into square blocks along its first axis.
 #[ryft_macros::kernel(crate = "kernels_alias")]
-fn remaining_rows(
+fn sum_remaining_rows(
     #[input(data_type = F32, rank = 2)] input: &Array,
     #[output(data_type = F32, shape = [])] output: &mut Array,
 ) {
-    output.store(ones::<f32>([input.shape()[0] % input.shape()[1]]).sum([0]));
+    let tail = input.slice([input.shape()[0] - input.shape()[0] % input.shape()[1]..input.shape()[0], ..]);
+    output.store(tail.load().sum([0, 1]));
 }
 
 /// Computes an attention block `softmax(queries · keysᵀ) · values` with optional causal masking through a
@@ -2370,13 +2371,13 @@ fn test_kernel_checked_shape_limits() {
     assert_eq!(
         definition([2, 0, 0]),
         Err(KernelError::Type(TypeError::invalid(format!(
-            "kernel shape metadata arithmetic `{maximum} * 2` overflows"
+            "kernel shape metadata arithmetic `{maximum} * 2` overflows",
         )))),
     );
     assert_eq!(
         definition([1, 1, 0]),
         Err(KernelError::Type(TypeError::invalid(format!(
-            "kernel shape metadata arithmetic `{maximum} + 1` overflows"
+            "kernel shape metadata arithmetic `{maximum} + 1` overflows",
         )))),
     );
     assert_eq!(
@@ -2387,10 +2388,11 @@ fn test_kernel_checked_shape_limits() {
 
 #[test]
 fn test_kernel_traced_shape_arithmetic() {
-    assert_eq!(remaining_rows(&Array::matrix(7, 2, vec![0.0f32; 14]).unwrap()), Ok(Array::scalar(1.0f32).unwrap()));
+    let input = Array::matrix(3, 2, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    assert_eq!(sum_remaining_rows(&input), Ok(Array::scalar(11.0f32).unwrap()));
     let error = KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 % 0` divides by zero"));
     assert_eq!(
-        remaining_rows::definition(&ArrayType::new_static(DataType::F32, [4, 0])).map(|_| ()),
+        sum_remaining_rows::definition(&ArrayType::new_static(DataType::F32, [4, 0])).map(|_| ()),
         Err(KernelError::Program(ProgramError::custom(error))),
     );
 }

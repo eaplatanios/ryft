@@ -1649,10 +1649,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
 
 impl<C: Context<Type = ArrayIrType>> KernelContextExtension for C {}
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// A reference and its statically shaped view. Keep the transforms and their bindings together so each
-/// operation uses the same path for type inference and staging, even for a nested [`ReferenceView`].
+/// A reference and its statically shaped view. Keep the transforms and their bindings together so each operation uses
+/// the same path for type inference and staging, even for a nested [`ReferenceView`].
 struct StaticReference<'o, V> {
     /// Root reference passed to the operation.
     root: &'o V,
@@ -1671,7 +1669,8 @@ struct StaticReference<'o, V> {
 }
 
 impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
-    /// Resolves the path and checks that it supports `mode` before staging any operations.
+    /// Creates a new [`StaticReference`] by resolving the path and checks that it supports `mode` before staging any
+    /// operations.
     fn new<R: KernelReferenceTarget<V> + ?Sized>(
         reference: &'o R,
         mode: ReferenceAccessMode,
@@ -1727,7 +1726,7 @@ struct TileIndex {
 }
 
 impl TileIndex {
-    /// Converts the validated index to an element start. Every index at or beyond the number of tiles selects
+    /// Converts this validated [`TileIndex`] to an element start. Every index at or beyond the number of tiles selects
     /// an entirely masked window, so clamping preserves the visible elements.
     fn stage_start<C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
         self,
@@ -1739,6 +1738,7 @@ impl TileIndex {
         C::Operation: From<ArrayIrOperation<Array>>,
     {
         let Self { limit, conversion, scalar_limit } = self;
+
         let mut dimension = index.clone();
         if let Some(value) = scalar_limit {
             let scalar = context.lift(ArrayIrValue::Array(value))?;
@@ -1747,12 +1747,12 @@ impl TileIndex {
                 context.bind(ArrayIrOperation::from(compare), vec![], &[index.clone(), scalar.clone()])?;
             check_count!("output", outputs, 1, ProgramError);
             let below = outputs.remove(0);
-
             let select = ArrayIrOperation::from(ArrayOperation::Select(SelectOperation::new()));
             let mut outputs = context.bind(select, vec![], &[below, dimension, scalar])?;
             check_count!("output", outputs, 1, ProgramError);
             dimension = outputs.remove(0);
         }
+
         if let Some(operation) = conversion {
             let mut outputs = context.bind(ArrayIrOperation::DimensionFromScalar(operation), vec![], &[dimension])?;
             check_count!("output", outputs, 1, ProgramError);
@@ -1777,8 +1777,10 @@ impl TileIndex {
         let dimension_type = dimension_type.as_dimension_type()?;
         let operation = DimensionMulOperation::new(dimension_type, scale_value.r#type().as_ref())?;
         let scale = context.lift(ArrayIrValue::Dimension(scale_value))?;
+
         let mut outputs = context.bind(ArrayIrOperation::from(operation), vec![], &[dimension, scale])?;
         check_count!("output", outputs, 1, ProgramError);
+
         Ok(outputs.remove(0))
     }
 }
@@ -1800,52 +1802,14 @@ fn validate_tile_shape(r#type: &ArrayType) -> Result<(), ProgramError> {
     Ok(())
 }
 
-/// Converts the rank-0 scalar `value` to the element data type, memory placement, and rank-0 sharding metadata of
-/// `r#type`, rejecting unreduced shardings because a constant scalar cannot represent an unreduced partial sum.
-fn scalar_for_type(value: Array, r#type: &ArrayType) -> Result<Array, ProgramError> {
-    // A custom `KernelFill` can return a one-element vector with the same byte length as a scalar.
-    if value.r#type().rank() != 0 {
-        return Err(TypeError::invalid("kernel fill must be a rank-0 array").into());
-    }
-    if r#type.sharding().is_some_and(|sharding| !sharding.unreduced_axes().is_empty()) {
-        return Err(
-            TypeError::invalid(format!("cannot stage a scalar constant for unreduced array type `{type}`")).into()
-        );
-    }
-    let value = value.converted_to(r#type.data_type())?;
-    Array::from_logical_bytes(r#type.scalar_like()?, &value.logical_bytes())
-}
-
-/// Stages the rank-0 `value` prepared by [`scalar_for_type`] as a [`ConstantOperation`] and expands it to the validated
-/// tile type `r#type` with a [`BroadcastOperation`]. Broadcasting preserves the converted scalar's exact encoding and
-/// the tile's shape, layout, and sharding without allocating a host tile while tracing.
-fn broadcast_scalar<C: Context<Type = ArrayIrType>>(
-    context: &C,
-    value: Array,
-    r#type: ArrayType,
-) -> Result<C::Value, ProgramError>
-where
-    C::Operation: From<ArrayIrOperation<Array>>,
-{
-    let constant = ArrayIrOperation::<Array>::from(ArrayOperation::Constant(ConstantOperation::new(value)));
-    let inputs = context.bind(constant, vec![], &[])?;
-    check_count!("output", inputs, 1, ProgramError);
-
-    let broadcast =
-        ArrayIrOperation::<Array>::from(ArrayOperation::Broadcast(BroadcastOperation::new(r#type, Vec::new())));
-    let mut outputs = context.bind(broadcast, vec![], &inputs)?;
-    check_count!("output", outputs, 1, ProgramError);
-    Ok(outputs.remove(0))
-}
-
 /// Validates the index conversions for all axes before any of them can leave an ordered assertion in the trace.
 fn validate_tile_indices<V: Typed<Type = ArrayIrType>>(
     referent: &[usize],
     block_shape: &[usize],
     indices: &[V],
 ) -> Result<Vec<TileIndex>, ProgramError> {
-    // A tile with no elements or a physically empty referent needs no offset on any axis. Clamping every
-    // index to zero avoids overflowing the start on an unrelated axis whose extent is near the dimension limit.
+    // A tile with no elements or a physically empty referent needs no offset on any axis. Clamping every index to zero
+    // avoids overflowing the start on an unrelated axis whose extent is near the dimension limit.
     let empty = referent.contains(&0) || block_shape.contains(&0);
     indices
         .iter()
@@ -1866,16 +1830,19 @@ fn validate_tile_indices<V: Typed<Type = ArrayIrType>>(
                     } else {
                         maximum.min(limit as u128) as usize
                     };
+
                     let bounds = DimensionBounds::non_negative(bound.checked_add(1))?;
                     let dimension = DimensionType::new(format!("tile_index_{axis}"), bounds);
                     let conversion = DimensionFromScalarOperation::new(dimension)
                         .with_input_types(std::slice::from_ref(index_type.as_ref()))?;
+
                     let scalar_limit = if (bound as u128) < maximum {
                         let scalar = Array::scalar(bound as u64)?.converted_to(data_type)?;
                         Some(Array::from_logical_bytes(array.clone(), &scalar.logical_bytes())?)
                     } else {
                         None
                     };
+
                     Ok(TileIndex { limit, conversion: Some(conversion), scalar_limit })
                 }
                 _ => Err(TypeError::invalid("kernel tile index must be a dimension or integer scalar array").into()),
@@ -1884,9 +1851,9 @@ fn validate_tile_indices<V: Typed<Type = ArrayIrType>>(
         .collect()
 }
 
-/// Checks the reference, padding or stored value, and bindings before staging any ordered index checks. A new
-/// tile operation retains its window check, so only the number of dimension starts matters for type inference.
-/// The caller refines the window check with the actual start types after staging.
+/// Checks the reference, padding or stored value, and bindings before staging any ordered index checks. A new tile
+/// operation retains its window check, so only the number of dimension starts matters for type inference. The caller
+/// refines the window check with the actual start types after staging.
 fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     operation: &impl Operation<Type = ArrayIrType>,
     root: &V,
@@ -1902,6 +1869,45 @@ fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     input_types.extend(bindings.iter().map(|binding| binding.r#type().into_owned()));
     operation.infer_output_types(&input_types, &[])?;
     Ok(())
+}
+
+/// Converts the rank-0 scalar `value` to the element data type, memory placement, and rank-0 sharding metadata of
+/// `r#type`, rejecting unreduced shardings because a constant scalar cannot represent an unreduced partial sum.
+fn scalar_for_type(value: Array, r#type: &ArrayType) -> Result<Array, ProgramError> {
+    // A custom `KernelFill` can return a one-element vector with the same byte length as a scalar.
+    if value.r#type().rank() != 0 {
+        return Err(TypeError::invalid("kernel fill must be a rank-0 array").into());
+    }
+
+    if r#type.sharding().is_some_and(|sharding| !sharding.unreduced_axes().is_empty()) {
+        return Err(
+            TypeError::invalid(format!("cannot stage a scalar constant for unreduced array type `{type}`")).into()
+        );
+    }
+
+    let value = value.converted_to(r#type.data_type())?;
+    Array::from_logical_bytes(r#type.scalar_like()?, &value.logical_bytes())
+}
+
+/// Stages the rank-0 `value` prepared by [`scalar_for_type`] as a [`ConstantOperation`] and expands it to the validated
+/// tile type `r#type` with a [`BroadcastOperation`]. Broadcasting preserves the converted scalar's exact encoding and
+/// the tile's shape, layout, and sharding without allocating a host tile while tracing.
+fn broadcast_scalar<C: Context<Type = ArrayIrType>>(
+    context: &C,
+    value: Array,
+    r#type: ArrayType,
+) -> Result<C::Value, ProgramError>
+where
+    C::Operation: From<ArrayIrOperation<Array>>,
+{
+    let constant = ArrayIrOperation::<Array>::from(ArrayOperation::Constant(ConstantOperation::new(value)));
+    let inputs = context.bind(constant, vec![], &[])?;
+    check_count!("output", inputs, 1, ProgramError);
+    let operation = ArrayOperation::Broadcast(BroadcastOperation::new(r#type, Vec::new()));
+    let operation = ArrayIrOperation::<Array>::from(operation);
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages an all-`true` Boolean mask compatible with `referent` for loads and accumulations on masked windows.
@@ -1926,8 +1932,8 @@ where
 }
 
 /// Weakens `value` with [`ParallelVaryOperation`]s to carry any manual mesh axes of `referent` over which `value` is
-/// invariant, when `value` is an array whose varying manual axes are a strict subset of `referent`'s and whose
-/// sharding is otherwise broadcast compatible with `referent`.
+/// invariant, when `value` is an array whose varying manual axes are a strict subset of `referent`'s and whose sharding
+/// is otherwise broadcast compatible with `referent`.
 fn align_accumulation_value<C: Context<Type = ArrayIrType>>(
     context: &C,
     referent: &ArrayType,
@@ -1939,35 +1945,43 @@ where
     let Some(referent_sharding) = referent.sharding() else {
         return Ok(value.clone());
     };
+
     if referent_sharding.varying_manual_axes().is_empty() {
         return Ok(value.clone());
     }
+
     let ArrayIrType::Array(value_type) = value.r#type().into_owned() else {
         return Ok(value.clone());
     };
+
     if matches!(value_type.data_type(), DataType::Token | DataType::Zero) {
         return Ok(value.clone());
     }
+
     let value_varying = value_type.sharding().map(Sharding::varying_manual_axes).cloned().unwrap_or_default();
     if value_varying.len() >= referent_sharding.varying_manual_axes().len()
         || !value_varying.is_subset(referent_sharding.varying_manual_axes())
     {
         return Ok(value.clone());
     }
+
     let base_sharding = match value_type.sharding() {
         Some(sharding) if sharding.mesh() == referent_sharding.mesh() => sharding.clone(),
         Some(_) => return Ok(value.clone()),
         None => Sharding::replicated(referent_sharding.mesh().clone(), value_type.rank()),
     };
+
     let Ok(varied_sharding) = base_sharding
         .clone()
         .with_varying_manual_axes(referent_sharding.varying_manual_axes().iter().cloned())
     else {
         return Ok(value.clone());
     };
+
     let Ok(varied_type) = value_type.clone().with_sharding(varied_sharding) else {
         return Ok(value.clone());
     };
+
     if referent
         .clone()
         .with_data_type(DataType::F32)
@@ -1990,12 +2004,14 @@ where
         check_count!("output", outputs, 1, ProgramError);
         aligned = outputs.remove(0);
     }
+
     for axis in referent_sharding.varying_manual_axes().difference(&value_varying) {
         let operation = ArrayIrOperation::<Array>::from(ParallelVaryOperation::new(axis.clone()));
         let mut outputs = context.bind(operation, vec![], std::slice::from_ref(&aligned))?;
         check_count!("output", outputs, 1, ProgramError);
         aligned = outputs.remove(0);
     }
+
     Ok(aligned)
 }
 
@@ -2006,6 +2022,7 @@ mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayIrBatch, ArrayIrBatchingPolicy, ArrayReference, ArrayReferenceTransformIndex, AttachedRegions, BatchAxis,
         BatchingContext, BatchingTracer, Compare, Complex, Condition, ConvertElementType, DIMENSION_DIV_OPERATION_NAME,
