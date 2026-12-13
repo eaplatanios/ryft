@@ -10,8 +10,6 @@ use crate::helpers::attributes::Attribute;
 use crate::helpers::idents::same_name;
 use crate::helpers::symbols::Symbol;
 
-// TODO(eaplatanios): Review from here onwards.
-
 const CRATE_ARGUMENT: Symbol = Symbol::new("crate");
 const REQUIRES_ARGUMENT: Symbol = Symbol::new("requires");
 const GRID_ARGUMENT: Symbol = Symbol::new("grid");
@@ -117,8 +115,10 @@ const REDUCTION_FUNCTIONS: [(&str, &str); 9] = [
 ];
 
 /// Diagnostic for every use of a kernel slice other than one of its reference accesses.
-const SLICE_ACCESSES: &str = "kernel slices only support the accesses `load`, `load_or`, `load_where`, `store`, \
+const SLICE_ACCESSES_ERROR: &str = "kernel slices only support the accesses `load`, `load_or`, `load_where`, `store`, \
     `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`";
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Generates the callable and definition module for the [`kernel`](crate::kernel) attribute. The generator holds the
 /// validated parameter annotations and grid. It evaluates shape metadata from the argument types in `definition`
@@ -1699,7 +1699,7 @@ impl KernelCodeGenerator {
                     return Err(syn::Error::new_spanned(name, "tile views can only be loaded"));
                 }
                 if scope.slice(name).is_some() {
-                    return Err(syn::Error::new_spanned(name, SLICE_ACCESSES));
+                    return Err(syn::Error::new_spanned(name, SLICE_ACCESSES_ERROR));
                 }
                 let Some(binding) = scope.binding(name) else {
                     return Err(syn::Error::new_spanned(name, format!("unknown kernel binding `{name}`")));
@@ -1766,7 +1766,7 @@ impl KernelCodeGenerator {
             let tokens = quote!(#kernels::KernelReferenceTarget::slice_ranges(&#source, &[#(#ranges),*])?);
             self.generate_reference_access(call, &method, GeneratedValue { tokens, kind }, scope)?
         } else if method == "slice" {
-            return Err(syn::Error::new_spanned(call, SLICE_ACCESSES));
+            return Err(syn::Error::new_spanned(call, SLICE_ACCESSES_ERROR));
         } else if let Some((_, variant)) = BINARY_FUNCTIONS.iter().find(|(name, _)| *name == method) {
             return self.generate_binary(variant, &call.receiver, &call.args[0], scope);
         } else {
@@ -1867,7 +1867,7 @@ impl KernelCodeGenerator {
                     )?
                 })
             }
-            _ => Err(syn::Error::new_spanned(call, SLICE_ACCESSES)),
+            _ => Err(syn::Error::new_spanned(call, SLICE_ACCESSES_ERROR)),
         }
     }
 
@@ -5049,7 +5049,7 @@ mod tests {
         let error = |expression| value(expression).unwrap_err();
         assert_eq!(error(parse_quote!(__kernel_context)), "kernel bodies cannot use reserved `__kernel_` names");
         assert_eq!(error(parse_quote!(tiles)), "tile views can only be loaded");
-        assert_eq!(error(parse_quote!(head)), SLICE_ACCESSES);
+        assert_eq!(error(parse_quote!(head)), SLICE_ACCESSES_ERROR);
         assert_eq!(error(parse_quote!(HOST)), "unknown kernel binding `HOST`");
         assert_eq!(error(parse_quote!("text")), "unsupported kernel expression");
         assert_eq!(error(parse_quote!(loop {})), "kernel loops require a bounded half-open range");
@@ -5120,7 +5120,7 @@ mod tests {
             "`load` cannot read the padding of the masked window of `left`, so use `load_or(fill)` instead",
         );
         assert_eq!(error(parse_quote!(left.load_or(state))), "kernel fill values require a scalar literal");
-        assert_eq!(error(parse_quote!(left.slice([.., 0..8]))), SLICE_ACCESSES);
+        assert_eq!(error(parse_quote!(left.slice([.., 0..8]))), SLICE_ACCESSES_ERROR);
         assert_eq!(error(parse_quote!(left.sum(axes))), "kernel reduction axes require an array of integer literals");
         assert_eq!(error(parse_quote!(left.reduce_max([axis]))), "kernel reduction axes require integer literals");
     }
@@ -5350,8 +5350,8 @@ mod tests {
             }
             .to_string()),
         );
-        assert_eq!(access(parse_quote!(head.window_mask())).unwrap_err(), SLICE_ACCESSES);
-        assert_eq!(access(parse_quote!(head.copy_to(left))).unwrap_err(), SLICE_ACCESSES);
+        assert_eq!(access(parse_quote!(head.window_mask())).unwrap_err(), SLICE_ACCESSES_ERROR);
+        assert_eq!(access(parse_quote!(head.copy_to(left))).unwrap_err(), SLICE_ACCESSES_ERROR);
     }
 
     #[test]
