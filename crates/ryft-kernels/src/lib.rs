@@ -107,11 +107,11 @@
 //! `atomic_accumulate_where`, `scratch`, `scratch_aligned`, `copy_to`, and `wait` express masked accesses, local
 //! scratch allocations, and asynchronous copies.
 //!
-//! The `dot`, `dot_f32`, and `dot_into::<T>` functions use [`Dot`](ryft_core::Dot) with
-//! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). They contract axis 1 of the left-hand
-//! side input with axis 0 of the right-hand side input, preserving all other axes in input order. For example,
-//! `[M, K, B] × [K, N]` produces `[M, B, N]`. Explicit builders can use [`Dot::dot`](ryft_core::Dot::dot)
-//! to specify other contracting axes or batching axes.
+//! `left.dot(right)` uses [`Dot`](ryft_core::Dot) with
+//! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). It contracts axis 1 of `left` with axis 0
+//! of `right`, preserving all other axes in input order. For example, `[M, K, B] × [K, N]` produces `[M, B, N]`. Use
+//! `left.dot::<T>(right)` to specify the accumulation and result element type (e.g., `f32` for `bf16` inputs). Explicit
+//! builders can use [`Dot::dot`](ryft_core::Dot::dot) to specify other contracting axes or batching axes.
 //!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
 //! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array

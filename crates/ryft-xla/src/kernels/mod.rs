@@ -314,14 +314,10 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Verified source definition and the canonical custom call built from its compiler output.
-///
-/// Selection is explicit, and no constructor falls back to another compiler. The retained definition prevents an opaque
-/// payload from masquerading as an unverified kernel. Binding emits the selected custom call only after validating
-/// the exact logical inputs. Its attributes participate in existing compilation and persistence keys based on
-/// StableHLO.
+/// Verified source definition and the canonical custom call built from its compiler output. Selection is explicit, and
+/// no constructor falls back to another compiler. The retained definition prevents an opaque payload from masquerading
+/// as an unverified kernel. Binding emits the selected custom call only after validating the exact logical inputs. Its
+/// attributes participate in existing compilation and persistence keys based on StableHLO.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel<Extension: Operation<Type = Type> = NoKernelExtension> {
     /// Immutable body and boundary verified before compilation and custom call construction.
@@ -359,6 +355,7 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         Self::from_output(kernel, &configuration, &output, adapter)
     }
 
+    // TODO(eaplatanios): Should this be moved (and renamed) to be a function on `VerifiedKernel` instead?
     /// Builds a custom call from an available typed output, permitting use with only a runtime when the output format
     /// supports it. `configuration` must be the complete key emitted by the compiler that produced `output`. Before
     /// using this constructor on reloaded output, the caller must validate the persisted adapter, schema, and plugin
@@ -380,8 +377,9 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         Self::from_output_with_configuration(kernel, configuration, output, adapter, &adapter_configuration)
     }
 
-    /// Compiles against a configuration captured by the caller. A compiler can discover a different tool version
-    /// during compilation, in which case the output cannot be cached under the original key.
+    // TODO(eaplatanios): Should this be moved (and renamed) to be a function on `VerifiedKernel` instead?
+    /// Compiles against a configuration captured by the caller. A compiler can discover a different tool version during
+    /// compilation, in which case the output cannot be cached under the original key.
     fn compile_with_configuration<C: KernelCompiler<Extension, Error: 'static + Send + Sync>>(
         kernel: &VerifiedKernel<'_, Extension>,
         compiler: &C,
@@ -404,6 +402,7 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         Ok(output)
     }
 
+    // TODO(eaplatanios): Should this be moved (and renamed) to be a function on `VerifiedKernel` instead?
     /// Adapts `output` under the identity captured by the direct caller or by the [`KernelCompilerBinding`].
     fn from_output_with_configuration<Output, A: KernelCustomCallAdapter<Output, Extension>>(
         kernel: &VerifiedKernel<'_, Extension>,
@@ -413,7 +412,9 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         adapter_configuration: &[u8],
     ) -> Result<Self, KernelCallError> {
         let required_effect = validate_kernel_effects(&kernel.effects())?;
+
         let mut custom_call = adapter.custom_call(kernel, output)?;
+
         // An assertion is observable even when every array output is unused. A trusted adapter must implement
         // that exact effect with its native handler and preserve the canonical assertion token chain.
         match (required_effect, custom_call.effect_class()) {
@@ -422,17 +423,21 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
             (Some(required), None) => return Err(KernelCallError::UnsupportedEffect { effect: required }),
             (_, Some(actual)) => return Err(KernelCallError::UnsupportedEffect { effect: actual }),
         }
+
         let logical = kernel.definition().operation();
+
         if custom_call.output_types().iter().ne(logical.parameter_output_types()) {
             return Err(KernelCallError::Invalid {
                 message: "compiler output types differ from the logical kernel outputs".to_owned(),
             });
         }
+
         let custom_call_aliases = custom_call
             .input_output_aliases()
             .iter()
             .map(|alias| (alias.output_index(), alias.input_index()))
             .collect::<BTreeSet<_>>();
+
         if custom_call.input_output_aliases().len() != custom_call_aliases.len()
             || custom_call_aliases != logical.aliases().into_iter().collect()
         {
@@ -440,11 +445,13 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
                 message: "compiler aliases differ from the logical kernel aliases".to_owned(),
             });
         }
+
         if custom_call.target_name().is_empty() || custom_call.target_name().contains('\0') {
             return Err(KernelCallError::Invalid {
                 message: "custom call target must be non-empty and contain no NUL".to_owned(),
             });
         }
+
         let mut names = BTreeSet::new();
         for (name, _) in custom_call.attributes() {
             if name.starts_with(KERNEL_ATTRIBUTE_PREFIX) || !names.insert(name) {
@@ -453,11 +460,13 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
                 });
             }
         }
+
         if adapter.configuration_key()? != adapter_configuration {
             return Err(KernelCallError::Invalid {
                 message: "kernel custom call adapter configuration changed during compilation".to_owned(),
             });
         }
+
         custom_call = custom_call
             .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
             .with_attribute(
@@ -465,6 +474,7 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
                 hex::encode(Sha256::digest(kernel.definition().semantic_key()?.as_bytes())),
             )
             .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration_digest(configuration, adapter_configuration));
+
         let provenance = kernel
             .definition()
             .body()
@@ -478,8 +488,10 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         if !provenance.is_empty() {
             custom_call = custom_call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
         }
+
         let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         custom_call.infer_output_types(&input_types, &[])?;
+
         Ok(Self { definition: kernel.definition().clone(), custom_call })
     }
 }
@@ -498,9 +510,9 @@ impl<Extension: Operation<Type = Type>> CompiledKernel<Extension> {
     }
 
     /// Binds the selected call through ordinary staging or an existing compilation domain after checking the inputs
-    /// against the kernel signature. The inputs may be placed, like those of the kernel call that this call replaces
-    /// (refer to [`KernelCallOperation`]), and the outputs have the types that the kernel call infers for them.
-    /// External reference state inputs are absent, and all inputs and outputs are ordinary array values.
+    /// against the kernel signature. The inputs may be placed, like those of the kernel call that this call replaces,
+    /// and the outputs have the types that the kernel call infers for them. External reference state inputs are absent,
+    /// and all inputs and outputs are ordinary array values.
     ///
     /// # Errors
     ///
@@ -528,17 +540,18 @@ impl<Extension: Operation<Type = Type>> CompiledKernel<Extension> {
     }
 }
 
+// TODO(eaplatanios): Should this be moved (and renamed) to be a function on `VerifiedKernel` instead?
 /// Validates the compiler identity annotations of a custom call against its verified source.
 ///
-/// A raw call may omit all three annotations. A compiled call must carry the current schema and both SHA-256
-/// digests. Its semantic digest must identify `kernel`. Supply the original producer and adapter configuration
-/// bytes to also compare its configuration digest. For staged calls the producer component includes the execution
-/// facts, as it did at compilation. Neither the annotations nor a matching digest authenticates a native image.
+/// A raw call may omit all three annotations. A compiled call must carry the current schema and both SHA-256 digests.
+/// Its semantic digest must identify `kernel`. Supply the original producer and adapter configuration bytes to also
+/// compare its configuration digest. For staged calls the producer component includes the execution facts, as it did
+/// at compilation. Neither the annotations nor a matching digest authenticates a native image.
 ///
 /// # Errors
 ///
-/// Returns an error for partial, duplicated, malformed, or mismatched identity annotations, and for a raw call
-/// when an expected configuration was supplied.
+/// Returns an error for partial, duplicated, malformed, or mismatched identity annotations, and for a raw call when an
+/// expected configuration was supplied.
 pub fn validate_custom_call_identity<Extension: PortableKernelExtension>(
     operation: &CustomCallOperation,
     kernel: &VerifiedKernel<'_, Extension>,
@@ -552,12 +565,15 @@ pub fn validate_custom_call_identity<Extension: PortableKernelExtension>(
         }
         Ok(value)
     };
+
     let schema = attribute(KERNEL_SCHEMA_ATTRIBUTE)?;
     let semantic = attribute(KERNEL_SEMANTIC_ATTRIBUTE)?;
     let configuration = attribute(KERNEL_CONFIGURATION_ATTRIBUTE)?;
+
     if schema.is_none() && semantic.is_none() && configuration.is_none() && expected_configuration.is_none() {
         return Ok(());
     }
+
     let (
         Some(CustomCallAttribute::I64(schema)),
         Some(CustomCallAttribute::String(semantic)),
@@ -566,20 +582,25 @@ pub fn validate_custom_call_identity<Extension: PortableKernelExtension>(
     else {
         return Err(KernelCallError::Invalid { message: "incomplete or mistyped kernel identity annotations".into() });
     };
+
     if *schema != i64::from(KERNEL_KEY_VERSION) {
         return Err(KernelCallError::Invalid { message: format!("unsupported kernel identity schema `{schema}`") });
     }
+
     let is_digest = |value: &str| {
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     };
+
     if !is_digest(semantic) || !is_digest(configuration) {
         return Err(KernelCallError::Invalid { message: "invalid SHA-256 kernel identity annotation".into() });
     }
+
     if *semantic != hex::encode(Sha256::digest(kernel.definition().semantic_key()?.as_bytes())) {
         return Err(KernelCallError::Invalid {
             message: "kernel semantic digest differs from the verified definition".into(),
         });
     }
+
     if expected_configuration
         .is_some_and(|(producer, adapter)| configuration_digest(producer, adapter) != *configuration)
     {
@@ -587,9 +608,12 @@ pub fn validate_custom_call_identity<Extension: PortableKernelExtension>(
             message: "kernel configuration digest differs from the expected binding".into(),
         });
     }
+
     Ok(())
 }
 
+// TODO(eaplatanios): Should this be moved (and renamed) to `ryft_core::operations::custom_call` and perhaps even be
+//  defined in the `CustomCallOperation` impl block instead of being a global function?
 /// Validates that `inputs` and `outputs` are dense row-major device buffers of static shape, which is what a native
 /// kernel that addresses its buffers with strides fixed at compilation requires, and returns their complete row-major
 /// operand and result layouts. `owner` names the integration in the error message. An adapter calls this function
@@ -612,24 +636,26 @@ pub fn dense_memory_layouts(
         {
             return Err(KernelCallError::Invalid { message: format!("{owner} requires static device array buffers") });
         }
+
         if !r#type.has_contiguous_row_major_layout() {
             return Err(KernelCallError::Invalid {
                 message: format!("{owner} requires untiled dense row-major array layouts"),
             });
         }
     }
+
     Ok(CustomCallMemoryLayouts {
         operands: inputs.iter().map(|r#type| (0..r#type.rank()).rev().collect()).collect(),
         results: outputs.iter().map(|r#type| (0..r#type.rank()).rev().collect()).collect(),
     })
 }
 
-/// Registers handler state metadata when requested and otherwise dispatches a typed XLA FFI invocation.
-///
-/// The callback selects the execution stages it handles. Panics inside `callback` are caught at the FFI boundary and
-/// translated into [`FfiError::Internal`] rather than unwinding across `extern "C"`. XLA takes ownership of any
-/// returned native error. If `frame` is null or exposes no [`FfiApi`](ryft_pjrt::extensions::ffi::FfiApi), no native
-/// error object can be constructed and this function returns a null pointer.
+// TODO(eaplatanios): Should we be moved (and renamed) to `ryft_pjrt` somewhere?
+/// Registers handler state metadata when requested and otherwise dispatches a typed XLA FFI invocation. The callback
+/// selects the execution stages it handles. Panics inside `callback` are caught at the FFI boundary and translated into
+/// [`FfiError::Internal`] rather than unwinding across `extern "C"`. XLA takes ownership of any returned native error.
+/// If `frame` is null or exposes no [`FfiApi`](ryft_pjrt::extensions::ffi::FfiApi), no native error object can be
+/// constructed and this function returns a null pointer.
 ///
 /// # Safety
 ///
@@ -648,34 +674,37 @@ pub unsafe fn handle_ffi_call(
     if frame.register_metadata(state_type_id) {
         return std::ptr::null_mut();
     }
+
     let Ok(api) = frame.api() else { return std::ptr::null_mut() };
-    let outcome = match catch_unwind(AssertUnwindSafe(|| callback(&frame))) {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = catch_unwind(AssertUnwindSafe(move || {
-                let message = if let Some(message) = payload.downcast_ref::<&str>() {
-                    format!("kernel FFI handler panicked: {message}")
-                } else if let Some(message) = payload.downcast_ref::<String>() {
-                    format!("kernel FFI handler panicked: {message}")
-                } else {
-                    "kernel FFI handler panicked".to_owned()
-                };
-                drop(payload);
-                message
-            }))
-            .unwrap_or_else(|nested_payload| {
-                std::mem::forget(nested_payload);
-                "kernel FFI handler panicked while dropping panic payload".to_owned()
-            });
-            Err(FfiError::internal(message))
-        }
-    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| callback(&frame))).unwrap_or_else(|payload| {
+        let message = catch_unwind(AssertUnwindSafe(move || {
+            let message = if let Some(message) = payload.downcast_ref::<&str>() {
+                format!("kernel FFI handler panicked: {message}")
+            } else if let Some(message) = payload.downcast_ref::<String>() {
+                format!("kernel FFI handler panicked: {message}")
+            } else {
+                "kernel FFI handler panicked".to_owned()
+            };
+            drop(payload);
+            message
+        }))
+        .unwrap_or_else(|nested_payload| {
+            std::mem::forget(nested_payload);
+            "kernel FFI handler panicked while dropping panic payload".to_owned()
+        });
+        Err(FfiError::internal(message))
+    });
+
     match outcome {
         Ok(()) => std::ptr::null_mut(),
-        // SAFETY: The frame's API remains live and the caller transfers the returned error to XLA.
-        Err(error) => unsafe { error.to_c_api(api) },
+        Err(error) => unsafe {
+            // SAFETY: The frame's API remains live and the caller transfers the returned error to XLA.
+            error.to_c_api(api)
+        },
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Looks up the invocation context and its session-owned runtime data for a platform kernel handler. The pointer
 /// is borrowed from the submitting runtime through the invocation's completion. A consumer may interpret it only

@@ -119,7 +119,7 @@ fn paged_decode(
             // Zeroing a padded key would still give it a softmax weight. Exclude it before taking the maximum
             // and mask padded values too, since multiplying a NaN by a zero weight still gives a NaN.
             let live = offsets + start < length;
-            let logits = query.dot_f32(key.transpose([1, 0])) * score_scale;
+            let logits = query.dot::<f32>(key.transpose([1, 0])) * score_scale;
             let scores = select(live.broadcast([4, keys.shape()[2]], [1]), logits, -3.4028235e38);
             let valid_values = select(live.broadcast([keys.shape()[2], 128], [0]), value, 0.0);
 
@@ -128,8 +128,9 @@ fn paged_decode(
             let next = maximum.max(scores.reduce_max_keep_dims([1]));
             let scale = (maximum - next).exp();
             let weights = (scores - next).exp();
+
             // BF16 inputs let both matrix products use tensor cores. Keep their accumulators and the sums in FP32.
-            weighted = weighted * scale + (weights as bf16).dot_f32(valid_values);
+            weighted = weighted * scale + (weights as bf16).dot::<f32>(valid_values);
             normalizer = normalizer * scale + weights.sum_keep_dims([1]);
             maximum = next;
         }

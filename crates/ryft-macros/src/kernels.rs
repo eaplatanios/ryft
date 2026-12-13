@@ -1495,10 +1495,12 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(call, "unsupported kernel capability call"));
         };
 
-        if call.turbofish.is_some() && method != KernelMethod::Capability(Capability::DotInto) {
+        if let Some(arguments) = &call.turbofish
+            && method != KernelMethod::Capability(Capability::Dot)
+        {
             return Err(syn::Error::new_spanned(
-                call,
-                "kernel capability calls do not accept explicit generic arguments",
+                arguments,
+                format!("kernel capability `{name}` does not accept explicit generic arguments"),
             ));
         }
 
@@ -1662,37 +1664,30 @@ impl KernelCodeGenerator {
             Capability::Wait => Ok(quote!(#kernels::KernelContextExtension::wait(&__kernel_context, &(#receiver))?)),
             Capability::Dot => {
                 let right = self.generate_value(&call.args[0], scope)?;
-                Ok(quote! {
-                    #core::Dot::dot(&(#receiver), &(#right), &#core::DotDimensionNumbers::matmul())?
-                })
-            }
-            Capability::DotF32 | Capability::DotInto => {
-                let accumulation_type = if capability == Capability::DotF32 {
-                    quote!(#core::DataType::F32)
-                } else {
-                    let Some(syn::GenericArgument::Type(element)) = call
-                        .turbofish
-                        .as_ref()
-                        .filter(|arguments| arguments.args.len() == 1)
-                        .and_then(|arguments| arguments.args.first())
-                    else {
-                        return Err(syn::Error::new_spanned(
-                            call,
-                            "kernel `dot_into` requires one explicit accumulation element type",
-                        ));
-                    };
-                    let element = unparen_type(element);
-                    quote!(<#element as #core::ArrayElement>::data_type())
-                };
-                let right = self.generate_value(&call.args[0], scope)?;
-                Ok(quote! {
-                    #core::Dot::dot_with_accumulation_type(
-                        &(#receiver),
-                        &(#right),
-                        &#core::DotDimensionNumbers::matmul(),
-                        #accumulation_type,
-                    )?
-                })
+                match &call.turbofish {
+                    None => Ok(quote! {
+                        #core::Dot::dot(&(#receiver), &(#right), &#core::DotDimensionNumbers::matmul())?
+                    }),
+                    Some(arguments)
+                        if arguments.args.len() == 1
+                            && let Some(syn::GenericArgument::Type(element)) = arguments.args.first()
+                            && !matches!(unparen_type(element), syn::Type::Infer(_)) =>
+                    {
+                        let element = unparen_type(element);
+                        Ok(quote! {
+                            #core::Dot::dot_with_accumulation_type(
+                                &(#receiver),
+                                &(#right),
+                                &#core::DotDimensionNumbers::matmul(),
+                                <#element as #core::ArrayElement>::data_type(),
+                            )?
+                        })
+                    }
+                    Some(arguments) => Err(syn::Error::new_spanned(
+                        arguments,
+                        "kernel `dot` accepts a single explicit accumulation element type, as in `dot::<f32>`",
+                    )),
+                }
             }
             Capability::Reshape | Capability::Broadcast => {
                 // Stage explicit shape operations even when the requested transformation is an identity. The
@@ -3322,8 +3317,6 @@ impl KernelMethod {
             "copy_to" => (Self::Capability(Capability::CopyTo), 1),
             "wait" => (Self::Capability(Capability::Wait), 0),
             "dot" => (Self::Capability(Capability::Dot), 1),
-            "dot_f32" => (Self::Capability(Capability::DotF32), 1),
-            "dot_into" => (Self::Capability(Capability::DotInto), 1),
             "reshape" => (Self::Capability(Capability::Reshape), 1),
             "transpose" => (Self::Capability(Capability::Transpose), 1),
             "broadcast" => (Self::Capability(Capability::Broadcast), 2),
@@ -3365,8 +3358,6 @@ enum Capability {
     CopyTo,
     Wait,
     Dot,
-    DotF32,
-    DotInto,
     Reshape,
     Transpose,
     Broadcast,
@@ -5077,12 +5068,20 @@ mod tests {
         let error = |expression| mapped_call(expression).unwrap_err();
         assert_eq!(
             error(parse_quote!(left.load::<f32>())),
-            "kernel capability calls do not accept explicit generic arguments",
+            "kernel capability `load` does not accept explicit generic arguments",
         );
-        assert_eq!(
-            error(parse_quote!(left.dot_into(state))),
-            "kernel `dot_into` requires one explicit accumulation element type",
-        );
+        for expression in [
+            // Rustfmt removes an empty generic argument list inside `parse_quote!`.
+            syn::parse_str("left.dot::<>(state)").unwrap(),
+            parse_quote!(left.dot::<f32, f64>(state)),
+            parse_quote!(left.dot::<4>(state)),
+            parse_quote!(left.dot::<_>(state)),
+        ] {
+            assert_eq!(
+                error(expression),
+                "kernel `dot` accepts a single explicit accumulation element type, as in `dot::<f32>`",
+            );
+        }
         assert_eq!(error(parse_quote!(left.softplus())), "unsupported kernel capability call");
         assert_eq!(
             error(parse_quote!(left.round_with_method(choose_method()))),
@@ -5357,25 +5356,18 @@ mod tests {
             .to_string()),
         );
 
-        // An explicit accumulation type is resolved in the kernel's module. The shorthand names the data type.
-        let dot_with_accumulation_type = |data_type: TokenStream| {
-            quote! {
+        // Resolve the accumulation type in the kernel's module so that type aliases also work.
+        assert_eq!(
+            mapped_call(parse_quote!(left.dot::<Element>(state))),
+            Ok(quote! {
                 kernels::__private::core::Dot::dot_with_accumulation_type(
                     &(#left),
                     &(#state),
                     &kernels::__private::core::DotDimensionNumbers::matmul(),
-                    #data_type,
+                    <Element as kernels::__private::core::ArrayElement>::data_type(),
                 )?
             }
-            .to_string()
-        };
-        assert_eq!(
-            mapped_call(parse_quote!(left.dot_f32(state))),
-            Ok(dot_with_accumulation_type(quote!(kernels::__private::core::DataType::F32))),
-        );
-        assert_eq!(
-            mapped_call(parse_quote!(left.dot_into::<Element>(state))),
-            Ok(dot_with_accumulation_type(quote!(<Element as kernels::__private::core::ArrayElement>::data_type()))),
+            .to_string()),
         );
 
         assert_eq!(
@@ -5994,7 +5986,7 @@ mod tests {
         for statement in [
             quote!(callback!();),
             quote!(let value = zeros::<element!()>([1]);),
-            quote!(output.store(left.dot_into::<element!()>(right));),
+            quote!(output.store(left.dot::<element!()>(right));),
         ] {
             let function = parse_quote!(fn invalid() { #statement });
             assert_eq!(

@@ -173,12 +173,23 @@ mod relative {
     use kernels_alias as kernels;
 
     type Element = f32;
+    type Accumulator = i32;
     const WIDTH: usize = 3;
 
     /// Constructs a vector of zeros with the element type `Element`.
     #[ryft_macros::kernel(crate = "kernels")]
     pub(super) fn zero(#[output(data_type = F32, shape = [WIDTH])] output: &mut Array) {
         output.store(zeros::<Element>([WIDTH]));
+    }
+
+    /// Accumulates products of signed bytes in a wider integer type.
+    #[ryft_macros::kernel(crate = "kernels")]
+    pub(super) fn product(
+        #[input(data_type = I8, rank = 2)] left: &Array,
+        #[input(data_type = I8, rank = 2)] right: &Array,
+        #[output(data_type = I32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<self::Accumulator>(right.load()));
     }
 
     /// Shadows the parent's `WIDTH` so resolving `super` from the generated module would change the result.
@@ -974,13 +985,13 @@ fn bf16_tiled_matmul_bias(
     for depth in 0..left.shape()[1].div_ceil(BF16_TILE) {
         let left_tile = left_tiles.load([row, depth]);
         let right_tile = right_tiles.load([depth, column]);
-        accumulator += left_tile.dot_f32(right_tile);
+        accumulator += left_tile.dot::<f32>(right_tile);
     }
     let bias = full::<bf16>([BF16_TILE, BF16_TILE], 0.5) as f32;
     output.store((accumulator + bias) as bf16);
 }
 
-/// Multiplies two `f16` matrices with masked edge blocks using `load_or(0.0)` and `dot_into::<f32>`.
+/// Multiplies two `f16` matrices with masked edge blocks using `load_or(0.0)` and `dot::<f32>`.
 #[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(
@@ -1005,7 +1016,7 @@ fn f16_masked_matmul(
     if k == 0 {
         output.store(zeros::<f32>([2, 2]));
     }
-    output.accumulate(left.load_or(0.0).dot_into::<f32>(right.load_or(0.0)));
+    output.accumulate(left.load_or(0.0).dot::<f32>(right.load_or(0.0)));
 }
 
 /// Loads the current tile and the next tile along axis `0`, shifts the current tile by `row as i32`, and concatenates
@@ -1442,6 +1453,14 @@ fn test_kernel_matmul() {
         let (left, right, product) = matmul_case(rows, depth, columns);
         assert_eq!(matmul(&left, &right), Ok(product));
     }
+}
+
+#[test]
+fn test_kernel_dot_with_accumulation_type() {
+    // Both products exceed the input type's range, so widening only the result would lose information.
+    let left = Array::matrix(1, 2, vec![100i8, 100]).unwrap();
+    let right = Array::matrix(2, 1, vec![2i8, 3]).unwrap();
+    assert_eq!(relative::product(&left, &right), Ok(Array::matrix(1, 1, vec![500i32]).unwrap()));
 }
 
 #[test]
