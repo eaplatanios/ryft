@@ -152,7 +152,7 @@ pub(crate) fn str_from_c_api<'a>(ptr: *const std::ffi::c_char, size: usize) -> C
     String::from_utf8_lossy(unsafe { slice_from_c_api(ptr as *const u8, size) })
 }
 
-/// Returns a [`HashMap`] representation for the provided [`PJRT_NamedValue`] array.
+/// Returns a [`HashMap`] representation for the provided [`PJRT_NamedValue`](values::ffi::PJRT_NamedValue) array.
 pub(crate) fn hash_map_from_c_api(ptr: *const values::ffi::PJRT_NamedValue, size: usize) -> HashMap<String, Value> {
     unsafe { slice_from_c_api(ptr, size) }
         .iter()

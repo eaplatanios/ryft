@@ -911,9 +911,9 @@ impl KernelCodeGenerator {
         })
     }
 
-    /// Generates the kernel call operation. A tiled output uses the `tiled_call` shorthand (i.e., a parallel grid
-    /// over the output tiles with whole array inputs), and a kernel without a grid, block windows, and `prefetch`
-    /// parameters runs a single program over whole array parameters. Every other kernel constructs its call with
+    /// Generates the kernel call operation. For a tiled output, `KernelCallOperation::from_tiled_output` constructs
+    /// a parallel grid over the output tiles with whole array inputs. A kernel without a grid, block windows, or
+    /// `prefetch` parameters runs a single program over whole arrays. Every other kernel constructs its call with
     /// `KernelCallOperation::from_windows` over its grid, with one window per reference parameter and the types
     /// of its `prefetch` parameters. The generated expression uses the `definition` function parameters and the
     /// `__kernel_<output>_type` bindings.
@@ -939,7 +939,7 @@ impl KernelCodeGenerator {
             let tile = self.generate_shape(tile, false)?;
             let boundary = boundary.generate(kernels);
             return Ok(quote!(
-                #kernels::__private::tiled_call(
+                #kernels::KernelCallOperation::from_tiled_output(
                     &[#(#inputs.clone()),*],
                     #output_type,
                     #output_index,
@@ -1500,7 +1500,7 @@ impl KernelCodeGenerator {
         let provenance = self.generate_provenance_scope(loop_expression.span());
         Ok(quote! {
             let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
-                #kernels::for_loop(
+                #kernels::KernelContextExtension::for_loop(
                     &__kernel_context,
                     #start..#end,
                     ::std::vec![#(#names.clone()),*],
@@ -1739,9 +1739,9 @@ impl KernelCodeGenerator {
         Ok(GeneratedValue { tokens, kind: ValueKind::Other })
     }
 
-    /// Lowers an access to a whole reference or a slice. The kernel authoring functions accept both through
-    /// `KernelReferenceTarget`, so they handle placement, masks, and view transforms in the same way. In particular,
-    /// the increment of an accumulation must finish evaluating before the accumulation reads the previous value.
+    /// Lowers an access to a whole reference or a slice. The functions of `KernelContextExtension` use
+    /// `KernelReferenceTarget` for both, so they handle placement, masks, and view transforms in the same way.
+    /// In particular, the increment must finish evaluating before the accumulation reads the previous value.
     fn generate_reference_access(
         &self,
         call: &syn::ExprMethodCall,
@@ -1782,7 +1782,11 @@ impl KernelCodeGenerator {
                 }
                 None => quote!(#fill),
             };
-            Ok(quote!(#kernels::#function(&__kernel_context, &(#receiver), #(&(#arguments),)* #fill)?))
+            Ok(quote! {
+                #kernels::KernelContextExtension::#function(
+                    &__kernel_context, &(#receiver), #(&(#arguments),)* #fill
+                )?
+            })
         };
         match method {
             "load" => Ok(quote!(#core::ReferenceRead::read(&(#receiver))?)),
@@ -1794,7 +1798,11 @@ impl KernelCodeGenerator {
             }
             "store_where" => {
                 let (value, mask) = (value(0)?, value(1)?);
-                Ok(quote!(#kernels::masked_store(&__kernel_context, &(#receiver), &(#value), &(#mask))?))
+                Ok(quote! {
+                    #kernels::KernelContextExtension::masked_store(
+                        &__kernel_context, &(#receiver), &(#value), &(#mask)
+                    )?
+                })
             }
             "swap" => {
                 let value = value(0)?;
@@ -1804,7 +1812,11 @@ impl KernelCodeGenerator {
             "accumulate" => {
                 let value = value(0)?;
                 let boundary = parameter.map_or(Boundary::InBounds, Parameter::boundary).generate(kernels);
-                Ok(quote!(#kernels::accumulate(&__kernel_context, &(#receiver), &(#value), #boundary)?))
+                Ok(quote! {
+                    #kernels::KernelContextExtension::accumulate(
+                        &__kernel_context, &(#receiver), &(#value), #boundary
+                    )?
+                })
             }
             "atomic_accumulate" => {
                 let value = value(0)?;
@@ -1812,7 +1824,11 @@ impl KernelCodeGenerator {
             }
             "atomic_accumulate_where" => {
                 let (value, mask) = (value(0)?, value(1)?);
-                Ok(quote!(#kernels::masked_atomic_accumulate(&__kernel_context, &(#receiver), &(#value), &(#mask))?))
+                Ok(quote! {
+                    #kernels::KernelContextExtension::masked_atomic_accumulate(
+                        &__kernel_context, &(#receiver), &(#value), &(#mask)
+                    )?
+                })
             }
             _ => Err(syn::Error::new_spanned(call, SLICE_ACCESSES)),
         }
@@ -1829,15 +1845,19 @@ impl KernelCodeGenerator {
     ) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         match method {
-            "window_mask" => Ok(quote!(#kernels::window_mask(&__kernel_context, &(#receiver))?)),
+            "window_mask" => {
+                Ok(quote!(#kernels::KernelContextExtension::window_mask(&__kernel_context, &(#receiver))?))
+            }
             "copy_to" => {
                 let target = self.generate_value(&call.args[0], scope)?;
-                Ok(quote!(#kernels::async_copy(&__kernel_context, &(#receiver), &(#target))?))
+                Ok(quote!(#kernels::KernelContextExtension::async_copy(&__kernel_context, &(#receiver), &(#target))?))
             }
-            "wait" => Ok(quote!(#kernels::wait(&__kernel_context, &(#receiver))?)),
+            "wait" => Ok(quote!(#kernels::KernelContextExtension::wait(&__kernel_context, &(#receiver))?)),
             "dot" => {
                 let right = self.generate_value(&call.args[0], scope)?;
-                Ok(quote!(#kernels::dot(&(#receiver), &(#right))?))
+                Ok(quote! {
+                    #core::Dot::dot(&(#receiver), &(#right), &#core::DotDimensionNumbers::matmul())?
+                })
             }
             "dot_f32" | "dot_into" => {
                 let accumulation_type = if method == "dot_f32" {
@@ -1858,14 +1878,12 @@ impl KernelCodeGenerator {
                 };
                 let right = self.generate_value(&call.args[0], scope)?;
                 Ok(quote! {
-                    __kernel_context.bind(
-                        #core::ArrayIrOperation::from(#core::ArrayOperation::Dot(
-                            #core::DotOperation::matmul()
-                                .with_accumulation_type(#accumulation_type),
-                        )),
-                        ::std::vec![],
-                        &[#receiver, #right],
-                    )?.remove(0)
+                    #core::Dot::dot_with_accumulation_type(
+                        &(#receiver),
+                        &(#right),
+                        &#core::DotDimensionNumbers::matmul(),
+                        #accumulation_type,
+                    )?
                 })
             }
             "reshape" => {
@@ -2092,7 +2110,7 @@ impl KernelCodeGenerator {
         let padding =
             if *convert_padding { self.generate_converted_scalar(element, padding) } else { quote!(#padding) };
         Ok(quote! {
-            #kernels::tile_load::<#element, _>(
+            #kernels::KernelContextExtension::tile_load::<#element>(
                 &__kernel_context,
                 &#source,
                 (#shape).to_vec(),
@@ -2156,7 +2174,7 @@ impl KernelCodeGenerator {
             "zeros" | "ones" => {
                 let helper = format_ident!("{}", helper);
                 let shape = self.generate_shape(&call.args[0], true)?;
-                Ok(quote!(#kernels::#helper::<#element, _>(&__kernel_context, #shape)?))
+                Ok(quote!(#kernels::KernelContextExtension::#helper::<#element>(&__kernel_context, #shape)?))
             }
             "full" => {
                 let shape = self.generate_shape(&call.args[0], true)?;
@@ -2165,24 +2183,28 @@ impl KernelCodeGenerator {
                     return Err(syn::Error::new_spanned(value, "kernel fill values require a scalar literal"));
                 }
                 match element {
-                    None => Ok(quote!(#kernels::full(&__kernel_context, #shape, #value)?)),
-                    Some(element) if is_primitive_type(element) => {
-                        Ok(quote!(#kernels::full::<#element, _>(&__kernel_context, #shape, #value)?))
-                    }
+                    None => Ok(quote!(#kernels::KernelContextExtension::full(&__kernel_context, #shape, #value)?)),
+                    Some(element) if is_primitive_type(element) => Ok(
+                        quote!(#kernels::KernelContextExtension::full::<#element>(&__kernel_context, #shape, #value)?),
+                    ),
                     Some(element) => {
                         let converted = self.generate_converted_scalar(&quote!(#element), value);
-                        Ok(quote!(#kernels::full::<#element, _>(&__kernel_context, #shape, #converted)?))
+                        Ok(quote! {
+                            #kernels::KernelContextExtension::full::<#element>(
+                                &__kernel_context, #shape, #converted
+                            )?
+                        })
                     }
                 }
             }
             "iota" => {
                 let extent = self.generate_shape(&call.args[0], true)?;
-                Ok(quote!(#kernels::iota::<#element, _>(&__kernel_context, [#extent], 0)?))
+                Ok(quote!(#kernels::KernelContextExtension::iota::<#element>(&__kernel_context, [#extent], 0)?))
             }
             "iota_nd" => {
                 let shape = self.generate_shape(&call.args[0], true)?;
                 let axis = self.generate_shape(&call.args[1], true)?;
-                Ok(quote!(#kernels::iota::<#element, _>(&__kernel_context, #shape, #axis)?))
+                Ok(quote!(#kernels::KernelContextExtension::iota::<#element>(&__kernel_context, #shape, #axis)?))
             }
             "scratch" | "scratch_aligned" => {
                 let shape = self.generate_shape(&call.args[0], true)?;
@@ -2190,7 +2212,11 @@ impl KernelCodeGenerator {
                     Some(alignment) => self.generate_shape(alignment, true)?,
                     None => quote!(::core::mem::align_of::<#element>()),
                 };
-                Ok(quote!(#kernels::scratch::<#element, _>(&__kernel_context, #shape, #alignment)?))
+                Ok(quote! {
+                    #kernels::KernelContextExtension::scratch::<#element>(
+                        &__kernel_context, #shape, #alignment
+                    )?
+                })
             }
             "concatenate" => {
                 let syn::Expr::Array(inputs) = unparen(&call.args[0]) else {
@@ -2394,7 +2420,7 @@ impl KernelCodeGenerator {
         if let Some((value, direction, constant)) = dimension {
             let direction = format_ident!("{}", direction);
             return Ok(quote! {
-                #kernels::compare_dimension(
+                #kernels::KernelContextExtension::compare_dimension(
                     &__kernel_context,
                     &(#value),
                     #core::ComparisonDirection::#direction,
@@ -4145,7 +4171,7 @@ mod tests {
         assert_eq!(
             generator().generate_operation().unwrap().to_string(),
             quote! {
-                kernels::__private::tiled_call(
+                kernels::KernelCallOperation::from_tiled_output(
                     &[left.clone(), indices.clone()],
                     __kernel_output_type,
                     2usize,
@@ -4726,7 +4752,7 @@ mod tests {
                 .to_string(),
             quote! {
                 let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
-                    kernels::for_loop(
+                    kernels::KernelContextExtension::for_loop(
                         &__kernel_context,
                         0..kernels::__private::shape_div_ceil(
                             kernels::__private::static_extent(__kernel_left_metadata, 1usize)
@@ -4998,8 +5024,12 @@ mod tests {
                 .unwrap()
                 .tokens
                 .to_string(),
-            quote!(kernels::accumulate(&__kernel_context, &(#alias), &(#state), kernels::BoundaryPolicy::Masked)?)
-                .to_string(),
+            quote! {
+                kernels::KernelContextExtension::accumulate(
+                    &__kernel_context, &(#alias), &(#state), kernels::BoundaryPolicy::Masked
+                )?
+            }
+            .to_string(),
         );
         assert_eq!(
             generator.generate_unscoped_value(&parse_quote!(alias.load()), &aliased).unwrap_err().to_string(),
@@ -5053,25 +5083,29 @@ mod tests {
         let fill = literal("FloatingPoint", "-1.0");
         assert_eq!(
             mapped_call(parse_quote!(left.load_or(-1.0))),
-            Ok(quote!(kernels::masked_load_or(&__kernel_context, &(#left), #fill)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::masked_load_or(&__kernel_context, &(#left), #fill)?)
+                .to_string()),
         );
         let fill = literal("Integer", "0");
         assert_eq!(
             mapped_call(parse_quote!(left.load_where(offset, 0))),
-            Ok(quote!(kernels::masked_load(&__kernel_context, &(#left), &(#offset), #fill)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::masked_load(&__kernel_context, &(#left), &(#offset), #fill)?)
+                .to_string()),
         );
         let fill = literal("FloatingPoint", "-0.5");
         assert_eq!(
             mapped_call(parse_quote!(offset.load_where(state, -0.5))),
-            Ok(quote!(kernels::masked_load(&__kernel_context, &(#offset), &(#state), #fill)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::masked_load(&__kernel_context, &(#offset), &(#state), #fill)?)
+                .to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(left.load_or(0i32))),
-            Ok(quote!(kernels::masked_load_or(&__kernel_context, &(#left), 0i32)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::masked_load_or(&__kernel_context, &(#left), 0i32)?).to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(offset.load_or(0i32))),
-            Ok(quote!(kernels::masked_load_or(&__kernel_context, &(#offset), 0i32)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::masked_load_or(&__kernel_context, &(#offset), 0i32)?)
+                .to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(output.store(state))),
@@ -5079,28 +5113,42 @@ mod tests {
         );
         assert_eq!(
             mapped_call(parse_quote!(output.store_where(state, offset))),
-            Ok(quote!(kernels::masked_store(&__kernel_context, &(#output), &(#state), &(#offset))?).to_string()),
+            Ok(quote! {
+                kernels::KernelContextExtension::masked_store(
+                    &__kernel_context, &(#output), &(#state), &(#offset)
+                )?
+            }
+            .to_string()),
         );
         let fill = literal("FloatingPoint", "1.5");
         assert_eq!(
             mapped_call(parse_quote!(state.swap_where(output, offset, 1.5))),
-            Ok(quote!(kernels::masked_swap(&__kernel_context, &(#state), &(#output), &(#offset), #fill)?).to_string()),
+            Ok(quote! {
+                kernels::KernelContextExtension::masked_swap(
+                    &__kernel_context, &(#state), &(#output), &(#offset), #fill
+                )?
+            }
+            .to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(left.window_mask())),
-            Ok(quote!(kernels::window_mask(&__kernel_context, &(#left))?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::window_mask(&__kernel_context, &(#left))?).to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(left.accumulate(state))),
             Ok(quote! {
-                kernels::accumulate(&__kernel_context, &(#left), &(#state), kernels::BoundaryPolicy::Masked)?
+                kernels::KernelContextExtension::accumulate(
+                    &__kernel_context, &(#left), &(#state), kernels::BoundaryPolicy::Masked
+                )?
             }
             .to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(offset.accumulate(state))),
             Ok(quote! {
-                kernels::accumulate(&__kernel_context, &(#offset), &(#state), kernels::BoundaryPolicy::InBounds)?
+                kernels::KernelContextExtension::accumulate(
+                    &__kernel_context, &(#offset), &(#state), kernels::BoundaryPolicy::InBounds
+                )?
             }
             .to_string()),
         );
@@ -5122,7 +5170,9 @@ mod tests {
         assert_eq!(
             mapped_call(parse_quote!(state.atomic_accumulate_where(output, offset))),
             Ok(quote! {
-                kernels::masked_atomic_accumulate(&__kernel_context, &(#state), &(#output), &(#offset))?
+                kernels::KernelContextExtension::masked_atomic_accumulate(
+                    &__kernel_context, &(#state), &(#output), &(#offset)
+                )?
             }
             .to_string()),
         );
@@ -5196,7 +5246,7 @@ mod tests {
         assert_eq!(
             access(parse_quote!(head.accumulate(accumulator))),
             Ok(quote! {
-                kernels::accumulate(
+                kernels::KernelContextExtension::accumulate(
                     &__kernel_context, &(#reference), &(#accumulator), kernels::BoundaryPolicy::InBounds
                 )?
             }
@@ -5215,17 +5265,25 @@ mod tests {
         let fill = quote!(kernels::__private::ScalarLiteral::Integer("-1"));
         assert_eq!(
             access(parse_quote!(head.load_or(-1))),
-            Ok(quote!(kernels::masked_load_or(&__kernel_context, &(#reference), #fill)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::masked_load_or(&__kernel_context, &(#reference), #fill)?)
+                .to_string()),
         );
         let mask = scoped(quote!(indices.clone()));
         assert_eq!(
             access(parse_quote!(head.store_where(accumulator, indices))),
-            Ok(quote!(kernels::masked_store(&__kernel_context, &(#reference), &(#accumulator), &(#mask))?).to_string()),
+            Ok(quote! {
+                kernels::KernelContextExtension::masked_store(
+                    &__kernel_context, &(#reference), &(#accumulator), &(#mask)
+                )?
+            }
+            .to_string()),
         );
         assert_eq!(
             access(parse_quote!(head.atomic_accumulate_where(accumulator, indices))),
             Ok(quote! {
-                kernels::masked_atomic_accumulate(&__kernel_context, &(#reference), &(#accumulator), &(#mask))?
+                kernels::KernelContextExtension::masked_atomic_accumulate(
+                    &__kernel_context, &(#reference), &(#accumulator), &(#mask)
+                )?
             }
             .to_string()),
         );
@@ -5244,37 +5302,43 @@ mod tests {
         // Asynchronous copies and their completion.
         assert_eq!(
             mapped_call(parse_quote!(left.copy_to(state))),
-            Ok(quote!(kernels::async_copy(&__kernel_context, &(#left), &(#state))?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::async_copy(&__kernel_context, &(#left), &(#state))?)
+                .to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(offset.wait())),
-            Ok(quote!(kernels::wait(&__kernel_context, &(#offset))?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::wait(&__kernel_context, &(#offset))?).to_string()),
+        );
+
+        assert_eq!(
+            mapped_call(parse_quote!(left.dot(state))),
+            Ok(quote! {
+                kernels::__private::core::Dot::dot(
+                    &(#left), &(#state), &kernels::__private::core::DotDimensionNumbers::matmul()
+                )?
+            }
+            .to_string()),
         );
 
         // An explicit accumulation type is resolved in the kernel's module. The shorthand names the data type.
-        let dot = |data_type: TokenStream| {
+        let dot_with_accumulation_type = |data_type: TokenStream| {
             quote! {
-                __kernel_context.bind(
-                    kernels::__private::core::ArrayIrOperation::from(kernels::__private::core::ArrayOperation::Dot(
-                        kernels::__private::core::DotOperation::matmul().with_accumulation_type(#data_type),
-                    )),
-                    ::std::vec![],
-                    &[#left, #state],
-                )?.remove(0)
+                kernels::__private::core::Dot::dot_with_accumulation_type(
+                    &(#left),
+                    &(#state),
+                    &kernels::__private::core::DotDimensionNumbers::matmul(),
+                    #data_type,
+                )?
             }
             .to_string()
         };
         assert_eq!(
-            mapped_call(parse_quote!(left.dot(state))),
-            Ok(quote!(kernels::dot(&(#left), &(#state))?).to_string())
-        );
-        assert_eq!(
             mapped_call(parse_quote!(left.dot_f32(state))),
-            Ok(dot(quote!(kernels::__private::core::DataType::F32)))
+            Ok(dot_with_accumulation_type(quote!(kernels::__private::core::DataType::F32))),
         );
         assert_eq!(
             mapped_call(parse_quote!(left.dot_into::<Element>(state))),
-            Ok(dot(quote!(<Element as kernels::__private::core::ArrayElement>::data_type()))),
+            Ok(dot_with_accumulation_type(quote!(<Element as kernels::__private::core::ArrayElement>::data_type()))),
         );
 
         assert_eq!(
@@ -5376,7 +5440,7 @@ mod tests {
         assert_eq!(
             load(parse_quote!(tiles.load([indices, 1]))),
             Ok(quote! {
-                kernels::tile_load::<::core::primitive::f32, _>(
+                kernels::KernelContextExtension::tile_load::<::core::primitive::f32>(
                     &__kernel_context,
                     &left,
                     ([8, 32]).to_vec(),
@@ -5409,32 +5473,32 @@ mod tests {
         };
         assert_eq!(
             call(parse_quote!(zeros::<Element>([8, indices.shape()[0]]))),
-            Ok(quote!(kernels::zeros::<Element, _>(&__kernel_context, [8, #extent])?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::zeros::<Element>(&__kernel_context, [8, #extent])?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(ones::<f32>([8]))),
-            Ok(quote!(kernels::ones::<f32, _>(&__kernel_context, [8])?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::ones::<f32>(&__kernel_context, [8])?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(full([8], -2.0f32))),
-            Ok(quote!(kernels::full(&__kernel_context, [8], -2.0f32)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::full(&__kernel_context, [8], -2.0f32)?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(full::<f32>([8], 2.0))),
-            Ok(quote!(kernels::full::<f32, _>(&__kernel_context, [8], 2.0)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::full::<f32>(&__kernel_context, [8], 2.0)?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(iota::<i32>(indices.shape()[0]))),
-            Ok(quote!(kernels::iota::<i32, _>(&__kernel_context, [#extent], 0)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::iota::<i32>(&__kernel_context, [#extent], 0)?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(iota_nd::<i32>([4, indices.shape()[0]], 1))),
-            Ok(quote!(kernels::iota::<i32, _>(&__kernel_context, [4, #extent], 1)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::iota::<i32>(&__kernel_context, [4, #extent], 1)?).to_string()),
         );
         let converted = generator.generate_converted_scalar(&quote!(bf16), &parse_quote!(0.5));
         assert_eq!(
             call(parse_quote!(full::<bf16>([8], 0.5))),
-            Ok(quote!(kernels::full::<bf16, _>(&__kernel_context, [8], #converted)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::full::<bf16>(&__kernel_context, [8], #converted)?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(concatenate([], 0))).unwrap_err(),
@@ -5446,11 +5510,16 @@ mod tests {
         );
         assert_eq!(
             call(parse_quote!(scratch::<f32>([8]))),
-            Ok(quote!(kernels::scratch::<f32, _>(&__kernel_context, [8], ::core::mem::align_of::<f32>())?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::scratch::<f32>(
+                &__kernel_context,
+                [8],
+                ::core::mem::align_of::<f32>()
+            )?)
+            .to_string()),
         );
         assert_eq!(
             call(parse_quote!(scratch_aligned::<f32>([8], 64))),
-            Ok(quote!(kernels::scratch::<f32, _>(&__kernel_context, [8], 64)?).to_string()),
+            Ok(quote!(kernels::KernelContextExtension::scratch::<f32>(&__kernel_context, [8], 64)?).to_string()),
         );
         let indices = scoped(quote!(indices.clone()));
         let left = scoped(quote!(left.clone()));
@@ -5643,7 +5712,7 @@ mod tests {
         // on the left reverses the comparison direction.
         let dimension = |direction: TokenStream, constant: usize| {
             quote! {
-                kernels::compare_dimension(
+                kernels::KernelContextExtension::compare_dimension(
                     &__kernel_context,
                     &(#k),
                     kernels::__private::core::ComparisonDirection::#direction,

@@ -16,7 +16,7 @@
 //! outside that intersection. A [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) returns the validity mask
 //! itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or a
 //! reference swap of a window in global memory lowers only when its old value is dead (i.e., when it is a
-//! [`KernelSwapLowering::Store`](ryft_kernels::KernelSwapLowering::Store)), as a store. A reference add update loads
+//! [`KernelSwapLowering::Store`]), as a store. A reference add update loads
 //! its window under the validity mask, adds the update, and stores the sum through the same pointers under the same
 //! mask. A reference atomic add update is one masked `tt.atomic_rmw fadd` with `acq_rel` semantics at `gpu` scope,
 //! and a scalar update of either is broadcast to the window.
@@ -2089,9 +2089,8 @@ mod tests {
         WhileOperation,
     };
     use ryft_kernels::{
-        BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition,
-        KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation, masked_load, masked_load_or,
-        masked_store, masked_swap, window_mask,
+        BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension,
+        KernelDefinition, KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::CmpiOperation;
@@ -4795,7 +4794,7 @@ mod tests {
             (ArrayType::new_static(DataType::F32, [3]), KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
         ]);
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-            references[1].write(&masked_load_or(references[0].context(), &references[0], -1f32)?)
+            references[1].write(&references[0].context().masked_load_or(&references[0], -1f32)?)
         })
         .unwrap();
         assert_eq!(
@@ -4917,7 +4916,7 @@ mod tests {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5f32; 3])?))?;
             let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true; 3])?))?;
-            masked_store(context, &references[0], &value, &mask)
+            context.masked_store(&references[0], &value, &mask)
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![5f32, 5.0]).unwrap()]));
@@ -4997,7 +4996,7 @@ mod tests {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5f32; 3])?))?;
             let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true; 3])?))?;
-            masked_swap(context, &references[0], &value, &mask, -1f32)?;
+            context.masked_swap(&references[0], &value, &mask, -1f32)?;
             Ok(())
         })
         .unwrap();
@@ -5080,9 +5079,9 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5f32; 3])?))?;
-            let mask = window_mask(context, &references[0])?;
-            masked_store(context, &references[0], &value, &mask)?;
-            let previous = masked_swap(context, &references[0], &value, &mask, -1f32)?;
+            let mask = context.window_mask(&references[0])?;
+            context.masked_store(&references[0], &value, &mask)?;
+            let previous = context.masked_swap(&references[0], &value, &mask, -1f32)?;
             references[1].write(&previous)
         })
         .unwrap();
@@ -5293,8 +5292,8 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5f32; 3])?))?;
-            let mask = window_mask(context, &references[0])?;
-            masked_store(context, &references[0], &value, &mask)
+            let mask = context.window_mask(&references[0])?;
+            context.masked_store(&references[0], &value, &mask)
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![5f32, 5.0]).unwrap()]));
@@ -5397,7 +5396,7 @@ mod tests {
             let context = references[0].context();
             let threshold = context.lift(ArrayIrValue::Array(Array::scalar(0f32)?))?;
             let mask = references[1].read()?.compare(&threshold, ComparisonDirection::GreaterThan)?;
-            references[2].write(&masked_load(context, &references[0], &mask, 0f32)?)
+            references[2].write(&context.masked_load(&references[0], &mask, 0f32)?)
         })
         .unwrap();
         assert_eq!(

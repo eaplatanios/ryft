@@ -449,7 +449,7 @@ impl<
 /// implement this capability for every universe with reference members (e.g., [`ArrayIrType`]), concrete array IR
 /// values implement it for [`ArrayIrType`], their projected reference members implement it for
 /// [`ReferenceType<ArrayType>`](crate::ReferenceType), and [`ReferenceView`](crate::ReferenceView)s implement it for
-/// the [`ReferenceType`](crate::ReferenceType) of their referent.
+/// the [`ReferenceType`] of their referent.
 #[capability]
 pub trait ReferenceAddUpdate<
     Transform: ReferenceTransform,

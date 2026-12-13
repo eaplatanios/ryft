@@ -349,7 +349,7 @@ pub trait Operation<'o, 'c: 'o, 't: 'c>: Sized {
     ///
     /// Examples include:
     ///
-    ///   - debug information (e.g., [`LocationAttributeRef`](crate::LocationAttributeRef)s),
+    ///   - debug information (e.g., [`LocationAttributeRef`]s),
     ///   - optimization hints that do not change semantics,
     ///   - analysis results stored as attributes, and
     ///   - custom metadata added by specific passes.

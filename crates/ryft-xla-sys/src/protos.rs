@@ -3356,11 +3356,9 @@ pub struct ExecutableCompilationOptions {
     /// increase compilation time by increasing the resulting HLO size. Setting `optimization_level` to
     /// [`EffortLevel::EffortO1`] or above will lead to the following behavior:
     ///
-    ///   - Collectives commonly used for data-parallel communication will be pipelined. This behavior can also be
-    ///     steered in a more granular way by using the following flags:
-    ///     - [`DebugOptions::xla_gpu_enable_pipelined_all_gather`]
-    ///     - [`DebugOptions::xla_gpu_enable_pipelined_all_reduce`]
-    ///     - [`DebugOptions::xla_gpu_enable_pipelined_reduce_scatter`]
+    ///   - Collectives commonly used for data-parallel communication are pipelined. To override this
+    ///     behavior, set the [`CollectivePipeliningMode`] for [`DebugOptions::xla_gpu_pipeline_all_gather`],
+    ///     [`DebugOptions::xla_gpu_pipeline_all_reduce`], or [`DebugOptions::xla_gpu_pipeline_reduce_scatter`].
     ///   - Unrolling while loops by a factor of two, breaking down the loop-barrier potentially leading to better
     ///     compute-communication overlap and fewer copies (also controllable via
     ///     [`DebugOptions::xla_gpu_enable_while_loop_double_buffering`]).

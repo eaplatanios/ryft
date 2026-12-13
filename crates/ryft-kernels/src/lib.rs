@@ -107,13 +107,19 @@
 //! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value.
 //! `output.store(value)` writes the window of the current program, while `load_where`, `store_where`, `swap_where`,
 //! `atomic_accumulate_where`, `scratch`, `scratch_aligned`, `copy_to`, and `wait` express masked accesses, local
-//! scratch allocations, and asynchronous copies. [`zeros`], [`ones`], [`full`], [`iota`], [`dot`] (e.g., `dot_f32` and
-//! `dot_into::<T>`), reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape operations (e.g.,
-//! `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array operations, and bounded
-//! `for` loops and `if` statements and expressions stage canonical control flow rather than host callbacks. The macro
-//! rejects syntax outside its subset with diagnostics at the offending tokens, whereas some other mistakes (e.g., a
-//! `tile_index` pattern whose binding count differs from the rank of the grid) are reported when the definition is
-//! built.
+//! scratch allocations, and asynchronous copies.
+//!
+//! The `dot`, `dot_f32`, and `dot_into::<T>` functions use [`Dot`](ryft_core::Dot) with
+//! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). They contract axis 1 of the left-hand
+//! side input with axis 0 of the right-hand side input, preserving all other axes in input order. For example,
+//! `[M, K, B] × [K, N]` produces `[M, B, N]`. Explicit builders can use [`Dot::dot`](ryft_core::Dot::dot)
+//! to specify other contracting axes or batching axes.
+//!
+//! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
+//! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
+//! operations. Bounded `for` loops and `if` statements and expressions stage canonical control flow. The macro rejects
+//! syntax outside its subset with diagnostics at the offending tokens. Some other mistakes (e.g., a `tile_index`
+//! pattern whose binding count differs from the rank of the grid) are reported when the definition is built.
 //!
 //! The following kernel adds two vectors of 5 elements in tiles of 2 elements, so its grid has 3 programs and the tile
 //! of the last program extends past the end of both vectors. Its loads fill the missing element with the padding value,
@@ -203,18 +209,16 @@
 //! ```
 //!
 //! [`KernelDefinition::trace`] gives explicit control over the [`Grid`], the [`KernelParameter`]s, and their
-//! [`BlockMapping`]s, and the functions of [`authoring`] stage the same operations that the macro uses.
+//! [`BlockMapping`]s, and [`KernelContextExtension`] stages the same operations that the macro uses.
 //! [`KernelCallOperation::from_windows`] constructs a call from a grid and one [`ParameterWindow`] per parameter.
 //! It builds the mapping programs from block indices or element starts expressed as [`MappingExpression`]s over
 //! the grid coordinates and scalar prefetch values. Within a body, [`WindowMaskOperation`] identifies the valid
-//! elements of a window. A [`MaskedStoreOperation`] under that mask initializes a masked output window completely. The
-//! [`indexing`] and [`memory`] modules also provide dynamically positioned tile loads and stores, scratch storage,
-//! masked loads, swaps, and atomic updates, and asynchronous copies, which [`tile_load`], [`tile_store`],
-//! [`masked_load`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`], [`window_mask`], [`accumulate`],
-//! [`scratch`], [`async_copy`], and [`wait`] stage over both root references and
-//! [`ReferenceView`](ryft_core::ReferenceView)s. A [`KernelExtension`] adds operations specific to a target whose
-//! semantics an adapter owns. Its asynchronous producers, commits, and waits each declare their
-//! [`KernelExtensionCompletionProtocol`] in their [`KernelExtensionMemorySemantics`].
+//! elements of a window. A [`MaskedStoreOperation`] under that mask initializes a masked output window completely.
+//! The [`indexing`] and [`memory`] modules also provide dynamically positioned tile loads and stores, scratch
+//! storage, masked loads, swaps, atomic updates, and asynchronous copies. The tile and memory functions of
+//! [`KernelContextExtension`] accept both root references and [`ReferenceView`](ryft_core::ReferenceView)s.
+//! A [`KernelExtension`] adds target-specific operations whose semantics an adapter owns. Its asynchronous producers,
+//! commits, and waits declare a [`KernelExtensionCompletionProtocol`] in their [`KernelExtensionMemorySemantics`].
 //!
 //! # Qualification and Execution Bounds
 //!
@@ -286,10 +290,8 @@ pub mod transforms;
 pub mod validation;
 
 pub use authoring::{
-    KernelCall, KernelCallContext, KernelCallOperationFamily, KernelFill, KernelReferenceTarget, MappingExpression,
-    ParameterWindow, accumulate, async_copy, compare_dimension, dot, for_loop, full, iota, masked_atomic_accumulate,
-    masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch, tile_load, tile_store,
-    wait, window_mask, zeros,
+    KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill,
+    KernelReferenceTarget, MappingExpression, ParameterWindow, reference_slice,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
@@ -331,12 +333,11 @@ pub use validation::{
 /// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
 /// cannot see which path its caller uses to reach other crates. Generated callables and `definition` functions also
 /// call the checked shape metadata helpers (i.e., [`static_extent`](authoring::static_extent),
-/// [`shape_div_ceil`](authoring::shape_div_ceil), and [`shape_arithmetic`](authoring::shape_arithmetic)), the tiled
-/// kernel call constructor [`tiled_call`](authoring::tiled_call), and the conversion methods of
-/// [`ScalarLiteral`](authoring::ScalarLiteral) for unsuffixed numeric literals.
+/// [`shape_div_ceil`](authoring::shape_div_ceil), and [`shape_arithmetic`](authoring::shape_arithmetic)) and the
+/// conversion functions of [`ScalarLiteral`](authoring::ScalarLiteral) for unsuffixed numeric literals.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
-    pub use crate::authoring::{ScalarLiteral, shape_arithmetic, shape_div_ceil, static_extent, tiled_call};
+    pub use crate::authoring::{ScalarLiteral, shape_arithmetic, shape_div_ceil, static_extent};
 }

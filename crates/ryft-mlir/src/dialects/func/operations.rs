@@ -37,7 +37,7 @@ pub trait CallOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
         self.operand_values().collect()
     }
 
-    /// Returns the value of the `no_inline` [`Attribute`] for this [`Operation`]. If `true`, then the compiler will be
+    /// Checks whether this [`Operation`] has the `no_inline` [`Attribute`](crate::Attribute). If set, the compiler is
     /// instructed to not inline the body of the underlying function in this function call, even if inlining would
     /// otherwise be beneficial from an optimization perspective.
     fn no_inline(&self) -> bool {
@@ -61,15 +61,15 @@ impl<'o, 'c: 'o, 't: 'c> Call<'o, 'c, 't> for CallOperationRef<'o, 'c, 't> {
     }
 }
 
-/// Structured representation of the operands, results, and [`Attribute`]s that are attached to a [`CallOperation`].
+/// Operands, results, and [`Attribute`](crate::Attribute)s of a [`CallOperation`].
 /// This struct can be used to construct [`CallOperation`]s via [`call`] and provides a [`Default`] implementation
 /// making [`CallOperation`] construction more ergonomic.
 #[derive(Default)]
 pub struct CallProperties<'v, 'c, 't, 's> {
-    /// [`Vec`] that contains the [`Value`]s of the [`Call`] arguments along with any [`Attribute`]s they may have.
+    /// [`Vec`] of the [`Value`]s of the [`Call`] arguments and their [`Attribute`](crate::Attribute)s.
     pub arguments: Vec<ValueAndAttributes<'v, 'c, 't, 's>>,
 
-    /// [`Vec`] that contains the [`Type`]s of the [`Call`] results along with any [`Attribute`]s they may have.
+    /// [`Vec`] of the [`Type`]s of the [`Call`] results and their [`Attribute`](crate::Attribute)s.
     pub results: Vec<TypeAndAttributes<'c, 't, 's>>,
 
     /// Refer to [`CallOperation::no_inline`] for information on this property.
@@ -172,10 +172,10 @@ impl<'o, 'c: 'o, 't: 'c> Call<'o, 'c, 't> for CallIndirectOperationRef<'o, 'c, '
 /// [`CallIndirectOperation`] construction more ergonomic.
 #[derive(Default)]
 pub struct CallIndirectProperties<'v, 'c, 't, 's> {
-    /// [`Vec`] that contains the [`Value`]s of the [`Call`] arguments along with any [`Attribute`]s they may have.
+    /// [`Vec`] of the [`Value`]s of the [`Call`] arguments and their [`Attribute`](crate::Attribute)s.
     pub arguments: Vec<ValueAndAttributes<'v, 'c, 't, 's>>,
 
-    /// [`Vec`] that contains the [`Type`]s of the [`Call`] results along with any [`Attribute`]s they may have.
+    /// [`Vec`] of the [`Type`]s of the [`Call`] results and their [`Attribute`](crate::Attribute)s.
     pub results: Vec<TypeAndAttributes<'c, 't, 's>>,
 }
 
@@ -215,7 +215,7 @@ pub fn call_indirect<'f, 'v, 'c: 'f + 'v, 't: 'c, 's, C: Value<'f, 'c, 't>, L: L
     })
 }
 
-/// Name of the [`Attribute`] that is used to store [`ConstantOperation::function`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`ConstantOperation::function`].
 pub const FUNCTION_CONSTANT_VALUE_ATTRIBUTE: &str = "value";
 
 /// [`Operation`] that produces an [SSA](https://en.wikipedia.org/wiki/Static_single-assignment_form) value from a
@@ -287,17 +287,17 @@ pub fn constant<
         })
 }
 
-/// Name of the [`Attribute`] that is used to store [`FuncOperation::no_inline`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`FuncOperation::no_inline`].
 pub const FUNCTION_NO_INLINE_ATTRIBUTE: &str = "no_inline";
 
-/// Name of the [`Attribute`] that is used to store [`FuncOperation::llvm_emit_c_interface`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`FuncOperation::llvm_emit_c_interface`].
 pub const FUNCTION_LLVM_EMIT_C_INTERFACE_ATTRIBUTE: &str = "llvm.emit_c_interface";
 
 /// [`Operation`] that contains a single [SSACFG](https://mlir.llvm.org/docs/LangRef/#control-flow-and-ssacfg-regions)
 /// [`Region`](crate::Region), has a name, and that is a [`Function`](crate::Function). [`Operation`]s within the
 /// underlying region are not allowed to capture values defined outside of that region (i.e., [`FuncOperation`]s are
 /// [`IsolatedFromAbove`](crate::IsolatedFromAbove)). All external references must use function arguments or
-/// [`Attribute`]s that establish a symbolic connection (e.g., symbols referenced by name via a
+/// [`Attribute`](crate::Attribute)s that establish a symbolic connection (e.g., symbols referenced by name via a
 /// [`FlatSymbolRefAttributeRef`]). _External_ function declarations (used when referring to functions that are declared
 /// in some other [`Module`](crate::Module)) are also supported. They are represented as [`FuncOperation`]s with no
 /// body. While the MLIR textual representation provides a nice inline syntax for function arguments, they are
@@ -332,14 +332,14 @@ pub const FUNCTION_LLVM_EMIT_C_INTERFACE_ATTRIBUTE: &str = "llvm.emit_c_interfac
 /// Refer to the [official MLIR documentation](https://mlir.llvm.org/docs/Dialects/Func/#funcfunc-funcfuncop)
 /// for more information.
 pub trait FuncOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
-    /// Returns the value of the `no_inline` [`Attribute`] for this [`Operation`]. If `true`, then the compiler will be
+    /// Checks whether this [`Operation`] has the `no_inline` [`Attribute`](crate::Attribute). If set, the compiler is
     /// instructed to not inline this function into its call sites, even if inlining would otherwise be beneficial from
     /// an optimization perspective.
     fn no_inline(&self) -> bool {
         self.has_attribute(FUNCTION_NO_INLINE_ATTRIBUTE)
     }
 
-    /// Returns the value of the `llvm.emit_c_interface` [`Attribute`] for this [`Operation`]. If `true`, the
+    /// Checks whether this [`Operation`] has the `llvm.emit_c_interface` [`Attribute`](crate::Attribute). If set, the
     /// MLIR-to-LLVM lowering process will also generate a C-compatible wrapper function for the annotated function
     /// (i.e., a wrapper function which can be called from C code). This is sometimes needed because MLIR functions
     /// often use calling conventions that are not C-compatible. The generated C wrapper function handles the marshaling
@@ -362,14 +362,14 @@ mlir_op_trait!(Func, HasCallableArgumentAndResultAttributes);
 mlir_op_trait!(Func, IsolatedFromAbove);
 mlir_op_trait!(Func, Symbol);
 
-/// Structured representation of the [`Attribute`]s that are attached to a [`FuncOperation`]. This struct can be used
+/// [`Attribute`](crate::Attribute)s attached to a [`FuncOperation`]. This struct can be used
 /// to construct [`FuncOperation`]s via [`func`] and provides a [`Default`] implementation making [`FuncOperation`]
 /// construction more ergonomic.
 pub struct FuncAttributes<'c, 't, 's> {
-    /// [`Vec`] that contains the [`Type`]s of the function arguments along with any [`Attribute`]s they may have.
+    /// [`Vec`] of the [`Type`]s of the function arguments and their [`Attribute`](crate::Attribute)s.
     pub arguments: Vec<TypeAndAttributes<'c, 't, 's>>,
 
-    /// [`Vec`] that contains the [`Type`]s of the function results along with any [`Attribute`]s they may have.
+    /// [`Vec`] of the [`Type`]s of the function results and their [`Attribute`](crate::Attribute)s.
     pub results: Vec<TypeAndAttributes<'c, 't, 's>>,
 
     /// [`SymbolVisibility`] for the function. Refer to [`Symbol::symbol_visibility`](crate::Symbol::symbol_visibility)
@@ -382,7 +382,7 @@ pub struct FuncAttributes<'c, 't, 's> {
     /// Refer to [`FuncOperation::llvm_emit_c_interface`] for information on this property.
     pub llvm_emit_c_interface: bool,
 
-    /// Map from names to custom [`Attribute`]s for the function.
+    /// Map from names to custom [`Attribute`](crate::Attribute)s for the function.
     pub other_attributes: HashMap<&'c str, AttributeRef<'c, 't>>,
 }
 

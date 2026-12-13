@@ -1,9 +1,9 @@
-//! cuDNN fused attention implementations of the named attention definitions. The named attention definitions, which
-//! [`AttentionKey`] identifies, carry their portable bodies, which every backend can lower. On CUDA targets, this
-//! module replaces eligible calls with cuDNN's fused multi-head attention custom calls, which
-//! [`FusedAttention::for_call`] selects from the decoded key and the boundary of each call. This module owns only
-//! the fused kernels' eligibility, physical bound materialization, ABI configuration, and output refinement. The
-//! attention mathematics (e.g., grouped head expansion, masking, and softmax) remain exclusively in the core bodies.
+//! cuDNN fused attention implementations of the named attention definitions. Each definition identified by an
+//! [`AttentionKey`] carries a portable body that every backend can lower. On CUDA targets, this module uses the
+//! decoded key and the boundary of each eligible call to select a cuDNN fused multi-head attention custom call.
+//! This module owns only the fused kernels' eligibility, physical bound materialization, ABI configuration, and
+//! output refinement. The attention mathematics (e.g., grouped head expansion, masking, and softmax) remain
+//! exclusively in the core bodies.
 
 use std::sync::Arc;
 

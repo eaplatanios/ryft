@@ -176,7 +176,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RecursivePartialEvaluationDriver<'_
     ///   - `region`: Source region containing the instruction and its reference identities.
     ///   - `instruction_index`: Instruction index within the source region.
     ///   - `operation`: Operation of the instruction with its type identities renamed for this replay (refer to
-    ///     [`ReplayTypeIdentities::instruction_renaming`](crate::ReplayTypeIdentities::instruction_renaming)).
+    ///     [`instruction_renaming`](crate::interpretation::ReplayTypeIdentities::instruction_renaming)).
     ///     The source instruction at `instruction_index` still drives the effect and reference analysis.
     ///   - `inputs`: Partially evaluated instruction inputs in source input order.
     ///   - `deferred_instructions`: Source instructions explicitly required to remain residual, including allocations

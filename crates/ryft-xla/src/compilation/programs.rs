@@ -870,8 +870,8 @@ impl InvocationMetadata {
         &self.logical_committed_outputs
     }
 
-    /// Returns the number of leading program inputs supplied by the staged capture table, followed by the hidden
-    /// inputs that carry [`LoweredProgram::session_constants`].
+    /// Returns the number of leading [logical inputs](Self::logical_input_types) reserved for captures. These
+    /// include values from the staged capture table followed by hidden inputs for session constants.
     #[inline]
     pub fn capture_count(&self) -> usize {
         self.capture_count

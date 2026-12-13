@@ -508,10 +508,10 @@ impl DimensionArithmetic {
     }
 }
 
-/// Registers the [`ASSERT_CUSTOM_CALL_TARGET`] handler with the plugin backing `client`. Registration is lazy and
-/// repeated for each session. XLA accepts re-registration of an identical handler, so no process-global bookkeeping is
-/// needed. The CPU handler reads its operands from host memory. The CUDA and ROCm handlers copy them to the host
-/// through the invocation's CUDA or HIP stream before applying the same validation and diagnostic logic.
+/// Registers the `ryft.assert` handler with the plugin backing `client`. Registration is lazy and repeated for each
+/// session. XLA accepts re-registration of an identical handler, so no process-global bookkeeping is needed. The CPU
+/// handler reads its operands from host memory. The CUDA and ROCm handlers copy them to the host through the
+/// invocation's CUDA or HIP stream before applying the same validation and diagnostic logic.
 pub fn ensure_assertion_handler_is_registered(client: &Client<'_>) -> Result<(), Error> {
     let platform_name = client.platform_name()?.into_owned();
 

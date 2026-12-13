@@ -105,9 +105,6 @@ use crate::programs::{
 };
 use crate::tracing::{Tracer, TracingContext, TracingScope};
 
-#[cfg(doc)]
-use crate::operations::Composite;
-
 /// Represents batching-related errors.
 ///
 /// [`BatchingError`] and [`ProgramError`] deliberately form a conversion cycle in which each type
@@ -2398,23 +2395,26 @@ impl<C: Context, P: BatchingPolicy<C>> BatchingContext<C, P> {
     }
 }
 
-/// Checks on sample values whether the batching rule behind `function` depends on its input batch axes
-/// beyond computing the batched function, which is what decides between [`Composite::with_batching`] and
-/// [`Composite::with_broadcast_sensitive_batching`] (the former is exact only for rules that do not). The function is
-/// batched once at `input_batch_axes`, and then once for each replicated input leaf with that leaf broadcast along the
-/// batch instead. Every batched output is mapped at axis `0`, and the outputs of each broadcast batch are compared with
-/// those of the first batch by `equivalence_fn` (e.g., exact equality, or equality within a numerical tolerance for a
-/// rule that uses a different but equivalent algorithm). This is the batching counterpart of
-/// [`check_gradient!`](crate::check_gradient): it observes the rule only through the
+/// Checks on sample values whether the batching rule behind `function` depends on its
+/// input batch axes beyond computing the batched function, which is what decides between
+/// [`Composite::with_batching`](crate::Composite::with_batching) and
+/// [`Composite::with_broadcast_sensitive_batching`](crate::Composite::with_broadcast_sensitive_batching) (the former
+/// is exact only for rules that do not). The function is batched once at `input_batch_axes`, and then once for each
+/// replicated input leaf with that leaf broadcast along the batch instead. Every batched output is mapped at axis `0`,
+/// and the outputs of each broadcast batch are compared with those of the first batch by `equivalence_fn` (e.g., exact
+/// equality, or equality within a numerical tolerance for a rule that uses a different but equivalent algorithm). This
+/// is the batching counterpart of [`check_gradient!`](crate::check_gradient): it observes the rule only through the
 /// public [`batch`] transform.
 ///
 /// Passing the check on samples does not prove that the rule is independent of its axes, but failing it proves that it
 /// is not, in which case the function's derivatives batched with a replicated primal whose tangent is mapped require
-/// [`Composite::with_broadcast_sensitive_batching`] to be the per-item derivatives of its batched primal.
+/// [`Composite::with_broadcast_sensitive_batching`](crate::Composite::with_broadcast_sensitive_batching) to be the
+/// per-item derivatives of its batched primal.
 ///
 /// # Parameters
 ///
-///   - `function`: Function to batch, which typically calls a [`Composite`] with a custom batching rule.
+///   - `function`: Function to batch, which typically calls a [`Composite`](crate::Composite) with a custom batching
+///     rule.
 ///   - `input`: Sample input of `function`, with every mapped leaf packed along its batch axis.
 ///   - `input_batch_axes`: Batch axis of each input leaf, with the structure of `input`.
 ///   - `batch_axis`: Batch axis specification passed to every [`batch`] call. It must supply the batch extent when

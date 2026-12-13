@@ -9,9 +9,6 @@ use crate::partial::values::{PartialEvaluationInput, PartialEvaluationOutput, Pa
 use crate::programs::{Operation, Program, ProgramError, RegionRef, Type, Typed, Value};
 use crate::tracing::TracingContext;
 
-#[cfg(doc)]
-use crate::programs::ProgramBuilder;
-
 /// Result of partially evaluating a [`Program`] against a known-side [`Context`]. The residual program operates in
 /// the *staged constant* space `C::Constant`, while the feeders that connect it to the known side flow as `C::Value`s.
 /// Under an eager known-side context the two coincide and every [`PartialEvaluationInput::Known`] carries a concrete
@@ -200,20 +197,20 @@ where
     /// trace.
     ///
     /// Partial evaluation classifies each [`Atom`](crate::Atom) as *known* (i.e., computable _now_ from the provided
-    /// values) or *unknown* (i.e., dependent on a runtime input), folds the known subcomputation away, and carves the
+    /// values) or _unknown_ (i.e., dependent on a runtime input), folds the known subcomputation away, and carves the
     /// remaining unknown subcomputation into a residual [`Program`] that consumes the unknown inputs plus the known
     /// values it needs. During partial evaluation, each instruction is first offered to its own
     /// [`PartiallyEvaluatableOperation::partially_evaluate`] implementation, which may override the default behavior.
     /// For example, a `condition` with a concretizable known predicate calls
     /// [`partially_evaluate_region`](crate::PartialEvaluationDriver::partially_evaluate_region) to inline its selected
     /// branch through the branch's guarded entry in place of the operation, so that the condition disappears from the
-    /// residual program. Building the residual program with a [`ProgramBuilder`] (rather than projecting the original)
-    /// is what lets these rules emit *transformed* work; flat instructions with no override are emitted unchanged. The
-    /// walk is flat per program but can recurse through operation rules into inlined nested programs, such as a
-    /// selected `condition` branch; an instruction carrying a nested program that is *not* inlined is folded only when
-    /// all of its inputs are known and is otherwise emitted unchanged.
+    /// residual program. Building the residual program with a [`ProgramBuilder`](crate::ProgramBuilder) (rather than
+    /// projecting the original) is what lets these rules emit *transformed* work; flat instructions with no override
+    /// are emitted unchanged. The walk is flat per program but can recurse through operation rules into inlined nested
+    /// programs, such as a selected `condition` branch; an instruction carrying a nested program that is *not* inlined
+    /// is folded only when all of its inputs are known and is otherwise emitted unchanged.
     ///
-    /// Each known *variable* a residualized instruction consumes, whether a program input or a folded intermediate,
+    /// Each known _variable_ a residualized instruction consumes, whether a program input or a folded intermediate,
     /// becomes a residual input of the residual program. Literal constants are rebuilt inline as residual-program
     /// constants (their staged payload is recovered through [`Context::resolve`]), so they are never residual inputs.
     /// The resulting [`PartialEvaluation`] carries everything a caller needs to reassemble the original outputs once
@@ -229,7 +226,7 @@ where
     /// # Relationship to [`partially_evaluate_in_context`](Self::partially_evaluate_in_context)
     ///
     /// This function is the **eager** convenience form of partial evaluation: it evaluates known work under an
-    /// [`EagerContext`], holding concrete known values and *folding the known subcomputation away* (through
+    /// [`EagerContext`], holding concrete known values and _folding the known subcomputation away_ (through
     /// [`Context::bind`]) while applying per-operation rewrite rules, and yields a single residual [`Program`] with the
     /// folded output and residual-input *values*. Use it to **specialize or constant-fold** a program against inputs
     /// that are known. [`partially_evaluate_in_context`](Self::partially_evaluate_in_context) is the context-generic

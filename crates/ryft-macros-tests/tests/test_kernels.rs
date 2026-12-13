@@ -9,16 +9,15 @@ use pretty_assertions::assert_eq;
 
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
-    Clamp, Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor,
-    Ln1p, Log, LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, NestedTracingContext, Pow,
-    ProgramError, ProjectedValue, REFERENCE_WRITE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate,
-    ReferenceRead, ReferenceWrite, Round, Rsqrt, Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext,
-    TypeError, Typed, bf16, f16,
+    Clamp, Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType,
+    Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp, LogicalMesh, Logistic, Max, Memory,
+    MeshAxis, MeshAxisType, Min, NestedTracingContext, Pow, ProgramError, ProjectedValue,
+    REFERENCE_WRITE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
+    Round, Rsqrt, Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
 };
 use kernels_alias::{
-    BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelDefinition, KernelError, KernelOperation,
-    KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare_dimension, dot, for_loop, full,
-    masked_load_or, ones, scratch, tile_load, wait, window_mask, zeros,
+    BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelContextExtension, KernelDefinition,
+    KernelError, KernelOperation, KernelParameterAccess, MappingExpression, ParameterWindow,
 };
 
 /// Adds two vectors. This is the only kernel that names its namespace with a leading `::`.
@@ -39,6 +38,16 @@ fn matmul(
     #[input(data_type = F32, rank = 2)] left: &Array,
     #[input(data_type = F32, rank = 2)] right: &Array,
     #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+) {
+    output.store(left.load().dot(right.load()));
+}
+
+/// Contracts the middle axis of a rank-3 array with the first axis of a matrix.
+#[ryft_macros::kernel(crate = "kernels_alias")]
+fn higher_rank_dot(
+    #[input(data_type = F32, rank = 3)] left: &Array,
+    #[input(data_type = F32, rank = 2)] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], left.shape()[2], right.shape()[1]])] output: &mut Array,
 ) {
     output.store(left.load().dot(right.load()));
 }
@@ -1140,10 +1149,10 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
     .unwrap();
     KernelDefinition::trace(operation, |(references, coordinates)| {
         let context = references[0].context();
-        let first = compare_dimension(context, &coordinates[2], ComparisonDirection::Equal, 0)?;
+        let first = context.compare_dimension(&coordinates[2], ComparisonDirection::Equal, 0)?;
         first.condition(
             |values: Vec<BranchTracer>| {
-                values[2].write(&zeros::<f32, _>(values[0].context(), [2, 2])?)?;
+                values[2].write(&values[0].context().zeros::<f32>([2, 2])?)?;
                 Ok(values)
             },
             |values: Vec<BranchTracer>| Ok(values),
@@ -1153,10 +1162,11 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
             .iter()
             .map(|reference| match boundary {
                 BoundaryPolicy::InBounds => reference.read(),
-                BoundaryPolicy::Masked => masked_load_or(context, reference, 0f32),
+                BoundaryPolicy::Masked => context.masked_load_or(reference, 0f32),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        kernels_alias::accumulate(context, &references[2], &dot(&tiles[0], &tiles[1])?, boundary)
+        let product = tiles[0].dot(&tiles[1], &DotDimensionNumbers::matmul())?;
+        context.accumulate(&references[2], &product, boundary)
     })
     .unwrap()
 }
@@ -1288,7 +1298,8 @@ fn test_kernel_definition() {
     let r#type = ArrayType::new_static(DataType::F32, [2, 2]);
     let generated = matmul::definition(&r#type, &r#type).unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
-        references[2].write(&dot(&references[0].read()?, &references[1].read()?)?)
+        let product = references[0].read()?.dot(&references[1].read()?, &DotDimensionNumbers::matmul())?;
+        references[2].write(&product)
     })
     .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -1334,6 +1345,34 @@ fn test_kernel_matmul() {
 }
 
 #[test]
+fn test_kernel_higher_rank_dot() {
+    let left =
+        Array::from_elements(ArrayType::new_static(DataType::F32, [1, 2, 3]), &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])
+            .unwrap();
+    let right = Array::matrix(2, 1, vec![5.0f32, 6.0]).unwrap();
+    let expected =
+        Array::from_elements(ArrayType::new_static(DataType::F32, [1, 3, 1]), &[29.0f32, 40.0, 51.0]).unwrap();
+    assert_eq!(higher_rank_dot(&left, &right), Ok(expected));
+}
+
+#[test]
+fn test_kernel_higher_rank_dot_invalid_contraction() {
+    // Without a `requires` clause, the generated definition propagates the contraction error from the dot operation.
+    let error = TypeError::invalid(format!(
+        "`{DOT_OPERATION_NAME}` contracting dimension sizes do not match (left-hand side axis 1, right-hand side \
+         axis 0)",
+    ));
+    assert_eq!(
+        higher_rank_dot::definition(
+            &ArrayType::new_static(DataType::F32, [1, 2, 3]),
+            &ArrayType::new_static(DataType::F32, [3, 1]),
+        )
+        .map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(error))),
+    );
+}
+
+#[test]
 fn test_kernel_tiled_matmul() {
     // The shapes cover empty outputs, partial edge tiles, and reductions over several tiles.
     for (rows, depth, columns) in
@@ -1351,7 +1390,7 @@ fn test_kernel_tiled_matmul() {
     let explicit: KernelDefinition =
         KernelDefinition::trace(generated.operation().clone(), |(references, coordinates)| {
             let context = references[0].context();
-            let accumulator = zeros::<f32, _>(context, [32, 32])?;
+            let accumulator = context.zeros::<f32>([32, 32])?;
             let state = vec![
                 references[0].clone(),
                 references[1].clone(),
@@ -1360,11 +1399,11 @@ fn test_kernel_tiled_matmul() {
                 coordinates[1].clone(),
                 accumulator,
             ];
-            let values = for_loop(context, 0..1, state, |depth, mut values| {
+            let values = context.for_loop(0..1, state, |depth, mut values| {
                 let context = depth.context();
-                let left = tile_load(context, &values[0], vec![32, 32], &[values[3].clone(), depth.clone()], 0.0f32)?;
-                let right = tile_load(context, &values[1], vec![32, 32], &[depth.clone(), values[4].clone()], 0.0f32)?;
-                let product = dot(&left, &right)?;
+                let left = context.tile_load(&values[0], vec![32, 32], &[values[3].clone(), depth.clone()], 0.0f32)?;
+                let right = context.tile_load(&values[1], vec![32, 32], &[depth.clone(), values[4].clone()], 0.0f32)?;
+                let product = left.dot(&right, &DotDimensionNumbers::matmul())?;
                 let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
                 values[5] = context.bind(operation, vec![], &[values[5].clone(), product])?.remove(0);
                 Ok(values)
@@ -1439,9 +1478,9 @@ fn test_kernel_loops() {
     let generated = accumulate::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
-        let accumulator = zeros::<f32, _>(context, [2])?;
+        let accumulator = context.zeros::<f32>([2])?;
         let state = vec![references[0].clone(), references[1].clone(), accumulator];
-        let values = for_loop(context, 0..2, state, |_, mut values| {
+        let values = context.for_loop(0..2, state, |_, mut values| {
             let input = values[0].read()?;
             let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
             values[2] = values[0].context().bind(operation, vec![], &[values[2].clone(), input])?.remove(0);
@@ -1571,8 +1610,8 @@ fn test_kernel_two_outputs() {
         let context = references[0].context();
         let input = references[0].read()?;
         references[1].write(&input.convert_element_type(DataType::I32)?)?;
-        let threshold = full::<f32, _>(context, [2], 2.5f32)?;
-        let zero = zeros::<f32, _>(context, [2])?;
+        let threshold = context.full::<f32>([2], 2.5f32)?;
+        let zero = context.zeros::<f32>([2])?;
         let mask = input.compare(&threshold, ComparisonDirection::GreaterThan)?;
         references[2].write(&mask.select(&input, &zero)?)
     })
@@ -1610,8 +1649,8 @@ fn test_kernel_inout() {
     .unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
         let context = references[0].context();
-        kernels_alias::accumulate(context, &references[0], &ones::<i32, _>(context, [1])?, BoundaryPolicy::InBounds)?;
-        references[1].atomic_add_update(&ones::<i32, _>(context, [])?)
+        context.accumulate(&references[0], &context.ones::<i32>([1])?, BoundaryPolicy::InBounds)?;
+        references[1].atomic_add_update(&context.ones::<i32>([])?)
     })
     .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -1658,7 +1697,7 @@ fn test_kernel_window_mask() {
     )
     .unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-        references[1].write(&window_mask(references[0].context(), &references[0])?)
+        references[1].write(&references[0].context().window_mask(&references[0])?)
     })
     .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -1683,7 +1722,7 @@ fn test_kernel_scratch() {
 
     let generated = scratch_copy::definition(&ArrayType::scalar(DataType::I32)).unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
-        let storage = scratch::<i32, _>(references[0].context(), [], 4)?;
+        let storage = references[0].context().scratch::<i32>([], 4)?;
         storage.write(&references[0].read()?)?;
         references[1].write(&storage.read()?)
     })
@@ -1699,9 +1738,9 @@ fn test_kernel_async_copy() {
     let generated = staged_copy::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
-        let staging = scratch::<i32, _>(context, [2], 16)?;
-        let token = async_copy(context, &references[0], &staging)?;
-        wait(context, &token)?;
+        let staging = context.scratch::<i32>([2], 16)?;
+        let token = context.async_copy(&references[0], &staging)?;
+        context.wait(&token)?;
         references[1].write(&staging.read()?)
     })
     .unwrap();
@@ -2113,8 +2152,8 @@ fn test_kernel_coordinate_comparisons() {
         KernelDefinition::trace(generated.operation().clone(), |(references, coordinates)| {
             let context = references[0].context();
             let flag = |direction, constant| {
-                let mask = compare_dimension(context, &coordinates[0], direction, constant)?;
-                mask.select(&ones::<i32, _>(context, [1])?, &zeros::<i32, _>(context, [1])?)
+                let mask = context.compare_dimension(&coordinates[0], direction, constant)?;
+                mask.select(&context.ones::<i32>([1])?, &context.zeros::<i32>([1])?)
             };
             references[0].write(&flag(ComparisonDirection::Equal, 1)?)?;
             references[1].write(&flag(ComparisonDirection::NotEqual, 1)?)?;

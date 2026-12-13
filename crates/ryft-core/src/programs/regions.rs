@@ -204,12 +204,7 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         Ok(Self::new(atoms, self.input_ids.clone(), self.output_ids.clone(), instructions))
     }
 
-    /// Derives this [`Region`]'s closed [`TypeIdentitySignature`]. A definition-position constant establishes one
-    /// immutable internal identity. A result definition whose [`TypeIdentity`](crate::TypeIdentity) occurs on an
-    /// instruction input forwards that available identity, while any other result definition establishes one fresh
-    /// internal identity. Explicit [`Operation::defined_type_identities`] can establish one shared identity across
-    /// result references and repeated intrinsic definitions. Every result reference must either forward an instruction
-    /// input identity or refer to an identity established by this instruction.
+    /// Returns the signature from [`Self::type_identities`] without its constant dependencies.
     #[cfg(test)]
     pub(crate) fn type_identity_signature(
         &self,
@@ -220,8 +215,15 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         self.type_identities().map(|(signature, _)| signature)
     }
 
-    /// Derives the [`TypeIdentitySignature`] of this [`Region`], as [`Self::type_identity_signature`] documents it,
-    /// together with its [`ConstantTypeDependencies`].
+    /// Derives this [`Region`]'s closed [`TypeIdentitySignature`] and [`ConstantTypeDependencies`].
+    /// [`RegionRef::type_identity_signature`] exposes the retained signature.
+    ///
+    /// A definition-position constant establishes one immutable internal identity. A result definition whose
+    /// [`TypeIdentity`](crate::TypeIdentity) occurs on an instruction input forwards that available identity, while
+    /// any other result definition establishes one fresh internal identity. An operation can explicitly share one
+    /// identity across result references and repeated intrinsic definitions via [`Operation::defined_type_identities`].
+    /// Every result reference must either forward an instruction input identity or refer to an identity established
+    /// by this instruction.
     fn type_identities(
         &self,
     ) -> Result<
@@ -1626,20 +1628,25 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
                 // An unbound attachment cannot be inspected, so answer conservatively.
                 return true;
             };
+
             if std::mem::replace(visited, true) {
                 continue;
             }
+
             let Ok(region) = RegionRef::new(self.arena, id) else {
                 // An unbound attachment cannot be inspected, so answer conservatively.
                 return true;
             };
+
             if predicate(region) {
                 return true;
             }
+
             for instruction in region.instructions() {
                 pending.extend(instruction.regions().iter().copied());
             }
         }
+
         false
     }
 
@@ -1664,8 +1671,8 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
 
     /// Returns the [`RegionTransformCache`] that contains the structural transforms already derived from this
     /// [`Region`]'s contents. The cache is shared with every content-preserving copy of the sealed region this view
-    /// points at, enabling all [`Transform`](crate::Transform) markers to reuse their independently retained artifacts
-    /// through [`RegionRef::transform`].
+    /// points at, enabling all [`Transform`] markers to reuse their independently retained artifacts through
+    /// [`RegionRef::transform`].
     #[inline]
     pub(crate) fn transform_cache(self) -> &'r RegionTransformCache<V, O> {
         self.arena.transform_cache(self.id).unwrap()

@@ -2062,7 +2062,7 @@ pub fn with_input_shardings<InputType: Parameterized<Type>>(
 /// Returns [`CompilationError::UnsupportedReferenceAbi`] when input overrides are provided for a signature containing
 /// an external reference input, because holder state derives its effective sharding from the compiled reference ABI.
 /// Returns [`CompilationError::ShardingCountMismatch`] if the override count differs from the number of leaves, and
-/// a [`TypeError`] or [`ShardingError`](ryft_core::ShardingError) if an override cannot be applied to a leaf type.
+/// a [`TypeError`] or [`ShardingError`] if an override cannot be applied to a leaf type.
 pub(super) fn apply_shardings<'t>(
     types: impl ExactSizeIterator<Item = &'t mut Type>,
     shardings: Option<&[Sharding]>,

@@ -305,8 +305,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `scratch::<T>(shape)`                               | uninitialized scratch storage aligned for `T`         |
 ///   | `scratch_aligned::<T>(shape, alignment)`            | uninitialized scratch storage aligned to `alignment`  |
 ///   | `source.copy_to(target)`, `token.wait()`            | asynchronous copy and its completion                  |
-///   | `left.dot(right)`                                   | matrix multiplication of rank-2 values                |
-///   | `left.dot_into::<T>(right)`                         | matrix multiplication with accumulation type `T`      |
+///   | `left.dot(right)`                                   | contract axis 1 of `left` with axis 0 of `right`      |
+///   | `left.dot_into::<T>(right)`                         | same contraction with accumulation type `T`           |
 ///   | `left.dot_f32(right)`                               | shorthand for `left.dot_into::<f32>(right)`           |
 ///   | `value.reshape(shape)`                              | reshape preserving the element count                  |
 ///   | `value.transpose(permutation)`                      | reorder axes according to a literal permutation       |

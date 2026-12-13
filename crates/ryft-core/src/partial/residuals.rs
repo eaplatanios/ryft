@@ -3135,9 +3135,9 @@ impl<'o, V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloa
     }
 
     /// Returns the demanded outputs of each region that `instruction` executes when only the outputs that
-    /// `used_outputs` marks are used, according to the [`RegionDataFlow`](crate::RegionDataFlow) of its operation,
-    /// marked in the order of the outputs of each region. An operation that declares no region data flow conservatively
-    /// demands every output of each of its computation regions.
+    /// `used_outputs` marks are used, according to the [`RegionDataFlow`] of its operation, marked in the order of the
+    /// outputs of each region. An operation that declares no region data flow conservatively demands every output of
+    /// each of its computation regions.
     ///
     /// # Parameters
     ///
@@ -3487,12 +3487,12 @@ enum ResidualReplayFrame {
     },
 }
 
-/// Analysis that resolves the operation outputs that may have produced the values of a [`Program`].
-/// It follows the [`RegionDataFlowSource`]s that region-carrying operations declare through their
-/// [`RegionDataFlow`](crate::RegionDataFlow), across attached regions, initial bindings, and recurrent feedback
-/// (e.g., loop carries). A region-carrying operation that declares no data flow, or whose declared sources are unknown,
-/// is itself kept as a possible producer. This includes every operation that declares [`RegionDataFlow::Atomic`] data
-/// flow (e.g., a composite call), which is never looked through.
+/// Analysis that resolves the operation outputs that may have produced the values of a [`Program`]. It follows the
+/// [`RegionDataFlowSource`]s that region-carrying operations declare through their [`RegionDataFlow`], across attached
+/// regions, initial bindings, and recurrent feedback (e.g., loop carries). A region-carrying operation that declares
+/// no data flow, or whose declared sources are unknown, is itself kept as a possible producer. This includes every
+/// operation that declares [`RegionDataFlow::Atomic`] data flow (e.g., a composite call), which is never looked
+/// through.
 ///
 /// Every visited value is summarized symbolically, in terms of its containing region's inputs, and each summary is
 /// computed once. Region summaries are instantiated separately at every call site. A region that several operations
@@ -3744,8 +3744,8 @@ impl<'o, V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloa
 /// Work item of the expansion of the sources of one instruction output in
 /// [`ResidualProvenanceAnalysis::resolve_uncached`].
 enum ResidualProvenanceSource {
-    /// Source that the [`RegionDataFlow`](crate::RegionDataFlow) of the instruction declares, relative to the
-    /// instruction and its attached regions.
+    /// Source that the [`RegionDataFlow`] of the instruction declares, relative to the instruction and its attached
+    /// regions.
     Boundary(RegionDataFlowSource),
 
     /// Instruction output that is itself a producer of the resolved value.

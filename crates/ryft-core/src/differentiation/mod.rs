@@ -77,10 +77,10 @@
 //!
 //! # Forward Mode Differentiation
 //!
-//! [`DifferentiationDual`] pairs each primal with a [`MaybeZero`] tangent, and a [`DifferentiationTracer`] carries that
-//! dual through a [`DifferentiationContext`]. When an operation is bound, its [`DifferentiableOperation`] rule receives
-//! primal and tangent inputs, stages or evaluates the primal operation, and produces tangent outputs. Symbolic zero
-//! tangents avoid materializing unnecessary zero arrays.
+//! [`DifferentiationDual`] pairs each primal with a [`MaybeZero`](crate::MaybeZero) tangent, and a
+//! [`DifferentiationTracer`] carries that dual through a [`DifferentiationContext`]. When an operation is bound, its
+//! [`DifferentiableOperation`] rule receives primal and tangent inputs, stages or evaluates the primal operation, and
+//! produces tangent outputs. Symbolic zero tangents avoid materializing unnecessary zero arrays.
 //!
 //! [`DifferentiationBuilder::linearize`] composes differentiation with [`PartialEvaluationContext`]. The primal is
 //! known and the tangent is unknown. Nonlinear primal work is evaluated once, values needed by the tangent computation
@@ -123,9 +123,9 @@
 //! [`DifferentiableType`] may describe a tangent or cotangent space containing only zero. Such leaves remain present
 //! in public primal structures but need no Single Static Assignment (SSA) slots in linear tangent or pullback programs.
 //! Derivative entry points omit those internal slots, preserve their boundary positions as metadata, and reconstruct
-//! typed zeros when rebuilding public results. Pullbacks preserve those leaves as [`MaybeZero::Zero`], and gradients
-//! materialize them from their primal inputs. [`MaybeZero`] also lets operation rules propagate symbolic zeros without
-//! materializing arrays.
+//! typed zeros when rebuilding public results. Pullbacks preserve those leaves as
+//! [`MaybeZero::Zero`](crate::MaybeZero::Zero), and gradients materialize them from their primal inputs.
+//! [`MaybeZero`](crate::MaybeZero) also lets operation rules propagate symbolic zeros without materializing arrays.
 //!
 //! # Structural Transform Reuse
 //!
@@ -174,9 +174,6 @@ use crate::programs::{
     TypeError, Value,
 };
 use crate::tracing::TracingContext;
-
-#[cfg(doc)]
-use crate::programs::MaybeZero;
 
 pub mod batching;
 pub mod elementwise;
@@ -930,10 +927,10 @@ impl<Input, ContextState>
     /// the standard JVP rule while overrides can select independent residuals and backward implementations.
     /// [`TransposableOperation`] rules transpose the resulting derivative program in reverse data flow order.
     /// The returned pullback closes that program over the saved residuals, so [`Pullback::apply`] handles residual
-    /// arguments and reconstructs the structured input cotangents as [`MaybeZero`] leaves. Disconnected inputs
-    /// return structural zeros without retaining extent residuals. Callers that need concrete values can use
-    /// [`Pullback::apply_materialized`], which constructs them from the primal inputs that the pullback retains
-    /// as zero sources.
+    /// arguments and reconstructs the structured input cotangents as [`MaybeZero`](crate::MaybeZero) leaves.
+    /// Disconnected inputs return structural zeros without retaining extent residuals. Callers that need concrete
+    /// values can use [`Pullback::apply_materialized`], which constructs them from the primal inputs that the pullback
+    /// retains as zero sources.
     ///
     /// # Parameters
     ///
@@ -1618,9 +1615,9 @@ impl<Input, Capture, ContextState>
     /// For `y = f(x; c)`, this returns `f(x; c)` and the reusable map `ȳ ↦ x̄ = (∂f/∂x)(x; c)ᵀ · ȳ`. Reverse mode
     /// selects [`DifferentiableOperation::jvp_for_transpose`] and transposes the active derivative carrier. Captures
     /// may remain among the residuals closed over by the [`Pullback`], but callers provide only output cotangents and
-    /// receive [`MaybeZero`] cotangents only for `x`; no capture cotangent tree is constructed. Disconnected leaves
-    /// remain structural zeros. [`Pullback::apply_materialized`] constructs concrete cotangents from the primal inputs
-    /// that the pullback retains as zero sources.
+    /// receive [`MaybeZero`](crate::MaybeZero) cotangents only for `x`; no capture cotangent tree is constructed.
+    /// Disconnected leaves remain structural zeros. [`Pullback::apply_materialized`] constructs concrete cotangents
+    /// from the primal inputs that the pullback retains as zero sources.
     ///
     /// The active primal tree, not the capture tree, must contain at least one leaf.
     ///

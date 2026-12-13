@@ -1,27 +1,27 @@
 # Training and running Inkling 2 Mini in Ryft
 
-**November 20, 2026.** Start with a differentiable implementation of the released, fixed-three-pass model. The first
-training deliverable is a reproducible supervised fine-tuning (SFT) update. The first engine deliverable is generation
-from the published checkpoint, first with text and then with an image. Both use the same parameter tree, visit schedule,
-processor and scorer. The [inference plan](plan-inference.md#17-first-milestone-and-execution-plan) owns request
-scheduling, paged state and the full-checkpoint engine acceptance test.
+Train and serve the released fixed-three-pass model from one logical parameter schema, visit schedule, processor
+and scorer. Training uses master parameters. Inference retains packed weights and scales. The first training
+deliverable is a reproducible supervised fine-tuning (SFT) update. The first engine deliverable is text and
+image-conditioned generation from the published checkpoint. The
+[inference plan](plan-inference.md#17-first-milestone-and-execution-plan) owns scheduling, paged state and
+engine acceptance, including the reduced learner test at I2.
 
-Ryft already has the math to build a small oracle and to differentiate the grouped expert projections. The largest
-training gaps are a validated importer and optimizer, a memory-bounded attention forward **and backward** for Mini's
-relative logits and sink, and dropless grouped expert forward, input-gradient and weight-gradient kernels. The
-repeated core makes a subtle integration test possible: the three passes must contribute to **one** optimizer update
-for a shared layer, while each pass must see **its own** history when generating the same sequence.
+Ryft has a full-sequence [decoder](crates/ryft-models/src/inkling2/decoder.rs), a
+[checkpoint importer](crates/ryft-models/src/inkling2/importer.rs) and a resumable
+[AdamW trainer](crates/ryft-experiments/src/inkling2.rs). The main gaps are packed routed execution,
+memory-bounded attention with relative logits and a sink, grouped forward and backward kernels, incremental
+histories and vision. Each shared layer gets one optimizer update from all three passes. Each pass needs its
+own history during generation.
 
 The [Gemma inventory](crates/ryft-core/gemma_4_plan.md) and [Muse inventory](crates/ryft-core/muse_glimmer_30b_plan.md)
-are useful for the common operations. This inventory is based on the working checkout at base
-`c62153b6b136b4bf0c579e764d17ff6ee1dc2f93`. Source coverage, published reference results and proposed Ryft
-milestones are identified separately. The performance figures below come from the cited projects.
+cover common operations. The performance figures below come from the cited projects.
 
 [Checkpoint and architecture](#released-model-and-checkpoint-contract) · [Ryft coverage and gaps](#ryft-coverage-and-training-kernels) · [Implementation and acceptance](#implementation-sequence-and-acceptance)
 
 ## Released model and checkpoint contract
 
-Target `thinkingmachines/Inkling-2-Mini` at revision `ed40e7da625f594fc9c4990f5f66be24873c22d7` (Apache 2.0, November 20, 2026). It takes text and images and generates text, with a maximum context of 1,048,576 positions. The 26.4B parameters include 3.4B active unique parameters per token. Counting repeated uses gives 5.4B weight activations per token. The separate variable-loop research checkpoint has different training and runtime semantics. [Release](https://thinkingmachines.ai/news/inkling-2-mini/) · [Model card](https://thinkingmachines.ai/model-card/inkling-2-mini/) · [Pinned configuration][ink-config]
+Target `thinkingmachines/Inkling-2-Mini` at revision `ed40e7da625f594fc9c4990f5f66be24873c22d7` (Apache 2.0). It takes text and images and generates text, with a maximum context of 1,048,576 positions. The 26.4B parameters include 3.4B active unique parameters per token. Counting repeated uses gives 5.4B weight activations per token. The separate variable-loop research checkpoint has different training and runtime semantics. [Release](https://thinkingmachines.ai/news/inkling-2-mini/) · [Model card](https://thinkingmachines.ai/model-card/inkling-2-mini/) · [Pinned configuration][ink-config]
 
 ### Decoder, from token IDs to logits
 
@@ -77,7 +77,7 @@ For one unsharded sequence and BF16 K/V, each retained position per visit costs 
 
 ## Ryft coverage and training kernels
 
-Two earlier gaps have already narrowed. Ryft now has einsum and compiled-function batching with a static extent.
+Ryft supports einsum and compiled-function batching with a static extent.
 A general convolution primitive is optional for the initial implementation. Four shifted slices suffice for the text
 filters, and the patch projection is a dense dot after patch extraction. [Einsum](crates/ryft-core/src/operations/einsum.rs) · [Compiled batching](crates/ryft-xla/src/compilation/functions.rs)
 
@@ -85,17 +85,17 @@ The following inventory reflects the current checkout. “Available” means the
 
 | Component | Available in Ryft | Required for Inkling 2 Mini |
 |---|---|---|
-| Model and checkpoint | `Parameterized` and path-aware tree traversal, backend-generic array code, an eager/JIT transformer forward benchmark and a reverse-mode MLP training example. [Parameter trees](crates/ryft-core/src/parameters.rs), [transformer](crates/ryft/examples/transformer_benchmark.rs), [MLP](crates/ryft/examples/mlp.rs) | Add the physical parameter tree, a checked safetensors importer, model-specific precision/packing map, tokenizer/processor and training checkpoint export. Keep one leaf and one optimizer slot per physical parameter even when visited three times. |
-| Embeddings, norms, projections, gates and logits | Gather/scatter, general dots with accumulation and precision choices, casts, FP32 elementwise math, reductions and softmax support a differentiated reference. [Indexing](crates/ryft-core/src/operations/manipulation/), [dots](crates/ryft-core/src/operations/dot.rs), [reductions](crates/ryft-core/src/operations/reductions.rs), [softmax](crates/ryft-core/src/operations/softmax.rs) | Implement normalized token embeddings, learned and unweighted RMS norms, headwise learned scale and L2 clipping, position-dependent log scale, sigmoid-gated output projection, and capped vocabulary logits. Compare values **and** gradients on zero, near-threshold and large inputs. Match the reference's cast sites. |
+| Model and checkpoint | The decoder importer validates tensor coverage and expands decoder weights into FP32 masters. It skips vision tensors. [Importer](crates/ryft-models/src/inkling2/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [parameter trees](crates/ryft-core/src/parameters.rs) | Add vision import and a direct packed serving view. Keep one trainable leaf and one set of optimizer statistics per physical parameter, including shared layers. |
+| Embeddings, norms, projections, gates and logits | Gather/scatter, general dots with accumulation and precision choices, casts, FP32 elementwise math, reductions and softmax support a differentiated reference. [Indexing](crates/ryft-core/src/operations/manipulation/), [dots](crates/ryft-core/src/operations/dot.rs), [reductions](crates/ryft-core/src/operations/reductions.rs), [softmax](crates/ryft-core/src/operations/softmax.rs) | Validate normalized token embeddings, learned and unweighted RMS norms, headwise learned scale and L2 clipping, position-dependent log scale, sigmoid-gated output projection, and capped vocabulary logits. Compare values **and** gradients on zero, near-threshold and large inputs. Match the reference's cast sites. |
 | Block attention residuals and loop messages | Dots, softmax, concatenation, casts, `scan`, reverse-mode AD and rematerialization policies. [Scan](crates/ryft-core/src/operations/control_flow/scan.rs), [rematerialization](crates/ryft-core/src/differentiation/rematerialization.rs) | Use short reductions over normalized block states per token. Keep the pre-loop state, the previous pass's eligible block states and its final partial state. Restart from the pre-loop state on later passes and route the four messages through the learned low-rank gates. An explicit fixed schedule is a good reference. Measure rematerializing per visit/block versus retaining these small residual banks, and accumulate every visit's gradient into the shared leaf. |
-| Width-four short convolutions | Padding, slices, broadcast, multiply and add can express four taps with ordinary AD. [Array manipulation](crates/ryft-core/src/operations/manipulation/), [arithmetic](crates/ryft-core/src/operations/arithmetic.rs) | Implement static depthwise K and V on sliding layers, dynamic per-token/head K and V taps on full layers, and static output convolutions after attention and MoE. Q has no convolution. Reproduce tap orientation, residual scaling and segment resets in forwards and adjoints. Fuse four reads per channel and reduce tap/weight gradients across tokens. Chunked prefills and decode preserve four independent histories per **visit**. |
-| Causal grouped-query attention | Named SDPA composites provide reference GQA, masking, additive bias, local windows and a differentiated training entry point. Eligible BF16/FP16 CUDA calls can select cuDNN fused forward and backward. The adapter broadcasts an explicit score mask/bias to the full score shape. [Core attention](crates/ryft-core/src/operations/attention.rs), [CUDA lowering and tests](crates/ryft-xla/src/operations/attention.rs) | Implement the learned query-conditioned relative-position contribution within the distance band and the learned zero-value sink per query/head. The sink participates in the softmax denominator even when every real key is masked. Stock SDPA lacks this input. Implement a dense small oracle, then local/global tiled providers consuming sequence offsets, positions, query-relative features, the bias table and sink logits. Never allocate a global sequence-square bias, mask or score tensor in the fast path. |
+| Width-four short convolutions | Padding, slices, broadcast, multiply and add can express four taps with ordinary AD. [Array manipulation](crates/ryft-core/src/operations/manipulation/), [arithmetic](crates/ryft-core/src/operations/arithmetic.rs) | Validate static depthwise K and V on sliding layers, dynamic per-token/head K and V taps on full layers, and static output convolutions after attention and MoE. Q has no convolution. Reproduce tap orientation, residual scaling and segment resets in forwards and adjoints. Fuse four reads per channel and reduce tap/weight gradients across tokens. Chunked prefills and decode preserve four independent histories per **visit**. |
+| Causal grouped-query attention | Named SDPA composites provide reference GQA, masking, additive bias, local windows and a differentiated training entry point. Eligible BF16/FP16 CUDA calls can select cuDNN fused forward and backward. The adapter broadcasts an explicit score mask/bias to the full score shape. [Core attention](crates/ryft-core/src/operations/attention.rs), [CUDA lowering and tests](crates/ryft-xla/src/operations/attention.rs) | Validate the decoder's learned query-conditioned relative-position contribution within the distance band and the learned zero-value sink per query/head. The sink participates in the softmax denominator even when every real key is masked. Stock SDPA lacks this input. Use the dense decoder as a small oracle. Add local/global tiled providers consuming sequence offsets, positions, query-relative features, the bias table and sink logits. Never allocate a global sequence-square bias, mask or score tensor in the fast path. |
 | Routing and token packing | Stable top-k via sort/iota/slice, cumulative operations and indexed gather/scatter. Keys and indices have distinct AD semantics. [Ordering and tie rule](crates/ryft-core/src/operations/sorting.rs), [prefix sums](crates/ryft-core/src/operations/cumulative.rs), [scatter](crates/ryft-core/src/operations/manipulation/scattering.rs) | Compute 128 sigmoid scores in FP32. The correction bias affects selection only. Gather unbiased scores, normalize the selected eight and multiply by eight. Implement histogram, prefix offsets, permutation and inverse map. Sum the already route-weighted expert outputs in FP32. Preserve all eight selected assignments for each valid token, even under a maximally skewed route. Define ties, mask padding and preserve the selected IDs for backward/replay. |
 | Expert contractions and activation | Non-contracting-token `RaggedDot` provides grouped matmul and first-order input and weight adjoints. Its weight adjoint uses the contracting mode. Transposing a contracting- or batching-mode forward is unsupported. XLA defaults to a masked dense expansion and also exposes opt-in CHLO instruction lowering. [Group semantics and AD](crates/ryft-core/src/operations/dot.rs), [lowering choices](crates/ryft-xla/src/operations/dot.rs) | Native grouped gate/up and down projections over the actual assignments. Fuse the FP32 softcapped SwiGLU between them (use the raw gate in the sigmoid). Provide grouped input- and weight-gradient kernels, FP32 reduction where needed, gate gradients through the normalized selected scores and scatter-add for repeated token IDs. The acceptance fixture includes empty experts, tails, repeated tokens, all tokens at eight experts, and gradients to shared weights. |
 | Expert and data parallelism | Named meshes, manual `shard_map`, all-gather, reduce-scatter, all-reduce and ragged all-to-all are present. Ragged exchange lowers to a typed XLA custom call with a gated CUDA test. The XLA CPU backend rejects that exchange. [Sharding](crates/ryft-core/src/operations/sharding/), [collectives](crates/ryft-core/src/operations/collectives/), [ragged XLA exchange](crates/ryft-xla/src/operations/collectives/parallel_ragged_all_to_all.rs) | Build dropless dispatch and inverse combine, exchange sizes/offsets, reverse exchanges and gradient ownership per physical expert. Compare one-rank and sharded updates under skew, zero-length transfers and uneven last microbatches. Track maximum rank time, padding and communication bytes. |
-| Published low precision | Block quantize/dequantize, low-bit types/scales, `ScaledDot` for quantized inputs, differentiable `block_scaled_dot` for unquantized inputs, and eligible CUDA dense `__op$block_scaled_dot` lowering for NVFP4 and MXFP8. Raw `ScaledDot` has no derivative. [Core precision contracts](crates/ryft-core/src/operations/quantization.rs), [CUDA eligibility](crates/ryft-xla/src/operations/quantization.rs) | Decode the actual checkpoint layout, scales and tensor-specific formats. Compare dequantized tiles and outputs to the pinned reference before repacking. Make BF16 dequantized-weight fine-tuning and frozen-packed-base adapters explicit modes. Training with quantized forward, activation gradients and weight gradients needs its own gradient recipe, stochastic state, grouped provider and convergence qualification. A dense scaled dot alone covers none of the MoE packing. |
+| Published low precision | Block quantize/dequantize, low-bit types/scales, `ScaledDot` for quantized inputs, differentiable `block_scaled_dot` for unquantized inputs, and eligible CUDA dense `__op$block_scaled_dot` lowering for NVFP4 and MXFP8. Raw `ScaledDot` has no derivative. [Core precision contracts](crates/ryft-core/src/operations/quantization.rs), [CUDA eligibility](crates/ryft-xla/src/operations/quantization.rs) | Extend the [dense expert reference](crates/ryft-models/src/experts.rs) with routed execution over packed checkpoint tiles. Compare dequantized tiles and outputs to the pinned reference before repacking. Make BF16 dequantized-weight fine-tuning and frozen-packed-base adapters explicit modes. Training with quantized forward, activation gradients and weight gradients needs its own gradient recipe, stochastic state, grouped provider and convergence qualification. A dense scaled dot alone covers none of the MoE packing. |
 | Images | Dots, reshape, gather, reductions, elementwise special functions and dense non-causal attention can implement patch projection, coordinate lookup, vision blocks and patch merging. [Dense dots](crates/ryft-core/src/operations/dot.rs), [array manipulation](crates/ryft-core/src/operations/manipulation/), [attention](crates/ryft-core/src/operations/attention.rs) | Implement the checkpoint processor's grid padding, pixel normalization, patch ordering, interpolated position embeddings, per-image attention boundaries, merge/projector and ordered text-placeholder replacement. Establish pixel-to-feature and gradient parity. Packed variable-resolution batches need per-image offsets to prevent cross-image attention and bound padding. |
-| Loss, updates and resume | Integer-label CE, log-softmax, tree arithmetic, reverse-mode differentiation, rematerialization, explicit RNG state and categorical sampling. [Losses](crates/ryft-core/src/operations/softmax.rs), [RNG](crates/ryft-core/src/operations/random.rs), [SGD training example](crates/ryft/examples/mlp.rs) | Implement shifted target construction, assistant/token masks, valid-token reduction across ranks, AdamW and durable model/optimizer/scaler/RNG/data state. The CE mask API selects classes. Apply the SFT supervision mask to per-token losses. For a 200,058-way head, benchmark chunked or vocabulary-parallel softcapped CE that computes the global max, denominator and target logit without retaining every token's logits. |
+| Loss, updates and resume | The [trainer](crates/ryft-experiments/src/inkling2.rs) differentiates mean cross-entropy and checkpoints decoder and AdamW state. [Losses](crates/ryft-core/src/operations/softmax.rs), [RNG](crates/ryft-core/src/operations/random.rs) | Add shifted supervision masks on per-token losses, global valid-token reduction and durable scaler, RNG and data state. The CE mask selects classes. Tile the 200,058-way softcapped head for training and select prediction rows before projection for inference. Test action scores with an advantage-weighted learner. |
 | Kernel integration | Host interpreter, kernel definitions and verifiers, feature-gated backend adapters, staged calls with explicit VJP/JVP or a pure fallback, artifact handling and autotuning. [Kernel authoring](crates/ryft-kernels/README.md), [staging](crates/ryft-xla/src/kernels/staging.rs), [provider interfaces](crates/ryft-xla/src/kernels/mod.rs), [autotuning](crates/ryft-xla/src/kernels/tuning.rs) | Attach each optimized forward/backward pair to a numerical composite with an explicit eligibility predicate. Capture the selected provider, lowered calls, device trace and scratch allocation per bucket. Keep the dense oracle bounded to small fixtures. A compiled custom call or a host-kernel test establishes neither device throughput nor correct adjoints. |
 
 One existing precision API deserves particular care. Ryft's dense
@@ -113,7 +113,7 @@ For grouped matmul, start with the same packed rows, expert offsets and saved ro
 
 ## Implementation sequence and acceptance
 
-Use the proposed `ryft-models` package for the checkpoint schema, model, rendering and composition of operations.
+Use `ryft-models` for the checkpoint schema, model, rendering and composition of operations.
 Keep optimizer and data-cursor state in the training driver. Give reusable numerical operations explicit semantics in
 `ryft-core` when composition or a staged kernel is insufficient. Implement device selection and lowering in
 `ryft-xla` and the appropriate kernel provider. The engine binds this model to its state pools. Optimizer state,
@@ -134,8 +134,9 @@ page ownership and provider-specific tensor layouts have different lifetimes and
   per-tensor names/shape/dtype/offset/size, physical layer and expert ID, packed channels, scales and destination
   placement. Validate bounds, overlaps, missing or duplicate tensors, padded vocabulary and every expected sidecar.
   List the optional drafter as a separate model. Fail an import with a tensor-level diagnostic before publication.
-- Implement two views from that mapping. A bounded CPU decoder expands reference tiles and initializes BF16 trainable
-  parameters. The deployed layout retains packed weights and scales, repacked once per snapshot and provider if needed.
+- Derive two views from one mapping. The existing decoder importer expands one expert at a time into FP32
+  masters for training. Derive BF16 compute weights where required. Import packed weights and scales directly for
+  serving and repack at most once per snapshot and provider. Use both views in inference Phase 0.
   Decode a known NVFP4 and MXFP8 tile through each path and through the pinned external adapter. Compare signed values,
   scale axes, zeros and extrema, expert orientation, and dot outputs. Test W13 and W2 independently.
 - Pin a supported Transformers revision for structure and the NeMo float reference for gradients. Capture a separate
@@ -158,7 +159,7 @@ position constants and tensor packing in separate production-shape kernel cases.
 Use small sequences and a shorter
 window in CI to cross local and global boundaries without allocating a large attention matrix.
 
-1. Implement a pure full-sequence forward over the physical parameter tree. Emit diagnostic taps at embedding lookup,
+1. Validate the full-sequence forward over the physical parameter tree. Emit diagnostic taps at embedding lookup,
    prelude, each pass, coda, selected experts, pre-cap logits and vocabulary masking. An explicit unroll is sufficient.
    In a reference test deliberately untie the three visits at identical weights, differentiate each, and compare the
    sum of the three per-visit gradients to the gradient of the shared leaf. Include the four controllers and previous
@@ -167,7 +168,7 @@ window in CI to cross local and global boundaries without allocating a large att
    all convolution taps at document boundaries. Divide the sum of supervised losses by the global supervised-token
    count across data ranks and microbatches. A globally empty update must leave the step, moments and weights unchanged.
    Exercise uneven packing, ignored image/prompt positions, all-masked rows and vocabulary padding.
-3. Implement a pure AdamW update over unique trainable leaves, with bias correction, explicit decay mask, learning
+3. Qualify the AdamW update over unique trainable leaves, with bias correction, explicit decay mask, learning
    rate, gradient accumulation, global norm clipping and nonfinite-gradient handling. Store moments and reductions in
    FP32. Make the treatment of router selection bias explicit: load it as selection metadata and keep it fixed in the
    baseline. Any later balancing update or auxiliary loss changes the training recipe and needs its own reference.
@@ -242,10 +243,12 @@ identical text and distinct expected scores. The forward path feeds I3 in the in
 
 ### T4. Qualify release precision and trainable exports
 
-- **Native forward.** Test an entire expert at its real dimensions in both formats, including activation scaling,
-  W13 interleave, capped gate, route weight, W2 requantization and FP32 combination. Test all-zero, outlier and
-  thin/empty expert batches. Capture provider eligibility, padding, scratch and HLO/device traces. Keep a slow
-  quantize/dequantize oracle for unsupported devices. Declare the actual accumulation and rounding mode at dispatch.
+- **Native forward.** Run this probe in inference Phase 0. Test a real layer of each format with one and four
+  decode rows, prefill, mixed lengths, empty experts and skewed routing. Bind the implementation above W13 and
+  W2 so it receives active rows, top-eight IDs and normalized route weights. Check activation scaling, interleave,
+  capped gate, weighting before W2 input quantization and FP32 combination. Include zeros and outliers. Record
+  actual grouped work, rounding, packed bytes, scratch, padding and device traces. Keep a quantize/dequantize
+  oracle for unsupported devices.
 - **Native training.** Implement quantizer and contraction VJPs with an explicit surrogate-gradient policy and
   cross-axis scale/requantization rules for input and weight gradients. Keep frozen metadata out of the optimizer.
   Derive stochastic-rounding draws from step, microbatch, physical tensor, logical visit and element coordinates.
@@ -257,19 +260,24 @@ identical text and distinct expected scores. The forward path feeds I3 in the in
   weight quantization. A core adapter attached to a physical projection follows it across all visits. Compare
   merged/repacked export with the unmerged path before treating them as equivalent. Measure memory released by
   freezing the base and the time to publish an adapter. Full parameter tuning retains its own T2/T4 gates.
-- **Export.** Name the trainable policy and the quantized serving realization separately. Repack from updated
-  masters, refresh the corresponding scales, verify coverage and hash all changed weights/scales/adapter leaves.
+- **Export.** Identify the learner step and quantized serving realization separately. Complete export reads
+  before the next donating update or copy into independent storage. Repack changed masters, refresh scales
+  and verify coverage and digests for all changed weights, scales and adapters.
   Confirm one-step scores under the exported policy on both trainer and serving worker. Preserve the last good
   snapshot across a failed conversion. [Thinking Machines' low-precision training recipe](https://thinkingmachines.ai/blog/end-to-end-4-bit-training/)
 
 ### T5. Close the post-training loop
 
-For a frozen snapshot, generate action tokens, save the exact trace and compare selected-action logprobs with
-teacher-forced scoring and the trainable forward. Include a tool observation and an image. Check the behavior
-distribution after logit processing on the same support. Apply one real learner update, export/install it, repeat
-generation, and verify that the old revision can still reproduce its saved trace. Charge re-quantization and
-adapter/weight publication to time-to-next-usable-rollout. Exercise synchronous version barriers before introducing
-staleness limits. SkyRL and Miles publish Mini integrations for comparison. [SkyRL](https://docs.skyrl.ai/docs/models/inkling2#inkling-2-mini) · [Miles](https://miles.radixark.com/docs/models/thinkingmachines/inkling-2-mini) · [Ryft rollout contract](plan-inference.md#13-rl-and-agentic-integration)
+Run the [reduced learner test](plan-inference.md#learner-acceptance) alongside I2 using the T1 model.
+Generate two branches with a tool observation and replay exact action contexts. Compare advantage-weighted
+gradients with a dense oracle and perturb a stored behavior score. Publish an update and rescore under both
+realizations. Delay one export and fail a conversion to verify snapshot isolation.
+
+For full-checkpoint qualification, include an image and a context edit. Compare raw and transformed action
+scores at the exported step separately from policy lag at consumption. Each policy uses its own support.
+Start with synchronous groups, then test bounded lag. Charge conversion, publication, replay and discarded work
+to the [rollout measurements](plan-inference.md#counting-useful-work).
+[SkyRL](https://docs.skyrl.ai/docs/models/inkling2#inkling-2-mini) · [Miles](https://miles.radixark.com/docs/models/thinkingmachines/inkling-2-mini) · [Ryft rollout contract](plan-inference.md#13-rl-and-agentic-integration)
 
 ## What to record before declaring support
 

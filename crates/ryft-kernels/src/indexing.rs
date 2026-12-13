@@ -44,13 +44,13 @@
 //! # Authoring
 //!
 //! In a `#[kernel]` body, `input.tiles(shape).pad(value)` declares a tiled view of an input, which generates no code
-//! by itself. Each `load(indices)` of that view lowers to the [`tile_load`](crate::authoring::tile_load) authoring
-//! function, which accepts every non-negative tile index. An index at or beyond the number of tiles that cover an axis
-//! selects a tile that lies entirely beyond the source and contains only the padding value, so that function first
-//! clamps every index whose type does not bound it by that number. It then converts integer scalar tile indices into
-//! checked dimension values, which rejects negative indices, multiplies each tile index by the tile extent to obtain
-//! an element start, and stages a tile load with [`BoundaryPolicy::Masked`] and the declared padding value. The clamp
-//! bounds the element starts, so the staged load of an ordinary tiled kernel is proved free of the window check.
+//! by itself. Each `load(indices)` on the view calls [`tile_load`](crate::KernelContextExtension::tile_load), which
+//! accepts every non-negative tile index. An index at or beyond the number of tiles that cover an axis selects a tile
+//! that lies entirely beyond the source and contains only the padding value, so the function first clamps every index
+//! whose type does not bound it by that number. It then converts integer scalar tile indices into checked dimension
+//! values, which rejects negative indices, multiplies each tile index by the tile extent to obtain an element start,
+//! and stages a tile load with [`BoundaryPolicy::Masked`] and the declared padding value. The clamp bounds the element
+//! starts, so the staged load of an ordinary tiled kernel is proved free of the window check.
 //!
 //! # Advanced Indexing
 //!
@@ -1076,7 +1076,6 @@ mod tests {
         ScatterReductionKind, SelectOperation, StridedLayout, check_operation_type_inference,
     };
 
-    use crate::authoring::tiled_call;
     use crate::calls::{KernelCallOperation, KernelDefinition, KernelParameter};
     use crate::grids::Grid;
     use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
@@ -2031,7 +2030,7 @@ mod tests {
         let source_type = ArrayType::new_static(DataType::F32, [1, 5]);
         let filter_type = ArrayType::new_static(DataType::F32, [3, 1]);
         let output_type = ArrayType::new_static(DataType::F32, [3, 1]);
-        let operation = tiled_call(
+        let operation = KernelCallOperation::from_tiled_output(
             &[source_type.clone(), filter_type.clone()],
             output_type.clone(),
             2,

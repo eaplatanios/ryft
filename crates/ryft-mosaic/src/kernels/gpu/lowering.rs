@@ -1715,9 +1715,9 @@ mod tests {
         WhileOperation,
     };
     use ryft_kernels::{
-        AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition,
-        KernelParameter, KernelParameterAccess, MappingExpression, MaskedLoadOperation, ParameterWindow,
-        ScratchOperation, TileLoadOperation, WaitOperation, accumulate, compare_dimension, masked_store, window_mask,
+        AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation,
+        KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, MappingExpression,
+        MaskedLoadOperation, ParameterWindow, ScratchOperation, TileLoadOperation, WaitOperation,
     };
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
     use ryft_mlir::{BlockArgumentRef, OperationResultRef, Region, WalkOrder, WalkResult};
@@ -2245,8 +2245,8 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5i32, 7])?))?;
-            let mask = window_mask(context, &references[0])?;
-            masked_store(context, &references[0], &value, &mask)
+            let mask = context.window_mask(&references[0])?;
+            context.masked_store(&references[0], &value, &mask)
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 2), Ok(vec![Array::vector(vec![5i32, 7, 5]).unwrap()]));
@@ -2315,13 +2315,13 @@ mod tests {
         });
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
             let context = references[0].context();
-            let first = compare_dimension(context, &coordinates[0], ComparisonDirection::Equal, 0)?;
+            let first = context.compare_dimension(&coordinates[0], ComparisonDirection::Equal, 0)?;
             context.bind(
                 ArrayIrOperation::Condition(ConditionOperation::new()),
                 branches.to_vec(),
                 &[first, references[1].clone()],
             )?;
-            accumulate(context, &references[1], &references[0].read()?, BoundaryPolicy::InBounds)
+            context.accumulate(&references[1], &references[0].read()?, BoundaryPolicy::InBounds)
         })
         .unwrap();
         assert_eq!(
@@ -2390,7 +2390,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let update = context.lift(ArrayIrValue::Array(Array::scalar(2i32)?))?;
-            accumulate(context, &references[0], &update, BoundaryPolicy::InBounds)
+            context.accumulate(&references[0], &update, BoundaryPolicy::InBounds)
         })
         .unwrap();
         assert_eq!(
@@ -2488,9 +2488,8 @@ mod tests {
             let context = references[0].context();
             let first = references[0].read()?;
             let second = context.lift(ArrayIrValue::Array(Array::scalar(11i64)?))?;
-            let outputs = ryft_kernels::for_loop(context, 0..1, vec![first, second], |_, inputs| {
-                Ok(vec![inputs[1].clone(), inputs[0].clone()])
-            })?;
+            let outputs = context
+                .for_loop(0..1, vec![first, second], |_, inputs| Ok(vec![inputs[1].clone(), inputs[0].clone()]))?;
             references[0].write(&outputs[0])?;
             Ok(())
         })
@@ -2817,7 +2816,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let update = context.lift(ArrayIrValue::Array(Array::vector(vec![1u8, 2])?))?;
-            accumulate(context, &references[0], &update, BoundaryPolicy::InBounds)
+            context.accumulate(&references[0], &update, BoundaryPolicy::InBounds)
         })
         .unwrap();
         let verified = definition.verify().unwrap();
@@ -3249,7 +3248,7 @@ mod tests {
                     &[coordinates[0].clone(), coordinates[0].clone()],
                 )?;
                 // Writing a comparison of the loop result keeps the loop live.
-                let equal = compare_dimension(&context, &outputs[0], ComparisonDirection::Equal, 0)?;
+                let equal = context.compare_dimension(&outputs[0], ComparisonDirection::Equal, 0)?;
                 references[0].write(&equal.reshape([1])?)?;
                 Ok(())
             })

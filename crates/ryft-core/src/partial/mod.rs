@@ -1,13 +1,13 @@
-//! Partially evaluates [`Program`]s into work available in a known-side [`Context`] and work deferred to a residual
-//! program.
+//! Partially evaluates [`Program`](crate::Program)s into work available in a known-side [`Context`](crate::Context) and
+//! work deferred to a residual program.
 //!
 //! Partial evaluation is a transform boundary. Each input is classified as a concrete or symbolic value available
-//! to the parent context, or as an unknown value represented only by its [`Type`]. Operations whose results can be
-//! established from known inputs bind through the parent context. Work that depends on an unknown value is recorded in
-//! a residual [`ProgramBuilder`], together with the minimum boundary needed to run it later. Finalization returns the
-//! residual program plus descriptors that reconnect its inputs and outputs to the original program. Refer to the
-//! documentation of [`PartialEvaluationContext`] for a rendered diagram of this split and to the documentation of
-//! [`PartitionedProgram`] for the corresponding two-program wiring.
+//! to the parent context, or as an unknown value represented only by its [`Type`](crate::Type). Operations whose
+//! results can be established from known inputs bind through the parent context. Work that depends on an unknown value
+//! is recorded in a residual [`ProgramBuilder`](crate::ProgramBuilder), together with the minimum boundary needed to
+//! run it later. Finalization returns the residual program plus descriptors that reconnect its inputs and outputs to
+//! the original program. Refer to the documentation of [`PartialEvaluationContext`] for a rendered diagram of this
+//! split and to the documentation of [`PartitionedProgram`] for the corresponding two-program wiring.
 //!
 //! Partial evaluation is both a public specialization transform and infrastructure for other transforms. In
 //! linearization, for example, primals are known, tangents are unknown, and the residual tangent program becomes the
@@ -15,14 +15,17 @@
 //!
 //! # Choosing an Entry Point
 //!
-//!   - [`Program::partially_evaluate`] is the eager specialization entry point for a flat program. It executes known
-//!     work immediately and returns a [`PartialEvaluation`] carrying concrete known values and a residual program.
-//!   - [`Program::partially_evaluate_in_context`] performs the same split relative to an explicit known-side context.
-//!     With a staging context, known work is appended to an enclosing program instead of executed. The matching
-//!     [`RegionRef::partially_evaluate_in_context`] method applies the transform to a borrowed sealed region without
-//!     first materializing it as a standalone program.
-//!   - [`Program::partition`] and [`RegionRef::partition`] reify both sides of the split as a [`PartitionedProgram`]:
-//!     a known program, a residual program, and positional wiring between them.
+//!   - [`Program::partially_evaluate`](crate::Program::partially_evaluate) is the eager specialization entry point for
+//!     a flat program. It executes known work immediately and returns a [`PartialEvaluation`] carrying concrete known
+//!     values and a residual program.
+//!   - [`Program::partially_evaluate_in_context`](crate::Program::partially_evaluate_in_context) performs the same
+//!     split relative to an explicit known-side context. With a staging context, known work is appended to an enclosing
+//!     program instead of executed. The matching
+//!     [`RegionRef::partially_evaluate_in_context`](crate::RegionRef::partially_evaluate_in_context) method applies the
+//!     transform to a borrowed sealed region without first materializing it as a standalone program.
+//!   - [`Program::partition`](crate::Program::partition) and [`RegionRef::partition`](crate::RegionRef::partition)
+//!     reify both sides of the split as a [`PartitionedProgram`]: a known program, a residual program, and positional
+//!     wiring between them.
 //!   - [`PartialEvaluation::interpret`] supplies the surviving unknown inputs, runs the residual program in the same
 //!     context family, and reconstructs the original outputs in their original order.
 //!
@@ -75,9 +78,9 @@
 //!
 //! Binding failures are deferred through poisoned [`PartialTracer`]s so infallible operator syntax can continue to
 //! construct the surrounding closure. The context retains the first failure even when outputs are discarded or absent,
-//! skips subsequent operations, and reports the original [`ProgramError`] at the partial-evaluation boundary. Escaped
-//! context or value clones keep shared builders alive and are rejected during finalization with
-//! [`ProgramError::EscapedProgramBuilder`].
+//! skips subsequent operations, and reports the original [`ProgramError`](crate::ProgramError) at the
+//! partial-evaluation boundary. Escaped context or value clones keep shared builders alive and are rejected during
+//! finalization with [`ProgramError::EscapedProgramBuilder`](crate::ProgramError::EscapedProgramBuilder).
 //!
 //! # Control Flow, Effects, and Recursion
 //!
@@ -99,13 +102,8 @@
 //! [`PartialEvaluationContext::fold_or_residualize`] policy; control flow, loops, scans, and other higher-order
 //! operations may override it to preserve more known work. Use the supplied context and driver to materialize values,
 //! residualize operations, and recurse into regions rather than constructing boundary atoms independently. Rules that
-//! inspect known payloads must first establish [`Constant`](ValueResolution::Constant) resolution and fall back
+//! inspect known payloads must first establish [`Constant`](crate::ValueResolution::Constant) resolution and fall back
 //! conservatively when it is unavailable.
-
-#[cfg(doc)]
-use crate::contexts::{Context, ValueResolution};
-#[cfg(doc)]
-use crate::programs::{Program, ProgramBuilder, ProgramError, RegionRef, Type};
 
 pub mod contexts;
 pub mod evaluations;

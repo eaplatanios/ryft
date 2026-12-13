@@ -1714,10 +1714,9 @@ impl SendCallback {
     ///
     /// # Safety
     ///
-    /// This function consumes this callback returning a [`PJRT_SendCallbackInfo`](ffi::PJRT_SendCallbackInfo)
-    /// that owns the underlying callback state. The returned [`PJRT_SendCallbackInfo::user_arg`] must be freed after
-    /// the execution that uses this callback completes. The [`LoadedExecutable::execute`] implementation handles this
-    /// by tying cleanup to the execution completion events.
+    /// This consumes the callback. The returned [`PJRT_SendCallbackInfo`](ffi::PJRT_SendCallbackInfo) owns the callback
+    /// state. The caller must free [`user_arg`](ffi::PJRT_SendCallbackInfo::user_arg) after the execution that uses the
+    /// callback completes. [`LoadedExecutable::execute`] ties cleanup to the execution completion events.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) unsafe fn to_c_api(self) -> ffi::PJRT_SendCallbackInfo {
         extern "C" fn callback(
@@ -1775,10 +1774,9 @@ impl ReceiveCallback {
     ///
     /// # Safety
     ///
-    /// This function consumes this callback returning a [`PJRT_RecvCallbackInfo`](ffi::PJRT_RecvCallbackInfo)
-    /// that owns the underlying callback state. The returned [`PJRT_RecvCallbackInfo::user_arg`] must be freed after
-    /// the execution that uses this callback completes. The [`LoadedExecutable::execute`] implementation handles this
-    /// by tying cleanup to the execution completion events.
+    /// This consumes the callback. The returned [`PJRT_RecvCallbackInfo`](ffi::PJRT_RecvCallbackInfo) owns the callback
+    /// state. The caller must free [`user_arg`](ffi::PJRT_RecvCallbackInfo::user_arg) after the execution that uses the
+    /// callback completes. [`LoadedExecutable::execute`] ties cleanup to the execution completion events.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) unsafe fn to_c_api(self) -> ffi::PJRT_RecvCallbackInfo {
         extern "C" fn callback(
@@ -1850,10 +1848,10 @@ impl HloOutputCallback {
     ///
     /// # Safety
     ///
-    /// This function consumes this callback returning a [`PJRT_HloOutputCallbackInfo`](ffi::PJRT_HloOutputCallbackInfo)
-    /// that owns the underlying callback state. The returned [`PJRT_HloOutputCallbackInfo::user_arg`] must be freed
-    /// after the execution that uses this callback completes. The [`LoadedExecutable::execute`] implementation handles
-    /// this by tying cleanup to the execution completion events.
+    /// This consumes the callback. The returned [`PJRT_HloOutputCallbackInfo`](ffi::PJRT_HloOutputCallbackInfo) owns
+    /// the callback state. The caller must free [`user_arg`](ffi::PJRT_HloOutputCallbackInfo::user_arg) after the
+    /// execution that uses the callback completes. [`LoadedExecutable::execute`] ties cleanup to the execution
+    /// completion events.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) unsafe fn to_c_api(self) -> ffi::PJRT_HloOutputCallbackInfo {
         unsafe extern "C" fn callback(

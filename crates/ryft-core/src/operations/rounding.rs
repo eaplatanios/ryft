@@ -1,7 +1,7 @@
-//! Operations that round real floating-point values elementwise to integral values. Each operation is defined by an
-//! [`Operation`](crate::Operation) type (e.g., [`RoundOperation`]) together with a value capability trait (e.g.,
-//! [`Round`]) whose functions apply it to eager [`Array`](crate::Array)s and traced values alike, so the same code
-//! executes immediately or records into a program depending on the value it runs on:
+//! Operations that round real floating-point values elementwise to integral values. Each operation is defined by
+//! an [`Operation`] type (e.g., [`RoundOperation`]) together with a value capability trait (e.g., [`Round`]) whose
+//! functions apply it to eager [`Array`](crate::Array)s and traced values alike, so the same code executes immediately
+//! or records into a program depending on the value it runs on:
 //!
 //!   - [`Ceil`] rounds toward positive infinity (i.e., `x ↦ ⌈x⌉`).
 //!   - [`Floor`] rounds toward negative infinity (i.e., `x ↦ ⌊x⌋`).
@@ -50,9 +50,9 @@ pub const CEIL_OPERATION_NAME: &str = "ceil";
 
 define_elementwise_operation!(
     @unary
-    /// [`Operation`](crate::Operation) that computes the elementwise ceiling of one value (i.e., `x ↦ ⌈x⌉`, rounding
-    /// toward positive infinity) while preserving its array metadata. Only real floating-point inputs are supported,
-    /// and inputs that still carry partial sums are rejected. Refer to the documentation of StableHLO's
+    /// [`Operation`] that computes the elementwise ceiling of one value (i.e., `x ↦ ⌈x⌉`, rounding toward positive
+    /// infinity) while preserving its array metadata. Only real floating-point inputs are supported, and inputs that
+    /// still carry partial sums are rejected. Refer to the documentation of StableHLO's
     /// [`ceil`](https://openxla.org/stablehlo/spec#ceil) for the elementwise semantics.
     CeilOperation,
     CEIL_OPERATION_NAME,
@@ -105,9 +105,9 @@ pub const FLOOR_OPERATION_NAME: &str = "floor";
 
 define_elementwise_operation!(
     @unary
-    /// [`Operation`](crate::Operation) that computes the elementwise floor of one value (i.e., `x ↦ ⌊x⌋`, rounding
-    /// toward negative infinity) while preserving its array metadata. Only real floating-point inputs are supported,
-    /// and inputs that still carry partial sums are rejected. Refer to the documentation of StableHLO's
+    /// [`Operation`] that computes the elementwise floor of one value (i.e., `x ↦ ⌊x⌋`, rounding toward negative
+    /// infinity) while preserving its array metadata. Only real floating-point inputs are supported, and inputs that
+    /// still carry partial sums are rejected. Refer to the documentation of StableHLO's
     /// [`floor`](https://openxla.org/stablehlo/spec#floor) for the elementwise semantics.
     FloorOperation,
     FLOOR_OPERATION_NAME,
@@ -181,7 +181,7 @@ pub const ROUND_OPERATION_NAME: &str = "round";
 
 define_elementwise_operation!(
     @unary @rounding_method
-    /// [`Operation`](crate::Operation) that rounds each element to the nearest integer according to its [`RoundingMethod`],
+    /// [`Operation`] that rounds each element to the nearest integer according to its [`RoundingMethod`],
     /// preserving the array metadata. Only real floating-point inputs without partial sums are supported.
     RoundOperation,
     ROUND_OPERATION_NAME,
@@ -306,9 +306,8 @@ impl_round_for_primitive!(f64);
 /// for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor and is passed to every member,
-/// so that homogeneous array values implement this bundle for [`ArrayType`](crate::ArrayType) and array IR values
-/// implement it for [`ArrayIrType`](crate::ArrayIrType), while host scalars (e.g., `f32`) implement it in their own
-/// universes.
+/// so that homogeneous array values implement this bundle for [`ArrayType`] and array IR values implement it for
+/// [`ArrayIrType`], while host scalars (e.g., `f32`) implement it in their own universes.
 pub trait RoundingOperations<T = <Self as Capability>::Universe>: Capability + Floor<T> + Ceil<T> + Round<T> {}
 
 impl<T, V: Floor<T> + Ceil<T> + Round<T>> RoundingOperations<T> for V {}

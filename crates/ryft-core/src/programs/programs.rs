@@ -770,9 +770,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     ///
     /// A constant that nothing uses is removed, unless its type defines a [`TypeIdentity`](crate::TypeIdentity) that
     /// the type of a constant that remains refers to (e.g., a captured dimension that is the extent of a captured
-    /// array). Such constants are kept after the other [`Atom`]s of their region, in their existing order. Refer to
-    /// [`ConstantTypeDependencies::mark_live`](super::regions::ConstantTypeDependencies::mark_live) for more
-    /// information.
+    /// array). Such constants are kept after the other [`Atom`]s of their region, in their existing order.
     ///
     /// Live [`Atom`]s, [`Instruction`]s, and parameter structures move into the returned [`Program`], and regions that
     /// simplification leaves unchanged keep their sealed contents. Clone this [`Program`] first to keep the original.

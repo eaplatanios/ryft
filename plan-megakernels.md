@@ -1,10 +1,6 @@
-# Ryft Megakernels: Architecture and Execution Plan
+# Ryft megakernels
 
-**Status:** proposed extension; no implementation or performance result implied
-
-**Review date:** 2026-10-24
-
-**Companion:** [Ryft inference plan](plan-inference.md)
+Use the [inference plan](plan-inference.md) for worker ownership, profile selection and full-model acceptance.
 
 ## 1. Decision and motivation
 
@@ -40,7 +36,8 @@ stalls; larger workloads may benefit from overlapping complementary compute and 
 workers, barriers, queue traffic, register pressure, shared-memory demand, instruction footprint, and lost opportunities
 to use specialized library kernels. Global-memory traffic does not disappear simply because operations share a launch.
 
-Compare against tuned captured execution. Fewer launches are diagnostic evidence, not an acceptance criterion.
+Compare against the best qualified XLA path, including graph replay where supported. Measure end-to-end results
+before attributing a benefit to fewer launches.
 
 ## 3. Existing Ryft substrate and limits
 
@@ -152,14 +149,14 @@ traces, including replay after profile and weight changes.
 ### Stage 0 — select a bottleneck and register the experiment
 
 - [ ] Pin hardware, numerical policy, profile shapes, workload, compiler revision, and memory budget.
-- [ ] Profile a captured XLA path and identify launch gaps, memory traffic, synchronization, or communication that a
-      region could improve. Estimate the potential end-to-end benefit before building another scheduler.
-- [ ] Select one bounded region with a reusable semantic body. Candidates include normalization/projection chains,
-      small decoder subregions, or attention/postprocessing; MoE requires a separately selected model.
+- [ ] Profile the ordinary XLA path and any qualified graph variants. Identify launch gaps, memory traffic,
+      synchronization or communication a region could improve. Estimate the end-to-end benefit before building it.
+- [ ] Select a bounded region with a reusable semantic body. Mini candidates include residual reads and loop
+      controllers, normalization and projections, routed experts, and attention output processing.
 - [ ] Record unsupported modes and success/regression budgets before tuning.
 
-Exit: a falsifiable performance hypothesis and a reference implementation. Synthetic cases establish mechanics;
-full-model inference claims still require the Gemma acceptance surface in the inference plan.
+Proceed with a falsifiable performance hypothesis and a reference implementation. Use synthetic cases for
+mechanics. Full-model claims require the [Mini workload](plan-inference.md#18-benchmark-and-acceptance-strategy).
 
 ### Stage 1 — physical integration proof
 
@@ -177,17 +174,18 @@ persistent workers yet; establish deployment before introducing device schedulin
       with a dynamic queue before selecting a general scheduler.
 - [ ] Model task dependencies, memory ordering, worker resources, and progress. Add adversarial queue/barrier tests.
 - [ ] Measure scheduler work, occupied SMs, queue traffic, synchronization, register pressure, and spill/scratch costs.
-- [ ] Compare ordinary captured XLA, the smaller fused region, and the persistent implementation under equal semantics.
+- [ ] Compare ordinary XLA, supported graph replay, the smaller fusion and persistent execution at matched semantics.
 
 Exit: repeated measurements demonstrate an attributable benefit without violating correctness or serving budgets.
 If persistence loses, retain a useful smaller fusion and record the limiting cost.
 
 ### Stage 3 — serving integration and larger regions
 
-- [ ] Select qualified variants by warmed execution profile with automatic fallback outside the supported envelope.
+- [ ] Advertise qualified variants in the warmed profile catalog. The scheduler chooses a compatible fallback
+      outside each variant's envelope and the executor validates its bindings before submission.
 - [ ] Integrate dynamic arrivals, mixed prefill/decode, speculation, cancellation, and weight churn incrementally.
 - [ ] Expand to multiple layers or a full decode step only when dependency and resource analysis supports it.
-- [ ] Demonstrate the registered full Gemma workload and SLO contract before claiming engine-level improvement.
+- [ ] Meet the registered full-checkpoint Mini SLOs before claiming engine-level improvement.
 
 Exit: improved end-to-end latency or goodput with stable memory and bounded fairness/cancellation behavior. This work
 can follow the inference plan's physical proof and minimal engine; it does not delay their exit gates.
@@ -211,10 +209,11 @@ applicable. Separate kernel quality from scheduling gains; include compilation, 
 resident memory. Benchmark low concurrency, saturated batches, varied context lengths, and mixed traffic. Do not assume
 either latency or throughput is the only potential benefit.
 
-Record full-step latency, SLO goodput, output delivery gaps, GPU idle time, HBM traffic, register spills, shared memory,
-worker/scheduler utilization, synchronization stalls, communication overlap, and cancellation/drain delay. Charge all
-work, including schedule construction, scratch initialization, and discarded speculative work. Avoid inferring byte
-savings or occupancy from launch counts when hardware counters are unavailable.
+Record full-step latency, sessions meeting SLOs per GPU-second, output gaps, GPU idle time, HBM traffic,
+register spills, shared memory, utilization, synchronization stalls, communication overlap and cancellation
+and drain delay. For rollout claims, measure [time to consume complete groups](plan-inference.md#counting-useful-work)
+and useful actions per GPU-second. Charge schedule construction, scratch initialization and discarded work.
+Launch counts alone cannot establish byte savings or occupancy.
 
 Stage 0 sets a minimum worthwhile gain and a regression bound using measured baseline variance. Promotion requires
 repeated-run uncertainty supporting the gain and an explained breakdown. The inference plan's competitive and leadership

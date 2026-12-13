@@ -1974,8 +1974,8 @@ where
 /// specialization on subsequent calls. Use [`jit`] when runtime calls should select and retain specializations.
 ///
 /// Where each entry point of the result runs, and whether it commits its outputs, is stated in
-/// [Where Compiled Functions Run](self#where-compiled-functions-run). Use [`CompiledFunction::compile`] when the
-/// function is fallible or has explicit captures.
+/// [Where Compiled Functions Run](crate::compilation#where-compiled-functions-run). Use [`CompiledFunction::compile`]
+/// when the function is fallible or has explicit captures.
 ///
 /// The function is traced into a fresh XLA program, in which compiled functions that it calls register their runtime
 /// captures as captures of the new program (refer to [`StagedFunction::call`]). The resulting program is then
@@ -2038,7 +2038,7 @@ where
 /// arrays through [`CompiledFunctionDispatcher::execute`], and call it from traces and transforms through
 /// [`CompiledFunctionDispatcher::call`]. Every entry point of the dispatcher runs, and commits its outputs,
 /// as the same entry point of a function compiled for the mesh of `options` does. Refer to
-/// [Where Compiled Functions Run](self#where-compiled-functions-run) for more information.
+/// [Where Compiled Functions Run](crate::compilation#where-compiled-functions-run) for more information.
 ///
 /// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function
 /// returns its outputs wrapped in [`Ok`].

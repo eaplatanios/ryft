@@ -628,10 +628,9 @@ impl<T: ArrayMemberType> CallOperation<T> {
     /// application of a backend, staging, and the transforms of a call) accepts the same inputs. An execution
     /// of the callee by a backend accepts a reduced argument as well, because it reshards its arguments.
     ///
-    /// Returns the logical mesh and the manual mesh axes along which the inputs vary beyond their callee input types,
-    /// if any (refer to [`CallOperation::input_variation`]), which is the union over the inputs of the axes of one
-    /// mesh. Every array output of the call varies along those axes too, so every context that binds a call infers
-    /// the same outputs.
+    /// Returns the logical mesh and the union of the manual mesh axes along which the inputs vary beyond their callee
+    /// input types, if any. [`Self::vary_output_types`] propagates this variation to every array output, so every
+    /// context that binds the call infers the same outputs.
     ///
     /// # Errors
     ///
@@ -3282,9 +3281,9 @@ impl RegionPlacementRequests {
 /// identities retain no instance of this metadata.
 ///
 /// The formal input types allow [`Self::instantiated`] to specialize forwarded dimensions to actual inputs without
-/// replacing the call's local result identities. When a transformation already owns the caller result names,
-/// [`Self::with_outputs`] preserves them and validates their correspondence to the callee's output types.
-/// [`Self::renaming`] recovers that correspondence from the current callee output types to the stored caller types.
+/// replacing the call's local result identities. When a transformation already owns the caller result names, the
+/// bindings preserve them and validate their correspondence to the callee's output types. [`Self::renaming`] recovers
+/// that correspondence from the current callee output types to the stored caller types.
 ///
 /// For example, suppose a callee accepts a dimension with identity `n` and returns three dimensions with identities
 /// `n`, `m`, and `m`, where `m` is defined inside the callee. The first result forwards `n`, and the other two share

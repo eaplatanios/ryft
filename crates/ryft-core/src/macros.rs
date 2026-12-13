@@ -1062,8 +1062,7 @@ macro_rules! define_elementwise_operation {
         #[derive(Clone, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize)]
         #[serde(transparent, bound = "")]
         pub struct $operation<__T: $crate::Type> {
-            #[doc = ::std::concat!("The [`", ::std::stringify!($attribute_type), "`](crate::",
-                ::std::stringify!($attribute_type), ") selected for this operation.")]
+            #[doc = ::std::concat!("The [`", ::std::stringify!($attribute_type), "`] selected for this operation.")]
             $attribute: $crate::operations::$attribute_type,
 
             /// [`PhantomData`](::std::marker::PhantomData) marker tying this operation to its type universe.
@@ -1073,19 +1072,19 @@ macro_rules! define_elementwise_operation {
 
         impl<__T: $crate::Type> $operation<__T> {
             #[doc = ::std::concat!("Creates a new [`", ::std::stringify!($operation), "`] with the default [`",
-                ::std::stringify!($attribute_type), "`](crate::", ::std::stringify!($attribute_type), ").")]
+                ::std::stringify!($attribute_type), "`].")]
             pub const fn new() -> Self {
                 Self { $attribute: $crate::operations::$attribute_type::$default, marker: ::std::marker::PhantomData }
             }
 
             #[doc = ::std::concat!("Returns this [`", ::std::stringify!($operation), "`] with the provided [`",
-                ::std::stringify!($attribute_type), "`](crate::", ::std::stringify!($attribute_type), ").")]
+                ::std::stringify!($attribute_type), "`].")]
             pub const fn $with_attribute(self, $attribute: $crate::operations::$attribute_type) -> Self {
                 Self { $attribute, marker: ::std::marker::PhantomData }
             }
 
-            #[doc = ::std::concat!("Returns the [`", ::std::stringify!($attribute_type), "`](crate::",
-                ::std::stringify!($attribute_type), ") of this [`", ::std::stringify!($operation), "`].")]
+            #[doc = ::std::concat!("Returns the [`", ::std::stringify!($attribute_type), "`] of this [`",
+                ::std::stringify!($operation), "`].")]
             #[inline]
             pub fn $attribute(&self) -> $crate::operations::$attribute_type {
                 self.$attribute

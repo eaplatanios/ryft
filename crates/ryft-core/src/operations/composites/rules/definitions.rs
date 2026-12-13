@@ -1105,8 +1105,8 @@ pub struct CustomRuleDefinition<V: Typed + Parameter, O> {
     >,
 
     /// Specializations that each thread is producing without a cache (i.e., after the registration handle was
-    /// dropped), which reject recursive production exactly as a [`SpecializationCache`] does. The markers contain
-    /// static keys only, so they never retain a program.
+    /// dropped), which reject recursive production exactly as a [`SpecializationCache`](crate::SpecializationCache)
+    /// does. The markers contain static keys only, so they never retain a program.
     uncached_specializations: Mutex<HashSet<(ThreadId, CustomRuleSpecializationRequest<V::Type>)>>,
 
     /// Definitions derived from this definition, held weakly so that a derived definition that some call still holds

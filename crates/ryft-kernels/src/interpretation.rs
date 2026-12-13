@@ -3215,7 +3215,7 @@ mod tests {
         WHILE_OPERATION_NAME, WhileOperation, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, zeros};
+    use crate::authoring::{KernelContextExtension, MappingExpression, ParameterWindow};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelError};
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
@@ -5855,7 +5855,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let zero = zeros::<i32, _>(references[0].context(), [1])?;
+            let zero = references[0].context().zeros::<i32>([1])?;
             references[0].write(&zero)
         })
         .unwrap();
@@ -5940,7 +5940,7 @@ mod tests {
             KernelCallOperation::from_windows(grid, vec![(matrix, KernelParameterAccess::WriteOnly, diagonal)], vec![])
                 .unwrap();
         let write: KernelDefinition = KernelDefinition::trace(write, |(references, _)| {
-            let zero = zeros::<i32, _>(references[0].context(), [1, 1])?;
+            let zero = references[0].context().zeros::<i32>([1, 1])?;
             references[0].write(&zero)
         })
         .unwrap();
@@ -7040,7 +7040,7 @@ mod tests {
         )
         .unwrap();
         let empty_definition: KernelDefinition = KernelDefinition::trace(empty_call, |(references, _)| {
-            let zero = zeros::<i32, _>(references[0].context(), [1])?;
+            let zero = references[0].context().zeros::<i32>([1])?;
             references[0].write(&zero)
         })
         .unwrap();

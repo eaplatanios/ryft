@@ -19,10 +19,9 @@ use crate::parameters::Parameter;
 
 /// Resolved placement of an array on concrete devices. A [`Placement`] combines a [`DeviceMesh`], a [`Sharding`] over
 /// that mesh, and optionally the [`Memory`] space and storage [`Layout`] of the array. It is to [`DeviceMesh`] what
-/// [`Sharding`] is to [`LogicalMesh`](crate::LogicalMesh) (i.e., it names the devices that hold the shards of an array,
-/// while a sharding only describes how the array is partitioned over a mesh topology). The sharding is a runtime
-/// sharding, so it may place dimensions over [`MeshAxisType::Auto`](crate::MeshAxisType::Auto) mesh axes, which array
-/// types cannot record (refer to [`Sharding::without_auto_axes`]).
+/// [`Sharding`] is to [`LogicalMesh`] (i.e., it names the devices that hold the shards of an array, while a sharding
+/// only describes how the array is partitioned over a mesh topology). The sharding is a runtime sharding, so it may
+/// place dimensions over [`MeshAxisType::Auto`](crate::MeshAxisType::Auto) mesh axes, which array types cannot record.
 ///
 /// A [`Placement`] plays two roles. As the target of a [`PlaceOperation`](crate::PlaceOperation), it says where a
 /// value must be moved. An omitted memory keeps the memory of the value, and an omitted layout keeps the layout of the

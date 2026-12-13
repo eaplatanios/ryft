@@ -62,14 +62,11 @@ use crate::programs::{
 };
 use crate::tracing::{Tracer, TracingContext};
 
-#[cfg(doc)]
-use crate::differentiation::forward::{FusedDifferentiationPolicy, PartitionedDifferentiationPolicy};
-#[cfg(doc)]
-use crate::programs::Region;
-
-/// Adapts an existing [`DifferentiationPolicy`] `P` to a [`ProjectedContext`] while preserving how
-/// it separates primal and tangent work. This wraps a policy such as [`FusedDifferentiationPolicy`]
-/// or [`PartitionedDifferentiationPolicy`], rather than another choice of how to execute differentiation.
+/// Adapts an existing [`DifferentiationPolicy`] `P` to a [`ProjectedContext`] while
+/// preserving how it separates primal and tangent work. This wraps a policy such as
+/// [`FusedDifferentiationPolicy`](crate::FusedDifferentiationPolicy) or
+/// [`PartitionedDifferentiationPolicy`](crate::PartitionedDifferentiationPolicy),
+/// rather than another choice of how to execute differentiation.
 ///
 /// [`DifferentiationContext::project`] preserves existing contexts. When used with [`DifferentiationContext::new`],
 /// the wrapper asks `P` to create a tangent context for the enclosing context, then projects that context into the
@@ -140,7 +137,7 @@ pub trait MemberDifferentiableOperation<C: Context>: Operation<Type: Differentia
     /// # Parameters
     ///
     ///   - `context`: Parent [`Context`] through which the rule stages member and mixed operations.
-    ///   - `driver`: Instruction-scoped [`DifferentiationDriver`] that exposes any attached [`Region`]s.
+    ///   - `driver`: Instruction-scoped [`DifferentiationDriver`] that exposes any attached [`Region`](crate::Region)s.
     ///   - `inputs`: Parent-universe primal/tangent pairs aligned with this operation's inputs.
     fn jvp_in_parent<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
         &self,
@@ -254,8 +251,9 @@ impl<C: Context, P: DifferentiationPolicy<C>> DifferentiationContext<C, P> {
     /// separation and value transfer policy. The projected contexts share the existing contexts' state (i.e.,
     /// projection does not create a new tangent computation or discard values already transferred to it).
     ///
-    /// When using the [`FusedDifferentiationPolicy`], [`primal`](Self::primal) and [`tangent`](Self::tangent) still
-    /// return the same projected context. When using [`PartitionedDifferentiationPolicy`], rules append to the original
+    /// When using the [`FusedDifferentiationPolicy`](crate::FusedDifferentiationPolicy),
+    /// [`primal`](Self::primal) and [`tangent`](Self::tangent) still return the same projected context. When using
+    /// [`PartitionedDifferentiationPolicy`](crate::PartitionedDifferentiationPolicy), rules append to the original
     /// primal and tangent programs through their projected contexts.
     pub fn project<T: Type>(&self) -> DifferentiationContext<ProjectedContext<C, T>, ProjectedDifferentiationPolicy<P>>
     where
@@ -275,11 +273,11 @@ impl<C: Context, P: DifferentiationPolicy<C>> DifferentiationContext<C, P> {
 impl<C: Context, P: DifferentiationPolicy<C>> DifferentiationContext<C, P> {
     /// Applies a member operation's Jacobian-Vector Product (JVP) rule through a projected view of this heterogeneous
     /// [`DifferentiationContext`]. Use this function from a family-level operation dispatcher when the operation is
-    /// [`Region`]-free and every input and output belongs to the same projectable member type `T`. It projects primal
-    /// values and live tangent values into the member value family, carries structural-zero tangents as types without
-    /// materializing values, and projects any staged primal declarations through the borrowed type conversion.
-    /// It runs the member's existing [`DifferentiableOperation`] rule and lifts the resulting duals back into the
-    /// heterogeneous value family. This named adapter always selects [`DifferentiableOperation::jvp`],
+    /// [`Region`](crate::Region)-free and every input and output belongs to the same projectable member type `T`. It
+    /// projects primal values and live tangent values into the member value family, carries structural-zero tangents as
+    /// types without materializing values, and projects any staged primal declarations through the borrowed type
+    /// conversion. It runs the member's existing [`DifferentiableOperation`] rule and lifts the resulting duals back
+    /// into the heterogeneous value family. This named adapter always selects [`DifferentiableOperation::jvp`],
     /// including when the context is constructing a reverse derivative. Use
     /// [`jvp_for_transpose_projected_operation`](Self::jvp_for_transpose_projected_operation)
     /// to select the reverse rule explicitly.
@@ -547,14 +545,14 @@ where
 {
     /// Applies a member operation's transpose rule through a projected view of this heterogeneous
     /// [`TranspositionContext`]. Use this function from a family-level operation dispatcher when the linear operation
-    /// is [`Region`]-free and every input and output belongs to the same projectable member type `T`. Because
-    /// [`TransposableOperation`] rules stage through a member-typed [`TracingContext`], this function records the rule
-    /// in a short-lived member program, converts that program to the heterogeneous type, and splices it into the active
-    /// trace. Known primal inputs and live output cotangents become splice inputs in encounter order; structural zeros
-    /// remain types and do not materialize values. The member rule receives the enclosing handles' cotangent mask but
-    /// accumulates values locally, because its type family may not represent reference buffers. Each resulting
-    /// contribution is lifted and submitted to the corresponding enclosing handle. Family-level rules that can update
-    /// reference views directly should bypass this dense fallback.
+    /// is [`Region`](crate::Region)-free and every input and output belongs to the same projectable member type `T`.
+    /// Because [`TransposableOperation`] rules stage through a member-typed [`TracingContext`], this function records
+    /// the rule in a short-lived member program, converts that program to the heterogeneous type, and splices it into
+    /// the active trace. Known primal inputs and live output cotangents become splice inputs in encounter order;
+    /// structural zeros remain types and do not materialize values. The member rule receives the enclosing handles'
+    /// cotangent mask but accumulates values locally, because its type family may not represent reference buffers. Each
+    /// resulting contribution is lifted and submitted to the corresponding enclosing handle. Family-level rules that
+    /// can update reference views directly should bypass this dense fallback.
     ///
     /// Operations whose transpose crosses member types or whose rule needs attached regions require an explicit
     /// family-level transpose rule instead. A member operation that declares [`RegionSlot`](crate::RegionSlot)s is
@@ -690,8 +688,8 @@ where
     /// Applies a member operation's transpose rule to an instruction whose parent boundary is _mixed_, meaning that the
     /// instruction consumes its `T`-typed member inputs together with inputs belonging to other members of the parent
     /// type universe (e.g., the first-class dimensions that supply a dynamic result shape), in any arrangement. Use
-    /// this function from a family-level operation dispatcher for a [`Region`]-free payload that keeps its native
-    /// member operation type while its instruction crosses member kinds.
+    /// this function from a family-level operation dispatcher for a [`Region`](crate::Region)-free payload that keeps
+    /// its native member operation type while its instruction crosses member kinds.
     ///
     /// Each instruction input is classified individually rather than by position. An input whose type projects into `T`
     /// is a _data_ input and every other input is a parent-universe shape input. The data inputs, in input order, are

@@ -54,9 +54,8 @@ use sealed::PlaceableParameter;
 /// leafwise:
 ///
 ///   - `Target` describes where to place each input, and `Source` describes its expected placement. Their leaves
-///     implement [`SessionPlacementRequestParameter`]. A consumed [`Sharding`](ryft_core::Sharding) resolves against
-///     the session's default mesh. To mix resolved placements and explicit requests in a prefix, use
-///     [`PlacementRequest::from`].
+///     implement [`SessionPlacementRequestParameter`]. A consumed [`Sharding`] resolves against the session's default
+///     mesh. To mix resolved placements and explicit requests in a prefix, use [`PlacementRequest::from`].
 ///   - `DonationFlags` has `bool` leaves. A `true` leaf permits reusing the input array's buffers for the output when
 ///     donation is possible.
 ///   - `MayAlias` has leaves that convert into `Option<bool>`. A `false` or `Some(false)` leaf requests a copy, `true`
@@ -371,8 +370,8 @@ impl<T: HostValue + Parameter> Placeable for T {
 }
 
 /// Target or source parameter accepted by [`Session::place`]. This includes [`Placement`], [`PlacementRequest`],
-/// [`Device`], [`Memory`](ryft_core::Memory), [`Sharding`](ryft_core::Sharding), and their optional forms. A bare
-/// sharding pairs with the default [`DeviceMesh`] of the session when a leaf uses it.
+/// [`Device`], [`Memory`](ryft_core::Memory), [`Sharding`], and their optional forms. A bare sharding pairs with the
+/// default [`DeviceMesh`] of the session when a leaf uses it.
 pub trait SessionPlacementRequestParameter: Clone + Parameter + sealed::RequestParameter {}
 
 impl<R: Clone + Parameter + sealed::RequestParameter> SessionPlacementRequestParameter for R {}
@@ -652,14 +651,14 @@ impl Array {
     /// [`Array`] remains fully usable after the call returns.
     ///
     /// When the placement and storage already match, the output is this array (i.e., the same logical array, refer to
-    /// the identity rules of [`RetainedArray`](crate::RetainedArray)). If each process chose the devices of this array
-    /// on its own, a target that names devices gives a new array on every process instead, which shares the buffers of
-    /// this array where they already are, so that independent placements remain distinct when captured. Every other
-    /// placement gives a new array. A change of devices or sharding takes the first device strategy that applies of
-    /// those that [`crate::arrays::transfers`] describes (i.e., moves of exact shards, shard regions, or a compiled
-    /// reshard) and otherwise the host fallback. A source with [locally assigned devices](Self::is_locally_assigned)
-    /// (e.g., the output of [`Array::from_host_buffer`] without a mesh) takes none of them, and every process places
-    /// its own such array on its own target devices with local work only, as that module describes.
+    /// the identity rules of [`RetainedArray`]). If each process chose the devices of this array on its own, a target
+    /// that names devices gives a new array on every process instead, which shares the buffers of this array where they
+    /// already are, so that independent placements remain distinct when captured. Every other placement gives a new
+    /// array. A change of devices or sharding takes the first device strategy that applies of those that
+    /// [`crate::arrays::transfers`] describes (i.e., moves of exact shards, shard regions, or a compiled reshard) and
+    /// otherwise the host fallback. A source with [locally assigned devices](Self::is_locally_assigned) (e.g., the
+    /// output of [`Array::from_host_buffer`] without a mesh) takes none of them, and every process places its own such
+    /// array on its own target devices with local work only, as that module describes.
     ///
     /// The host fallback copies the global array to the host as [`Array::copy_to_host`] does and uploads it again as
     /// [`Array::from_host_buffer`] does, so the output has the shards that a host upload of the same values with the
@@ -1377,11 +1376,11 @@ impl From<ArrayCompilationTracer> for PlaceInput<ArrayCompilationTracer> {
 }
 
 impl Array {
-    /// Returns a new array (refer to the identity rules of [`RetainedArray`](crate::RetainedArray)) with the type, the
-    /// placement, and the commitment of this array whose addressable shard buffers no other handle holds. This is how
-    /// a placement whose output must not alias its input (i.e., a placement with `may_alias` set to `false` and without
-    /// donation) gives that output buffers of its own. The output is a new array on every process, including a process
-    /// that holds no buffer of this array or holds each of them alone, because it then has no buffer to copy (refer to
+    /// Returns a new array (refer to the identity rules of [`RetainedArray`]) with the type, the placement, and the
+    /// commitment of this array whose addressable shard buffers no other handle holds. This is how a placement whose
+    /// output must not alias its input (i.e., a placement with `may_alias` set to `false` and without donation) gives
+    /// that output buffers of its own. The output is a new array on every process, including a process that holds no
+    /// buffer of this array or holds each of them alone, because it then has no buffer to copy (refer to
     /// [`Self::with_new_identity`]). A buffer shared with another handle is copied on the same device and in the same
     /// memory (e.g., when a shard stays on its device and the caller still holds the input). Buffers held only by this
     /// array, such as those created by placement, are kept. A clone holds all of this array's buffers, so it makes
@@ -1408,26 +1407,25 @@ impl Session {
     /// The input `x` may be one supported leaf or a [`Parameterized`] tree of supported leaves (i.e., of
     /// [`Placeable`]s). Any provided `target`, `source`, `donate`, and `may_alias` options follow tree prefix
     /// broadcasting semantics over `x`. The target and source prefixes accept [`Placement`], [`PlacementRequest`],
-    /// bare [`Device`], bare [`Memory`](ryft_core::Memory), and bare [`Sharding`](ryft_core::Sharding) leaves, so a
-    /// target can be one device (refer to [`PlacementRequest::Device`]) or a memory that leaves every leaf on its
-    /// devices (refer to [`PlacementRequest::InPlace`]). Either can be optional, so a tree can mix explicit placements
-    /// with `None` to omit an option on a branch. A tree has one leaf type, so a tree that mixes host values and
-    /// [`Array`]s holds them as [`PlaceInput`]s, and so does a tree that mixes host values and traced values inside a
-    /// compiled or staged function, whose host leaves become constants of the trace of its traced leaves and are then
-    /// placed like those (refer to [`PlaceInput`]). A prefix leaf may also cover only subtrees without leaves, in which
-    /// case it places nothing (e.g., one of two targets for an empty [`Vec`] and a scalar, or a single target
-    /// for an empty [`Vec`]). A bare sharding that reaches an input leaf requires a compatible default mesh, including
-    /// a source for an eager host upload. The upload ignores the resolved source. A host leaf lifted into a trace uses
-    /// its source like other traced leaves. Each option tree is validated against the nodes of `x` (refer to
-    /// [`Parameterized::paths`] and [`Parameterized::broadcast_to_parameter_structure`]), so every node of an option
-    /// tree must be a node of `x`, and every node of `x` must be a node of the option tree or lie at or below one of
-    /// its leaves (e.g., the targets `[d]` for an input `[]`, `[[d]]` for `[[x], []]`, `[[d], []]` for `[[x]]`,
-    /// and `[[]]` for `[]` are all rejected). An option tree of another type with the same paths (e.g., a [`Vec`] for
-    /// an array, or another derived struct with the same parameter fields) matches, and so does a node whose static
-    /// metadata differs from that of `x`. Map keys are matched by their [`Debug`](std::fmt::Debug) text. In maps
-    /// reached by the prefix, callers must ensure that corresponding keys in the input and option tree render
-    /// identically and that different keys render different. An input without leaves is returned as it is
-    /// once its options are validated.
+    /// bare [`Device`], bare [`Memory`](ryft_core::Memory), and bare [`Sharding`] leaves, so a target can be one device
+    /// (refer to [`PlacementRequest::Device`]) or a memory that leaves every leaf on its devices (refer to
+    /// [`PlacementRequest::InPlace`]). Either can be optional, so a tree can mix explicit placements with `None` to
+    /// omit an option on a branch. A tree has one leaf type, so a tree that mixes host values and [`Array`]s holds them
+    /// as [`PlaceInput`]s, and so does a tree that mixes host values and traced values inside a compiled or staged
+    /// function, whose host leaves become constants of the trace of its traced leaves and are then placed like those
+    /// (refer to [`PlaceInput`]). A prefix leaf may also cover only subtrees without leaves, in which case it places
+    /// nothing (e.g., one of two targets for an empty [`Vec`] and a scalar, or a single target for an empty [`Vec`]).
+    /// A bare sharding that reaches an input leaf requires a compatible default mesh, including a source for an eager
+    /// host upload. The upload ignores the resolved source. A host leaf lifted into a trace uses its source like other
+    /// traced leaves. Each option tree is validated against the nodes of `x` (refer to [`Parameterized::paths`] and
+    /// [`Parameterized::broadcast_to_parameter_structure`]), so every node of an option tree must be a node of `x`,
+    /// and every node of `x` must be a node of the option tree or lie at or below one of its leaves (e.g., the targets
+    /// `[d]` for an input `[]`, `[[d]]` for `[[x], []]`, `[[d], []]` for `[[x]]`, and `[[]]` for `[]` are all
+    /// rejected). An option tree of another type with the same paths (e.g., a [`Vec`] for an array, or another derived
+    /// struct with the same parameter fields) matches, and so does a node whose static metadata differs from that of
+    /// `x`. Map keys are matched by their [`Debug`](std::fmt::Debug) text. In maps reached by the prefix, callers must
+    /// ensure that corresponding keys in the input and option tree render identically and that different keys render
+    /// different. An input without leaves is returned as it is once its options are validated.
     ///
     /// # Targets and Traced Values
     ///

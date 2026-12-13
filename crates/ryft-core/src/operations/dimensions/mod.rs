@@ -324,13 +324,13 @@ pub(crate) fn encode_dimension_arithmetic_key<O: ArithmeticDimensionOperation>(
 }
 
 /// Encodes the left and right input dimensions of one binary [`ArithmeticDimensionOperation`] using `encoder`,
-/// which are the whole wire record of the operation. The operation does not derive [`Serialize`] and [`Deserialize`]
-/// because its [`DimensionType`] inputs resolve symbolic [`DimensionVariable`]s through the shared
-/// [`SerializationEncoder`] and [`SerializationDecoder`] identity table, and because the record compares only
-/// the semantic fields `(left_type, right_type, output_bounds, effects)` rather than the diagnostic `output_name`,
-/// `reconstructed` is `operation` rebuilt from its input [`DimensionType`]s alone, which is what decoding produces.
-/// An operation that it does not preserve (i.e., one whose refined bounds or retained effects differ) has no wire
-/// record, and its semantic key uses a [`DimensionArithmeticKey`] instead.
+/// which are the whole wire record of the operation. The operation does not derive [`Serialize`] and
+/// [`Deserialize`](trait@serde::Deserialize) because its [`DimensionType`] inputs resolve symbolic
+/// [`DimensionVariable`]s through the identity table shared by [`SerializationEncoder`] and [`SerializationDecoder`].
+/// The record compares only the semantic fields `(left_type, right_type, output_bounds, effects)` and ignores the
+/// diagnostic `output_name`. `reconstructed` is `operation` rebuilt from its input [`DimensionType`]s alone, which is
+/// what decoding produces. An operation that it does not preserve (i.e., one whose refined bounds or retained effects
+/// differ) has no wire record, and its semantic key uses a [`DimensionArithmeticKey`] instead.
 pub(crate) fn encode_dimension_arithmetic<O: ArithmeticDimensionOperation>(
     operation: &O,
     reconstructed: Result<O, DimensionError>,

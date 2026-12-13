@@ -1011,18 +1011,16 @@ mod tests {
         AssertionError, AttachedRegions, Axis, Batch, BatchAxisSpecification, BatchedProgram, BatchingTracer,
         CALL_OPERATION_NAME, COMPOSITE_OPERATION_NAME, CallOperation, CollectiveOptions, ComparisonDirection,
         CompositeJvpRule, CompositeOperation, Condition, ConditionOperation, DimensionAddOperation, DimensionValue,
-        DimensionVariable, EffectClass, EmptyRegionDriver, GUARD_OPERATION_NAME, GuardOperation, Layout, MeshAxis,
-        NegOperation, NestedTracingContext, PARALLEL_ALL_GATHER_OPERATION_NAME, ParallelAllGatherOperation,
-        ParallelAllGatherOutputVariance, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, ReferenceAddUpdate,
-        ReferenceAtomicAddUpdate, ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation,
-        ReferenceRead, ReferenceWrite, ReferenceWriteOperation, SCAN_OPERATION_NAME, ScanOperation, SemanticKeyEncoder,
-        Shape, StagingContext, TiledLayout, Tracer, TracingContext, ZeroOperation,
+        DimensionVariable, Dot, DotDimensionNumbers, EffectClass, EmptyRegionDriver, GUARD_OPERATION_NAME,
+        GuardOperation, Layout, MeshAxis, NegOperation, NestedTracingContext, PARALLEL_ALL_GATHER_OPERATION_NAME,
+        ParallelAllGatherOperation, ParallelAllGatherOutputVariance, ProgramBatchingOutputAxesPolicy,
+        RecursiveBatchingDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeContext,
+        ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceRead, ReferenceWrite,
+        ReferenceWriteOperation, SCAN_OPERATION_NAME, ScanOperation, SemanticKeyEncoder, Shape, StagingContext,
+        TiledLayout, Tracer, TracingContext, ZeroOperation,
     };
 
-    use crate::authoring::{
-        KernelCall, MappingExpression, ParameterWindow, accumulate, compare_dimension, dot, for_loop, scratch,
-        tile_load, tile_store, zeros,
-    };
+    use crate::authoring::{KernelCall, KernelContextExtension, MappingExpression, ParameterWindow};
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
     use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
     use crate::interpretation::KernelDebugOptions;
@@ -1512,8 +1510,8 @@ mod tests {
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
-            let tile = tile_load(context, &references[0], [2], std::slice::from_ref(&coordinates[0]), -1i32)?;
-            tile_store(context, &references[1], [2], std::slice::from_ref(&coordinates[0]), &tile)
+            let tile = context.tile_load(&references[0], [2], std::slice::from_ref(&coordinates[0]), -1i32)?;
+            context.tile_store(&references[1], [2], std::slice::from_ref(&coordinates[0]), &tile)
         })
         .unwrap();
         let batched = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
@@ -1545,7 +1543,7 @@ mod tests {
         // Scratch stays private to each invocation and retains the original item shape.
         let call = copy_call(ArrayType::new_static(DataType::I32, [2]));
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let local = scratch::<i32, _>(references[0].context(), [2], 4)?;
+            let local = references[0].context().scratch::<i32>([2], 4)?;
             local.write(&references[0].read()?)?;
             references[1].write(&local.read()?)
         })
@@ -1821,10 +1819,10 @@ mod tests {
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
-            let first = compare_dimension(context, &coordinates[2], ComparisonDirection::Equal, 0)?;
+            let first = context.compare_dimension(&coordinates[2], ComparisonDirection::Equal, 0)?;
             let carried = first.condition(
                 |values: Vec<Tracer<NestedTracingContext<TestContext>>>| {
-                    values[0].write(&zeros::<f32, _>(values[0].context(), [2, 2])?)?;
+                    values[0].write(&values[0].context().zeros::<f32>([2, 2])?)?;
                     Ok(values)
                 },
                 Ok,
@@ -1832,7 +1830,8 @@ mod tests {
             )?;
             let left = references[0].read()?;
             let right = references[1].read()?;
-            accumulate(context, &carried[0], &dot(&left, &right)?, BoundaryPolicy::InBounds)
+            let product = left.dot(&right, &DotDimensionNumbers::matmul())?;
+            context.accumulate(&carried[0], &product, BoundaryPolicy::InBounds)
         })
         .unwrap();
         let batched = definition.batched(2, &[Some(0), Some(0), Some(0)], 10).unwrap();
@@ -1968,7 +1967,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context().clone();
             let initial = context.lift(TestValue::Array(Array::scalar(0i32)?))?;
-            let carried = for_loop(&context, 0..2, vec![references[0].clone(), initial], |index, values| {
+            let carried = context.for_loop(0..2, vec![references[0].clone(), initial], |index, values| {
                 let loop_context = index.context().clone();
                 let element = values[0].read_through(
                     &[ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }],

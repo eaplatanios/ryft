@@ -94,10 +94,10 @@ pub const COMPARISON_TYPE_ATTRIBUTE: &str = "compare_type";
 ///
 /// # Type Support
 ///
-/// [`CompareOperation`] supports the following element [`Type`](crate::Type)s:
+/// [`CompareOperation`] supports the following element [`Type`]s:
 ///
 ///   - **Boolean**: Element-wise boolean comparison. Note that boolean types are represented as signless
-///     [`IntegerTypeRef`](crate::IntegerTypeRef)s with a bit width of 1.
+///     [`IntegerTypeRef`]s with a bit width of 1.
 ///   - **Integer**: Element-wise integer comparison (signed or unsigned).
 ///   - **Floating-Point**: Element-wise floating-point comparison with configurable semantics
 ///     ([`ComparisonType::Float`] or [`ComparisonType::TotalOrder`]).

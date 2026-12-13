@@ -825,10 +825,10 @@ pub enum ArrayOperationKey {
 /// dimension or reference member fails with the projection's [`TypeError`]). Generic code bounded by
 /// `V: ArrayOperations` therefore works for values of either universe without projecting them.
 ///
-/// The bundle deliberately does not pin `Value<Type = T>`. A value's capability universe is its own
-/// [`Typed::Type`](crate::Typed::Type) by convention (refer to [`Capability`]), and an equality between the two in the
-/// bound would make the trait solver normalize `V::Type` to the universe projection, so that bounds on `V::Type` in
-/// generic code (e.g., `V::Type: DifferentiableType`) would no longer apply.
+/// The bundle deliberately does not pin `Value<Type = T>`. A value's capability universe is its own [`Typed::Type`]
+/// by convention (refer to [`Capability`]), and an equality between the two in the bound would make the trait solver
+/// normalize `V::Type` to the universe projection, so that bounds on `V::Type` in generic code
+/// (e.g., `V::Type: DifferentiableType`) would no longer apply.
 pub trait ArrayOperations<T = <Self as Capability>::Universe>:
     Value
     + ConstantOperations<T>

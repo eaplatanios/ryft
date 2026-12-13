@@ -2268,8 +2268,9 @@ mod tests {
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
-        KERNEL_CALL_OPERATION_NAME, KernelCallContext, KernelCompilationError, KernelInitializationError,
-        KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel, scratch,
+        KERNEL_CALL_OPERATION_NAME, KernelCallContext, KernelCompilationError, KernelContextExtension,
+        KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation,
+        VerifiedKernel,
     };
     use sha2::{Digest, Sha256};
 
@@ -5858,7 +5859,7 @@ mod tests {
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 if reads_scratch {
-                    scratch::<f32, _>(references[0].context(), [1], 4)?.read()?;
+                    references[0].context().scratch::<f32>([1], 4)?.read()?;
                 }
                 let block = references[0].read()?;
                 if is_reversed { references[0].write(&block) } else { Ok(()) }

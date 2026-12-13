@@ -497,7 +497,7 @@ impl<
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that array IR values
 /// implement this capability for [`ArrayIrType`], their projected reference members implement it for
 /// [`ReferenceType<ArrayType>`](crate::ReferenceType), and [`ReferenceView`](crate::ReferenceView)s implement it for
-/// the [`ReferenceType`](crate::ReferenceType) of their referent.
+/// the [`ReferenceType`] of their referent.
 #[capability]
 pub trait ReferenceRead<
     Transform: ReferenceTransform,

@@ -2542,7 +2542,7 @@ mod tests {
         DimensionAddOperation, DimensionBounds, DimensionDivOperation, DimensionFromScalarOperation,
         DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionPowOperation,
         DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation,
-        DimensionType, DimensionVariable, DivOperation, DotAlgorithm, DotDimensionNumbers, ExpM1Operation,
+        DimensionType, DimensionVariable, DivOperation, Dot, DotAlgorithm, DotDimensionNumbers, ExpM1Operation,
         ExpOperation, FillLikeOperation, FloorOperation, Instruction, IotaLikeOperation, IotaOperation, Ln1pOperation,
         LogOperation, LogicalMesh, LogisticOperation, MAX_DIMENSION_EXTENT, MaxOperation, MeshAxis, MeshAxisType,
         MinOperation, MulOperation, Neg, NegOperation, NestedTracingContext, NotOperation, OneLikeOperation,
@@ -2554,11 +2554,10 @@ mod tests {
         ZeroLikeOperation, ZeroOperation, f8e4m3fn,
     };
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameter,
-        KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow, ScratchOperation,
-        TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
-        WindowMaskOperation, accumulate, compare_dimension, dot, for_loop, masked_load_or, masked_store, masked_swap,
-        window_mask, zeros,
+        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelInitializationError,
+        KernelParameter, KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
+        ScratchOperation, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
+        WindowMaskOperation,
     };
 
     use super::*;
@@ -3520,17 +3519,17 @@ mod tests {
         let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
             let context = references[0].context();
-            let first = compare_dimension(context, &coordinates[2], ComparisonDirection::Equal, 0)?;
+            let first = context.compare_dimension(&coordinates[2], ComparisonDirection::Equal, 0)?;
             first.condition(
                 |values: Vec<NestedTracer>| {
-                    values[0].write(&zeros::<f32, _>(values[0].context(), [2, 2])?)?;
+                    values[0].write(&values[0].context().zeros::<f32>([2, 2])?)?;
                     Ok(Vec::<NestedTracer>::new())
                 },
                 |_values: Vec<NestedTracer>| Ok(Vec::<NestedTracer>::new()),
                 vec![references[2].clone()],
             )?;
-            let product = dot(&references[0].read()?, &references[1].read()?)?;
-            accumulate(context, &references[2], &product, BoundaryPolicy::InBounds)
+            let product = references[0].read()?.dot(&references[1].read()?, &DotDimensionNumbers::matmul())?;
+            context.accumulate(&references[2], &product, BoundaryPolicy::InBounds)
         })
         .unwrap();
         let left = Array::matrix(2, 4, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).unwrap();
@@ -4418,7 +4417,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5f32; 3])?))?;
-            accumulate(context, &references[0], &value, BoundaryPolicy::InBounds)
+            context.accumulate(&references[0], &value, BoundaryPolicy::InBounds)
         })
         .unwrap();
         assert_eq!(
@@ -4497,7 +4496,7 @@ mod tests {
         let fp8_update = KernelDefinition::trace(fp8_call, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::scalar(f8e4m3fn::from_f32(1.0).unwrap())?))?;
-            accumulate(context, &references[0], &value, BoundaryPolicy::InBounds)
+            context.accumulate(&references[0], &value, BoundaryPolicy::InBounds)
         })
         .unwrap();
         assert_eq!(
@@ -4515,7 +4514,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::scalar(5f32)?))?;
-            accumulate(context, &references[0], &value, BoundaryPolicy::InBounds)
+            context.accumulate(&references[0], &value, BoundaryPolicy::InBounds)
         })
         .unwrap();
         assert_eq!(
@@ -4639,7 +4638,7 @@ mod tests {
             let definition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let update = context.lift(ArrayIrValue::Array(Array::scalar(5u32)?))?;
-                accumulate(context, &references[0], &update, BoundaryPolicy::InBounds)
+                context.accumulate(&references[0], &update, BoundaryPolicy::InBounds)
             })
             .unwrap();
             assert_eq!(lowered(&definition).text(), expected_text);
@@ -5140,7 +5139,7 @@ mod tests {
             let context = references[0].context();
             let inputs =
                 vec![references[2].read()?, references[0].read()?, references[1].read()?, references[2].clone()];
-            for_loop(context, 0..3, inputs, |_, values: Vec<NestedTracer>| {
+            context.for_loop(0..3, inputs, |_, values: Vec<NestedTracer>| {
                 let context = values[0].context();
                 let scaled = context
                     .bind(ArrayIrOperation::from(ArrayOperation::Mul(MulOperation::new())), vec![], &values[..2])?
@@ -5997,7 +5996,7 @@ mod tests {
             (ArrayType::new_static(DataType::F32, [6]), KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
         ]);
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-            references[1].write(&masked_load_or(references[0].context(), &references[0], -1f32)?)
+            references[1].write(&references[0].context().masked_load_or(&references[0], -1f32)?)
         })
         .unwrap();
         assert_eq!(
@@ -6107,8 +6106,8 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::vector(vec![5f32; 3])?))?;
-            let mask = window_mask(context, &references[0])?;
-            masked_store(context, &references[0], &value, &mask)
+            let mask = context.window_mask(&references[0])?;
+            context.masked_store(&references[0], &value, &mask)
         })
         .unwrap();
         assert_eq!(
@@ -6195,7 +6194,7 @@ mod tests {
             let context = references[0].context();
             let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true; 3])?))?;
             let replacement = context.lift(ArrayIrValue::Array(Array::vector(vec![9f32; 3])?))?;
-            references[1].write(&masked_swap(context, &references[0], &replacement, &mask, -1f32)?)
+            references[1].write(&context.masked_swap(&references[0], &replacement, &mask, -1f32)?)
         })
         .unwrap();
         assert_eq!(
@@ -6323,7 +6322,7 @@ mod tests {
             let context = references[0].context();
             let mask = references[1].read()?;
             let replacement = context.lift(ArrayIrValue::Array(Array::vector(vec![9i32; 3])?))?;
-            masked_swap(context, &references[0], &replacement, &mask, -1i32)?;
+            context.masked_swap(&references[0], &replacement, &mask, -1i32)?;
             Ok(())
         })
         .unwrap();
@@ -6661,7 +6660,7 @@ mod tests {
             (ArrayType::new_static(DataType::Boolean, [6]), KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
         ]);
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-            references[1].write(&window_mask(references[0].context(), &references[0])?)
+            references[1].write(&references[0].context().window_mask(&references[0])?)
         })
         .unwrap();
         assert_eq!(

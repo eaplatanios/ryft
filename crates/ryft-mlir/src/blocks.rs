@@ -688,7 +688,7 @@ pub struct BlockArgumentRefIterator<'r, 'b: 'r, 'c: 'b, 't: 'c, B: Block<'b, 'c,
     /// [`PhantomData`] used to track the lifetime of the underlying [`Block`].
     _block: PhantomData<&'b ()>,
 
-    /// [`PhantomData`] used to track the lifetime of the underlying [`ThreadPool`].
+    /// [`PhantomData`] used to track the lifetime of the underlying [`ThreadPool`](crate::ThreadPool).
     _thread_pool: PhantomData<&'t ()>,
 }
 

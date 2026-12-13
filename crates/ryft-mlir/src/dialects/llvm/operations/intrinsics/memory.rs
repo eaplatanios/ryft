@@ -1432,7 +1432,7 @@ pub fn intr_stack_save<'v, 'c: 'v, 't: 'c, T0: Type<'c, 't>, L: Location<'c, 't>
     })
 }
 
-/// Canonical MLIR operation name for [`ThreadlocalAddressOperation`].
+/// Canonical MLIR operation name for [`ThreadLocalAddressOperation`].
 pub const THREAD_LOCAL_ADDRESS_OPERATION_NAME: &str = "llvm.intr.threadlocal.address";
 
 /// Operation trait for `llvm.intr.threadlocal.address`.
@@ -1578,7 +1578,7 @@ pub fn intr_va_start<'v, 'c: 'v, 't: 'c, V0: Value<'v, 'c, 't>, L: Location<'c, 
     })
 }
 
-/// Canonical MLIR operation name for [`MaskedCompressstoreOperation`].
+/// Canonical MLIR operation name for [`MaskedCompressStoreOperation`].
 pub const MASKED_COMPRESS_STORE_OPERATION_NAME: &str = "llvm.intr.masked.compressstore";
 
 /// Operation trait for `llvm.intr.masked.compressstore`.
@@ -1634,7 +1634,7 @@ pub fn intr_masked_compress_store<
     })
 }
 
-/// Canonical MLIR operation name for [`MaskedExpandloadOperation`].
+/// Canonical MLIR operation name for [`MaskedExpandLoadOperation`].
 pub const MASKED_EXPAND_LOAD_OPERATION_NAME: &str = "llvm.intr.masked.expandload";
 
 /// Operation trait for `llvm.intr.masked.expandload`.
