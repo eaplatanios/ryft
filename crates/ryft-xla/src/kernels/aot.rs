@@ -715,7 +715,7 @@ pub(super) mod tests {
     use serde_json::Value as JsonValue;
 
     use crate::kernels::tests::{binding, cpu_binding, definition, mapping_assertion_definition};
-    use crate::kernels::{handle_ffi_call, unbound_kernel_axis_message};
+    use crate::kernels::unbound_kernel_axis_message;
     use crate::sessions::tests::{replicated_vector_type, two_device_mesh};
     use crate::tests::{
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
@@ -737,7 +737,7 @@ pub(super) mod tests {
             // SAFETY: XLA owns `call_frame` for this invocation and ensures the output buffer matches its declared
             // static `f32[2]` signature.
             unsafe {
-                handle_ffi_call(call_frame, FfiTypeId::default(), |frame| {
+                FfiHandler::dispatch(call_frame, FfiTypeId::default(), |frame| {
                     if frame.stage() != FfiExecutionStage::Execution {
                         return Ok(());
                     }

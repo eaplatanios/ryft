@@ -1,6 +1,15 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>ryft-kernels</title>
 <desc>An array of four connected tiles.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+    [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#06BEF3"] { stop-color: #00D9FF; }
+    [stop-color="#00C4F4"] { stop-color: #00E8FF; }
+  }
+</style>
 <g transform="translate(4 4) scale(0.46875)">
 <defs>
 <linearGradient id="Solo1p1" gradientUnits="userSpaceOnUse" x1="19" y1="99" x2="109" y2="30">

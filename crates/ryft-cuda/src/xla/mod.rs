@@ -46,7 +46,7 @@ use ryft_pjrt::extensions::gpu_custom_call::GpuCustomCallTypedHandler;
 use ryft_pjrt::{Client, Error as PjrtError};
 use ryft_xla::kernels::distributed::validate_kernel_participants;
 use ryft_xla::kernels::{
-    dense_memory_layouts, handle_ffi_call, kernel_runtime_data, validate_custom_call_identity, validate_kernel_buffer,
+    CustomCallOperationKernelExtension, KernelCallOperationExtension, kernel_runtime_data, validate_kernel_buffer,
 };
 use ryft_xla::{
     CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCallError, KernelCustomCallAdapter,
@@ -164,8 +164,8 @@ impl CudaKernelCustomCallAdapter {
     /// A raw call is checked against the [`VerifiedKernel`] array signature, effective input and output layouts,
     /// aliases, runtime requirements, effects, and batching policy. When the call carries compiler identity
     /// annotations, its semantic digest must also identify this exact definition and its configuration digest must be
-    /// well-formed. Call [`validate_custom_call_identity`] with the original binding components to compare the
-    /// configuration digest value. These checks do not authenticate the executable.
+    /// well-formed. Use [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original binding
+    /// components to compare the configuration digest. These checks do not authenticate the executable.
     ///
     /// # Errors
     ///
@@ -175,7 +175,7 @@ impl CudaKernelCustomCallAdapter {
         operation: &CustomCallOperation,
     ) -> Result<(Self, CudaKernelArtifact), KernelCallError> {
         let (envelope, artifact) = CudaEnvelope::from_operation(operation)?;
-        validate_custom_call_identity(operation, kernel, None)?;
+        operation.validate_kernel_identity(kernel, None)?;
         let adapter = Self::from_parameters(operation.target_name(), envelope.parameters.clone())
             .with_row_major_layouts(envelope.row_major_layouts)
             .with_assertions(envelope.assertions);
@@ -348,7 +348,7 @@ impl CudaKernelCustomCallAdapter {
         let inputs = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         let outputs = logical.parameter_output_types().cloned().collect::<Vec<_>>();
         if self.row_major_layouts {
-            dense_memory_layouts(&inputs, &outputs, "CUDA kernel")?;
+            logical.validate_dense_row_major_buffers("CUDA kernel")?;
         }
         let layout = |array: &ArrayType| {
             custom_call_layout(array).map_err(|error| KernelCallError::Invalid { message: error.to_string() })
@@ -1197,12 +1197,12 @@ fn launch_cuda_kernel<const STAGED: bool>(frame: &FfiCallFrame<'_>) -> Result<()
 /// # Safety
 ///
 /// `frame` must be a valid pointer to an XLA-owned [`XLA_FFI_CallFrame`] for the duration of this callback, as required
-/// by [`handle_ffi_call`] and [`FfiCallFrame::from_c_api`].
+/// by [`FfiHandler::dispatch`] and [`FfiCallFrame::from_c_api`].
 unsafe extern "C" fn cuda_kernel_handler<const STAGED: bool>(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let state_type_id = if STAGED { CUDA_CALL_SITE_TYPE_ID } else { FfiTypeId::UNKNOWN };
     // SAFETY: XLA supplies a call frame that outlives this invocation.
     unsafe {
-        handle_ffi_call(frame, state_type_id, |frame| match frame.stage() {
+        FfiHandler::dispatch(frame, state_type_id, |frame| match frame.stage() {
             FfiExecutionStage::Instantiation if STAGED => instantiate_cuda_kernel(frame),
             FfiExecutionStage::Execution => launch_cuda_kernel::<STAGED>(frame),
             _ => Ok(()),
@@ -1682,9 +1682,9 @@ mod tests {
         let compiled = CompiledKernel::from_output(&verified, b"fixture", &artifact, &adapter).unwrap();
         let call = compiled.custom_call();
         let adapter_key = KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&adapter).unwrap();
-        assert_eq!(validate_custom_call_identity(call, &verified, Some((b"fixture", &adapter_key))), Ok(()));
+        assert_eq!(call.validate_kernel_identity(&verified, Some((b"fixture", &adapter_key))), Ok(()));
         assert_eq!(
-            validate_custom_call_identity(call, &verified, Some((b"other", &adapter_key))),
+            call.validate_kernel_identity(&verified, Some((b"other", &adapter_key))),
             Err(KernelCallError::Invalid {
                 message: "kernel configuration digest differs from the expected binding".into(),
             }),
@@ -2462,7 +2462,7 @@ mod tests {
         unsafe extern "C" fn require_instantiated_site(raw: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
             // SAFETY: PJRT owns the frame and the image state was installed by the production instantiate callback.
             unsafe {
-                handle_ffi_call(raw, CUDA_CALL_SITE_TYPE_ID, |frame| {
+                FfiHandler::dispatch(raw, CUDA_CALL_SITE_TYPE_ID, |frame| {
                     if frame.stage() == FfiExecutionStage::Execution {
                         let context = frame.context()?;
                         let site = CudaCallSite::instantiated(&context)?.ok_or_else(|| {
@@ -2930,7 +2930,7 @@ mod tests {
             // SAFETY: PJRT owns the live frame for the duration of this host callback, and `ForwardingProvider`
             // installs a live `CudaKernelRuntime` under `CUDA_RUNTIME_TYPE_ID` for the duration of the execution.
             unsafe {
-                handle_ffi_call(raw, FfiTypeId::UNKNOWN, |frame| {
+                FfiHandler::dispatch(raw, FfiTypeId::UNKNOWN, |frame| {
                     if frame.stage() == FfiExecutionStage::Execution {
                         let (_, data) = kernel_runtime_data(frame, CUDA_RUNTIME_TYPE_ID, "CUDA")?;
                         let runtime = &*data.cast::<CudaKernelRuntime>();

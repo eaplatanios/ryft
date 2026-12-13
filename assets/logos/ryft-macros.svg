@@ -1,6 +1,14 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>ryft-macros</title>
 <desc>Two folded angle brackets.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#00BCEA"] { stop-color: #00D6FA; }
+    [stop-color="#00C4E6"] { stop-color: #00F0F5; }
+    [stop-color="#FF966F"] { stop-color: #FFB689; }
+  }
+</style>
 <g transform="translate(3.04762 3.04762) scale(0.47619)">
 <defs>
 <linearGradient id="Solo2p1" gradientUnits="userSpaceOnUse" x1="87" y1="76" x2="50" y2="174">

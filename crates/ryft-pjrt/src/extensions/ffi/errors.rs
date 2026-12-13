@@ -3,6 +3,7 @@ use std::backtrace::Backtrace;
 use thiserror::Error;
 
 use crate::extensions::ffi::handlers::FfiApi;
+use crate::extensions::ffi::handlers::ffi::XLA_FFI_Api;
 use crate::macros::invoke_xla_ffi_api_void_fn;
 
 /// Represents errors that can occur when interacting with the XLA FFI C API. The error types are based on the
@@ -114,18 +115,20 @@ impl FfiError {
         result
     }
 
-    /// Returns the [`XLA_FFI_Error`](ffi::XLA_FFI_Error) that corresponds to this [`FfiError`] and which can
-    /// be returned from an [`XLA_FFI_Handler`](crate::extensions::ffi::handlers::ffi::XLA_FFI_Handler).
+    /// Creates an owned [`XLA_FFI_Error`](ffi::XLA_FFI_Error) to return from an XLA FFI handler. Returns a null
+    /// pointer if the API does not provide `XLA_FFI_Error_Create` and cannot represent the error.
+    ///
+    /// # Safety
+    ///
+    /// `api` must remain valid for the call. The caller must transfer any non-null error to XLA or release it
+    /// using the same API.
     pub unsafe fn to_c_api(&self, api: FfiApi) -> *mut ffi::XLA_FFI_Error {
-        unsafe {
-            let error_create_fn = (*api.to_c_api())
-                .XLA_FFI_Error_Create
-                .unwrap_or_else(|| panic!("the provided XLA FFI API is missing the `XLA_FFI_Error_Create` function"));
-            let code = self.code();
-            let message = self.message();
-            let mut args = ffi::XLA_FFI_Error_Create_Args::new(message.as_ptr(), code);
-            error_create_fn(&mut args as *mut _)
-        }
+        let Some(create) = api.error_create() else { return std::ptr::null_mut() };
+        let message = self.message();
+        let mut args = ffi::XLA_FFI_Error_Create_Args::new(message.as_ptr(), self.code());
+
+        // SAFETY: The caller provides a live API and the message remains valid until XLA copies it.
+        unsafe { create(&mut args) }
     }
 
     /// Creates a new [`FfiError::ApiVersionMismatch`].
@@ -268,6 +271,23 @@ impl FfiError {
     }
 }
 
+impl FfiApi {
+    /// Returns the native error constructor, if provided by this XLA FFI API.
+    pub(super) fn error_create(&self) -> Option<ffi::XLA_FFI_Error_Create> {
+        // SAFETY: Every live API table starts with its size. Check that it covers the entire function pointer
+        // before reading it, since the runtime may expose a shorter table.
+        unsafe {
+            let api = self.to_c_api();
+            let end = std::mem::offset_of!(XLA_FFI_Api, XLA_FFI_Error_Create)
+                + size_of::<Option<ffi::XLA_FFI_Error_Create>>();
+            if (*api).struct_size < end {
+                return None;
+            }
+            (*api).XLA_FFI_Error_Create
+        }
+    }
+}
+
 #[allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals)]
 pub(crate) mod ffi {
     use std::marker::{PhantomData, PhantomPinned};
@@ -358,6 +378,8 @@ pub(crate) mod ffi {
 
 #[cfg(test)]
 mod tests {
+    use crate::extensions::ffi::handlers::FfiApi;
+    use crate::extensions::ffi::handlers::ffi::XLA_FFI_Api;
     use crate::extensions::ffi::tests::test_ffi_api;
 
     use super::{FfiError, ffi};
@@ -452,6 +474,19 @@ mod tests {
             unsafe { FfiError::from_c_api(handle, api) },
             Ok(Some(FfiError::Unavailable { message, .. })) if message.is_empty(),
         ));
+    }
+
+    #[test]
+    fn test_ffi_error_to_c_api_missing_error_create() {
+        // SAFETY: Zero initializes the integer fields, null pointers, and absent function pointers of the API.
+        let mut table: XLA_FFI_Api = unsafe { std::mem::zeroed() };
+        table.struct_size = size_of::<XLA_FFI_Api>();
+
+        // SAFETY: The table remains live through the conversion.
+        let api = unsafe { FfiApi::from_c_api(&table) }.unwrap();
+
+        // SAFETY: This API cannot allocate an error because its constructor is absent.
+        assert!(unsafe { FfiError::internal("fixture").to_c_api(api) }.is_null());
     }
 
     #[test]

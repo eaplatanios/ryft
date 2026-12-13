@@ -50,8 +50,8 @@ use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
 use serde_json::{Value as JsonValue, json};
 
 use crate::kernels::{
-    CompiledKernel, KernelCallError, KernelCustomCallAdapter, encode_length_prefixed_pair, is_kernel_custom_call,
-    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
+    KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension, encode_length_prefixed_pair,
+    is_kernel_custom_call, placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -1187,8 +1187,7 @@ impl KernelCompilerBinding {
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
             let verified = definition.verify_with_limit(maximum_programs)?;
-            let output = CompiledKernel::compile_with_configuration(
-                &verified,
+            let output = verified.compile_with_expected_configuration(
                 &compiler,
                 &target,
                 &options,
@@ -1199,14 +1198,7 @@ impl KernelCompilerBinding {
             // The producer key includes the execution facts. Custom call construction checks the adapter key
             // again after the adapter has consumed the output and incorporates that key exactly once.
             let configuration = encode_length_prefixed_pair(&compiler_configuration, &facts_configuration);
-            let compiled = CompiledKernel::from_output_with_configuration(
-                &verified,
-                &configuration,
-                &output,
-                &adapter,
-                &adapter_configuration,
-            )?;
-            Ok(compiled.into_custom_call())
+            verified.build_custom_call(&configuration, &output, &adapter, &adapter_configuration)
         });
         Ok(Self { extension_type_id: TypeId::of::<Extension>(), configuration, maximum_programs, compile })
     }
@@ -2278,7 +2270,7 @@ mod tests {
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding, cpu_binding, definition,
         mapping_assertion_definition,
     };
-    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, configuration_digest, validate_custom_call_identity};
+    use crate::kernels::{CustomCallOperationKernelExtension, KERNEL_SCHEMA_ATTRIBUTE, configuration_digest};
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::operations::composites::tests::SquareLoweringRule;
     use crate::tests::{
@@ -6532,11 +6524,11 @@ mod tests {
         )
         .unwrap();
         let producer = encode_length_prefixed_pair(&compiler_configuration, &first_facts.configuration_key().unwrap());
-        assert_eq!(validate_custom_call_identity(&first, &verified, Some((&producer, b"ryft.test.aot"))), Ok(()));
+        assert_eq!(first.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))), Ok(()));
         let changed_version = KernelExecutionFacts { platform_version: "2".into(), ..first_facts.clone() };
         let second = binding.compile(&definition, &changed_version).unwrap();
         assert_eq!(
-            validate_custom_call_identity(&second, &verified, Some((&producer, b"ryft.test.aot"))),
+            second.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))),
             Err(KernelCallError::Invalid {
                 message: "kernel configuration digest differs from the expected binding".into(),
             }),

@@ -14,9 +14,9 @@
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
 use ryft_kernels::{KernelExtension, VerifiedKernel};
-use ryft_xla::kernels::dense_memory_layouts;
 use ryft_xla::{
-    KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelTarget,
+    KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter, KernelExecutionFacts,
+    KernelExtension as XlaKernelExtension, KernelTarget,
 };
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
@@ -69,7 +69,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
                 message: "mosaic GPU host-buffer ABI differs from the logical kernel boundary".to_owned(),
             });
         }
-        dense_memory_layouts(&inputs, &outputs, "mosaic GPU")?;
+        logical.validate_dense_row_major_buffers("mosaic GPU")?;
         if output.module().is_empty() || Sha256::digest(output.module()).as_slice() != output.hash() {
             return Err(KernelCallError::Invalid {
                 message: "mosaic GPU binary source does not match its native cache hash".to_owned(),

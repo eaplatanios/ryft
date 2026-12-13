@@ -1,6 +1,13 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>ryft-checkpoints</title>
 <desc>A database cylinder.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+  }
+</style>
 <g transform="translate(-5.18919 -5.18919) scale(0.54054)">
 <defs>
 <linearGradient id="Solo5p1" gradientUnits="userSpaceOnUse" x1="18" y1="109" x2="232" y2="153">

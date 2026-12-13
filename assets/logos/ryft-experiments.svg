@@ -1,6 +1,13 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>ryft-experiments</title>
 <desc>A satin wave and two rising bubbles inside a flask.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#00BDDF"] { stop-color: #09DFEC; }
+    [stop-color="#FF8D6B"] { stop-color: #FFA484; }
+    [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+  }
+</style>
 <g transform="translate(0 0) scale(0.5)">
 <clipPath id="experimentsbody">
 <path d="M84 44C64 44 60 12 84 12H172C196 12 192 44 172 44V84Q172 95 179 106L236 193C253 222 237 244 206 244H50C19 244 3 222 20 193L77 106Q84 95 84 84Z"/>

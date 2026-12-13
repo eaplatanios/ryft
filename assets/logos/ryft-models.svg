@@ -1,6 +1,13 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>ryft-models</title>
 <desc>Three model layers.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+    [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+  }
+</style>
 <g transform="translate(3.52756 3.52756) scale(0.47244)">
 <defs>
 <linearGradient id="Solo4p1" gradientUnits="userSpaceOnUse" x1="17" y1="-38" x2="-1" y2="47">

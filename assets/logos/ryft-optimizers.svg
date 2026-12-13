@@ -1,6 +1,14 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>ryft-optimizers</title>
 <desc>A contracting zigzag converges at the marked minimum of a parabola.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#FF855F"] { stop-color: #FFA173; }
+    [stop-color="#FF9974"] { stop-color: #FFC189; }
+  }
+</style>
 <g transform="translate(0 0) scale(0.5)">
 <defs>
 <mask id="optimizersouter" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">

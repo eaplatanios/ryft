@@ -35,7 +35,7 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_xla::kernels::distributed::validate_kernel_participants;
 use ryft_xla::kernels::{
-    dense_memory_layouts, handle_ffi_call, kernel_runtime_data, validate_custom_call_identity, validate_kernel_buffer,
+    CustomCallOperationKernelExtension, KernelCallOperationExtension, kernel_runtime_data, validate_kernel_buffer,
 };
 use ryft_xla::{
     CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCallError, KernelCustomCallAdapter,
@@ -122,7 +122,7 @@ impl RocmKernelCustomCallAdapter {
                 message: "rocm payload exceeds its size limit or has an invalid digest".into(),
             });
         }
-        validate_custom_call_identity(operation, kernel, None)?;
+        operation.validate_kernel_identity(kernel, None)?;
         let envelope: RocmEnvelope = serde_json::from_str(payload)?;
         let artifact = envelope.artifact()?;
         let adapter = Self::new(operation.target_name().to_owned());
@@ -241,7 +241,7 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifa
                 KernelParameterAccess::ReadWrite => unreachable!(),
             }
         }
-        dense_memory_layouts(&inputs, &outputs, "rocm kernel")?;
+        logical.validate_dense_row_major_buffers("rocm kernel")?;
         let launch = artifact.launch_dimensions();
         let envelope = RocmEnvelope {
             version: 1,
@@ -542,7 +542,7 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA supplies a call frame that outlives this invocation.
     unsafe {
-        handle_ffi_call(frame, FfiTypeId::UNKNOWN, |frame| match frame.stage() {
+        FfiHandler::dispatch(frame, FfiTypeId::UNKNOWN, |frame| match frame.stage() {
             FfiExecutionStage::Execution => launch_rocm_kernel(frame),
             _ => Ok(()),
         })

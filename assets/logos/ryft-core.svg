@@ -1,6 +1,14 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <title>Ryft Pipeline</title>
 <desc>Three folded chevrons form a pipeline.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+    [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#06CEF5"] { stop-color: #04E9FF; }
+  }
+</style>
 <g transform="translate(5.79775 6.47191) scale(0.44944)">
 <defs>
 <linearGradient id="RyftPipelinep1" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">

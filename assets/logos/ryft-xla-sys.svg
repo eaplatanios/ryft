@@ -1,6 +1,16 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
 <title>ryft-xla-sys</title>
 <desc>The Pipeline symbol with the ryft-xla-sys accent.</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+    [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+    [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    [stop-color="#06CEF5"] { stop-color: #04E9FF; }
+    [fill="#274973"] { fill: #91C9FF; }
+    [fill="#468EFC"] { fill: #68A0FF; }
+  }
+</style>
 <g transform="translate(8 8) scale(1)">
 <g transform="translate(3.55805 -4.23221) scale(0.38951)">
 <defs>

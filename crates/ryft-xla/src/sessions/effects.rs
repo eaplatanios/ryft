@@ -3,12 +3,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ryft_core::DeviceId;
 use ryft_pjrt::extensions::ffi::{
-    FfiCallFrame, FfiError, FfiExecutionStage, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error,
+    FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error,
 };
 use ryft_pjrt::{Buffer, ExecutionFence};
 
 use crate::devices::{DeviceDriver, FfiBufferMemory};
-use crate::kernels::handle_ffi_call;
 use crate::sessions::synchronization::WorkTracker;
 use crate::{Error, SessionError};
 
@@ -302,7 +301,7 @@ pub(crate) unsafe fn handle_effect_callback(
 
     // SAFETY: XLA owns the call frame and keeps it valid for this callback.
     unsafe {
-        handle_ffi_call(call_frame, FfiTypeId::default(), |frame| match frame.stage() {
+        FfiHandler::dispatch(call_frame, FfiTypeId::default(), |frame| match frame.stage() {
             FfiExecutionStage::Execution => callback(frame, FfiBufferMemory::from_call_frame(frame, driver)?),
             _ => Ok(()),
         })
