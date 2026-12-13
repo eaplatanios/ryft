@@ -3419,7 +3419,21 @@ enum Capability {
     Reduction { kind: &'static str, keep_dimensions: bool },
 }
 
-// TODO(eaplatanios): Review from here onwards.
+/// Returns `true` if `expression` is a scalar literal, which may be negated.
+fn is_scalar_literal(expression: &syn::Expr) -> bool {
+    match unparen(expression) {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_) | syn::Lit::Float(_) | syn::Lit::Bool(_), .. }) => true,
+        syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr, .. }) => {
+            matches!(unparen(expr), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_) | syn::Lit::Float(_), .. }))
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `expression` is a non-negative integer literal.
+fn is_integer_literal(expression: &syn::Expr) -> bool {
+    matches!(unparen(expression), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_), .. }))
+}
 
 /// Extracts an explicit array of `usize` integer literals from `expression`, naming `kind` in diagnostics.
 fn extract_literal_axes(expression: &syn::Expr, kind: &str) -> syn::Result<Vec<usize>> {
@@ -3441,9 +3455,11 @@ fn scalar_type_name(r#type: &syn::Type) -> Option<syn::Ident> {
     let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = unparen_type(r#type) else {
         return None;
     };
+
     if let Some(name) = path.get_ident() {
         return Some(name.unraw());
     }
+
     let mut segments = path.segments.iter();
     let (root, module, name) = (segments.next()?, segments.next()?, segments.next()?);
     if segments.next().is_some()
@@ -3453,24 +3469,9 @@ fn scalar_type_name(r#type: &syn::Type) -> Option<syn::Ident> {
     {
         return None;
     }
+
     let name = name.ident.unraw();
     (name == "usize" || ELEMENT_TYPES.iter().any(|(_, rust, primitive)| *primitive && name == rust)).then_some(name)
-}
-
-/// Returns `true` if `expression` is a non-negative integer literal.
-fn is_integer_literal(expression: &syn::Expr) -> bool {
-    matches!(unparen(expression), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_), .. }))
-}
-
-/// Returns `true` if `expression` is a scalar literal, which may be negated.
-fn is_scalar_literal(expression: &syn::Expr) -> bool {
-    match unparen(expression) {
-        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_) | syn::Lit::Float(_) | syn::Lit::Bool(_), .. }) => true,
-        syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr, .. }) => {
-            matches!(unparen(expr), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_) | syn::Lit::Float(_), .. }))
-        }
-        _ => false,
-    }
 }
 
 /// Returns the `ScalarLiteral` variant name (i.e., `Integer` or `FloatingPoint`) and the decimal spelling of
@@ -3485,10 +3486,10 @@ fn unsuffixed_literal(expression: &syn::Expr) -> Option<(&'static str, String)> 
     };
     match literal {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal), .. }) if literal.suffix().is_empty() => {
-            Some(("Integer", format!("{sign}{}", literal.base10_digits())))
+            Some(("Integer", format!("{}{}", sign, literal.base10_digits())))
         }
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Float(literal), .. }) if literal.suffix().is_empty() => {
-            Some(("FloatingPoint", format!("{sign}{}", literal.base10_digits())))
+            Some(("FloatingPoint", format!("{}{}", sign, literal.base10_digits())))
         }
         _ => None,
     }
@@ -6512,16 +6513,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scalar_type_name() {
-        for element in [parse_quote!(i32), parse_quote!((::core::primitive::i32)), parse_quote!(std::primitive::i32)] {
-            assert_eq!(scalar_type_name(&element).unwrap(), "i32");
-        }
-        for element in [parse_quote!(other::i32), parse_quote!(std::i32), parse_quote!(core::primitive::bf16)] {
-            assert!(scalar_type_name(&element).is_none());
-        }
-    }
-
-    #[test]
     fn test_is_scalar_literal() {
         assert!(is_scalar_literal(&parse_quote!(1.5f32)));
         assert!(is_scalar_literal(&parse_quote!(-1)));
@@ -6531,6 +6522,16 @@ mod tests {
         assert!(!is_scalar_literal(&parse_quote!("1")));
         assert!(!is_scalar_literal(&parse_quote!('a')));
         assert!(!is_scalar_literal(&parse_quote!(-false)));
+    }
+
+    #[test]
+    fn test_scalar_type_name() {
+        for element in [parse_quote!(i32), parse_quote!((::core::primitive::i32)), parse_quote!(std::primitive::i32)] {
+            assert_eq!(scalar_type_name(&element).unwrap(), "i32");
+        }
+        for element in [parse_quote!(other::i32), parse_quote!(std::i32), parse_quote!(core::primitive::bf16)] {
+            assert!(scalar_type_name(&element).is_none());
+        }
     }
 
     #[test]
