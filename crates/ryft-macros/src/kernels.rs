@@ -2394,8 +2394,6 @@ impl KernelCodeGenerator {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Parses a [`kernel`](crate::kernel) attribute and its function before lowering the body. Independent errors are
 /// reported together so the author can correct several annotations in one compilation.
 struct KernelParser {
@@ -2416,8 +2414,8 @@ impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), `requires` sets a shape constraint,
     /// and `grid(...)` declares the grid axes. Each [`GridAxis`] has a unique name and is written as `name = extent`,
-    /// `name = parallel(extent)`, or `name = sequential(extent)`, where `extent` is shape metadata.
-    /// Argument errors are collected for [`Self::extract_code_generator`] to report alongside errors in the function.
+    /// `name = parallel(extent)`, or `name = sequential(extent)`, where `extent` is shape metadata. Argument errors
+    /// are collected for [`Self::extract_code_generator`] to report alongside errors in the function.
     fn new(attributes: TokenStream) -> Self {
         let mut kernels = Attribute::<syn::Path>::new(CRATE_ARGUMENT);
         let mut requirement = Attribute::<syn::Expr>::new(REQUIRES_ARGUMENT);
@@ -2429,21 +2427,26 @@ impl KernelParser {
                 if grid.is_some() {
                     return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `grid`"));
                 }
+
                 let mut axes = Vec::<GridAxis>::new();
+
                 meta.parse_nested_meta(|axis| {
                     // Nested metadata accepts keywords, but each axis must also be a valid Rust binding.
                     let path = &axis.path;
                     let name = syn::parse2::<syn::Ident>(quote!(#path))
                         .map_err(|_| axis.error("kernel grid axes require a name"))?;
+
                     if is_reserved(&name) {
                         return Err(syn::Error::new_spanned(
                             &name,
                             "kernel grid axis names cannot use the reserved `__kernel_` prefix",
                         ));
                     }
+
                     if axes.iter().any(|existing| same_name(&existing.name, &name)) {
                         return Err(syn::Error::new_spanned(&name, "kernel grid axis names must be unique"));
                     }
+
                     let extent = axis.value()?.parse::<syn::Expr>()?;
                     let (sequential, extent) = match unparen(&extent) {
                         syn::Expr::Call(call) if call.args.len() == 1 => match identifier(&call.func) {
@@ -2453,10 +2456,14 @@ impl KernelParser {
                         },
                         _ => (false, extent),
                     };
+
                     axes.push(GridAxis { name, extent, sequential });
+
                     Ok(())
                 })?;
+
                 grid = Some(axes);
+
                 Ok(())
             }
             _ => Err(meta.error(format_args!(
@@ -2464,7 +2471,9 @@ impl KernelParser {
                 meta.path.to_compact_string(),
             ))),
         });
+
         let errors = parser.parse2(attributes).err().into_iter().collect();
+
         Self {
             kernels: kernels.get().unwrap_or_else(|| syn::parse_quote!(::ryft::kernels)),
             requirement: requirement.get(),
@@ -2483,8 +2492,8 @@ impl KernelParser {
         self.errors.push(syn::Error::new_spanned(tokens, message));
     }
 
-    /// Drains the errors collected by this [`KernelParser`] and combines them in declaration order, preserving
-    /// their individual spans. Returns [`None`] if no errors have been collected.
+    /// Drains the errors collected by this [`KernelParser`] and combines them in declaration order, preserving their
+    /// individual spans. Returns [`None`] if no errors have been collected.
     fn combined_error(&mut self) -> Option<syn::Error> {
         self.errors.drain(..).reduce(|mut combined, error| {
             combined.combine(error);
@@ -2503,7 +2512,9 @@ impl KernelParser {
         if let Some(error) = self.combined_error() {
             return Err(error);
         }
+
         Self::validate_grid(self.grid.as_deref(), &parameters)?;
+
         Ok(KernelCodeGenerator::new(self.kernels, self.requirement, self.grid, parameters))
     }
 
@@ -2557,7 +2568,9 @@ impl KernelParser {
                 validator.visit_attribute(attribute);
             }
         }
+
         validator.visit_block(&function.block);
+
         match validator.error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -2572,6 +2585,7 @@ impl KernelParser {
                 self.add_error(argument, "kernel functions cannot take `self`");
                 continue;
             };
+
             match Self::extract_parameter(argument) {
                 Ok(parameter) => {
                     if parameters.iter().any(|existing| same_name(&existing.name, &parameter.name)) {
@@ -2582,9 +2596,11 @@ impl KernelParser {
                 Err(error) => self.errors.push(error),
             }
         }
+
         if parameters.len() == signature.inputs.len() && !parameters.iter().any(Parameter::is_result) {
             self.add_error(signature, "kernels require at least one `output` or `inout` parameter");
         }
+
         parameters
     }
 
@@ -2595,27 +2611,32 @@ impl KernelParser {
         let syn::Pat::Ident(pattern) = argument.pat.as_ref() else {
             return Err(syn::Error::new_spanned(&argument.pat, "kernel parameters require a name"));
         };
+
         if pattern.by_ref.is_some() || pattern.mutability.is_some() || pattern.subpat.is_some() {
             return Err(syn::Error::new_spanned(
                 pattern,
                 "kernel parameter bindings cannot use `ref`, `mut`, or subpatterns",
             ));
         }
+
         if is_reserved(&pattern.ident) {
             return Err(syn::Error::new_spanned(
                 pattern,
                 "kernel parameter names cannot use the reserved `__kernel_` prefix",
             ));
         }
+
         let syn::Type::Reference(reference) = unparen_type(&argument.ty) else {
             return Err(syn::Error::new_spanned(&argument.ty, "kernel parameters must use `&Array` or `&mut Array`"));
         };
+
         if reference.lifetime.is_some() {
             return Err(syn::Error::new_spanned(
                 reference,
                 "kernel parameter references do not accept explicit lifetimes",
             ));
         }
+
         let is_array = matches!(
             unparen_type(&reference.elem),
             syn::Type::Path(syn::TypePath { qself: None, path, .. })
@@ -2628,12 +2649,14 @@ impl KernelParser {
                 "kernel parameters must use the canonical non-generic `Array`",
             ));
         }
+
         let [annotation] = argument.attrs.as_slice() else {
             return Err(syn::Error::new_spanned(
                 argument,
                 "each kernel parameter requires exactly one `input`, `output`, `inout`, or `prefetch` annotation",
             ));
         };
+
         let access = match annotation.path() {
             path if path == &INPUT_ANNOTATION => Access::Input,
             path if path == &OUTPUT_ANNOTATION => Access::Output,
@@ -2646,6 +2669,7 @@ impl KernelParser {
                 ));
             }
         };
+
         let is_mutable = matches!(access, Access::Output | Access::Inout);
         if is_mutable != reference.mutability.is_some() {
             return Err(syn::Error::new_spanned(
@@ -2719,15 +2743,17 @@ impl KernelParser {
                 ShapeAnnotation::Rank(rank.base10_parse()?)
             }
         };
+
         let window =
             Self::extract_window(annotation, tile.get(), block.get(), index.get(), start.get(), boundary.get())?;
+
         Ok(Parameter { name, access, data_type, shape, window })
     }
 
     /// Extracts the [`Window`] of a kernel parameter from the `tile`, `block`, `index`, `start`, and `boundary`
-    /// metadata of its `annotation`. A `tile` requires an explicit `boundary` and excludes the other metadata. A
-    /// `block` array requires exactly one of the `index` and `start` arrays, whose length must equal that of the
-    /// `block` array, and `boundary` defaults to `in_bounds`. Without either, the window is the whole array.
+    /// metadata of its `annotation`. A `tile` requires an explicit `boundary` and excludes the other metadata.
+    /// A `block` array requires exactly one of the `index` and `start` arrays, whose length must equal that of
+    /// the `block` array, and `boundary` defaults to `in_bounds`. Without either, the window is the whole array.
     fn extract_window(
         annotation: &syn::Attribute,
         tile: Option<syn::Expr>,
@@ -2746,6 +2772,7 @@ impl KernelParser {
                 )),
             })
             .transpose()?;
+
         if let Some(tile) = tile {
             if let Some(expression) = block.as_ref().or(index.as_ref()).or(start.as_ref()) {
                 return Err(syn::Error::new_spanned(
@@ -2753,14 +2780,17 @@ impl KernelParser {
                     "output `tile` metadata cannot be combined with `block`, `index`, or `start` metadata",
                 ));
             }
+
             let Some(boundary) = boundary else {
                 return Err(syn::Error::new_spanned(
                     annotation,
                     "output tiling requires explicit `tile` and `boundary` metadata",
                 ));
             };
+
             return Ok(Window::Tiled(Tiling { tile, boundary }));
         }
+
         let Some(block) = block else {
             return match index.as_ref().or(start.as_ref()) {
                 Some(expression) => Err(syn::Error::new_spanned(
@@ -2774,9 +2804,11 @@ impl KernelParser {
                 None => Ok(Window::WholeArray),
             };
         };
+
         let syn::Expr::Array(extents) = unparen(&block) else {
             return Err(syn::Error::new_spanned(block, "kernel `block` metadata requires an array"));
         };
+
         let (mapping, starts) = match (index, start) {
             (Some(_), Some(start)) => {
                 return Err(syn::Error::new_spanned(start, "kernel windows take either `index` or `start` metadata"));
@@ -2790,9 +2822,11 @@ impl KernelParser {
                 ));
             }
         };
+
         let syn::Expr::Array(expressions) = unparen(&mapping) else {
             return Err(syn::Error::new_spanned(mapping, "kernel `index` and `start` metadata require arrays"));
         };
+
         if expressions.elems.len() != extents.elems.len() {
             return Err(syn::Error::new_spanned(
                 &mapping,
@@ -2802,6 +2836,7 @@ impl KernelParser {
                 ),
             ));
         }
+
         Ok(Window::Block(Block {
             shape: block.clone(),
             boundary: boundary.unwrap_or(Boundary::InBounds),
@@ -2823,10 +2858,12 @@ impl KernelParser {
                 ));
             }
         }
+
         let tiling = parameters.iter().find_map(|parameter| match &parameter.window {
             Window::Tiled(tiling) => Some(tiling),
             _ => None,
         });
+
         if let Some(tiling) = tiling {
             if grid.is_some() {
                 return Err(syn::Error::new_spanned(
@@ -2834,11 +2871,13 @@ impl KernelParser {
                     "`grid` cannot be combined with output `tile` metadata",
                 ));
             }
+
             let results = parameters.iter().filter(|parameter| parameter.is_result()).count();
             let other = parameters.iter().any(|parameter| {
                 parameter.access == Access::Prefetch
                     || (!parameter.is_result() && !matches!(parameter.window, Window::WholeArray))
             });
+
             if results != 1 || other {
                 return Err(syn::Error::new_spanned(
                     &tiling.tile,
@@ -2846,6 +2885,7 @@ impl KernelParser {
                 ));
             }
         }
+
         Ok(())
     }
 }
@@ -2901,12 +2941,15 @@ impl Parameter {
             let element = format_ident!("{}", element);
             return if *is_primitive { Ok(quote!(::core::primitive::#element)) } else { Ok(quote!(#core::#element)) };
         }
+
         if self.data_type == "C64" {
             return Ok(quote!(#core::Complex<::core::primitive::f32>));
         }
+
         if self.data_type == "C128" {
             return Ok(quote!(#core::Complex<::core::primitive::f64>));
         }
+
         Err(syn::Error::new_spanned(
             &self.data_type,
             "kernel fill literals require a data type with a Rust scalar element type",
@@ -2985,8 +3028,8 @@ struct Block {
     /// Mapping expression per block axis, which is a block index or an element start.
     expressions: Vec<syn::Expr>,
 
-    /// Indicates whether the expressions are element starts (i.e., `start` metadata) rather than block indices (i.e.,
-    /// `index` metadata).
+    /// Indicates whether the expressions are element starts (i.e., `start` metadata) rather than block indices
+    /// (i.e., `index` metadata).
     starts: bool,
 }
 
@@ -3089,12 +3132,15 @@ impl Scope {
                 format!("kernel {kind} cannot use the reserved `__kernel_` prefix, `ref`, or subpatterns"),
             ));
         }
+
         if !mutable && pattern.mutability.is_some() {
             return Err(syn::Error::new_spanned(pattern, format!("kernel {kind} cannot be mutable")));
         }
+
         if self.binding(name).is_some() || self.tile(name).is_some() || self.slice(name).is_some() {
             return Err(syn::Error::new_spanned(pattern, format!("kernel {kind} cannot shadow an existing binding")));
         }
+
         Ok(name)
     }
 
@@ -3108,9 +3154,9 @@ impl Scope {
         quote!(#(#declarations)*)
     }
 
-    /// Restores only locals assigned in a region and records these assignments in the enclosing scope.
-    /// Each region inherits the enclosing bindings in order and appends its own locals. A condition merges the
-    /// two branches, whereas a loop merges its body with the incoming values because it may run zero times.
+    /// Restores only locals assigned in a region and records these assignments in the enclosing scope. Each region
+    /// inherits the enclosing bindings in order and appends its own locals. A condition merges the two branches,
+    /// whereas a loop merges its body with the incoming values because it may run zero times.
     fn generate_restoration(&mut self, region: &Self, alternative: Option<&Self>) -> TokenStream {
         let mut assignments = TokenStream::new();
         for (index, binding) in self.bindings.iter_mut().enumerate() {
@@ -3127,8 +3173,8 @@ impl Scope {
     }
 }
 
-/// Binding of a kernel body to a staged value (e.g., a parameter reference, a grid coordinate, a loop index, or a
-/// local).
+/// Binding of a kernel body to a staged value (e.g., a parameter reference, a grid coordinate, a loop index,
+/// or a local).
 #[derive(Clone)]
 struct Binding {
     /// Name of the binding.
@@ -3330,6 +3376,8 @@ enum Capability {
     Unary(&'static str),
     Reduction { kind: &'static str, keep_dimensions: bool },
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns the binary operator of a supported compound assignment, preserving the source location of the operator.
 fn assignment_operator(operator: &syn::BinOp) -> Option<syn::BinOp> {
