@@ -581,10 +581,20 @@ fn precision_case() -> KernelCase {
     case
 }
 
-/// Requests `DotInputPrecision::Highest` on the same non-TF32-representable operands and requires exact IEEE FP32
-/// product bits rather than TF32 rounding.
+/// Requests [`DotInputPrecision::Highest`] on the same operands and requires exact IEEE FP32 product bits.
 fn highest_precision_case() -> KernelCase {
+    /// Multiplies whole matrices with an explicit precision and the default contraction axes.
+    #[kernel]
+    fn highest(
+        #[input(data_type = F32, rank = 2)] left: &Array,
+        #[input(data_type = F32, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot(right.load(), precision = DotInputPrecision::Highest));
+    }
+
     let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
+    let definition = highest::definition(&r#type, &r#type).unwrap();
     let mut left = vec![0.0f32; 32 * 32];
     let mut right = vec![0.0f32; 32 * 32];
     let left_value = 1.0f32 + 1.0 / 4096.0;
@@ -604,7 +614,7 @@ fn highest_precision_case() -> KernelCase {
         ],
     )
     .unwrap();
-    let definition = KernelDefinition::trace(call, |(references, _)| {
+    let explicit: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
         let dot = DotOperation::matmul().with_precision(DotInputPrecision::Highest);
         let product = references[2]
             .context()
@@ -617,6 +627,9 @@ fn highest_precision_case() -> KernelCase {
         references[2].write(&product)
     })
     .unwrap();
+    // The same macro definition reaches the interpreter and each backend's admission check.
+    assert_eq!(definition.body().to_string(), explicit.body().to_string());
+    assert_eq!(definition.semantic_key().unwrap(), explicit.semantic_key().unwrap());
     KernelCase::from_f32("matmul_highest_precision", definition, vec![left, right], vec![expected; 32 * 32])
 }
 
@@ -669,6 +682,59 @@ fn test_macro_kernels_interpretation() {
         batched_case(),
     ]) {
         interpret_case(&case);
+    }
+}
+
+/// Checks backend admission after portable tracing and verification, without a GPU.
+mod math {
+    use ryft::kernel;
+    use ryft_core::{ArrayType, DataType};
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
+
+    use super::highest_precision_case;
+
+    #[test]
+    fn test_mosaic_math_admission() {
+        /// Constructs the conjugate of a complex vector from its real and imaginary parts.
+        #[kernel]
+        fn conjugate(
+            #[input(data_type = F32, rank = 1)] real: &Array,
+            #[input(data_type = F32, rank = 1)] imaginary: &Array,
+            #[output(data_type = C64, shape = [real.shape()[0]])] output: &mut Array,
+        ) {
+            output.store(real.load().complex(imaginary.load()).conjugate());
+        }
+
+        /// Returns the index of the first maximum along the last axis.
+        #[kernel]
+        fn index(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = I32, shape = [])] output: &mut Array,
+        ) {
+            output.store(input.load().argmax(-1));
+        }
+
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let complex = conjugate::definition(&vector, &vector).unwrap();
+        assert!(matches!(
+            Compiler.admit(&complex.verify().unwrap(), &target, &options, &schedule),
+            Err(KernelCompilationError::Unsupported { operation: "array", requested, .. })
+                if requested == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, \
+                                 f32, and f64 array elements",
+        ));
+        for (definition, name) in
+            [(highest_precision_case().definition, "dot"), (index::definition(&vector).unwrap(), "argmax")]
+        {
+            assert!(matches!(
+                Compiler.admit(&definition.verify().unwrap(), &target, &options, &schedule),
+                Err(KernelCompilationError::Unsupported { operation, requested, .. })
+                    if operation == name && requested == "operation or its metadata has no baseline scalar implementation",
+            ));
+        }
     }
 }
 

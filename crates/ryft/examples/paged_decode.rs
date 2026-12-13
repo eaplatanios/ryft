@@ -42,7 +42,10 @@
 
 use std::error::Error;
 
-use ryft::{Array, ArrayType, DataType, Typed, bf16, kernel};
+use ryft::{
+    Add, Array, ArrayType, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce,
+    ReductionKind, Reshape, Sub, Typed, bf16, kernel,
+};
 
 /// Streams one group's keys and values through an online softmax. The [`kernel`] macro generates both a host
 /// callable and a portable definition that the GPU compiler can specialize to the inputs' shapes.
@@ -107,7 +110,7 @@ fn paged_decode(
     let mut weighted = zeros::<f32>([4, 128]);
     let score_scale = 128.0f32.rsqrt();
     let offsets = iota::<u32>(keys.shape()[2]);
-    let page_size = offsets.reduce_max([0]) + 1;
+    let page_size = scalar::<u32>(keys.shape()[2]);
     for slot in 0..table.shape()[2] {
         let start = (slot as u32) * page_size;
         if start < length {
@@ -123,21 +126,44 @@ fn paged_decode(
             let scores = select(live.broadcast([4, keys.shape()[2]], [1]), logits, -3.4028235e38);
             let valid_values = select(live.broadcast([keys.shape()[2], 128], [0]), value, 0.0);
 
-            // When the maximum rises, both old sums must use the new scale. This is what makes the update
-            // equivalent to a single softmax over every page seen so far.
-            let next = maximum.max(scores.reduce_max_keep_dims([1]));
-            let scale = (maximum - next).exp();
-            let weights = (scores - next).exp();
-
-            // BF16 inputs let both matrix products use tensor cores. Keep their accumulators and the sums in FP32.
-            weighted = weighted * scale + (weights as bf16).dot::<f32>(valid_values);
-            normalizer = normalizer * scale + weights.sum_keep_dims([1]);
-            maximum = next;
+            (maximum, normalizer, weighted) =
+                online_softmax_update(maximum, normalizer, weighted, scores, valid_values);
         }
     }
     maxima.store(maximum.reshape([1, 4, 1]));
     sums.store(normalizer.reshape([1, 4, 1]));
     partials.store(weighted.reshape([1, 4, 1, 128]));
+}
+
+/// Incorporates one masked page into the softmax of four queries. The kernel borrows the old accumulator values
+/// and replaces all three together. This function also works on ordinary arrays outside a kernel.
+fn online_softmax_update<V>(
+    maximum: &V,
+    normalizer: &V,
+    weighted: &V,
+    scores: &V,
+    valid_values: &V,
+) -> Result<(V, V, V), ProgramError>
+where
+    V: Max + Reduce + Reshape + Sub + Exp + Mul + ConvertElementType + Dot + Add,
+{
+    // When the maximum rises, both old sums must use the new scale. This is what makes the update
+    // equivalent to a single softmax over every page seen so far.
+    let next = maximum.max(&scores.reduce(&[1], ReductionKind::Max)?.reshape([4, 1])?)?;
+    let scale = maximum.sub(&next)?.exp()?;
+    let weights = scores.sub(&next)?.exp()?;
+
+    // BF16 inputs let both matrix products use tensor cores. Keep their accumulators and the sums in FP32.
+    let rescaled = weighted.mul(&scale)?;
+    let contribution = weights.convert_element_type(DataType::BF16)?.dot_with_accumulation_type(
+        valid_values,
+        &DotDimensionNumbers::matmul(),
+        DataType::F32,
+    )?;
+    let weighted = rescaled.add(&contribution)?;
+    let normalizer = normalizer.mul(&scale)?.add(&weights.reduce(&[1], ReductionKind::Sum)?.reshape([4, 1])?)?;
+
+    Ok((next, normalizer, weighted))
 }
 
 /// Combines independent page ranges for one query. Changing the reference maximum rescales each split's
@@ -475,6 +501,61 @@ mod tests {
             .map(|_| ()),
             Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))),
         );
+    }
+
+    #[test]
+    fn test_online_softmax_update() {
+        /// Isolates the original update so the comparison covers the arithmetic and both precision conversions.
+        #[kernel]
+        fn inline_update(
+            #[inout(data_type = F32, rank = 2)] maximum: &mut Array,
+            #[inout(data_type = F32, rank = 2)] normalizer: &mut Array,
+            #[inout(data_type = F32, rank = 2)] weighted: &mut Array,
+            #[input(data_type = F32, rank = 2)] scores: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+        ) {
+            let old_maximum = maximum.load();
+            let old_normalizer = normalizer.load();
+            let old_weighted = weighted.load();
+            let logits = scores.load();
+            let valid_values = values.load();
+            let next = old_maximum.max(logits.reduce_max_keep_dims([1]));
+            let scale = (old_maximum - next).exp();
+            let weights = (logits - next).exp();
+            let numerator = old_weighted * scale + (weights as bf16).dot::<f32>(valid_values);
+            let denominator = old_normalizer * scale + weights.sum_keep_dims([1]);
+            maximum.store(next);
+            normalizer.store(denominator);
+            weighted.store(numerator);
+        }
+
+        /// Stages the same update with the helper used inside the page loop.
+        #[kernel]
+        fn helper_update(
+            #[inout(data_type = F32, rank = 2)] maximum: &mut Array,
+            #[inout(data_type = F32, rank = 2)] normalizer: &mut Array,
+            #[inout(data_type = F32, rank = 2)] weighted: &mut Array,
+            #[input(data_type = F32, rank = 2)] scores: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+        ) {
+            let (next, denominator, numerator) =
+                online_softmax_update(maximum.load(), normalizer.load(), weighted.load(), scores.load(), values.load());
+            maximum.store(next);
+            normalizer.store(denominator);
+            weighted.store(numerator);
+        }
+
+        let columns = ArrayType::new_static(DataType::F32, [4, 1]);
+        let weighted = ArrayType::new_static(DataType::F32, [4, 128]);
+        for page_size in [16, 32, 64] {
+            let scores = ArrayType::new_static(DataType::F32, [4, page_size]);
+            let values = ArrayType::new_static(DataType::BF16, [page_size, 128]);
+            let inline = inline_update::definition(&columns, &columns, &weighted, &scores, &values).unwrap();
+            let helper = helper_update::definition(&columns, &columns, &weighted, &scores, &values).unwrap();
+            inline.verify().unwrap();
+            helper.verify().unwrap();
+            assert_eq!(helper.semantic_key().unwrap(), inline.semantic_key().unwrap());
+        }
     }
 
     #[test]

@@ -18,9 +18,12 @@
 //!   - [`KernelReferenceTarget`] lets tile and memory operations accept both root references and [`ReferenceView`]s.
 //!     [`KernelReferenceTarget::slice_ranges`] selects a static subwindow of either. [`KernelFill`] supplies fill
 //!     values for masked loads and swaps.
+//!   - [`KernelRead`] and [`KernelWrite`] let Rust functions borrow references and views from a kernel body.
+//!     The caller selects the view and its access. The function stages operations through the borrowed handle.
 //!   - [`KernelContextExtension`] stages operations in a kernel body. [`KernelContextExtension::zeros`],
 //!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`] build
-//!     tiles. [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
+//!     tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
+//!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] stages a bounded range loop as a [`WhileOperation`].
 //!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
@@ -47,7 +50,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use ryft_core::macros::check_count;
+use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
     AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
@@ -57,8 +60,8 @@ use ryft_core::{
     DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, OneOperation, Operation,
     ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
     ReferenceAddUpdateOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation, SelectOperation, Sharding,
-    ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch, WhileOperation,
-    ZeroOperation, infer_reference_view_type,
+    ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
+    WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
@@ -72,6 +75,10 @@ use crate::memory::{
 };
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
+
+pub mod references;
+
+pub use references::{KernelRead, KernelWrite};
 
 /// Operation family over [`ArrayIrType`] that can represent a portable [`KernelDefinition`] as a call operation and
 /// an attached body program with `Constant` literals.
@@ -691,8 +698,8 @@ pub trait KernelReferenceTarget<V: Value<Type = ArrayIrType>> {
         &self,
         ranges: &[Option<Range<usize>>],
     ) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
-        let StaticReference { root, transforms, bindings, dimensions, .. } =
-            StaticReference::new(self, ReferenceAccessMode::Read)?;
+        let reference = StaticReference::new(self, ReferenceAccessMode::Read)?;
+        let dimensions = &reference.dimensions;
 
         if ranges.len() != dimensions.len() {
             return Err(TypeError::invalid(format!(
@@ -705,7 +712,7 @@ pub trait KernelReferenceTarget<V: Value<Type = ArrayIrType>> {
 
         let axes = ranges
             .iter()
-            .zip(&dimensions)
+            .zip(dimensions)
             .map(|(range, &extent)| {
                 let range = range.clone().unwrap_or(0..extent);
                 let size = range.end.checked_sub(range.start).ok_or_else(|| {
@@ -715,24 +722,7 @@ pub trait KernelReferenceTarget<V: Value<Type = ArrayIrType>> {
             })
             .collect::<Result<Vec<_>, ProgramError>>()?;
 
-        let mut view = ReferenceView::new(root.clone())?;
-        let mut bindings = bindings.into_iter();
-        for transform in transforms {
-            let binding_count = transform.binding_count();
-            let transform_bindings = bindings.by_ref().take(binding_count).collect::<Vec<_>>();
-            if transform_bindings.len() != binding_count {
-                return Err(
-                    TypeError::invalid("reference target transform bindings do not match its transforms").into()
-                );
-            }
-            view = view.with_bound_transform(transform, transform_bindings)?;
-        }
-
-        if bindings.next().is_some() {
-            return Err(TypeError::invalid("reference target has trailing transform bindings").into());
-        }
-
-        view.with_bound_transform(ArrayReferenceTransform::Slice { axes }, vec![])
+        reference.into_view()?.with_bound_transform(ArrayReferenceTransform::Slice { axes }, vec![])
     }
 }
 
@@ -805,17 +795,17 @@ impl<T: ArrayElement> KernelFill for T {
 /// next to another input, [`Self::into_scalar_for_type`] infers the type from that input.
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ScalarLiteral {
+pub enum ScalarLiteral<'o> {
     /// Integer literal as its decimal spelling without digit separators, which may be negated. The spelling is kept
     /// because a floating-point element type represents integers that no Rust integer type holds.
-    Integer(&'static str),
+    Integer(&'o str),
 
     /// Floating-point literal as its decimal spelling without digit separators, which may be negated. The spelling is
     /// kept because rounding it to `f64` first would round a literal that takes a narrower format twice.
-    FloatingPoint(&'static str),
+    FloatingPoint(&'o str),
 }
 
-impl ScalarLiteral {
+impl ScalarLiteral<'_> {
     /// Converts this literal to a rank-0 host array using the type of the other input to the operation. An integer
     /// literal can take any numeric element data type. A floating-point literal can take any floating-point or complex
     /// element data type. In either case, the scalar also inherits the array's memory placement and rank-0 sharding
@@ -841,7 +831,7 @@ impl ScalarLiteral {
     }
 }
 
-impl KernelFill for ScalarLiteral {
+impl KernelFill for ScalarLiteral<'_> {
     /// Converts this literal to a rank-0 host array with element data type `data_type`. Inputs, masked fills, and casts
     /// use the same conversion so that a literal has the same value wherever it is written.
     ///
@@ -1023,6 +1013,28 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         validate_tile_shape(&r#type)?;
         let value = scalar_for_type(value, &r#type)?;
         broadcast_scalar(self, value, r#type)
+    }
+
+    /// Lifts static shape metadata as a rank-0 array with the numeric element type of `T`. Integer elements must
+    /// represent `value` exactly. Floating-point and complex elements round once to their destination format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] if `T` is not numeric or `value` exceeds the range of an integer type.
+    /// Propagates errors from constructing and lifting the array.
+    fn scalar<T: ArrayElement>(&self, value: usize) -> Result<Self::Value, ProgramError>
+    where
+        Self: Context<Constant = ArrayIrValue<Array>>,
+    {
+        let data_type = T::data_type();
+        if !data_type.is_numeric() {
+            return Err(TypeError::invalid(format!(
+                "kernel `scalar` requires a numeric element data type but got `{data_type}`",
+            ))
+            .into());
+        }
+        let scalar = ScalarLiteral::Integer(&value.to_string()).into_scalar(data_type)?;
+        self.lift(ArrayIrValue::Array(scalar))
     }
 
     /// Constructs a statically shaped tile with the canonical element type of `T` whose elements count up from zero
@@ -1649,6 +1661,32 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
 
 impl<C: Context<Type = ArrayIrType>> KernelContextExtension for C {}
 
+/// Projects a live array from the current trace for a Rust function called by a kernel body.
+#[doc(hidden)]
+pub fn kernel_input<C: StagingContext<Type = ArrayIrType>>(
+    context: &C,
+    value: Tracer<C>,
+) -> Result<ProjectedValue<ArrayType, Tracer<C>>, ProgramError> {
+    validate_kernel_tracer(context, &value)?;
+    Ok(ValueProjection::<ArrayType>::into_projected(value)?)
+}
+
+/// Checks a function result before the body can use or discard it. A manually constructed projection can report a
+/// different type from the staged value that it wraps.
+#[doc(hidden)]
+pub fn kernel_output<C: StagingContext<Type = ArrayIrType>>(
+    context: &C,
+    value: ProjectedValue<ArrayType, Tracer<C>>,
+) -> Result<Tracer<C>, ProgramError> {
+    let tracer = value.value();
+    validate_kernel_tracer(context, tracer)?;
+    let actual = ValueProjection::<ArrayType>::projected(tracer)?;
+    if actual.r#type() != value.r#type() {
+        return Err(TypeError::invalid("kernel helper result type does not match its staged array").into());
+    }
+    Ok(value.into_value())
+}
+
 /// A reference and its statically shaped view. Keep the transforms and their bindings together so each operation uses
 /// the same path for type inference and staging, even for a nested [`ReferenceView`].
 struct StaticReference<'o, V> {
@@ -1691,6 +1729,28 @@ impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
             TypeError::invalid(format!("kernel memory access requires a static referent shape but got `{referent}`"))
         })?;
         Ok(Self { root, transforms, bindings, referent, dimensions })
+    }
+
+    /// Rebuilds a single view of the root, keeping dynamic bindings with their transforms. This stages no access.
+    fn into_view(self) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
+        let mut view = ReferenceView::new(self.root.clone())?;
+        let mut bindings = self.bindings.into_iter();
+        for transform in self.transforms {
+            let binding_count = transform.binding_count();
+            let transform_bindings = bindings.by_ref().take(binding_count).collect::<Vec<_>>();
+            if transform_bindings.len() != binding_count {
+                return Err(
+                    TypeError::invalid("reference target transform bindings do not match its transforms").into()
+                );
+            }
+            view = view.with_bound_transform(transform, transform_bindings)?;
+        }
+
+        if bindings.next().is_some() {
+            return Err(TypeError::invalid("reference target has trailing transform bindings").into());
+        }
+
+        Ok(view)
     }
 
     /// Broadcasts the converted scalar fill and binds a masked load through the resolved reference path.
@@ -2015,6 +2075,21 @@ where
     Ok(aligned)
 }
 
+/// Checks the active builder and its actual atom, including when a helper constructed a tracer manually.
+fn validate_kernel_tracer<C: StagingContext<Type = ArrayIrType>>(
+    context: &C,
+    value: &Tracer<C>,
+) -> Result<(), ProgramError> {
+    check_builders!(context.builder(), value.builder())?;
+    let id = value.atom_id()?;
+    let builder = context.builder().borrow();
+    let atom = builder.atoms().get(id.index()).ok_or(ProgramError::UnboundAtomId { id })?;
+    if atom.r#type() != value.r#type() {
+        return Err(TypeError::invalid("kernel helper tracer type does not match its staged atom").into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -2030,7 +2105,7 @@ mod tests {
         DotDimensionNumbers, EagerContext, EffectClasses, Effects, FlatProgram, IOTA_OPERATION_NAME, InstructionId,
         Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Provenance, ProvenanceScope,
         REFERENCE_ADD_UPDATE_OPERATION_NAME, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType, ReferenceWrite,
-        Select, Shape, TiledLayout, TracingContext, TypedProgram, ValueProjection, bf16, f16, i4, u4,
+        Select, Shape, TiledLayout, TracerState, TracingContext, TypedProgram, bf16, f16, i4, u4,
     };
 
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
@@ -2050,7 +2125,7 @@ mod tests {
     type TestValue = ArrayIrValue<Array>;
 
     /// Context for tracing a portable kernel call or body.
-    type TestContext = TracingContext<TestValue, KernelOperation>;
+    pub(super) type TestContext = TracingContext<TestValue, KernelOperation>;
 
     /// Context for interpreting kernel operations on host arrays.
     type TestEagerContext = EagerContext<TestValue, KernelOperation>;
@@ -2080,7 +2155,7 @@ mod tests {
     }
 
     /// Advances a vector window by one block for each point on the single grid axis.
-    fn vector_window(block: usize, boundary: BoundaryPolicy) -> ParameterWindow {
+    pub(super) fn vector_window(block: usize, boundary: BoundaryPolicy) -> ParameterWindow {
         ParameterWindow::BlockIndices { block_shape: vec![block], boundary, indices: vec![GridCoordinate(0)] }
     }
 
@@ -2120,7 +2195,7 @@ mod tests {
     }
 
     /// Declares a read-only input and a write-only output of the same type on a rank-0 grid.
-    fn copy_call(r#type: ArrayType) -> KernelCallOperation {
+    pub(super) fn copy_call(r#type: ArrayType) -> KernelCallOperation {
         let input = KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap();
         let output = KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap();
         KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap()
@@ -2256,7 +2331,7 @@ mod tests {
 
     /// Checks the exact scalar type and representation of a converted literal. Array equality alone would treat
     /// positive and negative floating-point zero as equal.
-    fn assert_scalar_literal<T: ArrayElement>(literal: ScalarLiteral, expected: T) {
+    fn assert_scalar_literal<T: ArrayElement>(literal: ScalarLiteral<'_>, expected: T) {
         let data_type = T::data_type();
         let actual = literal.into_scalar(data_type).map(|array| (array.r#type().into_owned(), array.logical_bytes()));
         assert_eq!(
@@ -4248,6 +4323,59 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_context_extension_scalar() {
+        let (_, program) =
+            TestContext::trace_with_context_and_named_axes(|context, ()| context.scalar::<u32>(16), (), Vec::new())
+                .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda  .
+                let %0:u32[] = const 16
+                in (%0)"
+            },
+        );
+        assert_eq!(program.interpret(()), Ok(TestValue::Array(Array::scalar(16u32).unwrap())));
+    }
+
+    #[test]
+    fn test_kernel_context_extension_scalar_conversion() {
+        let context = TestEagerContext::new();
+        assert_eq!(context.scalar::<u8>(0), Ok(TestValue::Array(Array::scalar(0u8).unwrap())));
+        assert_eq!(context.scalar::<i4>(7), Ok(TestValue::Array(Array::scalar(i4::MAX).unwrap())));
+        assert_eq!(context.scalar::<u64>(usize::MAX), Ok(TestValue::Array(Array::scalar(usize::MAX as u64).unwrap())));
+        assert_eq!(
+            context.scalar::<Complex<f32>>(3),
+            Ok(TestValue::Array(Array::scalar(Complex::new(3f32, 0f32)).unwrap())),
+        );
+
+        // The midpoint rounds to even. One above a larger midpoint must still round up when the nearest
+        // `f64` is the midpoint itself.
+        assert_eq!(context.scalar::<f32>(16_777_217), Ok(TestValue::Array(Array::scalar(16_777_216f32).unwrap())));
+        if let Ok(value) = usize::try_from((1u64 << 60) + (1u64 << 36) + 1) {
+            let rounded = ((1u64 << 60) + (1u64 << 37)) as f32;
+            assert_eq!(context.scalar::<f32>(value), Ok(TestValue::Array(Array::scalar(rounded).unwrap())));
+        }
+    }
+
+    #[test]
+    fn test_kernel_context_extension_scalar_rejects_invalid_values() {
+        let context = TestEagerContext::new();
+        assert_eq!(
+            context.scalar::<i4>(8),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel literal `8` is out of range for the element data type `i4`",
+            ))),
+        );
+        assert_eq!(
+            context.scalar::<bool>(1),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel `scalar` requires a numeric element data type but got `bool`",
+            ))),
+        );
+    }
+
+    #[test]
     fn test_kernel_context_extension_iota() {
         let operation = tile_output_call(DataType::I32);
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
@@ -5979,6 +6107,51 @@ mod tests {
             Err(KernelError::Program(ProgramError::Type(TypeError::invalid(
                 "masked memory input `1` type `i32[1, 2]` must exactly match referent type `i32[2]`",
             )))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_input() {
+        let context = TestContext::new();
+        let array = ArrayType::scalar(DataType::F32);
+        let value = context.input(ArrayIrType::Array(array.clone()));
+        assert_eq!(kernel_input(&context, value.clone()), Ok(ProjectedValue::new(value.clone(), array)));
+        assert_eq!(kernel_input(&TestContext::new(), value), Err(ProgramError::MismatchedProgramBuilders));
+        let dimension = context.input(ArrayIrType::Dimension(DimensionType::new("i", DimensionBounds::unbounded())));
+        assert_eq!(
+            kernel_input(&context, dimension),
+            Err(ProgramError::Type(TypeError::invalid("expected array type but got dimension type"))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_output() {
+        let context = TestContext::new();
+        let array = ArrayType::scalar(DataType::I32);
+        let value = context.input(ArrayIrType::Array(array.clone()));
+        let projected = kernel_input(&context, value.clone()).unwrap();
+        assert_eq!(kernel_output(&context, projected), Ok(value.clone()));
+        let forged = ProjectedValue::new(value, ArrayType::scalar(DataType::F32));
+        assert_eq!(
+            kernel_output(&context, forged),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged array"))),
+        );
+    }
+
+    #[test]
+    fn test_validate_kernel_tracer() {
+        let context = TestContext::new();
+        let value = context.input(ArrayIrType::Array(ArrayType::scalar(DataType::I32)));
+        let check = |state| {
+            let value = Tracer::new(context.clone(), state, ArrayIrType::Array(ArrayType::scalar(DataType::F32)));
+            validate_kernel_tracer(&context, &value)
+        };
+        let id = AtomId::new(123);
+        assert_eq!(check(TracerState::Poison), Err(ProgramError::PoisonedValue));
+        assert_eq!(check(TracerState::Live(id)), Err(ProgramError::UnboundAtomId { id }));
+        assert_eq!(
+            check(TracerState::Live(value.atom_id().unwrap())),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper tracer type does not match its staged atom"))),
         );
     }
 }

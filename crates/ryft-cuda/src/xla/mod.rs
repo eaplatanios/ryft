@@ -44,14 +44,11 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::extensions::gpu_custom_call::GpuCustomCallTypedHandler;
 use ryft_pjrt::{Client, Error as PjrtError};
-use ryft_xla::kernels::distributed::validate_kernel_participants;
-use ryft_xla::kernels::{
-    CustomCallOperationKernelExtension, KernelCallOperationExtension, kernel_runtime_data, validate_kernel_buffer,
-};
 use ryft_xla::{
-    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCallError, KernelCustomCallAdapter,
-    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, custom_call_layout,
-    encode_bounded_metadata,
+    CustomCallOperationExtension, CustomCallOperationKernelExtension, Error as XlaError, ExecutionResources,
+    FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter, RuntimeError,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, custom_call_layout, encode_bounded_metadata,
+    validate_kernel_participants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1125,7 +1122,7 @@ fn instantiate_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 
 /// Launches a verified artifact on the invocation stream. Stateless plugins verify every byte on each execution.
 fn launch_cuda_kernel<const STAGED: bool>(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
-    let (context, data) = kernel_runtime_data(frame, CUDA_RUNTIME_TYPE_ID, "CUDA")?;
+    let (context, data) = frame.session_runtime_data(CUDA_RUNTIME_TYPE_ID, "CUDA")?;
     let instantiated = if STAGED { CudaCallSite::instantiated(&context)? } else { None };
     let local;
     let site = match instantiated {
@@ -1144,19 +1141,19 @@ fn launch_cuda_kernel<const STAGED: bool>(frame: &FfiCallFrame<'_>) -> Result<()
         let buffer = match *binding {
             CudaKernelBufferBinding::Input(input) => {
                 let FfiInput::Buffer { buffer } = frame.input(input)?;
-                validate_kernel_buffer(&buffer, element_type, dimensions, "CUDA")?;
+                buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
                 buffer
             }
             CudaKernelBufferBinding::Output(output) => {
                 let FfiOutput::Buffer { buffer } = frame.output(output)?;
-                validate_kernel_buffer(&buffer, element_type, dimensions, "CUDA")?;
+                buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
                 buffer
             }
             CudaKernelBufferBinding::ReadWrite { input, output } => {
                 let FfiInput::Buffer { buffer: input_buffer } = frame.input(input)?;
                 let FfiOutput::Buffer { buffer: output_buffer } = frame.output(output)?;
-                validate_kernel_buffer(&input_buffer, element_type, dimensions, "CUDA")?;
-                validate_kernel_buffer(&output_buffer, element_type, dimensions, "CUDA")?;
+                input_buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
+                output_buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
                 // SAFETY: Compare device addresses without dereferencing them to verify XLA honored the in-place
                 // alias.
                 if unsafe { input_buffer.data() != output_buffer.data() } {
@@ -2932,7 +2929,7 @@ mod tests {
             unsafe {
                 FfiHandler::dispatch(raw, FfiTypeId::UNKNOWN, |frame| {
                     if frame.stage() == FfiExecutionStage::Execution {
-                        let (_, data) = kernel_runtime_data(frame, CUDA_RUNTIME_TYPE_ID, "CUDA")?;
+                        let (_, data) = frame.session_runtime_data(CUDA_RUNTIME_TYPE_ID, "CUDA")?;
                         let runtime = &*data.cast::<CudaKernelRuntime>();
                         if runtime.launcher.cuda_version() != CudaVersion::CUDA_12_0 {
                             return Err(FfiError::internal("unexpected launcher CUDA version"));

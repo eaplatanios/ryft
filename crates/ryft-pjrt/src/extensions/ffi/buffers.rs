@@ -461,6 +461,34 @@ impl<'o> FfiBuffer<'o> {
         count.ok_or_else(|| FfiError::invalid_argument("the XLA FFI buffer element count overflows `usize`"))
     }
 
+    /// Checks that this buffer has the expected `element_type` and `dimensions`. Only the buffer metadata is inspected,
+    /// so the data may reside in device memory. `owner` names the handler in error messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidArgument`] if the element type, rank, or any extent differs, including when a buffer
+    /// extent cannot be represented as a `usize`.
+    pub fn validate_type_and_shape(
+        &self,
+        element_type: FfiBufferType,
+        dimensions: &[usize],
+        owner: &str,
+    ) -> Result<(), FfiError> {
+        if self.element_type() != element_type
+            || self.rank() != dimensions.len()
+            || self
+                .dimensions()
+                .iter()
+                .zip(dimensions)
+                .any(|(&actual, &expected)| usize::try_from(actual) != Ok(expected))
+        {
+            return Err(FfiError::invalid_argument(format!(
+                "{owner} buffer differs from its declared element type or shape",
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns a pointer to the underlying data of this [`FfiBuffer`].
     pub unsafe fn data(&self) -> *mut std::ffi::c_void {
         unsafe { (*self.handle).data }
@@ -520,6 +548,18 @@ mod tests {
     use crate::extensions::ffi::errors::FfiError;
 
     use super::{FfiBuffer, FfiBufferType, ffi};
+
+    /// Borrows `dimensions` for tests that inspect buffer metadata without accessing the data.
+    fn buffer_descriptor(dimensions: &[i64]) -> ffi::XLA_FFI_Buffer {
+        ffi::XLA_FFI_Buffer {
+            struct_size: size_of::<ffi::XLA_FFI_Buffer>(),
+            extension_start: std::ptr::null_mut(),
+            data_type: ffi::XLA_FFI_DataType_F32,
+            data: std::ptr::null_mut(),
+            rank: dimensions.len() as i64,
+            dimensions: dimensions.as_ptr(),
+        }
+    }
 
     #[test]
     fn test_ffi_buffer_type() {
@@ -605,14 +645,7 @@ mod tests {
     #[test]
     fn test_ffi_buffer_element_count() {
         let element_count = |dimensions: &[i64]| {
-            let descriptor = ffi::XLA_FFI_Buffer {
-                struct_size: size_of::<ffi::XLA_FFI_Buffer>(),
-                extension_start: std::ptr::null_mut(),
-                data_type: ffi::XLA_FFI_DataType_F32,
-                data: std::ptr::null_mut(),
-                rank: dimensions.len() as i64,
-                dimensions: dimensions.as_ptr(),
-            };
+            let descriptor = buffer_descriptor(dimensions);
 
             // SAFETY: The descriptor and its dimensions outlive the view. Counting elements only uses the shape.
             let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }?;
@@ -633,6 +666,35 @@ mod tests {
         assert!(matches!(
             element_count(&[0, -1]),
             Err(FfiError::InvalidArgument { message, .. }) if message == "invalid XLA FFI buffer extent -1",
+        ));
+    }
+
+    #[test]
+    fn test_ffi_buffer_validate_type_and_shape() {
+        let descriptor = buffer_descriptor(&[2, 3]);
+
+        // SAFETY: The descriptor and its dimensions outlive the view. Validation only reads metadata.
+        let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }.unwrap();
+        assert_eq!(buffer.validate_type_and_shape(FfiBufferType::F32, &[2, 3], "test"), Ok(()));
+        for (element_type, dimensions) in
+            [(FfiBufferType::I32, &[2, 3][..]), (FfiBufferType::F32, &[3, 2]), (FfiBufferType::F32, &[2])]
+        {
+            assert!(matches!(
+                buffer.validate_type_and_shape(element_type, dimensions, "test"),
+                Err(FfiError::InvalidArgument { message, .. })
+                    if message == "test buffer differs from its declared element type or shape",
+            ));
+        }
+
+        // A negative extent must fail even when casting it to `usize` would match the expected extent.
+        let negative_descriptor = buffer_descriptor(&[-1, 3]);
+
+        // SAFETY: Only the live descriptor and its static dimensions are read.
+        let negative_buffer = unsafe { FfiBuffer::from_c_api(&negative_descriptor) }.unwrap();
+        assert!(matches!(
+            negative_buffer.validate_type_and_shape(FfiBufferType::F32, &[usize::MAX, 3], "test"),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "test buffer differs from its declared element type or shape",
         ));
     }
 }

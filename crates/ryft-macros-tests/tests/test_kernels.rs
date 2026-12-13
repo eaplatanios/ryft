@@ -20,6 +20,8 @@ use kernels_alias::{
     KernelError, KernelOperation, KernelParameterAccess, MappingExpression, ParameterWindow,
 };
 
+mod kernels;
+
 /// Adds two vectors. This is the only kernel that names its namespace with a leading `::`.
 #[ryft_macros::kernel(crate = "::kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn add(
@@ -2770,4 +2772,6 @@ fn test_errors() {
     test_cases.compile_fail("tests/kernels/error_signatures.rs");
     test_cases.compile_fail("tests/kernels/error_metadata.rs");
     test_cases.compile_fail("tests/kernels/error_bodies.rs");
+    test_cases.compile_fail("tests/kernels/error_helpers.rs");
+    test_cases.compile_fail("tests/kernels/error_extensions.rs");
 }

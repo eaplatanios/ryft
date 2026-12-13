@@ -24,100 +24,166 @@ error: kernel reduction axes require integer literals
 30 |     output.store(input.load().sum([input.shape()[0]]));
    |                                    ^^^^^^^^^^^^^^^^
 
-error: unsupported kernel helper call
+error: kernel `scalar` requires one explicit element type
   --> tests/kernels/error_bodies.rs:35:18
    |
-35 |     output.store(helpers::zeros::<f32>([2]));
-   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+35 |     output.store(scalar(3));
+   |                  ^^^^^^^^^
+
+error: kernel grid coordinate cannot be used as static shape metadata
+  --> tests/kernels/error_bodies.rs:40:32
+   |
+40 |     output.store(scalar::<u32>(i));
+   |                                ^
+
+error: staged kernel binding cannot be used as static shape metadata
+  --> tests/kernels/error_bodies.rs:49:36
+   |
+49 |     output.store(scalar::<u32>(2 * value));
+   |                                    ^^^^^
+
+error: shape axis `1` is out of bounds for kernel input `input` with rank `1`
+  --> tests/kernels/error_bodies.rs:57:46
+   |
+57 |     output.store(scalar::<u32>(input.shape()[1]));
+   |                                              ^
+
+error: kernel `argmax` requires an integer literal axis
+  --> tests/kernels/error_bodies.rs:65:38
+   |
+65 |     output.store(input.load().argmax(input.shape()[0]));
+   |                                      ^^^^^^^^^^^^^^^^
+
+error: kernel `dot` contracting axes require integer literals
+  --> tests/kernels/error_bodies.rs:73:70
+   |
+73 |     output.store(input.load().dot(input.load(), contracting = ([1], [axis])));
+   |                                                                      ^^^^
+
+error: unknown kernel `dot` option `batching`
+  --> tests/kernels/error_bodies.rs:81:49
+   |
+81 |     output.store(input.load().dot(input.load(), batching = ([0], [0])));
+   |                                                 ^^^^^^^^
+
+error: duplicate kernel `dot` option `precision`
+  --> tests/kernels/error_bodies.rs:89:67
+   |
+89 |     output.store(input.load().dot(input.load(), precision = HIGH, precision = HIGHEST));
+   |                                                                   ^^^^^^^^^
+
+error: kernel functions require staged values as arguments
+  --> tests/kernels/error_bodies.rs:94:40
+   |
+94 |     output.store(helpers::zeros::<f32>([2]));
+   |                                        ^^^
 
 error: tile coordinates require a tiled output
-  --> tests/kernels/error_bodies.rs:40:19
+  --> tests/kernels/error_bodies.rs:99:19
    |
-40 |     let [block] = output.tile_index();
+99 |     let [block] = output.tile_index();
    |                   ^^^^^^^^^^^^^^^^^^^
 
 error: `load` cannot read the padding of the masked window of `input`, so use `load_or(fill)` instead
-  --> tests/kernels/error_bodies.rs:48:24
-   |
-48 |     output.store(input.load());
-   |                        ^^^^
+   --> tests/kernels/error_bodies.rs:107:24
+    |
+107 |     output.store(input.load());
+    |                        ^^^^
 
 error: use `&` instead of `&&`, because kernel predicates are staged values
-  --> tests/kernels/error_bodies.rs:57:30
-   |
-57 |     output.store(left.load() && right.load());
-   |                              ^^
+   --> tests/kernels/error_bodies.rs:116:30
+    |
+116 |     output.store(left.load() && right.load());
+    |                              ^^
 
 error: unsupported kernel capability call
-  --> tests/kernels/error_bodies.rs:65:18
-   |
-65 |     output.store(input.load().softplus());
-   |                  ^^^^^^^^^^^^^^^^^^^^^^^
+   --> tests/kernels/error_bodies.rs:124:18
+    |
+124 |     output.store(input.load().softplus());
+    |                  ^^^^^^^^^^^^^^^^^^^^^^^
 
 error: kernel capability `load_or` takes 1 argument but received 0
-  --> tests/kernels/error_bodies.rs:73:18
-   |
-73 |     output.store(input.load_or());
-   |                  ^^^^^^^^^^^^^^^
+   --> tests/kernels/error_bodies.rs:132:18
+    |
+132 |     output.store(input.load_or());
+    |                  ^^^^^^^^^^^^^^^
 
-error: kernel slices only support the accesses `load`, `load_or`, `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`
-  --> tests/kernels/error_bodies.rs:81:18
-   |
-81 |     output.store(input.slice([0..1]).window_mask());
-   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+error: kernel views only support the accesses `load`, `load_or`, `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`
+   --> tests/kernels/error_bodies.rs:140:18
+    |
+140 |     output.store(input.slice([0..1]).window_mask());
+    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: kernel slices cannot be sliced again
-  --> tests/kernels/error_bodies.rs:90:18
-   |
-90 |     output.store(head.slice([0..1]).load());
-   |                  ^^^^^^^^^^^^^^^^^^
+error: kernel slice ranges must be `start..end` or `..`
+   --> tests/kernels/error_bodies.rs:149:30
+    |
+149 |     output.store(head.slice([0..=1]).load());
+    |                              ^^^^^
+
+error: cannot store through a read-only tile view
+   --> tests/kernels/error_bodies.rs:159:11
+    |
+159 |     tiles.store([0], ones::<i32>([2]));
+    |           ^^^^^
+
+error: tile loads require a view declared with `pad(scalar)`
+   --> tests/kernels/error_bodies.rs:169:24
+    |
+169 |     output.store(tiles.load([0]));
+    |                        ^^^^
+
+error: `load` cannot read the padding of the masked window of `input`, so use `load_or(fill)` instead
+   --> tests/kernels/error_bodies.rs:178:34
+    |
+178 |     output.store(row.slice([..]).load());
+    |                                  ^^^^
 
 error: kernel locals cannot shadow an existing binding
-   --> tests/kernels/error_bodies.rs:101:9
+   --> tests/kernels/error_bodies.rs:189:9
     |
-101 |     let r#source = second;
+189 |     let r#source = second;
     |         ^^^^^^^^
 
 error: kernel locals cannot shadow an existing binding
-   --> tests/kernels/error_bodies.rs:113:9
+   --> tests/kernels/error_bodies.rs:201:9
     |
-113 |     let source = second;
+201 |     let source = second;
     |         ^^^^^^
 
 error: unknown kernel binding `value`
-   --> tests/kernels/error_bodies.rs:122:18
+   --> tests/kernels/error_bodies.rs:210:18
     |
-122 |     output.store(value);
+210 |     output.store(value);
     |                  ^^^^^
 
 error: unknown kernel binding `missing`
-   --> tests/kernels/error_bodies.rs:127:5
+   --> tests/kernels/error_bodies.rs:215:5
     |
-127 |     missing = 1;
+215 |     missing = 1;
     |     ^^^^^^^
 
 error: kernel body macros are unsupported
-   --> tests/kernels/error_bodies.rs:132:26
+   --> tests/kernels/error_bodies.rs:220:26
     |
-132 |     output.store(zeros::<element!(super::Element)>([1]));
+220 |     output.store(zeros::<element!(super::Element)>([1]));
     |                          ^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[E0308]: mismatched types
-   --> tests/kernels/error_bodies.rs:140:48
+   --> tests/kernels/error_bodies.rs:228:48
     |
-135 | macro_rules! fill {
+223 | macro_rules! fill {
 ...
-138 |         #[kernel(crate = "ryft_kernels")]
+226 |         #[kernel(crate = "ryft_kernels")]
     |                          -------------- arguments to this function are incorrect
-139 |         fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
-140 |             output.store(full::<$element>([1], 1.5));
+227 |         fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
+228 |             output.store(full::<$element>([1], 1.5));
     |                                                ^^^ expected `i32`, found floating-point number
 ...
-145 | fill!(i32);
+233 | fill!(i32);
     | ---------- in this macro invocation
     |
 note: method defined here
-   --> $WORKSPACE/crates/ryft-kernels/src/authoring.rs
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
     |
     |     fn full<T: ArrayElement>(&self, shape: impl Into<Vec<usize>>, value: T) -> Result<Self::Value, ProgramError>
     |        ^^^^

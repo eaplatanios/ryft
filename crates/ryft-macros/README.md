@@ -19,7 +19,7 @@ and track changes to compiler sources.
 | [`#[derive(Parameterized)]`](#parameters) | A struct or enum  | Lets Ryft visit and replace its parameters.        |
 | [`#[derive(Operation)]`](#operations)     | An operation enum | Forwards calls to the active variant's operation.  |
 | [`#[capability]`](#capabilities)          | A trait           | Checks the trait and can delegate to member types. |
-| [`#[kernel]`](#kernels)                   | A Rust function   | Builds a callable kernel and a kernel definition.  |
+| [`#[kernel]`](#kernels)                   | A Rust function   | Traces a kernel and builds its definition.         |
 | [`#[mermaid]`](#documentation)            | A documented item | Renders Mermaid diagrams in rustdoc.               |
 | [`sources_sha256!`](#sources)             | Files and strings | Computes a SHA-256 digest at compile time.         |
 
@@ -211,7 +211,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### How the Kernel Call and Definition Work
 
-[`#[kernel]`][kernel] reads the input and output annotations and generates two entry points with the same name.
+By default, [`#[kernel]`][kernel] reads the input and output annotations and generates two entry points with the
+same name.
 
 - `square_samples::definition` uses the input type to determine the output shape and trace the body into a Ryft program.
   Here one program reads and writes the entire vector. You can verify the definition and pass it to a kernel compiler
@@ -222,6 +223,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
+
+### Calling a Rust Helper
+
+Suppose you also need the total signal energy, the sum of the squared samples. Extract the calculation into a Rust
+function so you can use it on the host and in a kernel. The helper takes a borrowed array value and returns a pair
+of arrays, one vector and one scalar.
+
+```rust
+use ryft::{Array, Mul, ProgramError, Reduce, ReductionKind, kernel};
+
+fn energy<V: Mul + Reduce>(samples: &V) -> Result<(V, V), ProgramError> {
+    let squares = samples.mul(samples)?;
+    let total = squares.reduce(&[0], ReductionKind::Sum)?;
+    Ok((squares, total))
+}
+
+#[kernel]
+fn signal_energy(
+    #[input(data_type = F32, rank = 1)]
+    samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]])]
+    squares: &mut Array,
+    #[output(data_type = F32, shape = [])]
+    total: &mut Array,
+) {
+    let (values, sum) = energy(samples.load());
+    squares.store(values);
+    total.store(sum);
+}
+
+fn main() -> Result<(), ProgramError> {
+    let samples = Array::vector(vec![-2.0f32, 1.0, 3.0])?;
+    let (squares, total) = signal_energy(&samples)?;
+    assert_eq!(total, Array::scalar(14.0f32)?);
+    assert_eq!((squares, total), energy(&samples)?);
+    Ok(())
+}
+```
+
+In `main`, `energy(&samples)` computes the values immediately. In the kernel, `energy(samples.load())` passes a borrowed
+tracer to the same Rust function. The call records a multiplication and a reduction in the kernel body. The macro
+propagates the helper's errors and checks that every result belongs to the current trace.
+
+Rust resolves the helper name, so you can import a function or qualify its path. Built-in names such as `select` and
+`zeros` have their kernel meanings. Use `self::zeros(value)` to call a Rust helper named `zeros`. Keep in mind that the
+helper runs when the definition is built. A host side effect such as printing a message can occur while tracing a branch
+that will never execute.
 
 ## Documentation
 

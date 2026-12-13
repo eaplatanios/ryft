@@ -354,7 +354,9 @@ pretrained models or a kernel compiler to a project:
   loop. The [experiments][experiments] combine models and optimizers with XLA.
 - **Add an Operation:** Start with a [composition of existing operations][core-composites]. To control how an operation
   translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
-- **Write a Kernel:** [`ryft-kernels`][ryft-kernels] verifies tiled computations and runs them on the host. The
+- **Write a Kernel:** Start with [`#[kernel]`][kernel-example] to describe how each program reads and writes tiles.
+  You can [call Rust helpers][kernel-helpers] in the body and specialize the kernel on element types and tile sizes.
+  [`ryft-kernels`][ryft-kernels] verifies the resulting definition and runs portable kernels on the host. The
   [`KernelCompiler`][kernels-compiler] adapters in [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic] and
   [`ryft-triton`][ryft-triton] compile verified kernels. `ryft-cuda` and [`ryft-rocm`][ryft-rocm] also provide
   GPU launchers.
@@ -381,6 +383,8 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [core-parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [experiments]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-experiments
+[kernel-example]: https://crates.io/crates/ryft-kernels#example
+[kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs

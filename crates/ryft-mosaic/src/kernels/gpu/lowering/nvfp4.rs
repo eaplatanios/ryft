@@ -362,18 +362,80 @@ impl<'c, 't> Lowering<'c, 't> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayType, Context as CoreContext, ReferenceRead, ReferenceWrite};
-    use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
-        KernelSchedule,
+    #[cfg(feature = "xla")]
+    use ryft_core::TracingContext;
+    use ryft_core::{
+        ArrayType, Context as CoreContext, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, ValueProjection,
     };
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelExtension, KernelExtensionMemorySemantics, KernelOperation,
+        KernelParameter, KernelParameterAccess, KernelSchedule, KernelTracer,
+    };
+    use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_pass_manager;
     use ryft_mlir::{Context, DialectHandle, WalkOrder, WalkResult};
+    #[cfg(feature = "xla")]
+    use ryft_xla::{Constant, KernelCompilerBinding, Operation as XlaOperation, Tracer, stage_kernel};
 
     use crate::kernels::gpu::lowering::module;
     use crate::kernels::gpu::{Compiler, GpuOperation, Options, Target};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
+
+    /// Array arguments and results in the outer trace of a Mosaic GPU kernel.
+    type GpuArray = ProjectedValue<ArrayType, KernelTracer<GpuOperation>>;
+
+    /// Binds the dense operation in the caller's trace while preserving the tensor scale as the last input.
+    fn scaled_product(
+        left: &GpuArray,
+        right: &GpuArray,
+        left_scales: &GpuArray,
+        right_scales: &GpuArray,
+        accumulator: &GpuArray,
+        tensor_scale: &GpuArray,
+    ) -> Result<GpuArray, ProgramError> {
+        let inputs =
+            [left, right, left_scales, right_scales, accumulator, tensor_scale].map(|input| input.value().clone());
+        let operation = KernelOperation::Extension(GpuOperation::Nvfp4 { tensor_scale: true });
+        let result = left.value().context().bind(operation, vec![], &inputs)?.remove(0);
+        Ok(ValueProjection::<ArrayType>::into_projected(result)?)
+    }
+
+    /// Stages the extension through the same array helper boundary as ordinary kernel arithmetic.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn dense(
+        #[input(data_type = U8, rank = 2)] left: &Array,
+        #[input(data_type = U8, rank = 2)] right: &Array,
+        #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+        #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+        #[input(data_type = F32, rank = 2)] accumulator: &Array,
+        #[input(data_type = F32, rank = 0)] tensor_scale: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(self::scaled_product(
+            left.load(),
+            right.load(),
+            left_scales.load(),
+            right_scales.load(),
+            accumulator.load(),
+            tensor_scale.load(),
+        ));
+    }
+
+    /// Specializes the macro kernel for one native 16-by-8 tile.
+    fn dense_definition() -> KernelDefinition<GpuOperation> {
+        dense::definition(
+            &ArrayType::new_static(DataType::U8, [16, 32]),
+            &ArrayType::new_static(DataType::U8, [8, 32]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [16, 4]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [8, 4]),
+            &ArrayType::new_static(DataType::F32, [16, 8]),
+            &ArrayType::scalar(DataType::F32),
+        )
+        .unwrap()
+    }
 
     /// Builds the actual typed target operation with full input/output reference boundaries.
     fn definition(tensor_scale: bool, sparse: bool) -> KernelDefinition<GpuOperation> {
@@ -427,8 +489,32 @@ mod tests {
     #[test]
     fn test_lowering_nvfp4() {
         let context = Context::new();
-        let definition = definition(true, false);
+        let explicit = definition(true, false);
+        explicit.verify().unwrap();
+        let definition = dense_definition();
+        assert_eq!(definition.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+        assert_eq!(definition.body().to_string(), explicit.body().to_string());
+        assert_eq!(definition.references(), explicit.references());
+        assert_eq!(definition.effects(), explicit.effects());
+        assert_eq!(definition.operation().output_types(), explicit.operation().output_types());
+        let KernelOperation::Extension(operation) = definition.body().instructions()[6].operation() else {
+            panic!("expected the NVFP4 operation after its six input reads");
+        };
+        assert_eq!(operation, &GpuOperation::Nvfp4 { tensor_scale: true });
+        assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         let kernel = definition.verify().unwrap();
+        assert!(matches!(
+            Compiler.module(
+                &context,
+                &kernel,
+                &Target::new(9, 0).unwrap(),
+                &Options::default(),
+                &KernelSchedule::default(),
+            ),
+            Err(Error::Unsupported { operation: "mosaic_gpu.nvfp4", reason })
+                if reason == "native block-scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 \
+                              threads per block",
+        ));
         let module = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
@@ -463,6 +549,52 @@ mod tests {
                 "!llvm.struct<(f32, f32, f32, f32)>".to_owned()
             )]
         );
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_lowering_nvfp4_xla_extension() {
+        let definition = dense_definition();
+        let (output_types, program) = TracingContext::<Constant, XlaOperation>::trace(
+            |inputs: Vec<Tracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
+            definition.operation().input_types(),
+        )
+        .unwrap();
+        assert_eq!(output_types, definition.operation().output_types());
+        let [call] = program.instructions() else { panic!("expected one kernel call") };
+        let body = program.region_ref(call.regions()[0]).unwrap();
+        assert_eq!(body.effects(), definition.body().effects());
+        let XlaOperation::Kernel(operation) = body.instructions()[6].operation() else {
+            panic!("expected the XLA kernel operation after its six input reads");
+        };
+        let KernelOperation::Extension(extension) = operation.operation() else {
+            panic!("expected the erased NVFP4 operation");
+        };
+        assert_eq!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
+        assert_eq!(GpuOperation::try_from(extension.clone()), Ok(GpuOperation::Nvfp4 { tensor_scale: true }));
+
+        let target = Target::new(12, 1).unwrap();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            target.clone(),
+            Options::default(),
+            KernelSchedule::default(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+        let portable = KernelCompilerBinding::new(
+            Compiler,
+            target,
+            Options::default(),
+            KernelSchedule::default(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+        // Family identity remains distinct even when target and compiler configuration agree.
+        assert_eq!(binding.configuration(), portable.configuration());
+        assert_ne!(binding, portable);
     }
 
     #[test]

@@ -698,16 +698,13 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns the custom call for `operation` adapted to the placement of `input_types`.
-///
-/// The output of a read-write parameter is the storage of its input, and a custom call requires an aliased output to
-/// have exactly the type of the input that it aliases. A kernel call types that output accordingly, so the returned
-/// call declares every aliased output with the type of its input. Every other output keeps its original declaration,
-/// from which a custom call infers the same type as the kernel call. The returned call is checked by inferring its
-/// outputs on `input_types` and comparing them with those of the kernel call, so a selected call always has the
-/// output types of the call that it replaces.
+/// Returns the custom call for `operation` adapted to the placement of `input_types`. The output of a read-write
+/// parameter is the storage of its input, and a custom call requires an aliased output to have exactly the type of the
+/// input that it aliases. A kernel call types that output accordingly, so the returned call declares every aliased
+/// output with the type of its input. Every other output keeps its original declaration, from which a custom call
+/// infers the same type as the kernel call. The returned call is checked by inferring its outputs on `input_types` and
+/// comparing them with those of the kernel call, so a selected call always has the output types of the call that it
+/// replaces.
 ///
 /// # Errors
 ///
@@ -729,6 +726,7 @@ fn placed_custom_call(
             *output = r#type.clone().with_layout(output.layout().cloned());
         }
     }
+
     let placed = if output_types == custom_call.output_types() {
         custom_call.clone()
     } else {
@@ -746,6 +744,7 @@ fn placed_custom_call(
             None => placed,
         }
     };
+
     let array_types = |types: &[Type]| {
         types
             .iter()
@@ -755,11 +754,13 @@ fn placed_custom_call(
             })
             .collect::<Vec<_>>()
     };
+
     if placed.infer_output_types(&array_types(input_types), &[])? != array_types(&logical) {
         return Err(TypeError::invalid(
             "selected kernel custom call does not have the output types of the kernel call that it replaces",
         ));
     }
+
     Ok(placed)
 }
 
@@ -774,6 +775,7 @@ fn validate_kernel_effects(effects: &EffectsSummary) -> Result<Option<EffectClas
     if effects.has_explicit_ordered_state() {
         return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
     }
+
     let mut required_effect = None;
     for effect in effects.classes() {
         match effect {
@@ -782,6 +784,7 @@ fn validate_kernel_effects(effects: &EffectsSummary) -> Result<Option<EffectClas
             _ => return Err(KernelCallError::UnsupportedEffect { effect }),
         }
     }
+
     Ok(required_effect)
 }
 
@@ -797,6 +800,7 @@ fn validate_kernel_input_sharding(
             message: format!("kernel input {index} carries a pending reduction, which a kernel cannot complete"),
         });
     }
+
     let mut axes = sharding.varying_manual_axes().clone();
     for dimension in sharding.dimensions() {
         match dimension {
@@ -812,36 +816,29 @@ fn validate_kernel_input_sharding(
             }
         }
     }
+
     if let Some(axis) = axes.iter().find(|axis| {
         sharding.mesh().axis_type(axis) != Some(MeshAxisType::Manual)
             || !bound_axes.get(*axis).is_some_and(|bound_mesh| bound_mesh.has_same_topology(sharding.mesh()))
     }) {
         return Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(index, axis) });
     }
+
     Ok(())
 }
 
-/// Requires the array inputs of a kernel call to be manual shards that are already local, because kernel selection
-/// relies on the surrounding program for partitioning and collectives. The declared parameter types omit placement,
-/// so `inputs` are the types of the values that the call receives. Every diagnostic names the input and what keeps
-/// it from being local.
-fn validate_kernel_sharding(
-    inputs: &[ArrayType],
-    bound_axes: &BTreeMap<String, LogicalMesh>,
-) -> Result<(), KernelCallError> {
-    for (index, input) in inputs.iter().enumerate() {
-        let Some(sharding) = input.sharding() else { continue };
-        validate_kernel_input_sharding(index, sharding, bound_axes)?;
-    }
-    Ok(())
-}
-
-/// Validates standalone kernel inputs before AOT compilation or tuning. The input types omit splits along auto
-/// mesh axes, so also check the original placement requests. Lowering gives explicit shardings precedence over
-/// the placements recorded when specializing the executable.
+/// Validates that the inputs to a standalone kernel are local to each device before AOT compilation or tuning.
+/// Standalone kernels have no enclosing `shard_map` to bind manual axes or perform collectives.
 fn validate_kernel_input_placements(inputs: &[ArrayType], options: &CompilationOptions) -> Result<(), KernelCallError> {
     let bound_axes = BTreeMap::new();
-    validate_kernel_sharding(inputs, &bound_axes)?;
+    for (index, input) in inputs.iter().enumerate() {
+        if let Some(sharding) = input.sharding() {
+            validate_kernel_input_sharding(index, sharding, &bound_axes)?;
+        }
+    }
+
+    // Input types omit splits along auto mesh axes, so also check the original placement requests. As in lowering,
+    // explicit shardings take precedence over the placements recorded during specialization.
     if let Some(shardings) = options.input_shardings() {
         for (index, sharding) in shardings.iter().enumerate() {
             validate_kernel_input_sharding(index, sharding, &bound_axes)?;
@@ -853,29 +850,8 @@ fn validate_kernel_input_placements(inputs: &[ArrayType], options: &CompilationO
             }
         }
     }
+
     Ok(())
-}
-
-/// Returns the diagnostic for kernel input `index` that is placed on or varies along the mesh axis `axis`, which no
-/// enclosing manual region binds. One device cannot run a kernel on such an input, because it holds only a part of
-/// it.
-fn unbound_kernel_axis_message(index: usize, axis: &str) -> String {
-    format!(
-        "kernel input {index} is placed on or varies along mesh axis `{axis}`, which no enclosing `shard_map` binds, \
-         so one device holds only a part of it; replicate the input along `{axis}` before the call, or apply the \
-         kernel inside a `shard_map` over `{axis}`",
-    )
-}
-
-/// Encodes a pair of binary key components with little-endian 64-bit length prefixes so distinct partitions never
-/// collide.
-fn encode_length_prefixed_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(2 * size_of::<u64>() + first.len() + second.len());
-    for component in [first, second] {
-        bytes.extend_from_slice(&(component.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(component);
-    }
-    bytes
 }
 
 /// Hashes the two length-delimited components of the compiler configuration recorded on a custom call.
@@ -886,6 +862,16 @@ fn configuration_digest(producer: &[u8], adapter: &[u8]) -> String {
         hash.update(component);
     }
     hex::encode(hash.finalize())
+}
+
+/// Returns the diagnostic for kernel input `index` that is placed on or varies along the mesh axis `axis`, which no
+/// enclosing manual region binds. One device cannot run a kernel on such an input, because it holds only a part of it.
+fn unbound_kernel_axis_message(index: usize, axis: &str) -> String {
+    format!(
+        "kernel input {index} is placed on or varies along mesh axis `{axis}`, which no enclosing `shard_map` binds, \
+         so one device holds only a part of it; replicate the input along `{axis}` before the call, or apply the \
+         kernel inside a `shard_map` over `{axis}`",
+    )
 }
 
 #[cfg(test)]
@@ -911,7 +897,7 @@ pub(crate) mod tests {
         KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
     };
 
-    use crate::tests::hash_of;
+    use crate::tests::{device_mesh_2x2, hash_of};
     use crate::{Constant, Error, LoweringOptions, Operation, ProgramLoweringExtension};
 
     use super::*;
@@ -2079,76 +2065,80 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_validate_kernel_sharding() {
+    fn test_validate_kernel_input_sharding() {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::Sharded(vec!["device".to_owned()])])
+        let sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["device"])])
             .unwrap()
             .with_varying_manual_axes(["device"])
             .unwrap();
-        let local = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
         let bound = BTreeMap::from([("device".to_owned(), mesh.clone())]);
-        validate_kernel_sharding(std::slice::from_ref(&local), &bound).unwrap();
-        assert!(matches!(
-            validate_kernel_sharding(std::slice::from_ref(&local), &BTreeMap::new()),
-            Err(KernelCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
-        ));
+        assert_eq!(validate_kernel_input_sharding(0, &sharding, &bound), Ok(()));
 
-        // A bound axis with the same name and size on a different mesh topology does not bind this shard.
+        // An enclosing region must bind the named axis on a mesh with the same topology.
         let different_size_mesh =
             LogicalMesh::new(vec![MeshAxis::new("device", 4, MeshAxisType::Manual).unwrap()]).unwrap();
-        assert!(matches!(
-            validate_kernel_sharding(
-                std::slice::from_ref(&local),
-                &BTreeMap::from([("device".to_owned(), different_size_mesh)]),
-            ),
-            Err(KernelCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
-        ));
         let different_topology_mesh = LogicalMesh::new(vec![
             MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap(),
             MeshAxis::new("other", 2, MeshAxisType::Manual).unwrap(),
         ])
         .unwrap();
-        assert!(matches!(
-            validate_kernel_sharding(&[local], &BTreeMap::from([("device".to_owned(), different_topology_mesh)])),
-            Err(KernelCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
-        ));
+        for bound_axes in [
+            BTreeMap::new(),
+            BTreeMap::from([("device".to_owned(), different_size_mesh)]),
+            BTreeMap::from([("device".to_owned(), different_topology_mesh)]),
+        ] {
+            assert_eq!(
+                validate_kernel_input_sharding(0, &sharding, &bound_axes),
+                Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "device") }),
+            );
+        }
 
-        let replicated = ArrayType::new_static(DataType::F32, [8])
-            .with_sharding(Sharding::replicated(mesh.clone(), 1))
-            .unwrap();
-        validate_kernel_sharding(&[replicated], &BTreeMap::new()).unwrap();
-        let unconstrained = ArrayType::new_static(DataType::F32, [8])
-            .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::Unconstrained]).unwrap())
-            .unwrap();
-        assert!(matches!(
-            validate_kernel_sharding(&[unconstrained], &bound),
-            Err(KernelCallError::Invalid { message })
-                if message == "kernel input 0 has an unconstrained dimension placement, so it is not known to be a \
-                               local shard",
-        ));
         for pending_sharding in [
             Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["device"]).unwrap(),
             Sharding::replicated(mesh.clone(), 1).with_reduced_axes(["device"]).unwrap(),
         ] {
-            let pending = ArrayType::new_static(DataType::F32, [8]).with_sharding(pending_sharding).unwrap();
             assert!(matches!(
-                validate_kernel_sharding(&[pending], &bound),
+                validate_kernel_input_sharding(0, &pending_sharding, &bound),
                 Err(KernelCallError::Invalid { message })
                     if message == "kernel input 0 carries a pending reduction, which a kernel cannot complete",
             ));
         }
+
         assert_eq!(
             unbound_kernel_axis_message(0, "device"),
             "kernel input 0 is placed on or varies along mesh axis `device`, which no enclosing `shard_map` binds, so \
              one device holds only a part of it; replicate the input along `device` before the call, or apply the \
              kernel inside a `shard_map` over `device`",
         );
-        // Types cannot record placement over auto mesh axes, so no kernel parameter is partitioned over one.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap()]).unwrap();
-        let automatic = Sharding::new(mesh, vec![ShardingDimension::Sharded(vec!["device".to_owned()])]).unwrap();
+    }
+
+    #[test]
+    fn test_validate_kernel_input_placements() {
+        let options = CompilationOptions::new(device_mesh_2x2());
+        let mesh = options.mesh().logical_mesh().clone();
+        let input = ArrayType::new_static(DataType::F32, [8]);
+        let replicated = input.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap();
+        assert_eq!(validate_kernel_input_placements(&[input.clone(), replicated], &options), Ok(()));
+
+        // An input without sharding still occupies its position in diagnostics.
+        let unconstrained = Sharding::new(mesh.clone(), vec![ShardingDimension::Unconstrained]).unwrap();
+        let placed = input.clone().with_sharding(unconstrained).unwrap();
         assert!(matches!(
-            ArrayType::new_static(DataType::F32, [8]).with_sharding(automatic),
-            Err(ShardingError::AutoAxisInArrayType { .. }),
+            validate_kernel_input_placements(&[input.clone(), placed], &options),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel input 1 has an unconstrained dimension placement, so it is not known to be a \
+                               local shard",
         ));
+
+        // An auto-axis split can only reach validation through the original placement request.
+        let automatic = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        assert!(matches!(
+            input.clone().with_sharding(automatic.clone()),
+            Err(ShardingError::AutoAxisInArrayType { .. })
+        ));
+        assert_eq!(
+            validate_kernel_input_placements(&[input], &options.with_input_shardings(vec![automatic])),
+            Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "x") }),
+        );
     }
 }

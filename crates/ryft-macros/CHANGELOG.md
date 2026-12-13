@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `#[capability]` attribute macro, which validates the conventions of capability traits and, for each
   `projection(Family => Member)` argument, implements the capability for values of the `Family` universe by
   projecting them onto their `Member` values.
+- Added `#[kernel]` for tracing kernels over array references. Kernels can specialize on `ArrayElement` types and
+  `usize` constants, call Rust helpers that return one or several arrays, and borrow reference views. The macro supports
+  `scalar::<T>` for static extents, composed slices and indices, dynamic tile loads and stores, configurable dot
+  products, complex construction and conjugation, and `argmax`. Selecting an explicit operation family with
+  `extension = E` generates the definition module alone.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in
   `mermaid` code fences in rustdoc comments, choosing a light or dark diagram theme to match the rustdoc theme. It is
   meant to be applied as `#[cfg_attr(doc, mermaid)]`. It loads a vendored Mermaid bundle that it writes into the

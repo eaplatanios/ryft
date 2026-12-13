@@ -31,6 +31,65 @@ fn dynamic_axes(
 }
 
 #[kernel(crate = "ryft_kernels")]
+fn scalar_missing_type(#[output(data_type = U32, shape = [])] output: &mut Array) {
+    output.store(scalar(3));
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 1))]
+fn scalar_coordinate(#[output(data_type = U32, shape = [])] output: &mut Array) {
+    output.store(scalar::<u32>(i));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn scalar_staged_input(
+    #[input(data_type = U32, rank = 0)] input: &Array,
+    #[output(data_type = U32, shape = [])] output: &mut Array,
+) {
+    let value = input.load();
+    output.store(scalar::<u32>(2 * value));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn scalar_invalid_axis(
+    #[input(data_type = U32, rank = 1)] input: &Array,
+    #[output(data_type = U32, shape = [])] output: &mut Array,
+) {
+    output.store(scalar::<u32>(input.shape()[1]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn dynamic_argmax_axis(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    output.store(input.load().argmax(input.shape()[0]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn malformed_dot_axes(
+    #[input(data_type = F32, rank = 2)] input: &Array,
+    #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+) {
+    output.store(input.load().dot(input.load(), contracting = ([1], [axis])));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unknown_dot_option(
+    #[input(data_type = F32, rank = 2)] input: &Array,
+    #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+) {
+    output.store(input.load().dot(input.load(), batching = ([0], [0])));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn duplicate_dot_option(
+    #[input(data_type = F32, rank = 2)] input: &Array,
+    #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+) {
+    output.store(input.load().dot(input.load(), precision = HIGH, precision = HIGHEST));
+}
+
+#[kernel(crate = "ryft_kernels")]
 fn helper(#[output(data_type = F32, shape = [2])] output: &mut Array) {
     output.store(helpers::zeros::<f32>([2]));
 }
@@ -82,12 +141,41 @@ fn slice_window_mask(
 }
 
 #[kernel(crate = "ryft_kernels")]
-fn nested_slice(
+fn malformed_nested_slice(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [1])] output: &mut Array,
 ) {
     let head = input.slice([0..2]);
-    output.store(head.slice([0..1]).load());
+    output.store(head.slice([0..=1]).load());
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_tile_store(
+    #[input(data_type = I32, rank = 2)] input: &Array,
+    #[output(data_type = I32, shape = [2])] output: &mut Array,
+) {
+    let row = input.index(0, 0);
+    let tiles = row.tiles([2]);
+    tiles.store([0], ones::<i32>([2]));
+    output.store(row.load());
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn missing_tile_padding(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [2])] output: &mut Array,
+) {
+    let tiles = input.tiles([2]);
+    output.store(tiles.load([0]));
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 2))]
+fn masked_index_load(
+    #[input(data_type = I32, rank = 2, block = [1, 2], index = [i, 0], boundary = masked)] input: &Array,
+    #[output(data_type = I32, shape = [4], block = [2], index = [i])] output: &mut Array,
+) {
+    let row = input.slice([.., ..]).index(0, 0);
+    output.store(row.slice([..]).load());
 }
 
 #[kernel(crate = "ryft_kernels")]

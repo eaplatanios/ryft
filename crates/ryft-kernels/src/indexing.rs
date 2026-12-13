@@ -43,14 +43,21 @@
 //!
 //! # Authoring
 //!
-//! In a `#[kernel]` body, `input.tiles(shape).pad(value)` declares a tiled view of an input, which generates no code
-//! by itself. Each `load(indices)` on the view calls [`tile_load`](crate::KernelContextExtension::tile_load), which
-//! accepts every non-negative tile index. An index at or beyond the number of tiles that cover an axis selects a tile
-//! that lies entirely beyond the source and contains only the padding value, so the function first clamps every index
-//! whose type does not bound it by that number. It then converts integer scalar tile indices into checked dimension
-//! values, which rejects negative indices, multiplies each tile index by the tile extent to obtain an element start,
-//! and stages a tile load with [`BoundaryPolicy::Masked`] and the declared padding value. The clamp bounds the element
-//! starts, so the staged load of an ordinary tiled kernel is proved free of the window check.
+//! In a [`kernel`](ryft_macros::kernel) body, `let tiles = input.tiles(shape).pad(value);` captures a tile shape
+//! and padding value. Each `tiles.load(indices)` calls [`tile_load`](crate::KernelContextExtension::tile_load).
+//! For a writable view, declare `let tiles = destination.tiles(shape);` and call `tiles.store(indices, value)` to
+//! stage a [`tile_store`](crate::KernelContextExtension::tile_store). Both forms operate on the view selected by
+//! any preceding slices or indices. Declaring the view accesses no storage.
+//!
+//! Both functions accept non-negative tile indices. They clamp each index to the number of tiles covering its axis
+//! when its type does not already provide that bound, convert integer scalar indices into checked dimension values
+//! (rejecting negative indices), and multiply each index by its tile extent to obtain an element start. The clamp
+//! bounds the element starts so the staged access of an ordinary tiled kernel is proved free of the window check.
+//! Both functions use [`BoundaryPolicy::Masked`]. A tile entirely outside the view yields only padding on a load and
+//! writes nothing on a store. A tile load pads only beyond the view. If the view includes padding from a masked
+//! parameter window, verification rejects the load. A tile store also clips writes to the valid part of that
+//! window. The [initialization analysis](crate::initialization) cannot infer output coverage from a dynamically
+//! positioned tile store, even if its indices happen to cover the destination at runtime.
 //!
 //! # Advanced Indexing
 //!

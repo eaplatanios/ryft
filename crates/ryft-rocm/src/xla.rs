@@ -33,13 +33,11 @@ use ryft_pjrt::extensions::ffi::{
     FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
     FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
-use ryft_xla::kernels::distributed::validate_kernel_participants;
-use ryft_xla::kernels::{
-    CustomCallOperationKernelExtension, KernelCallOperationExtension, kernel_runtime_data, validate_kernel_buffer,
-};
 use ryft_xla::{
-    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCallError, KernelCustomCallAdapter,
-    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, encode_bounded_metadata,
+    CustomCallOperationExtension, CustomCallOperationKernelExtension, Error as XlaError, ExecutionResources,
+    FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter, RuntimeError,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, encode_bounded_metadata,
+    validate_kernel_participants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -506,7 +504,7 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     if frame.input_count() != envelope.input_count || frame.output_count() != envelope.output_count {
         return Err(FfiError::invalid_argument("rocm frame buffer counts differ from the declared signature"));
     }
-    let (context, data) = kernel_runtime_data(frame, ROCM_RUNTIME_TYPE_ID, "ROCm")?;
+    let (context, data) = frame.session_runtime_data(ROCM_RUNTIME_TYPE_ID, "ROCm")?;
     // SAFETY: The runtime preparation hook inserts this pointer. Its session retains the stable instance through
     // completion.
     let runtime = unsafe { &*data.cast::<RocmKernelRuntime>() };
@@ -524,7 +522,7 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
                 buffer
             }
         };
-        validate_kernel_buffer(&buffer, FfiBufferType::F32, dimensions, "ROCm")?;
+        buffer.validate_type_and_shape(FfiBufferType::F32, dimensions, "ROCm")?;
         arguments.push(
             // SAFETY: XLA owns this device buffer for the duration of the invocation, as explained above.
             unsafe { RocmDevicePointer::from_raw(buffer.data()) }.map_err(FfiError::from)?,

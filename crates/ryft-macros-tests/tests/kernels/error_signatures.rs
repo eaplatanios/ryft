@@ -57,4 +57,38 @@ fn independent_errors<T>(
 ) {
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn lifetime<'a>(#[output(data_type = I32, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn signed_size<const WIDTH: i32>(#[output(data_type = I32, shape = [WIDTH])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn default_size<const WIDTH: usize = 4>(#[output(data_type = I32, shape = [WIDTH])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn default_element<T: ArrayElement = f32>(#[output(data_type = T, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn generated_names<__KernelValue: ArrayElement, const __kernel_width: usize>(
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn built_in_name<F32: ArrayElement>(#[output(data_type = F32, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn invalid_bound<T: Clone>(#[output(data_type = T, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn unrelated_bound<T: ArrayElement>(#[output(data_type = T, shape = [])] output: &mut Array)
+where
+    Array: Clone,
+{
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 2))]
+fn generic_grid_axis<const i: usize>(#[output(data_type = I32, shape = [i])] output: &mut Array) {}
+
 fn main() {}

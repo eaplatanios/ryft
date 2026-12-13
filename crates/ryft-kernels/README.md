@@ -112,11 +112,49 @@ tile index `i`. The call to `tiles.load([i])` loads a tile starting at position 
 At grid point 2, only one sample remains. `.pad(0.0)` supplies a zero for the missing sample, so the same multiplication
 works for every tile. When the kernel stores the result, `boundary = masked` skips the write past the end of the array.
 
+### Specializing a Kernel
+
+To compute the average power, divide each square by the length of the signal and sum the contributions. The following
+kernel computes each sample's contribution. It takes the element type and tile width as Rust generic arguments so you
+can change either one without rewriting the kernel.
+
+```rust
+use ryft::{Array, ArrayElement, ProgramError, kernel};
+
+#[kernel(requires = samples.shape()[0] > 0)]
+fn contributions<T: ArrayElement, const WIDTH: usize>(
+    #[input(data_type = T, rank = 1)]
+    samples: &Array,
+    #[output(data_type = T, shape = [samples.shape()[0]], tile = [WIDTH], boundary = masked)]
+    output: &mut Array,
+) {
+    let [i] = output.tile_index();
+    let tiles = samples.tiles([WIDTH]).pad(0);
+    let tile = tiles.load([i]);
+    let count = scalar::<T>(samples.shape()[0]);
+    output.store(tile * tile / count);
+}
+
+fn main() -> Result<(), ProgramError> {
+    let samples = Array::vector(vec![-2.0f32, 1.0, 3.0, -4.0, 5.0])?;
+    let narrow = contributions::<f32, 2, _>(&samples)?;
+    let wide = contributions::<f32, 4, _>(&samples)?;
+    assert_eq!(narrow, wide);
+    assert_eq!(narrow.elements::<f32>()?, vec![0.8, 0.2, 1.8, 3.2, 5.0]);
+    Ok(())
+}
+```
+
+`samples.shape()[0]` supplies the length when Ryft builds the definition. `scalar::<T>` turns it into a rank-0 array
+for the division. The two specializations produce identical values but launch three and two programs, respectively.
+The trailing `_` lets Rust infer the type of the supplied array. To inspect the second definition, import `ryft::Typed`
+and call `contributions::definition::<f32, 4>(&samples.r#type())`.
+
 ### From Rust to a Running Kernel
 
-The [`#[kernel]` macro][macros-lib] generates two functions. Calling `square_samples` with a host array runs the kernel.
-Calling `square_samples::definition` with the input array's type builds a [`ryft::kernels::KernelDefinition`][calls] you
-can inspect without running the kernel.
+By default, the [`#[kernel]` macro][macros-lib] generates two functions. Calling `square_samples` with a host array
+runs the kernel. Calling `square_samples::definition` with the input array's type builds a
+[`ryft::kernels::KernelDefinition`][calls] you can inspect without running the kernel.
 
 ```text
                   `#[kernel]` function + input types
@@ -170,6 +208,21 @@ compiler, target, options, schedule and verification budget, along with the adap
 an XLA custom call. The session needs a matching runtime to launch it. Differentiation requires
 [explicit derivative rules or a pure fallback program][xla-staging].
 
+### Reusing and Extending a Kernel
+
+- Call a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the
+  body. To give a helper access to the selected storage, pass a view by reference, as in
+  `update(&source, &mut destination, value)`. Ryft checks that a mutable borrow cannot overlap another argument.
+- To update an existing array at a runtime position, declare an `inout` parameter. For example, after
+  `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, the call `tiles.store([1], values);`
+  writes columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched
+  and cannot establish full initialization of a write-only output.
+- To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. This form
+  generates only `name::definition`. Verify the resulting `KernelDefinition<E>` and compile it with a compatible
+  adapter. For XLA, use [`stage_kernel` and `KernelCompilerBinding::new_with_extensions`][xla-staging].
+- For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
+  it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
+
 ## Further Examples
 
 - The [blocked matrix multiplication example][lib] uses a sequential grid axis to carry a running sum across tiles.
@@ -181,6 +234,7 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[helper]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs

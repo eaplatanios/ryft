@@ -22,15 +22,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+use serde_json::Error as JsonError;
+use sha2::{Digest, Sha256};
+
 use ryft_core::{
     AnalyzableCompilationDomain, ArrayType, CompilationCacheDomain, DeviceMesh, EffectsSummary, ExecutableFunction,
     Placeholder,
 };
 use ryft_kernels::{KernelDefinition, KernelInitializationError};
 use ryft_pjrt::Execution;
-use serde::{Deserialize, Serialize};
-use serde_json::Error as JsonError;
-use sha2::{Digest, Sha256};
 
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, kernel_program};
 use crate::kernels::{
@@ -41,10 +42,8 @@ use crate::{
     with_input_shardings,
 };
 
-// TODO(eaplatanios): Review this module.
-
-/// Represents errors produced while creating, serializing, or loading a [`KernelAotBundle`] or invoking a
-/// [`LoadedKernel`]. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants in
+/// Represents errors produced while creating, serializing, or loading a [`KernelAotBundle`] or invoking
+/// a [`LoadedKernel`]. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants in
 /// [`Error::KernelAot`]. Serialization errors compare by identity and are shared by clones of the error.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum KernelAotError {
@@ -65,18 +64,21 @@ pub enum KernelAotError {
 }
 
 impl From<JsonError> for KernelAotError {
+    #[inline]
     fn from(error: JsonError) -> Self {
         Self::Serialization(Arc::new(error))
     }
 }
 
 impl From<KernelInitializationError> for KernelAotError {
+    #[inline]
     fn from(error: KernelInitializationError) -> Self {
         Self::Verification(Box::new(error))
     }
 }
 
 impl From<KernelAotError> for Error {
+    #[inline]
     fn from(error: KernelAotError) -> Self {
         match error {
             KernelAotError::Xla(error) => error,
@@ -113,12 +115,10 @@ impl Hash for KernelAotError {
     }
 }
 
-/// Timings and compiler diagnostics correlated with one exact kernel definition.
-///
-/// Lowering includes kernel compilation, and XLA compilation includes the ordinary executable cache lookup. Both
-/// durations measure wall time on the host. PJRT's [`CompilationAnalysis`] retains optional counters and raw
-/// properties. Unsupported backend measurements (e.g., register usage, spills, or occupancy) remain absent and must
-/// not be inferred from other memory counters.
+/// Timings and compiler diagnostics correlated with one exact kernel definition. Lowering includes kernel compilation,
+/// and XLA compilation includes the ordinary executable cache lookup. Both durations measure wall time on the host.
+/// PJRT's [`CompilationAnalysis`] retains optional counters and raw properties. Unsupported backend measurements
+/// (e.g., register usage, spills, or occupancy) remain absent and must not be inferred from other memory counters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelCompilationReport {
@@ -179,12 +179,11 @@ impl KernelCompilationReport {
     }
 }
 
-/// Relocatable source, compilation report, and executable of a verified kernel.
-///
-/// The bundle can contain up to 256 MiB, including the header, the manifest, the portable source, and the executable.
-/// The manifest and source each have a separate limit of 64 MiB of encoded JSON. The checksum covers all three section
-/// lengths and their contents. [`Self::from_bytes`] validates the envelope and source, and [`Self::load`] checks the
-/// live environment and the executable. Only load executable code from trusted producers.
+/// Relocatable source, compilation report, and executable of a verified kernel. The bundle can contain up to 256 MiB,
+/// including the header, the manifest, the portable source, and the executable. The manifest and source each have a
+/// separate limit of 64 MiB of encoded JSON. The checksum covers all three section lengths and their contents.
+/// [`Self::from_bytes`] validates the envelope and source, and [`Self::load`] checks the live environment and
+/// the executable. Only load executable code from trusted producers.
 #[derive(Clone, Debug)]
 pub struct KernelAotBundle {
     /// Decoded canonical source, which callers cannot mutate behind its executable.
@@ -220,6 +219,7 @@ impl KernelAotBundle {
     /// The sections immediately follow the SHA-256 checksum.
     const HEADER_BYTES: usize = Self::CHECKSUM_OFFSET + 32;
 
+    // TODO(eaplatanios): Should this be moved to `Session::compile_kernel`?
     /// Compiles a capture-free portable kernel using ordinary XLA staging, caching, analysis, and persistence.
     ///
     /// [`KernelDefinition::verify_with_limit`] requires a static grid and specialized scalar prefetch inputs.
@@ -244,10 +244,13 @@ impl KernelAotBundle {
     ) -> Result<Self, KernelAotError> {
         let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
+
         validate_kernel_effects(&effects)?;
+
         if options.profile_guided_optimization().is_some() {
             return Err(Self::invalid("ahead-of-time compilation options cannot enable profile-guided optimization"));
         }
+
         // The source codec bounds literal storage, but JSON can expand each literal byte into several characters.
         let source = encode_bounded_metadata(definition, Self::MAXIMUM_JSON_BYTES)?
             .ok_or_else(|| Self::invalid("source exceeds the bundle size limit"))?
@@ -257,6 +260,7 @@ impl KernelAotBundle {
             .or_else(|| session.compilation_options().kernel_compiler_binding())
             .ok_or_else(|| Self::invalid("a compiler binding is required"))?;
         let configuration = binding.configuration().to_vec();
+
         let facts = KernelExecutionFacts::from_target(session.target()?, options.mesh())?;
         let execution = facts.configuration_key()?;
 
@@ -267,20 +271,24 @@ impl KernelAotBundle {
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Self::invalid(error.to_string()))?;
+
         validate_kernel_input_placements(&input_array_types, &options)?;
 
         let start = Instant::now();
         let program = kernel_program(definition, sharded_input_types.clone()).map_err(Error::from)?;
+
         // The mesh of `options` is the mesh that the kernel is compiled for, so a named mesh commits the outputs.
         let lowered = session
             .lower_program_invocation(&program, 0, &options, None, true)?
             .with_target_identity(session.target()?)?;
         let stable_hlo = lowered.stable_hlo();
+
         // The printed module is already a lower bound on the encoded JSON section. An embedded binary image
         // can fit its runtime contract and exceed this limit after MLIR escapes its bytes.
         if stable_hlo.len() > Self::MAXIMUM_JSON_BYTES {
             return Err(Self::invalid("encoded JSON section exceeds the size limit"));
         }
+
         let stable_hlo = stable_hlo.to_owned();
         let lowering_duration = start.elapsed();
 
@@ -297,6 +305,7 @@ impl KernelAotBundle {
             sharded_input_types,
             vec![Placeholder; compiled.output_types().len()],
         );
+
         let analysis = session.analyze(&executable_function)?;
 
         let semantic_digest = Self::semantic_digest(definition)?;
@@ -315,6 +324,7 @@ impl KernelAotBundle {
                 provenance.push(origin);
             }
         }
+
         let report = KernelCompilationReport {
             semantic_digest: semantic_digest.clone(),
             configuration_digest: hex::encode(Sha256::digest(&configuration)),
@@ -323,11 +333,16 @@ impl KernelAotBundle {
             compilation_duration,
             analysis,
         };
+
         let manifest = Manifest { configuration, execution, semantic_digest, stable_hlo, report };
+
         Self::validate_bundle_sizes(&manifest, &source, &executable)?;
+
         Ok(Self { definition: definition.clone(), effects, source, executable, manifest })
     }
 
+    // TODO(eaplatanios): Should this be renamed to `decode` to `deserialize`? What's most consistent with our conventions?
+    //  Also, it should appear right after the corresponding `encode`/`serialize` function as per our conventions.
     /// Decodes a bundle of bounded size and revalidates its checksum, canonical source, verified effects, semantic
     /// identity, and report configuration identity. Native executable loading occurs only in [`Self::load`], after
     /// checking live compatibility.
@@ -342,9 +357,11 @@ impl KernelAotBundle {
         if bytes.len() < Self::HEADER_BYTES || bytes.len() > Self::MAXIMUM_BYTES || &bytes[..8] != Self::MAGIC {
             return Err(Self::invalid("unsupported schema or bundle size"));
         }
+
         if bytes[Self::CHECKSUM_OFFSET..Self::HEADER_BYTES] != Self::checksum(bytes) {
             return Err(Self::invalid("bundle checksum mismatch"));
         }
+
         let mut offset = Self::HEADER_BYTES;
         let mut sections = Vec::with_capacity(3);
         for start in [8, 16, 24] {
@@ -357,24 +374,32 @@ impl KernelAotBundle {
             sections.push(&bytes[offset..end]);
             offset = end;
         }
+
         if offset != bytes.len() || sections.iter().any(|section| section.is_empty()) {
             return Err(Self::invalid("empty section or trailing bundle bytes"));
         }
+
         if sections[0].len() > Self::MAXIMUM_JSON_BYTES || sections[1].len() > Self::MAXIMUM_JSON_BYTES {
             return Err(Self::invalid("encoded JSON section exceeds the size limit"));
         }
+
         let manifest: Manifest = serde_json::from_slice(sections[0])?;
         let definition: KernelDefinition = serde_json::from_slice(sections[1])?;
         let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
+
         validate_kernel_effects(&effects)?;
+
         let semantic_digest = Self::semantic_digest(&definition)?;
+
         if manifest.semantic_digest != semantic_digest || manifest.report.semantic_digest != semantic_digest {
             return Err(Self::invalid("source semantic identity mismatch"));
         }
+
         if manifest.report.configuration_digest != hex::encode(Sha256::digest(&manifest.configuration)) {
             return Err(Self::invalid("report configuration identity mismatch"));
         }
+
         Ok(Self { definition, effects, source: sections[1].to_vec(), executable: sections[2].to_vec(), manifest })
     }
 
@@ -396,6 +421,7 @@ impl KernelAotBundle {
         &self.manifest.report
     }
 
+    // TODO(eaplatanios): Should this be renamed to `encode` to `serialize`? What's most consistent with our conventions?
     /// Encodes the complete bundle with a versioned checksum. No external artifact paths are required.
     ///
     /// # Errors
@@ -405,19 +431,26 @@ impl KernelAotBundle {
     pub fn to_bytes(&self) -> Result<Vec<u8>, KernelAotError> {
         let (manifest, size) = Self::validate_bundle_sizes(&self.manifest, &self.source, &self.executable)?;
         let sections = [manifest.as_bytes(), self.source.as_slice(), self.executable.as_slice()];
+
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(Self::MAGIC);
         for section in &sections {
             bytes.extend_from_slice(&(section.len() as u64).to_le_bytes());
         }
+
         bytes.resize(Self::HEADER_BYTES, 0);
+
         for section in sections {
             bytes.extend_from_slice(section);
         }
+
         let checksum = Self::checksum(&bytes);
         bytes[Self::CHECKSUM_OFFSET..Self::HEADER_BYTES].copy_from_slice(&checksum);
+
         Ok(bytes)
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Loads the serialized executable through the existing XLA persistence decoder after checking the compiler
     /// binding configuration and live execution facts, then validates the target mesh and stateless boundary contract

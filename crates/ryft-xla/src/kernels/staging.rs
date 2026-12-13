@@ -51,7 +51,7 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
-    encode_length_prefixed_pair, placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
+    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -2235,6 +2235,17 @@ fn definition_from_body(
         body.entry(),
     )?;
     KernelDefinition::new(operation.clone(), body)
+}
+
+/// Encodes a pair of binary key components with little-endian 64-bit length prefixes so distinct partitions never
+/// collide.
+fn encode_length_prefixed_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 * size_of::<u64>() + first.len() + second.len());
+    for component in [first, second] {
+        bytes.extend_from_slice(&(component.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(component);
+    }
+    bytes
 }
 
 #[cfg(test)]

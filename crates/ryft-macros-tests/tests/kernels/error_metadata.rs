@@ -72,4 +72,20 @@ fn unused_views(
     output.store(input.load());
 }
 
+#[kernel(crate = "ryft_kernels", extension = "Operation")]
+fn malformed_extension(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    output.store(1);
+}
+
+#[kernel(crate = "ryft_kernels", extension = First, extension = Second)]
+fn duplicate_extension(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    output.store(1);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn undeclared_element(#[output(data_type = T, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn size_as_element<const WIDTH: usize>(#[output(data_type = WIDTH, shape = [WIDTH])] output: &mut Array) {}
+
 fn main() {}

@@ -4,7 +4,7 @@ error: duplicate ryft attribute `rank`
 5 |     #[input(data_type = F32, rank = 1, rank = 2)] input: &Array,
   |                                        ^^^^
 
-error: kernel data types must be `DataType` variants
+error: kernel data types must be `DataType` variants or declared element type parameters
   --> tests/kernels/error_metadata.rs:12:25
    |
 12 |     #[input(data_type = DataType::F32, rank = 1)] input: &Array,
@@ -51,6 +51,30 @@ error: kernel `index` metadata requires one expression per `block` extent
    |
 53 |     #[input(data_type = F32, rank = 2, block = [2, 2], index = [i])] input: &Array,
    |                                                                ^^^
+
+error: kernel `extension` requires an operation family type path
+  --> tests/kernels/error_metadata.rs:75:46
+   |
+75 | #[kernel(crate = "ryft_kernels", extension = "Operation")]
+   |                                              ^^^^^^^^^^^
+
+error: duplicate ryft attribute `extension`
+  --> tests/kernels/error_metadata.rs:80:53
+   |
+80 | #[kernel(crate = "ryft_kernels", extension = First, extension = Second)]
+   |                                                     ^^^^^^^^^
+
+error: kernel data types must be `DataType` variants or declared element type parameters
+  --> tests/kernels/error_metadata.rs:86:44
+   |
+86 | fn undeclared_element(#[output(data_type = T, shape = [])] output: &mut Array) {}
+   |                                            ^
+
+error: kernel data types must be `DataType` variants or declared element type parameters
+  --> tests/kernels/error_metadata.rs:89:61
+   |
+89 | fn size_as_element<const WIDTH: usize>(#[output(data_type = WIDTH, shape = [WIDTH])] output: &mut Array) {}
+   |                                                             ^^^^^
 
 error[E0425]: cannot find value `j` in this scope
   --> tests/kernels/error_metadata.rs:60:62
