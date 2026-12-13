@@ -133,11 +133,42 @@ fn capability_arity(
 }
 
 #[kernel(crate = "ryft_kernels")]
-fn slice_window_mask(
+fn tile_window_mask(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = Boolean, shape = [1])] output: &mut Array,
 ) {
-    output.store(input.slice([0..1]).window_mask());
+    let tiles = input.tiles([1]).pad(0.0);
+    output.store(tiles.window_mask());
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn tile_copy_source(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = F32, shape = [1])] output: &mut Array,
+) {
+    let tiles = input.tiles([1]).pad(0.0);
+    let token = tiles.copy_to(output);
+    token.wait();
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn tile_copy_destination(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = F32, shape = [1])] output: &mut Array,
+) {
+    let tiles = output.tiles([1]);
+    let token = input.copy_to(tiles);
+    token.wait();
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_copy_destination(
+    #[input(data_type = F32, rank = 2)] input: &Array,
+    #[inout(data_type = F32, rank = 1)] state: &mut Array,
+) {
+    let row = input.index(0, 0);
+    let token = state.slice([0..1]).copy_to(row.slice([0..1]));
+    token.wait();
 }
 
 #[kernel(crate = "ryft_kernels")]
@@ -231,5 +262,46 @@ macro_rules! fill {
 }
 
 fill!(i32);
+
+#[kernel(crate = "ryft_kernels", grid(i = 2))]
+fn invalid_offset_suffix(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    output.store((i + 1typo) as i32);
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 2))]
+fn invalid_comparison_suffix(#[output(data_type = Boolean, shape = [])] output: &mut Array) {
+    output.store(i == 1typo);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn invalid_reduction_axis_suffix(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    state.store(state.load().sum_keep_dims([0typo]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn invalid_signed_axis_suffix(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    state.store(state.load().argmax(-1typo));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn negative_axis(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    state.store(state.load().reverse([-1]));
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 2))]
+fn staged_axis<const AXIS: usize>(#[inout(data_type = I32, rank = 2)] state: &mut Array) {
+    state.store(state.load().transpose([AXIS, i]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn cross_region_wait(
+    #[input(data_type = I32, rank = 0)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let token = input.copy_to(output);
+    if true {
+        token.wait();
+    }
+}
 
 fn main() {}

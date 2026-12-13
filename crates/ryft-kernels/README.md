@@ -150,6 +150,103 @@ for the division. The two specializations produce identical values but launch th
 The trailing `_` lets Rust infer the type of the supplied array. To inspect the second definition, import `ryft::Typed`
 and call `contributions::definition::<f32, 4>(&samples.r#type())`.
 
+### Specializing a Grid
+
+If the amount of data to process varies but the buffer size stays fixed, give the grid a bounded extent. Here
+`double_prefix` doubles the first two samples and leaves the other two untouched. It uses an `inout` parameter so the
+untouched positions retain their input values. You can run this example with the same `ryft` dependency.
+
+```rust
+use ryft::{Array, DimensionBounds, DimensionVariable, Typed, kernel};
+
+#[kernel(inline)]
+fn double(values: &Array) -> Array {
+    values + values
+}
+
+#[kernel(grid(i = symbolic(count)))]
+fn double_prefix(
+    #[inout(data_type = F32, rank = 1, block = [1], index = [i])]
+    samples: &mut Array,
+) {
+    samples.store(double(samples.load()));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0])?;
+    let count = DimensionVariable::new("count", DimensionBounds::non_negative(Some(5))?);
+    let definition = double_prefix::definition(&samples.r#type(), &count)?;
+    let prefix = definition.specialize_grid(&[2])?;
+    let result = prefix.interpret(vec![samples], 4)?;
+    assert_eq!(result, [Array::vector(vec![2.0f32, 4.0, 3.0, 4.0])?]);
+    Ok(())
+}
+```
+
+The macro generates only `double_prefix::definition`. Pass one dimension variable per distinct symbolic name after the
+array types. The upper bound 5 is exclusive. Calling `specialize_grid(&[4])` on the same definition would double all
+four samples without tracing `double` again. Supply one extent per grid axis, including repeated and fixed axes.
+Specialize the grid and any prefetched scalars before verification. Array shapes and window sizes remain static.
+
+### Choosing a Schedule
+
+A tile width changes how many programs run and which elements they own. A [`KernelSchedule`][compiler] gives the
+compiler hints about how to execute those programs. Keep a companion `const fn` beside the kernel to reuse the schedule
+across tile widths. This example compiles one vector addition twice with [Mosaic GPU][mosaic]. It needs `ryft-mosaic`
+and the native MLIR libraries described [above](#compiling-the-same-kernel).
+
+```rust
+use std::num::NonZeroUsize;
+
+use ryft::kernels::KernelSchedule;
+use ryft::{ArrayType, DataType, kernel};
+use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
+
+#[kernel(requires = left.shape()[0] == right.shape()[0])]
+fn tiled_add<const WIDTH: usize>(
+    #[input(data_type = F32, rank = 1)]
+    left: &Array,
+    #[input(data_type = F32, rank = 1)]
+    right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)]
+    output: &mut Array,
+) {
+    let [i] = output.tile_index();
+    let left_tiles = left.tiles([WIDTH]).pad(0.0);
+    let right_tiles = right.tiles([WIDTH]).pad(0.0);
+    output.store(left_tiles.load([i]) + right_tiles.load([i]));
+}
+
+const fn schedule(stages: NonZeroUsize) -> KernelSchedule {
+    KernelSchedule::new().with_pipeline_stages(stages).with_maximum_scratch_bytes(4096)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const ONE_STAGE: KernelSchedule = schedule(NonZeroUsize::new(1).unwrap());
+    const EIGHT_STAGES: KernelSchedule = schedule(NonZeroUsize::new(8).unwrap());
+    let vector = ArrayType::new_static(DataType::F32, [1003]);
+    let definition = tiled_add::definition::<256>(&vector, &vector)?;
+    let verified = definition.verify()?;
+    let compiler = Compiler;
+    let target = Target::new(12, 1)?;
+    for schedule in [ONE_STAGE, EIGHT_STAGES] {
+        let compiled = verified.compile(&compiler, &target, &Options::default(), &schedule)?;
+        assert!(!compiled.module().is_empty());
+        assert!(compiled.shared_memory_bytes() <= 4096);
+    }
+    Ok(())
+}
+```
+
+Mosaic GPU reported 3,104 bytes of shared memory for each schedule even though the kernel declares no scratch.
+The 4,096-byte budget permits both compilations. A budget of zero rejects them. The two schedules keep the kernel
+semantic key and produce different Mosaic GPU configuration keys. If you change `WIDTH` from 256 to 128, the grid
+grows from four programs to eight, changing the semantic key.
+
+Pipeline stages and buffering depth both take a `NonZeroUsize`. Mosaic GPU ignores a `with_buffering_depth` hint.
+[Triton][triton] rejects that hint and accepts 1 through 8 pipeline stages. [cuTile][cutile] ignores both hints
+and rejects explicit scratch budgets, including zero.
+
 ### From Rust to a Running Kernel
 
 By default, the [`#[kernel]` macro][macros-lib] generates two functions. Calling `square_samples` with a host array
@@ -213,6 +310,13 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 - Call a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the
   body. To give a helper access to the selected storage, pass a view by reference, as in
   `update(&source, &mut destination, value)`. Ryft checks that a mutable borrow cannot overlap another argument.
+- An [inline helper][inline] such as `double` above uses kernel syntax. Both kinds of helpers work inside a staged
+  condition or loop. Calling a kernel inside another kernel would stage a nested launch, which verification rejects.
+  Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to choose which helper calls run while tracing.
+- Call `window_mask()` on a view to get its validity mask. You can also copy between views, as in
+  `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));`. Independent work can run before `token.wait();`.
+  Wait in the same region that started the copy. Leave the source unchanged and the destination untouched until the
+  wait. Verification tracks both through aliases.
 - To update an existing array at a runtime position, declare an `inout` parameter. For example, after
   `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, the call `tiles.store([1], values);`
   writes columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched
@@ -220,6 +324,9 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 - To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. This form
   generates only `name::definition`. Verify the resulting `KernelDefinition<E>` and compile it with a compatible
   adapter. For XLA, use [`stage_kernel` and `KernelCompilerBinding::new_with_extensions`][xla-staging].
+  The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
+  nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
+  of `tmem_matmul` only in the entry region on a supported architecture.
 - For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
   it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
 
@@ -233,18 +340,24 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[cutile]: https://crates.io/crates/ryft-cuda#optional-cutile-compiler
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [helper]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
+[inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
+[mosaic]: https://crates.io/crates/ryft-mosaic
+[mosaic-helpers]: https://crates.io/crates/ryft-mosaic#staging-gpu-operations
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode.rs
 [ryft]: https://crates.io/crates/ryft
 [ryft-core]: https://crates.io/crates/ryft-core
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
 [transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
+[triton]: https://crates.io/crates/ryft-triton#supported-contract
+[triton-compiler]: https://crates.io/crates/ryft-triton#native-compiler-and-selection
 [xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
 [xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example

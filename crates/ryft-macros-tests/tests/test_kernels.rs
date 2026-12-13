@@ -1249,8 +1249,8 @@ fn matmul_case(rows: usize, depth: usize, columns: usize) -> (Array, Array, Arra
 
 /// Builds the definition of a matrix product of `f32[m, k]` and `f32[k, n]` inputs with blocks of 2 by 2 elements over
 /// the grid `(i, j, k)`, where only `k` is sequential. It uses [`KernelCallOperation::from_windows`] and the authoring
-/// functions to reproduce the definition that [`carried_matmul`] and [`masked_carried_matmul`] generate. Like every
-/// generated condition, the first step condition carries the references and the grid coordinates.
+/// functions to reproduce the definition that [`carried_matmul`] and [`masked_carried_matmul`] generate. Only the
+/// output reference is needed in the branch that initializes the accumulator.
 fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> KernelDefinition {
     type BranchTracer = Tracer<NestedTracingContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>>;
     let [m, k, n] = shape;
@@ -1279,12 +1279,9 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
         let context = references[0].context();
         let first = context.compare_dimension(&coordinates[2], ComparisonDirection::Equal, 0)?;
         first.condition(
-            |values: Vec<BranchTracer>| {
-                values[2].write(&values[0].context().zeros::<f32>([2, 2])?)?;
-                Ok(values)
-            },
-            |values: Vec<BranchTracer>| Ok(values),
-            references.iter().chain(&coordinates).cloned().collect::<Vec<_>>(),
+            |values: Vec<BranchTracer>| values[0].write(&values[0].context().zeros::<f32>([2, 2])?),
+            |_: Vec<BranchTracer>| Ok(()),
+            vec![references[2].clone()],
         )?;
         let tiles = references[..2]
             .iter()
@@ -1616,21 +1613,20 @@ fn test_kernel_tiled_matmul() {
             let state = vec![
                 references[0].clone(),
                 references[1].clone(),
-                references[2].clone(),
                 coordinates[0].clone(),
                 coordinates[1].clone(),
                 accumulator,
             ];
             let values = context.for_loop(0..1, state, |depth, mut values| {
                 let context = depth.context();
-                let left = context.tile_load(&values[0], vec![32, 32], &[values[3].clone(), depth.clone()], 0.0f32)?;
-                let right = context.tile_load(&values[1], vec![32, 32], &[depth.clone(), values[4].clone()], 0.0f32)?;
+                let left = context.tile_load(&values[0], vec![32, 32], &[values[2].clone(), depth.clone()], 0.0f32)?;
+                let right = context.tile_load(&values[1], vec![32, 32], &[depth.clone(), values[3].clone()], 0.0f32)?;
                 let product = left.dot(&right, &DotDimensionNumbers::matmul())?;
                 let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
-                values[5] = context.bind(operation, vec![], &[values[5].clone(), product])?.remove(0);
+                values[4] = context.bind(operation, vec![], &[values[4].clone(), product])?.remove(0);
                 Ok(values)
             })?;
-            references[2].write(&values[5])
+            references[2].write(&values[4])
         })
         .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -1668,7 +1664,7 @@ fn test_kernel_loops() {
     let empty = Array::vector(Vec::<f32>::new()).unwrap();
     assert_eq!(accumulate(&empty), Ok(empty));
 
-    // Loops stage one `while` operation regardless of their trip count, and they carry every visible binding.
+    // Loops stage one `while` operation regardless of their trip count, carrying only the input and accumulator.
     let definition = accumulate::definition(&ArrayType::new_static(DataType::F32, [1000])).unwrap();
     assert_eq!(
         definition.body().to_string(),
@@ -1676,24 +1672,23 @@ fn test_kernel_loops() {
             lambda %0:ref<f32[1000]>, %1:ref<f32[1000]> .
             let %2:f32[1000] = zero [type=f32[1000]]
                 %3:i64[] = const 0
-                %4:i64[], %5:ref<f32[1000]>, %6:ref<f32[1000]>, %7:f32[1000] = \
-                    while [iteration_bound=1000] %3 %0 %1 %2 [
+                %4:i64[], %5:ref<f32[1000]>, %6:f32[1000] = while [iteration_bound=1000] %3 %0 %2 [
                     condition={
-                        lambda %0:i64[], %1:ref<f32[1000]>, %2:ref<f32[1000]>, %3:f32[1000] .
-                        let %4:i64[] = const 1000
-                            %5:bool[] = compare [direction=LessThan] %0 %4
-                        in (%5)
+                        lambda %0:i64[], %1:ref<f32[1000]>, %2:f32[1000] .
+                        let %3:i64[] = const 1000
+                            %4:bool[] = compare [direction=LessThan] %0 %3
+                        in (%4)
                     },
                     body={
-                        lambda %0:i64[], %1:ref<f32[1000]>, %2:ref<f32[1000]>, %3:f32[1000] .
-                        let %4:f32[1000] = reference_read %1
-                            %5:f32[1000] = add %3 %4
-                            %6:i64[] = const 1
-                            %7:i64[] = add %0 %6
-                        in (%7, %1, %2, %5)
+                        lambda %0:i64[], %1:ref<f32[1000]>, %2:f32[1000] .
+                        let %3:f32[1000] = reference_read %1
+                            %4:f32[1000] = add %2 %3
+                            %5:i64[] = const 1
+                            %6:i64[] = add %0 %5
+                        in (%6, %1, %4)
                     },
                 ]
-                () = reference_write %1 %7
+                () = reference_write %1 %6
             in ()"
         },
     );
@@ -1701,14 +1696,14 @@ fn test_kernel_loops() {
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
         let accumulator = context.zeros::<f32>([2])?;
-        let state = vec![references[0].clone(), references[1].clone(), accumulator];
+        let state = vec![references[0].clone(), accumulator];
         let values = context.for_loop(0..2, state, |_, mut values| {
             let input = values[0].read()?;
             let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
-            values[2] = values[0].context().bind(operation, vec![], &[values[2].clone(), input])?.remove(0);
+            values[1] = values[0].context().bind(operation, vec![], &[values[1].clone(), input])?.remove(0);
             Ok(values)
         })?;
-        references[1].write(&values[2])
+        references[1].write(&values[1])
     })
     .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -2773,5 +2768,7 @@ fn test_errors() {
     test_cases.compile_fail("tests/kernels/error_metadata.rs");
     test_cases.compile_fail("tests/kernels/error_bodies.rs");
     test_cases.compile_fail("tests/kernels/error_helpers.rs");
+    test_cases.compile_fail("tests/kernels/error_inline.rs");
+    test_cases.compile_fail("tests/kernels/error_specialization.rs");
     test_cases.compile_fail("tests/kernels/error_extensions.rs");
 }

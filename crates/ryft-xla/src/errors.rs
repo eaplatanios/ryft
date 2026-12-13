@@ -379,10 +379,11 @@ mod tests {
         assert_eq!(hash(&tuning), hash(&Error::from(KernelTuningError::Busy)));
         assert_ne!(tuning, Error::from(KernelTuningError::Timeout));
 
-        let invalid_bundle = || Error::from(CompiledKernelError::Invalid { message: "incompatible device".into() });
-        let compiled_kernel = invalid_bundle();
-        assert_eq!(compiled_kernel, invalid_bundle());
-        assert_eq!(hash(&compiled_kernel), hash(&invalid_bundle()));
+        let invalid_compiled_kernel =
+            || Error::from(CompiledKernelError::Invalid { message: "incompatible device".into() });
+        let compiled_kernel = invalid_compiled_kernel();
+        assert_eq!(compiled_kernel, invalid_compiled_kernel());
+        assert_eq!(hash(&compiled_kernel), hash(&invalid_compiled_kernel()));
 
         let participant =
             |process| Error::from(DistributedKernelError::Participant { process, message: "failed".into() });

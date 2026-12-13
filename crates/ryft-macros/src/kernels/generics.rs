@@ -12,7 +12,11 @@ use super::{ELEMENT_TYPES, KernelParser, Parameter, identifier, is_reserved, sca
 impl KernelParser {
     /// Accepts `const BLOCK: usize` and element types with one `ArrayElement` bound, either inline or in a
     /// `where` clause. Rust resolves the trait paths and checks the concrete arguments of a specialization.
-    pub(super) fn validate_generics(&mut self, signature: &syn::Signature, parameters: &[Parameter]) {
+    pub(super) fn validate_generics<'a>(
+        &mut self,
+        signature: &syn::Signature,
+        parameters: impl Clone + Iterator<Item = &'a syn::Ident>,
+    ) {
         let generics = &signature.generics;
         let mut names = Vec::new();
         let mut elements = Vec::new();
@@ -54,6 +58,8 @@ impl KernelParser {
             let name = name.unraw();
             if is_reserved(&name) || name == "__KernelValue" {
                 self.add_error(&name, "kernel generic parameters cannot use `__KernelValue` or the `__kernel_` prefix");
+            } else if self.inline && (name == "__KernelContext" || name == "__KernelExtension") {
+                self.add_error(&name, "inline kernel generic parameters cannot shadow the generated context or family");
             } else if same_name(&name, &signature.ident) || name == "definition" {
                 self.add_error(
                     &name,
@@ -66,7 +72,7 @@ impl KernelParser {
                 self.add_error(&name, "kernel generic parameters cannot shadow built-in types");
             } else if names.contains(&name) {
                 self.add_error(&name, "kernel generic parameter names must be unique");
-            } else if parameters.iter().any(|parameter| same_name(&parameter.name, &name))
+            } else if parameters.clone().any(|parameter| same_name(parameter, &name))
                 || self.grid.iter().flatten().any(|axis| same_name(&axis.name, &name))
             {
                 self.add_error(&name, "kernel generic parameters cannot shadow kernel parameters or grid axes");
@@ -160,7 +166,7 @@ mod tests {
     /// Returns the ordered generic diagnostics independently of the body and parameter annotations.
     fn errors(signature: syn::Signature) -> Vec<String> {
         let mut parser = KernelParser::new(quote!());
-        parser.validate_generics(&signature, &[]);
+        parser.validate_generics(&signature, std::iter::empty());
         parser.errors.into_iter().map(|error| error.to_string()).collect()
     }
 

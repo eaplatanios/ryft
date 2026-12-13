@@ -83,8 +83,8 @@
 //! Pass the compiled kernel directly to [`Session::load_kernel`](crate::Session::load_kernel) or use
 //! [`CompiledKernel::serialize`] and [`CompiledKernel::deserialize`] to store it between sessions. Loading checks
 //! the compiler binding and live environment and returns a [`LoadedKernel`] for synchronous or asynchronous execution.
-//! If compatibility changes, callers can explicitly recompile the retained definition. Load bundles from trusted
-//! sources because their checksums detect corruption and provide no producer authentication.
+//! If compatibility changes, callers can explicitly recompile the retained definition. Only load compiled kernels from
+//! trusted sources because their checksums detect corruption and provide no producer authentication.
 //!
 //! # Distributed Execution
 //!
@@ -833,7 +833,7 @@ fn validate_kernel_input_sharding(
     Ok(())
 }
 
-/// Validates that the inputs to a standalone kernel are local to each device before AOT compilation or tuning.
+/// Validates that the inputs to a standalone kernel are local to each device before compilation or tuning.
 /// Standalone kernels have no enclosing `shard_map` to bind manual axes or perform collectives.
 fn validate_kernel_input_placements(inputs: &[ArrayType], options: &CompilationOptions) -> Result<(), KernelCallError> {
     let bound_axes = BTreeMap::new();
@@ -1057,7 +1057,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Binds a registered CPU FFI handler for staging, AOT compilation, or distributed execution.
+    /// Binds a registered CPU FFI handler for staging, standalone compilation, or distributed execution.
     pub(super) fn cpu_binding(
         compiler_key: &[u8],
         target: &'static str,

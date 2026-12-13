@@ -167,3 +167,60 @@ note: function defined here
     |
     | pub fn kernel_output<C: StagingContext<Type = ArrayIrType>>(
     |        ^^^^^^^^^^^^^
+
+error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+   --> tests/kernels/error_helpers.rs:154:5
+    |
+152 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+153 | fn discarded_tuple(#[output(data_type = I32, shape = [])] output: &mut Array) {
+154 |     duplicate(1);
+    |     ^^^^^^^^^ unsatisfied trait bound
+    |
+    = note: destructure multiple results explicitly, using `_` for discarded array results
+help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
+      but it is implemented for `()`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for that trait implementation, expected `()`, found `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
+
+error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+   --> tests/kernels/error_helpers.rs:160:5
+    |
+158 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+159 | fn discarded_borrow(#[output(data_type = I32, shape = [])] output: &mut Array) {
+160 |     escape(&output);
+    |     ^^^^^^ unsatisfied trait bound
+    |
+    = help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `&ryft_kernels::authoring::references::KernelReference<'_, TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>`
+    = note: destructure multiple results explicitly, using `_` for discarded array results
+help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`
+
+error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+   --> tests/kernels/error_helpers.rs:170:5
+    |
+168 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+169 | fn discarded_host_number(#[output(data_type = I32, shape = [])] output: &mut Array) {
+170 |     host_number(1);
+    |     ^^^^^^^^^^^ the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `i32`
+    |
+    = note: destructure multiple results explicitly, using `_` for discarded array results
+help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`

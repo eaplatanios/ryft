@@ -34,6 +34,11 @@ responsibility for logical initialization and reference lifetimes. This baseline
 or cluster communication. Advanced options and exact `GpuOperation`/`TmemOperation` families admit those mechanisms
 under their separate dtype, geometry, architecture and lifetime contracts; see [the GPU module][gpu].
 
+For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an F32 scalar to an
+in-bounds, naturally aligned global F32 scalar declared as `inout`. The accumulator must have exclusively atomic
+accesses. One thread per logical program issues each addition, even in a two-block cluster. Addition order across
+programs can vary, so choose comparisons that account for floating-point rounding.
+
 The compiler reports conservative shared-memory requirements for all live source allocations and temporary arrays.
 `Target` and `KernelSchedule` constrain these allocations before compilation. Generated shared allocations have explicit
 native alignment. The XLA integration checks exact compute capability, pinned CUDA/PJRT compatibility and the physical
@@ -46,6 +51,38 @@ through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla`
 `GpuOperation` conversions for `ryft_xla` staging. Macro-authored vector addition, reduction and tiled matrix
 multiplication are in [`experimental/src/kernels.rs`][experimental-kernels], alongside an explicit
 asynchronous-copy fixture.
+
+## Staging GPU operations
+
+Select `GpuOperation` to call Mosaic helpers inside a kernel. For example, this definition multiplies two BF16
+matrices using a private tensor memory accumulator.
+
+```rust
+use ryft_macros::kernel;
+use ryft_mosaic::kernels::gpu::{GpuOperation, tmem_matmul};
+
+#[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+fn product(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+) {
+    output.store(tmem_matmul(left.load(), right.load()));
+}
+```
+
+For BF16 inputs of shapes `[128, 16]` and `[16, 32]`, `product::definition(&left_type, &right_type)` builds a
+definition with an F32 result of shape `[128, 32]`. The helper commits and waits for the multiplication, loads the
+result and releases the accumulator before returning. Trace the individual operations explicitly to share one
+allocation across multiple products. For packed E2M1 inputs and signed E4M3 block scales, `nvfp4_matmul` takes the
+two inputs, their two scale arrays, an F32 accumulator and an F32 tensor scale, in that order. Both helpers trace
+inside conditionals and loops. The [GPU target checks][gpu] admit tensor memory only in the entry region.
+
+The extension attribute generates only the definition. Call `verify()` and choose a compatible compiler explicitly.
+For XLA, use `stage_kernel` and `KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply any
+derivative rules or pure fallback separately. Use the portable kernel form when a generated callable is needed.
+
+## Further reading
 
 The portable authoring, verification and interpretation contract that this adapter compiles is documented by the
 [`ryft-kernels`][ryft-kernels] crate and its rustdoc. [Pinned surface review tooling][tools]

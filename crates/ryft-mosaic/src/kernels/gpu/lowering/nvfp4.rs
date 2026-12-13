@@ -364,12 +364,10 @@ mod tests {
     use pretty_assertions::assert_eq;
     #[cfg(feature = "xla")]
     use ryft_core::TracingContext;
-    use ryft_core::{
-        ArrayType, Context as CoreContext, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, ValueProjection,
-    };
+    use ryft_core::{ArrayType, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelExtension, KernelExtensionMemorySemantics, KernelOperation,
-        KernelParameter, KernelParameterAccess, KernelSchedule, KernelTracer,
+        KernelParameter, KernelParameterAccess, KernelSchedule,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_pass_manager;
@@ -377,31 +375,14 @@ mod tests {
     #[cfg(feature = "xla")]
     use ryft_xla::{Constant, KernelCompilerBinding, Operation as XlaOperation, Tracer, stage_kernel};
 
+    use crate::kernels::gpu::authoring::nvfp4_matmul;
     use crate::kernels::gpu::lowering::module;
-    use crate::kernels::gpu::{Compiler, GpuOperation, Options, Target};
+    use crate::kernels::gpu::operations::GpuOperation;
+    use crate::kernels::gpu::{Compiler, Options, Target};
     #[cfg(feature = "xla")]
     use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
-
-    /// Array arguments and results in the outer trace of a Mosaic GPU kernel.
-    type GpuArray = ProjectedValue<ArrayType, KernelTracer<GpuOperation>>;
-
-    /// Binds the dense operation in the caller's trace while preserving the tensor scale as the last input.
-    fn scaled_product(
-        left: &GpuArray,
-        right: &GpuArray,
-        left_scales: &GpuArray,
-        right_scales: &GpuArray,
-        accumulator: &GpuArray,
-        tensor_scale: &GpuArray,
-    ) -> Result<GpuArray, ProgramError> {
-        let inputs =
-            [left, right, left_scales, right_scales, accumulator, tensor_scale].map(|input| input.value().clone());
-        let operation = KernelOperation::Extension(GpuOperation::Nvfp4 { tensor_scale: true });
-        let result = left.value().context().bind(operation, vec![], &inputs)?.remove(0);
-        Ok(ValueProjection::<ArrayType>::into_projected(result)?)
-    }
 
     /// Stages the extension through the same array helper boundary as ordinary kernel arithmetic.
     #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
@@ -414,7 +395,7 @@ mod tests {
         #[input(data_type = F32, rank = 0)] tensor_scale: &Array,
         #[output(data_type = F32, shape = [left.shape()[0], right.shape()[0]])] output: &mut Array,
     ) {
-        output.store(self::scaled_product(
+        output.store(self::nvfp4_matmul(
             left.load(),
             right.load(),
             left_scales.load(),
@@ -422,6 +403,33 @@ mod tests {
             accumulator.load(),
             tensor_scale.load(),
         ));
+    }
+
+    /// Calls the same array helper in a conditional inside a loop. The accumulator is a carried array.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn nested(
+        #[input(data_type = U8, rank = 2)] left: &Array,
+        #[input(data_type = U8, rank = 2)] right: &Array,
+        #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+        #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+        #[input(data_type = F32, rank = 2)] accumulator: &Array,
+        #[input(data_type = F32, rank = 0)] tensor_scale: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[0]])] output: &mut Array,
+    ) {
+        let mut result = accumulator.load();
+        for index in 0..2 {
+            if index == 0 {
+                result = nvfp4_matmul(
+                    left.load(),
+                    right.load(),
+                    left_scales.load(),
+                    right_scales.load(),
+                    result,
+                    tensor_scale.load(),
+                );
+            }
+        }
+        output.store(result);
     }
 
     /// Specializes the macro kernel for one native 16-by-8 tile.
@@ -549,6 +557,49 @@ mod tests {
                 "!llvm.struct<(f32, f32, f32, f32)>".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn test_lowering_nvfp4_nested() {
+        let definition = nested::definition(
+            &ArrayType::new_static(DataType::U8, [16, 32]),
+            &ArrayType::new_static(DataType::U8, [8, 32]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [16, 4]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [8, 4]),
+            &ArrayType::new_static(DataType::F32, [16, 8]),
+            &ArrayType::scalar(DataType::F32),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let products = entry
+            .instructions_in_closure()
+            .filter_map(|(id, instruction)| {
+                if let KernelOperation::Extension(operation) = instruction.operation() {
+                    Some((id.region(), operation))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(products.len(), 1);
+        assert_ne!(products[0].0, entry.id());
+        assert_eq!(products[0].1, &GpuOperation::Nvfp4 { tensor_scale: true });
+        assert_eq!(definition.operation().output_types(), dense_definition().operation().output_types());
+        let context = Context::new();
+        let module = Compiler
+            .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
+            .unwrap();
+        assert_eq!(module.verify(), Ok(true));
+        let mut products = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            if operation.name().as_str() == Ok("llvm.call_intrinsic") {
+                products.push(operation.attribute("intrin").unwrap().unwrap().to_string());
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(products, vec![format!("\"{NVFP4_INTRINSIC}\"")]);
+        assert!(!module::serialize(&module).unwrap().is_empty());
     }
 
     #[cfg(feature = "xla")]

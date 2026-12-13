@@ -1,0 +1,281 @@
+use proc_macro2::TokenStream;
+use quote::quote;
+
+use super::{GeneratedValue, KernelCodeGenerator, Scope, ValueKind};
+
+/// The only supported statement attributes are a single bare `#[specialize]` or `#[unroll]` in the appropriate
+/// position. The body validator rejects all subsequent attributes, including a duplicate of the first.
+pub(super) fn has_directive(statement: &syn::Stmt) -> bool {
+    let (attributes, expected) = match statement {
+        syn::Stmt::Local(local) => (&local.attrs, "specialize"),
+        syn::Stmt::Expr(syn::Expr::If(condition), _) => (&condition.attrs, "specialize"),
+        syn::Stmt::Expr(syn::Expr::ForLoop(loop_expression), _) => (&loop_expression.attrs, "unroll"),
+        _ => return false,
+    };
+    attributes.first().is_some_and(|attribute| {
+        matches!(attribute.style, syn::AttrStyle::Outer)
+            && matches!(&attribute.meta, syn::Meta::Path(path) if path.is_ident(expected))
+    })
+}
+
+impl KernelCodeGenerator {
+    /// Emits a Rust conditional so only the selected branch stages instructions. Each `else if` belongs to the same
+    /// specialized conditional. Both branches can modify mutable locals from the enclosing scope.
+    pub(super) fn generate_specialized_condition(
+        &self,
+        condition: &syn::ExprIf,
+        scope: &mut Scope,
+        returns_value: bool,
+    ) -> syn::Result<TokenStream> {
+        let predicate = self.generate_static_condition(&condition.cond, scope)?;
+        let mut then_scope = scope.specialized();
+        let mut else_scope = scope.specialized();
+        let then_body = self.generate_specialized_block(&condition.then_branch, &mut then_scope, returns_value)?;
+        let otherwise = match &condition.else_branch {
+            None if returns_value => {
+                return Err(syn::Error::new_spanned(condition, "kernel `if` expressions require an `else` branch"));
+            }
+            None => TokenStream::new(),
+            Some((_, branch)) => {
+                let body = match branch.as_ref() {
+                    syn::Expr::Block(block) => {
+                        self.generate_specialized_block(&block.block, &mut else_scope, returns_value)?
+                    }
+                    syn::Expr::If(nested) => {
+                        self.generate_specialized_condition(nested, &mut else_scope, returns_value)?
+                    }
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            branch,
+                            "kernel else branches require a block or conditional",
+                        ));
+                    }
+                };
+                quote!(else { #body })
+            }
+        };
+
+        scope.merge_assignments(&then_scope, Some(&else_scope));
+        Ok(quote!({
+            let __kernel_predicate = #predicate;
+            if __kernel_predicate { #then_body } #otherwise
+        }))
+    }
+
+    /// Emits the statements of a branch, including a trailing staged value for specialized `let` bindings.
+    fn generate_specialized_block(
+        &self,
+        block: &syn::Block,
+        scope: &mut Scope,
+        returns_value: bool,
+    ) -> syn::Result<TokenStream> {
+        if !returns_value {
+            return self.generate_statements(&block.stmts, scope);
+        }
+        let Some((syn::Stmt::Expr(tail, None), statements)) = block.stmts.split_last() else {
+            return Err(syn::Error::new_spanned(block, "kernel `if` expression branches must end with a value"));
+        };
+        let statements = self.generate_statements(statements, scope)?;
+        let result = self.generate_static_output(tail, scope)?;
+        Ok(quote!(#statements #result))
+    }
+
+    /// An allocation or copy is local to one execution of a static block. Reject known resources at their source and
+    /// check the actual tracer type as well, since a staged join can erase the origin of a reference.
+    pub(super) fn generate_static_output(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
+        let kernels = &self.kernels;
+        let value = self.generate_value(expression, scope)?;
+        if value.kind != ValueKind::Other {
+            return Err(syn::Error::new_spanned(
+                expression,
+                "only staged arrays can leave a specialized branch or unrolled iteration",
+            ));
+        }
+        let tokens = quote!(#kernels::__private::kernel_input(&__kernel_context, #value)?.into_value());
+        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+    }
+
+    /// Emits one Rust loop whose host index can be used in static metadata. Charge each entered iteration, including
+    /// nested loops and loops inside helpers, before executing its body.
+    pub(super) fn generate_unrolled_loop(
+        &self,
+        loop_expression: &syn::ExprForLoop,
+        scope: &mut Scope,
+    ) -> syn::Result<TokenStream> {
+        let kernels = &self.kernels;
+        let (index, start, end) = self.loop_range(loop_expression, scope)?;
+        let mut body_scope = scope.specialized();
+        body_scope.static_indices.push(index.clone());
+        let body = self.generate_statements(&loop_expression.body.stmts, &mut body_scope)?;
+        scope.merge_assignments(&body_scope, None);
+        Ok(quote!({
+            let __kernel_range: ::core::ops::Range<::core::primitive::usize> = #start..#end;
+            for #index in __kernel_range {
+                let _ = #index;
+                #kernels::__private::kernel_unroll_iteration()?;
+                #body
+            }
+        }))
+    }
+}
+
+impl Scope {
+    /// A static block has independent local bindings and assignments but shares the surrounding region's captures.
+    fn specialized(&self) -> Self {
+        let mut scope = Self { static_boundary: self.bindings.len(), ..self.clone() };
+        for binding in &mut scope.bindings {
+            binding.assigned = false;
+        }
+        scope
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use quote::format_ident;
+    use syn::parse_quote;
+
+    use crate::kernels::KernelParser;
+    use crate::kernels::tests::{generator, scope, scoped};
+
+    use super::*;
+
+    #[test]
+    fn test_has_directive() {
+        for statement in [
+            parse_quote!(
+                #[specialize]
+                if true {}
+            ),
+            parse_quote!(#[specialize] let selected = if true { 1 } else { 0 };),
+            parse_quote!(
+                #[unroll]
+                for i in 0..2 {}
+            ),
+        ] {
+            assert!(has_directive(&statement));
+            assert!(KernelParser::validate_body(&parse_quote!(fn example() { #statement })).is_ok());
+        }
+
+        for statement in [
+            parse_quote!(
+                #[unroll]
+                if true {}
+            ),
+            parse_quote!(
+                #[unroll(2)]
+                for i in 0..2 {}
+            ),
+            parse_quote!(
+                #[specialize]
+                for i in 0..2 {}
+            ),
+            parse_quote!(#[specialize] value = 1;),
+        ] {
+            assert!(!has_directive(&statement));
+            assert!(KernelParser::validate_body(&parse_quote!(fn example() { #statement })).is_err());
+        }
+
+        // A directive exempts only its own attribute. Nested expressions and later attributes are still validated.
+        let error = |function| KernelParser::validate_body(&function).unwrap_err().to_string();
+        assert_eq!(
+            error(parse_quote!(
+                fn example() {
+                    #[unroll]
+                    #[unroll]
+                    for i in 0..2 {}
+                }
+            )),
+            "use a single `#[unroll]` on a `for` loop",
+        );
+        assert_eq!(
+            error(parse_quote!(
+                fn example() {
+                    #[specialize]
+                    if true {
+                        #[cfg(feature = "x")]
+                        let hidden = 0;
+                    }
+                }
+            )),
+            "kernel body attributes are unsupported",
+        );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_specialized_condition() {
+        let generator = generator();
+        let mut scope = scope();
+        let statement = parse_quote! {
+            #[specialize]
+            let mut saved = if WIDTH == 1 { accumulator } else { accumulator };
+        };
+        let value = scoped(quote!(accumulator.clone()));
+        let result = quote!(kernels::__private::kernel_input(&__kernel_context, #value)?.into_value());
+        assert_eq!(
+            generator.generate_statement(&statement, &mut scope).unwrap().to_string(),
+            quote! {
+                let mut saved = {
+                    let __kernel_predicate = WIDTH == 1;
+                    if __kernel_predicate { #result } else { #result }
+                };
+            }
+            .to_string(),
+        );
+        assert!(scope.binding(&format_ident!("saved")).unwrap().mutable);
+        assert_eq!(
+            generator
+                .generate_statement(
+                    &parse_quote!(
+                        #[specialize]
+                        if true {
+                        } else {
+                            missing;
+                        }
+                    ),
+                    &mut scope
+                )
+                .unwrap_err()
+                .to_string(),
+            "unknown kernel binding `missing`",
+        );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_static_output() {
+        let generator = generator();
+        for expression in [parse_quote!(left), parse_quote!(scratch::<f32>([])), parse_quote!(left.copy_to(output))] {
+            assert_eq!(
+                generator.generate_static_output(&expression, &scope()).unwrap_err().to_string(),
+                "only staged arrays can leave a specialized branch or unrolled iteration",
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_unrolled_loop() {
+        let mut scope = scope();
+        let statement = parse_quote! {
+            #[unroll]
+            for i in 1..1024 {
+                accumulator = scalar::<i32>(i);
+            }
+        };
+        let scalar = scoped(quote!(kernels::KernelContextExtension::scalar::<i32>(&__kernel_context, i)?));
+        assert_eq!(
+            generator().generate_statement(&statement, &mut scope).unwrap().to_string(),
+            quote!({
+                let __kernel_range: ::core::ops::Range<::core::primitive::usize> = 1..1024;
+                for i in __kernel_range {
+                    let _ = i;
+                    kernels::__private::kernel_unroll_iteration()?;
+                    accumulator = kernels::__private::kernel_input(&__kernel_context, #scalar)?.into_value();
+                }
+            })
+            .to_string(),
+        );
+        assert!(scope.binding(&format_ident!("accumulator")).unwrap().assigned);
+        assert!(!scope.contains(&format_ident!("i")));
+    }
+}

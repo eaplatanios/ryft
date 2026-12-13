@@ -8,13 +8,15 @@ use ryft_core::{
     EffectClasses, Exp, InstructionId, Operation, Print, ProgramError, ProjectedValue, Reduce, ReductionKind,
     ReferenceRoot, Reshape, Sub, TracerState, TracingContext, TypeError, Typed, ValueProjection,
 };
-use ryft_kernels::{KernelError, KernelInitializationError, KernelOperation, KernelTracer};
+use ryft_kernels::{
+    KERNEL_CALL_OPERATION_NAME, KernelError, KernelInitializationError, KernelOperation, KernelTracer, KernelWrite,
+};
 use ryft_macros::kernel;
 
 use crate::attention_softmax_block;
 
 /// Matches the attention block's two reductions and explicit shape restorations.
-fn softmax<V: Reduce + Reshape + Sub + Exp + Div>(scores: &V) -> Result<V, ProgramError> {
+pub(super) fn softmax<V: Reduce + Reshape + Sub + Exp + Div>(scores: &V) -> Result<V, ProgramError> {
     let maximum = scores.reduce(&[1], ReductionKind::Max)?.reshape([2, 1])?;
     let weights = scores.sub(&maximum)?.exp()?;
     let normalizer = weights.reduce(&[1], ReductionKind::Sum)?.reshape([2, 1])?;
@@ -37,13 +39,36 @@ fn echo<V: Clone + Print>(x: &V) -> Result<V, ProgramError> {
 }
 
 thread_local! {
-    static CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts trace-time invocations independently on each test thread.
-fn count<V: Clone>(x: &V) -> Result<V, ProgramError> {
+pub(super) fn count<V: Clone>(x: &V) -> Result<V, ProgramError> {
     CALLS.set(CALLS.get() + 1);
     Ok(x.clone())
+}
+
+/// Records a trace-time effect without borrowing storage or producing a value.
+fn record<V>(_x: &V) -> Result<(), ProgramError> {
+    CALLS.set(CALLS.get() + 1);
+    Ok(())
+}
+
+/// Counts the call and stores the value.
+fn write<V>(destination: &mut impl KernelWrite<V>, value: &V) -> Result<(), ProgramError> {
+    CALLS.set(CALLS.get() + 1);
+    destination.store(value)
+}
+
+/// Stores a difference and returns the old contents of the destination, which the caller may discard.
+fn replace<V: Sub>(destination: &mut impl KernelWrite<V>, first: &V, second: &V) -> Result<V, ProgramError> {
+    CALLS.set(CALLS.get() + 1);
+    destination.swap(&first.sub(second)?)
+}
+
+/// Fails while tracing a statement without any reference arguments.
+fn reject<V>(_x: &V) -> Result<(), ProgramError> {
+    Err(ProgramError::Type(TypeError::invalid("statement failed")))
 }
 
 /// Reports a trace-time error even when the branch cannot run.
@@ -93,6 +118,12 @@ fn poisoned(value: &Value) -> Result<Value, ProgramError> {
     Ok(ProjectedValue::new(invalid, value.r#type().into_owned()))
 }
 
+/// Returns a live array from another builder after writing the destination.
+fn write_and_return_foreign(destination: &mut impl KernelWrite<Value>, value: &Value) -> Result<Value, ProgramError> {
+    destination.store(value)?;
+    foreign(value)
+}
+
 /// Returns both inputs in reverse order and records how many times the kernel invokes this function.
 fn exchange<V: Clone>(first: &V, second: &V) -> Result<(V, V), ProgramError> {
     CALLS.set(CALLS.get() + 1);
@@ -103,6 +134,25 @@ fn exchange<V: Clone>(first: &V, second: &V) -> Result<(V, V), ProgramError> {
 fn fail_pair<V>(_first: &V, _second: &V) -> Result<(V, V), ProgramError> {
     Err(ProgramError::Type(TypeError::invalid("pair failed")))
 }
+
+/// Wraps the same arithmetic as [`difference`] in a separate kernel launch.
+#[kernel(crate = "ryft_kernels")]
+fn subtract(
+    #[input(data_type = I32, rank = 0)] left: &Array,
+    #[input(data_type = I32, rank = 0)] right: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    output.store(left.load() - right.load());
+}
+
+/// An ordinary Rust function may invoke a generated kernel on host arrays.
+fn host_difference(left: &Array, right: &Array) -> Result<Array, ProgramError> {
+    subtract(left, right)
+}
+
+/// Leaves a result uninitialized to check validation of a discarded call before simplification.
+#[kernel(crate = "ryft_kernels")]
+fn unwritten(#[input(data_type = I32, rank = 0)] x: &Array, #[output(data_type = I32, shape = [])] y: &mut Array) {}
 
 /// Replaces only the normalization of [`attention_softmax_block()`] with a Rust function call.
 #[kernel(
@@ -332,6 +382,126 @@ fn test_kernel_helper_discarded_print() {
     let definition = log::definition().unwrap();
     let effects = EffectClasses::single(EffectClass::OrderedIo).union(EffectClasses::single(EffectClass::OrderedState));
     assert_eq!(definition.verify().unwrap().effects().classes(), effects);
+}
+
+#[test]
+fn test_kernel_helper_statements() {
+    /// Each statement runs once. The two arguments to `replace` must observe the swap in source order.
+    #[kernel(crate = "ryft_kernels")]
+    fn statements(
+        #[inout(data_type = I32, rank = 0)] x: &mut Array,
+        #[output(data_type = I32, shape = [])] y: &mut Array,
+    ) {
+        record(x.load());
+        count(x.load());
+        write(&mut y, 0);
+        replace(&mut y, x.swap(7), x.load());
+    }
+
+    CALLS.set(0);
+    let input = Array::scalar(12i32).unwrap();
+    assert_eq!(statements(&input), Ok((Array::scalar(7i32).unwrap(), Array::scalar(5i32).unwrap())));
+    assert_eq!(CALLS.get(), 4);
+}
+
+#[test]
+fn test_kernel_helper_statement_errors() {
+    /// Neither the following call nor the store can run after a failed unit result.
+    #[kernel(crate = "ryft_kernels")]
+    fn failed(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        reject(0);
+        output.store(count(1));
+    }
+
+    /// A reference argument does not relax validation of discarded results.
+    #[kernel(crate = "ryft_kernels")]
+    fn discarded(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        write_and_return_foreign(&mut output, 1);
+    }
+
+    /// All members of a discarded tuple are still checked.
+    #[kernel(crate = "ryft_kernels")]
+    fn pair(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let (_, _) = foreign_pair(0);
+        output.store(1);
+    }
+
+    CALLS.set(0);
+    let failure = ProgramError::Type(TypeError::invalid("statement failed"));
+    assert_eq!(failed::definition().map(|_| ()), Err(KernelError::Program(failure)));
+    assert_eq!(CALLS.get(), 0);
+    let foreign = KernelError::Program(ProgramError::MismatchedProgramBuilders);
+    assert_eq!(discarded::definition().map(|_| ()), Err(foreign.clone()));
+    assert_eq!(pair::definition().map(|_| ()), Err(foreign));
+}
+
+#[test]
+fn test_kernel_helper_nested_call() {
+    let call_line = line!() + 9;
+
+    /// A callable stages its own launch when passed projected arrays.
+    #[kernel(crate = "ryft_kernels")]
+    fn launch(
+        #[input(data_type = I32, rank = 0)] left: &Array,
+        #[input(data_type = I32, rank = 0)] right: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        output.store(subtract(left.load(), right.load()));
+    }
+
+    /// A Rust helper binds the arithmetic directly in the current trace.
+    #[kernel(crate = "ryft_kernels")]
+    fn helper(
+        #[input(data_type = I32, rank = 0)] left: &Array,
+        #[input(data_type = I32, rank = 0)] right: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        output.store(difference(left.load(), right.load()));
+    }
+
+    /// The inner definition must still pass staging checks when its result is unused.
+    #[kernel(crate = "ryft_kernels")]
+    fn discarded(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        unwritten(1);
+        output.store(2);
+    }
+
+    /// Discarding an array result does not remove the nested body's reference effects.
+    #[kernel(crate = "ryft_kernels")]
+    fn unused(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        subtract(7, 2);
+        output.store(2);
+    }
+
+    let scalar = ArrayType::scalar(DataType::I32);
+    let definition = launch::definition(&scalar, &scalar).unwrap();
+    let region = definition.body().entry_region_ref();
+    let error = KernelInitializationError::UnsupportedOperation {
+        operation: KERNEL_CALL_OPERATION_NAME,
+        instruction: InstructionId::new(region.id(), 2),
+    };
+    assert_eq!(definition.verify().map(|_| ()), Err(error));
+    let (_, call) = region.instructions()[2].provenance().as_scope().unwrap();
+    assert_eq!(call.as_scope().unwrap().0.name(), format!("{}:{call_line}:22", file!()));
+    let unused = unused::definition().unwrap();
+    assert_eq!(
+        unused.verify().map(|_| ()),
+        Err(KernelInitializationError::UnsupportedOperation {
+            operation: KERNEL_CALL_OPERATION_NAME,
+            instruction: InstructionId::new(unused.body().entry_region_ref().id(), 0),
+        }),
+    );
+    let inner = KernelInitializationError::IncompleteBody { parameter: 1 };
+    assert_eq!(discarded::definition().map(|_| ()), Err(KernelError::Program(ProgramError::custom(inner))));
+
+    let original = subtract::definition(&scalar, &scalar).unwrap();
+    let extracted = helper::definition(&scalar, &scalar).unwrap();
+    extracted.verify().unwrap();
+    assert_eq!(extracted.semantic_key().unwrap(), original.semantic_key().unwrap());
+    let left = Array::scalar(12i32).unwrap();
+    let right = Array::scalar(7i32).unwrap();
+    assert_eq!(host_difference(&left, &right), Ok(Array::scalar(5i32).unwrap()));
+    assert_eq!(helper(&left, &right), host_difference(&left, &right));
 }
 
 #[test]

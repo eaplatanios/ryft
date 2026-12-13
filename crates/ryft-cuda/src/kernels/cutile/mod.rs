@@ -20,15 +20,15 @@
 //! Ahead-of-time bundles and persisted tuning measurements carry no kernel to lower again. Their compatibility rests
 //! on the relocatable compiler configuration key, which excludes host paths and records [`lowering_sha256`] together
 //! with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code
-//! generation options. Any edit to the non-test Rust sources of this adapter changes [`lowering_sha256`] and
-//! conservatively invalidates such records. Hardware `f32` global atomic additions follow NVIDIA GPU memory controller
-//! semantics and may flush subnormal operands and results to zero.
+//! generation options. Any edit to the non-test Rust sources of this adapter or its shared private scratch analysis
+//! changes [`lowering_sha256`] and conservatively invalidates such records. Hardware `f32` global atomic additions
+//! follow NVIDIA GPU memory controller semantics and may flush subnormal operands and results to zero.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use ryft_core::{ArrayType, DataType, Memory, MeshAxisType, ProgramError, ShardingDimension, TypeError, Typed};
-use ryft_kernels::{KernelSchedule, NoKernelExtension, VerifiedKernel};
+use ryft_kernels::{KernelSchedule, NoKernelExtension, PRIVATE_SCRATCH_SHA256, VerifiedKernel};
 use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -95,17 +95,10 @@ pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
 /// Version of the lowering, manifest, and validated output contract.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
-/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources and Tile IR contract of this cuTile adapter,
-/// as recorded in compiler configurations.
+/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources, shared private scratch analysis and Tile IR
+/// contract of this cuTile adapter, as recorded in compiler configurations.
 pub fn lowering_sha256() -> String {
-    sources_sha256!(
-        include_str!("mod.rs"),
-        include_str!("lowering.rs"),
-        include_str!("tiles.rs"),
-        include_str!("compiler.rs"),
-        "cutile-ir=0.5.1;schema=1",
-    )
-    .to_owned()
+    lowering_sha256_with_scratch(PRIVATE_SCRATCH_SHA256)
 }
 
 /// Exact CUDA target architecture, independent of any runtime device or CUDA context.
@@ -587,7 +580,7 @@ struct Configuration {
     /// Lowering and contract schema.
     schema: u32,
 
-    /// Digest of the non-test Rust sources and Tile IR contract of this adapter.
+    /// Digest of the non-test Rust sources, shared private scratch analysis and Tile IR contract of this adapter.
     lowering_sha256: String,
 
     /// SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files without host paths.
@@ -846,6 +839,18 @@ struct Manifest {
     source_sha256: String,
 }
 
+/// Hashes the two fixed-width hexadecimal source digests in adapter and analysis order.
+fn lowering_sha256_with_scratch(scratch: &str) -> String {
+    let local = sources_sha256!(
+        include_str!("mod.rs"),
+        include_str!("lowering.rs"),
+        include_str!("tiles.rs"),
+        include_str!("compiler.rs"),
+        "cutile-ir=0.5.1;schema=1",
+    );
+    hex::encode(Sha256::new().chain_update(local).chain_update(scratch).finalize())
+}
+
 /// Checks whether all sharding placement is local to the manually partitioned program.
 fn validate_local_sharding(array_type: &ArrayType) -> Result<(), Error> {
     if let Some(sharding) = array_type.sharding() {
@@ -918,6 +923,7 @@ pub(crate) mod tests {
         TiledLayout,
     };
     use ryft_kernels::{Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
+    use ryft_macros::kernel;
 
     use crate::{CudaKernelParameterType, CudaScalarType};
 
@@ -936,6 +942,32 @@ pub(crate) mod tests {
         let bytes = cubin();
         let manifest = serde_json::to_vec(&manifest(verified, &bytes)).unwrap();
         CompiledKernel::from_manifest(verified, &manifest, bytes).unwrap()
+    }
+
+    /// The tiled product with partial rows, columns and contraction tiles from the experimental kernel suite.
+    pub(crate) fn partial_matmul() -> KernelDefinition {
+        #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
+        fn matmul(
+            #[input(data_type = F32, rank = 2)] left: &ryft_core::Array,
+            #[input(data_type = F32, rank = 2)] right: &ryft_core::Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], tile = [32, 32], boundary = masked)]
+            output: &mut ryft_core::Array,
+        ) {
+            let [row, column] = output.tile_index();
+            let left_tiles = left.tiles([32, 32]).pad(0.0);
+            let right_tiles = right.tiles([32, 32]).pad(0.0);
+            let mut accumulator = zeros::<f32>([32, 32]);
+            for depth in 0..left.shape()[1].div_ceil(32) {
+                let left_tile = left_tiles.load([row, depth]);
+                let right_tile = right_tiles.load([depth, column]);
+                accumulator += left_tile.dot(right_tile);
+            }
+            output.store(accumulator);
+        }
+
+        let left = ArrayType::new_static(DataType::F32, [33, 35]);
+        let right = ArrayType::new_static(DataType::F32, [35, 34]);
+        matmul::definition(&left, &right).unwrap()
     }
 
     /// Creates a verified mutable tile with identical ABI and two distinguishable effectful bodies.
@@ -1111,7 +1143,10 @@ pub(crate) mod tests {
             expected.update((production.len() as u64).to_le_bytes());
             expected.update(production.as_bytes());
         }
-        assert_eq!(lowering_sha256(), hex::encode(expected.finalize()));
+        let local = hex::encode(expected.finalize());
+        let combined = [local.as_str(), PRIVATE_SCRATCH_SHA256].concat();
+        assert_eq!(lowering_sha256(), hex::encode(Sha256::digest(combined)));
+        assert_ne!(lowering_sha256(), lowering_sha256_with_scratch(&"0".repeat(64)));
     }
 
     #[test]

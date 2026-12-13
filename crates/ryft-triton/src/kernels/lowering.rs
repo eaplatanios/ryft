@@ -25,6 +25,14 @@
 //! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. Bounded
 //! `while` loops become `scf.while` loops and conditions become `scf.if` operations.
 //!
+//! The exponential takes and produces F32. Explicit conversions can widen an F32 tile for an F64 sum and narrow the
+//! result again, keeping global buffers in F32. A reduction masks physical padding with its additive identity even
+//! when the computation maps a zero padding element to a nonzero value (e.g., `exp(0)`).
+//!
+//! A private scratch window proved by [`VerifiedKernel::private_scratch`] lives in a local SSA value. A whole write
+//! replaces the value and a whole read takes its current value. A copy from a read-only parameter captures a masked
+//! load at issue and publishes it to the slot at the matching wait. This gives no guarantee of hardware overlap.
+//!
 //! # Promoted Windows
 //!
 //! Some windows of mutable parameters live in SSA values instead of global memory, like the accumulator tile of a
@@ -76,14 +84,15 @@
 //! barriers for shared memory only. A load that follows a store of the same element may therefore run in another
 //! thread before that store, and two stores of one element in different threads may land in either order. Only a
 //! `ttg.barrier` with global address spaces (i.e., what `tl.debug_barrier` emits) would order them. The lowerer
-//! inserts one for a whole write followed by a sliced read of the same write-only window in a straight-line
-//! parallel grid. Every thread reaches that barrier and the verifier proves that different workgroups have disjoint
-//! mutable windows. The software pipeliner adds a hazard of its own. Under the default two
+//! inserts one for a whole write followed by a sliced read of the same write-only window or for the masked exchange
+//! described below. Both cases require an assertion-free, straight-line parallel grid. Every thread reaches the
+//! barrier and the verifier proves that different workgroups have disjoint mutable windows.
+//!
+//! The software pipeliner adds a hazard of its own. Under the default two
 //! pipeline stages, it issues the loads that feed a dot in an innermost `scf.for` one iteration early, without any
 //! alias analysis against the stores of the loop, and it never pipelines `scf.while`.
 //!
-//! Admission therefore admits only bodies whose correctness does not depend on such ordering, promoting windows where
-//! that removes the dependence:
+//! Admission requires that promotion, program order or an explicit barrier orders each dependent pair of accesses.
 //!
 //!   - A write-only window stays in global memory when it is never read and, unless it is a scalar, which only the
 //!     first thread of a program ever stores, it is written by at most one access of the entry region, outside control
@@ -98,14 +107,16 @@
 //!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint.
 //!     The old value of a swap of such a window is an SSA value, so it may flow anywhere.
 //!   - A read-write parameter, in global memory or promoted, is accessed only through its whole window, and every
-//!     value read from it reaches memory only through elementwise operations into a write of that parameter. The
+//!     value read from it normally reaches memory only through elementwise updates of that parameter. The
 //!     values read from it include the old values of its swaps, and they may neither enter nor leave a region, which
 //!     also keeps them out of every predicate. The thread that stores an element then computes it from a load of the
 //!     same element, whose value the store depends on (in its own program order or through a layout conversion), so
 //!     that load cannot observe the store, and every other load of that element feeds no memory. For a promoted
 //!     window, that load is its entry load, that store is its exit store, and every update of the SSA value between
-//!     them is elementwise, so the argument is unchanged. A swap whose old value flows anywhere else fails this test,
-//!     because another thread may load that value after the store overwrites it.
+//!     them is elementwise, so the argument is unchanged.
+//!   - The old value of a promoted masked swap may also be stored directly to a whole, distinct write-only output.
+//!     A workgroup barrier before the swap orders the entry load of every thread before the exit store. Without it,
+//!     the thread computing the output could load the element after a different thread had overwritten it.
 //!   - A parameter that is accumulated atomically has no other access and is never promoted. Atomic updates are atomic
 //!     among themselves in every order, and the interpreter admits every order of floating-point accumulation.
 //!   - No load in a sequential loop reads memory that another iteration of that loop stores. A window in global memory
@@ -121,7 +132,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
+    Accuracy, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DOT_OPERATION_NAME, DataType,
     Dimension, DimensionOperation, DimensionValue, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers,
     DotInputPrecision, DotOperation, DotPrecision, EffectClass, InstructionId, Memory, Operation as CoreOperation,
@@ -134,7 +145,7 @@ use ryft_kernels::{
     TileLoadWindowError, VerifiedKernel,
 };
 use ryft_mlir::dialects::triton::{tt, ttg};
-use ryft_mlir::dialects::{arith, scf};
+use ryft_mlir::dialects::{arith, math, scf};
 use ryft_mlir::{
     Block, Context, DetachedBlock, DetachedOp, DialectHandle, Module, Operation, Size, Type, TypeRef,
     UnknownLocationRef, Value, ValueRef,
@@ -230,7 +241,7 @@ struct MemoryOrdering {
     /// Windows that live in SSA values.
     promotions: Vec<Promotion>,
 
-    /// Entry-region reads that must follow a workgroup barrier.
+    /// Entry-region reads and masked exchanges that must follow a workgroup barrier.
     barriers_before: HashSet<InstructionId>,
 }
 
@@ -273,7 +284,7 @@ pub(super) fn lower<'c, 't>(
     context: &'c Context<'t>,
     kernel: &VerifiedKernel<'_>,
     options: &Options,
-    _schedule: &KernelSchedule,
+    schedule: &KernelSchedule,
 ) -> Result<Lowered<'c, 't>, Error> {
     let call = kernel.definition().operation();
     if !call.prefetch_types().is_empty() {
@@ -287,10 +298,11 @@ pub(super) fn lower<'c, 't>(
     }
     let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
     context.load_dialect(DialectHandle::triton_tt()?)?;
-    if !barriers_before.is_empty() {
+    if let Some(first) = barriers_before.iter().min() {
+        let operation = kernel.definition().body().entry_region_ref().instructions()[first.index()].operation();
         context.load_dialect(
             DialectHandle::triton_ttg()
-                .map_err(|_| unsupported("reference_read", "the linked native archive lacks TritonGPU barriers"))?,
+                .map_err(|_| unsupported(operation.name(), "the linked native archive lacks TritonGPU barriers"))?,
         )?;
     }
     context.load_dialect(DialectHandle::arith()?)?;
@@ -307,17 +319,11 @@ pub(super) fn lower<'c, 't>(
         windows: Vec::new(),
     };
     lowering.charge(call.parameters().len() + call.grid().rank())?;
+    lowering.validate_scratch(kernel, schedule)?;
     let mut parameter_types = Vec::new();
     for parameter in call.parameters() {
         let r#type = parameter.r#type().into_owned();
-        if r#type.data_type() != DataType::F32
-            || r#type.memory() != Memory::Device
-            || r#type.sharding().is_some()
-            || !r#type.has_contiguous_row_major_layout()
-        {
-            return Err(unsupported("parameter", "requires unsharded dense row-major F32 device arrays"));
-        }
-        shape(&r#type)?;
+        device_shape(&r#type, "parameter")?;
         parameter_types.push(r#type);
     }
     let pointer = context.triton_tt_pointer_type(context.float32_type(), 1)?;
@@ -377,6 +383,32 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Proves that each allocation in the body can live entirely in a local SSA value. Charge the aligned logical
+    /// allocations against the scratch budget even though no pointer escapes. The native compiler separately reports
+    /// its shared memory use, which must also fit that budget.
+    fn validate_scratch(&self, kernel: &VerifiedKernel<'_>, schedule: &KernelSchedule) -> Result<(), Error> {
+        let mut total = 0usize;
+        for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
+            let KernelOperation::Scratch(_) = instruction.operation() else { continue };
+            let scratch = kernel.private_scratch(id).ok_or_else(|| {
+                unsupported("scratch", "requires private, initialized whole windows in the entry region")
+            })?;
+            if scratch.alignment() > 16 {
+                return Err(unsupported("scratch", "alignment exceeds 16 bytes"));
+            }
+            let shape = device_shape(scratch.referent(), "scratch")?;
+            self.physical(&shape)?;
+            total = shape
+                .iter()
+                .try_fold(size_of::<f32>(), |bytes, extent| bytes.checked_mul(*extent))
+                .and_then(|bytes| bytes.checked_next_multiple_of(scratch.alignment()))
+                .and_then(|bytes| total.checked_add(bytes))
+                .filter(|&bytes| schedule.maximum_scratch_bytes().is_none_or(|limit| limit != 0 && bytes <= limit))
+                .ok_or_else(|| unsupported("scratch", "aligned allocations exceed the scratch budget"))?;
+        }
+        Ok(())
+    }
+
     /// Computes a bounded physical tile shape without overflowing padding arithmetic.
     fn physical(&self, shape: &[usize]) -> Result<Vec<usize>, Error> {
         if shape.len() > 4 {
@@ -402,9 +434,10 @@ impl<'c, 't> Lowering<'c, 't> {
     fn r#type(&self, data_type: DataType, shape: &[usize]) -> Result<TypeRef<'c, 't>, Error> {
         let element = match data_type {
             DataType::F32 => self.context.float32_type().as_ref(),
+            DataType::F64 => self.context.float64_type().as_ref(),
             DataType::I64 => self.context.signless_integer_type(64).as_ref(),
             DataType::Boolean => self.context.signless_integer_type(1).as_ref(),
-            _ => return Err(unsupported("array", "only F32, I64 and Boolean tile values are supported")),
+            _ => return Err(unsupported("array", "only F32, F64, I64 and Boolean tile values are supported")),
         };
         if shape.is_empty() {
             return Ok(element);
@@ -765,6 +798,20 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
+    /// Reads the entire global window with zero padding, including when issuing a copy into private scratch.
+    fn read_whole(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+    ) -> Result<Native<'c, 't>, Error> {
+        let zero = append(
+            block,
+            arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), self.location)?,
+        )?;
+        let zero = self.splat(block, zero, DataType::F32, &reference.shape)?;
+        self.read(block, reference, None, zero)
+    }
+
     /// Writes only the valid elements of a global window that the optional Boolean tile `mask` selects.
     fn write(
         &self,
@@ -1050,6 +1097,10 @@ impl<'c, 't> Lowering<'c, 't> {
         // loaded value or memory effect. Atom and binding identities are local to this region, and the complete
         // ordered path is part of the key; separate region invocations construct independent caches and native SSA.
         let mut views = HashMap::<_, Reference<'c, 't>>::new();
+        // Only whole, direct uses survive scratch validation. A copy loads its source now but leaves the slot
+        // unavailable until its token is consumed. Intervening operations cannot change the saved SSA value.
+        let mut scratch = HashMap::<AtomId, Option<Native<'c, 't>>>::new();
+        let mut pending = HashMap::new();
         for (index, instruction) in region.instructions().iter().enumerate() {
             self.charge(1)?;
             if self.barriers_before.contains(&InstructionId::new(region.id(), index)) {
@@ -1060,9 +1111,42 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.location,
                 )?)?;
             }
-            let mut inputs =
-                instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
             let operation = instruction.operation();
+            let lookup = |id: AtomId| {
+                values[id.index()].as_ref().ok_or_else(|| unsupported(operation.name(), "expected a bound input"))
+            };
+            let operands = instruction.inputs();
+            match operation {
+                KernelOperation::Scratch(_) => {
+                    scratch.insert(instruction.outputs()[0], None);
+                    continue;
+                }
+                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
+                    if let Some(slot) = scratch.get_mut(&operands[0]) =>
+                {
+                    *slot = Some(lookup(operands[1])?.native()?);
+                    continue;
+                }
+                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
+                    if let Some(slot) = scratch.get(&operands[0]) =>
+                {
+                    let value = slot.ok_or_else(|| unsupported(operation.name(), "uninitialized scratch"))?;
+                    values[instruction.outputs()[0].index()] = Some(LoweringValue::Native(value));
+                    continue;
+                }
+                KernelOperation::AsyncCopy(_) if let Some(slot) = scratch.get_mut(&operands[1]) => {
+                    let snapshot = self.read_whole(block, lookup(operands[0])?.reference()?)?;
+                    *slot = None;
+                    pending.insert(instruction.outputs()[0], (operands[1], snapshot));
+                    continue;
+                }
+                KernelOperation::Wait(_) if let Some((slot, snapshot)) = pending.remove(&operands[0]) => {
+                    scratch.insert(slot, Some(snapshot));
+                    continue;
+                }
+                _ => {}
+            }
+            let mut inputs = operands.iter().map(|&id| lookup(id).cloned()).collect::<Result<Vec<_>, _>>()?;
             let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
             for (input_index, descriptor) in descriptors.iter().enumerate() {
                 let Some(descriptor) = descriptor else { continue };
@@ -1188,13 +1272,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![LoweringValue::Native(self.windows[window].value)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)) => {
-                    let zero = append(
-                        block,
-                        arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), location)?,
-                    )?;
-                    let reference = inputs[0].reference()?;
-                    let zero = self.splat(block, zero, DataType::F32, &reference.shape)?;
-                    vec![LoweringValue::Native(self.read(block, reference, None, zero)?)]
+                    vec![LoweringValue::Native(self.read_whole(block, inputs[0].reference()?)?)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
                 | KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_))
@@ -1499,6 +1577,13 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &ArrayType,
     ) -> Result<Native<'c, 't>, Error> {
         let output_shape = shape(output)?;
+        // Keep F64 local to explicit widening, sum and narrowing. In particular, a new floating type must never
+        // reach the integer comparison or Boolean constant fallbacks below.
+        if (output.data_type() == DataType::F64 || types.iter().any(|input| input.data_type() == DataType::F64))
+            && !matches!(operation, ArrayOperation::ConvertElementType(_) | ArrayOperation::Reduce(_))
+        {
+            return Err(unsupported(operation.name(), "F64 tiles support only conversions and sum reductions"));
+        }
         let output_type = self.r#type(output.data_type(), &output_shape)?;
         let location = self.location;
         let mut values = inputs.to_vec();
@@ -1572,6 +1657,19 @@ impl<'c, 't> Lowering<'c, 't> {
             ArrayOperation::Neg(_) if output.data_type() == DataType::F32 => {
                 append(block, arith::negf(inputs[0], location)?)?
             }
+            ArrayOperation::Exp(exp) if output.data_type() == DataType::F32 => {
+                if exp.accuracy() != Accuracy::Default {
+                    return Err(unsupported(operation.name(), "only default exponential accuracy is supported"));
+                }
+                append(block, math::exp(inputs[0], location)?)?
+            }
+            ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => {
+                match (types[0].data_type(), output.data_type()) {
+                    (DataType::F32, DataType::F64) => append(block, arith::extf(inputs[0], output_type, location)?)?,
+                    (DataType::F64, DataType::F32) => append(block, arith::truncf(inputs[0], output_type, location)?)?,
+                    _ => return Err(unsupported(operation.name(), "only F32 and F64 conversions are supported")),
+                }
+            }
             ArrayOperation::Compare(operation) => {
                 if types[0].data_type() == DataType::F32 {
                     append(
@@ -1622,21 +1720,24 @@ impl<'c, 't> Lowering<'c, 't> {
                 )?
             }
             ArrayOperation::Reduce(operation)
-                if operation.kind() == ReductionKind::Sum && output.data_type() == DataType::F32 =>
+                if operation.kind() == ReductionKind::Sum
+                    && matches!(output.data_type(), DataType::F32 | DataType::F64) =>
             {
                 let mut current_shape = shape(&types[0])?;
                 let (_, mask) = self.indices(block, &current_shape)?;
-                let zero = append(
-                    block,
-                    arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), location)?,
-                )?;
-                let zero = self.splat(block, zero, DataType::F32, &current_shape)?;
+                let zero = if output.data_type() == DataType::F64 {
+                    self.context.float_attribute(self.context.float64_type(), 0.0)
+                } else {
+                    self.context.float_attribute(self.context.float32_type(), 0.0)
+                };
+                let zero = append(block, arith::constant(zero, location)?)?;
+                let float = zero.r#type()?;
+                let zero = self.splat(block, zero, output.data_type(), &current_shape)?;
                 let mut result = append(block, arith::select(mask, inputs[0], zero, location)?)?;
                 let mut axes = operation.axes().to_vec();
                 axes.sort_unstable_by(|left, right| right.cmp(left));
                 for axis in axes {
                     current_shape.remove(axis);
-                    let float = self.context.float32_type();
                     let mut combine = self.context.block(&[(float, location); 2]);
                     let left = combine.argument(0)?.as_ref();
                     let right = combine.argument(1)?.as_ref();
@@ -1647,7 +1748,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         tt::reduce(
                             &[result],
                             axis as i64,
-                            &[self.r#type(DataType::F32, &current_shape)?],
+                            &[self.r#type(output.data_type(), &current_shape)?],
                             combine.try_into()?,
                             location,
                         )?,
@@ -1864,19 +1965,27 @@ fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrderin
             read_write.insert(root);
         }
     }
-    validate_read_write_values(body, None, &accesses, references, &read_write)?;
+    validate_read_write_values(
+        body,
+        None,
+        &accesses,
+        references,
+        &read_write,
+        straight_line_parallel.then_some(&mut ordering.barriers_before),
+    )?;
     Ok(ordering)
 }
 
-/// Rejects every value read from a read-write parameter in `region` that may reach memory other than elementwise
-/// through a write of that parameter, which the module documentation describes. Such values may not enter or leave
-/// a region, so `owner` names the operation that attaches a nested `region`, which must not return them.
+/// Restricts reads of a read-write parameter to elementwise updates of the same parameter. Only a direct store of
+/// the old value of a promoted masked exchange to a distinct output can use a workgroup barrier instead. Such values
+/// may not enter or leave a region, so `owner` names the operation attaching a nested region that cannot return them.
 fn validate_read_write_values(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
     owner: Option<&'static str>,
     accesses: &BTreeMap<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>,
     references: &KernelReferenceSummary,
     read_write: &HashSet<ReferenceRoot>,
+    mut barriers_before: Option<&mut HashSet<InstructionId>>,
 ) -> Result<(), Error> {
     let flow = |operation| {
         unsupported(
@@ -1886,6 +1995,7 @@ fn validate_read_write_values(
     };
     // Values computed elementwise from reads of read-write parameters, with the root of the parameter read.
     let mut read = HashMap::<AtomId, ReferenceRoot>::new();
+    let mut exchanges = HashMap::new();
     for (index, instruction) in region.instructions().iter().enumerate() {
         let operation = instruction.operation();
         let id = InstructionId::new(region.id(), index);
@@ -1900,6 +2010,9 @@ fn validate_read_write_values(
                     if references.swap_lowering(id) == Some(KernelSwapLowering::Exchange) =>
                 {
                     read.extend(instruction.outputs().iter().map(|output| (*output, *root)));
+                    if matches!(operation, KernelOperation::MaskedSwap(_)) {
+                        exchanges.insert(instruction.outputs()[0], id);
+                    }
                     target = Some(*root);
                 }
                 _ => target = Some(*root),
@@ -1917,6 +2030,7 @@ fn validate_read_write_values(
                     accesses,
                     references,
                     read_write,
+                    None,
                 )?;
             }
             continue;
@@ -1939,6 +2053,22 @@ fn validate_read_write_values(
             [] => {}
             [root] if elementwise => read.extend(instruction.outputs().iter().map(|output| (*output, *root))),
             [root] if target == Some(*root) => {}
+            // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry
+            // and reaches the barrier before any thread can store the final value. The verifier proves that the
+            // two parameters have disjoint storage and that parallel programs write disjoint windows of each.
+            [root]
+                if let Some(barriers) = barriers_before.as_deref_mut()
+                    && matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
+                    && let Some(&exchange) = exchanges.get(&instruction.inputs()[1])
+                    && references.path(id, 0).is_some_and(|path| path.is_root())
+                    && let Some([(_, ReferenceRoot::RegionInput { input_index, .. })]) =
+                        accesses.get(&id).map(Vec::as_slice)
+                    && references.parameter(*input_index).is_some_and(|parameter| {
+                        parameter.access() == KernelParameterAccess::WriteOnly && parameter.root() != *root
+                    }) =>
+            {
+                barriers.insert(exchange);
+            }
             _ => return Err(flow(operation.name())),
         }
     }
@@ -1973,6 +2103,18 @@ fn carried_values<'c, 't>(
             LoweringValue::Reference(_) => Ok(input.clone()),
         })
         .collect()
+}
+
+/// Checks the common device storage contract for global parameters and private scratch windows.
+fn device_shape(r#type: &ArrayType, operation: &'static str) -> Result<Vec<usize>, Error> {
+    if r#type.data_type() != DataType::F32
+        || r#type.memory() != Memory::Device
+        || r#type.sharding().is_some()
+        || !r#type.has_contiguous_row_major_layout()
+    {
+        return Err(unsupported(operation, "requires unsharded dense row-major F32 device arrays"));
+    }
+    shape(r#type)
 }
 
 /// Checks logical shape and byte-offset bounds without applying tile limits to full global arrays.
@@ -2082,15 +2224,16 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, Compare, ConditionOperation,
-        Context as CoreContext, DimensionBounds, DimensionFromScalarOperation, DimensionType, EffectClasses,
-        FillLikeOperation, IotaLikeOperation, IotaOperation, MAX_DIMENSION_EXTENT, Placeholder, ProgramBuilder,
-        ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, TypeError,
-        WhileOperation,
+        Add, ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, Compare, ConditionOperation,
+        Context as CoreContext, ConvertElementTypeOperation, DimensionBounds, DimensionFromScalarOperation,
+        DimensionType, EffectClasses, ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation,
+        MAX_DIMENSION_EXTENT, Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation,
+        ReferenceWrite, ReferenceWriteOperation, TypeError, WhileOperation,
     };
     use ryft_kernels::{
         BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension,
-        KernelDefinition, KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation,
+        KernelDefinition, KernelParameterAccess, KernelReferenceTarget, MappingExpression, ParameterWindow,
+        TileLoadOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::CmpiOperation;
@@ -2377,6 +2520,50 @@ mod tests {
     ) {
         intermediate.store(input.load());
         output.store(intermediate.slice([64..192]).load());
+    }
+
+    /// Returns the negative elements of each block and replaces them with zeros in place.
+    #[kernel(crate = "ryft_kernels", grid(i = values.shape()[0].div_ceil(128)))]
+    fn extract_negatives(
+        #[inout(data_type = F32, rank = 1, block = [128], index = [i])] values: &mut Array,
+        #[output(data_type = F32, shape = [values.shape()[0]], block = [128], index = [i])] negatives: &mut Array,
+    ) {
+        let value = values.load();
+        negatives.store(values.swap_where(zeros::<f32>([128]), value < 0.0f32, 0.0));
+    }
+
+    /// Rounds each exponential to F32 before accumulation in F64.
+    #[kernel(crate = "ryft_kernels")]
+    fn nonpositive_exp_sum(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let value = input.load();
+        let exponentials = select(value <= 0.0f32, value.exp(), zeros::<f32>([input.shape()[0]]));
+        output.store((exponentials as f64).reduce_sum([0]) as f32);
+    }
+
+    /// Reads a whole private F32 window after an ordinary write.
+    #[kernel(crate = "ryft_kernels")]
+    fn scratch_copy(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        let staging = scratch::<f32>([input.shape()[0]]);
+        staging.store(input.load());
+        output.store(staging.load());
+    }
+
+    /// Reads the same window after waiting for a copy from an input.
+    #[kernel(crate = "ryft_kernels")]
+    fn async_copy(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        let staging = scratch_aligned::<f32>([input.shape()[0]], 16);
+        let token = input.copy_to(staging);
+        token.wait();
+        output.store(staging.load());
     }
 
     /// Reads `values` before a loop that stores twice that value into `values` in every iteration.
@@ -2713,6 +2900,307 @@ mod tests {
         let lowered =
             lower(&context, &definition.verify().unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(lowered.grid, [4, 1, 1]);
+    }
+
+    #[test]
+    fn test_lower_private_scratch() {
+        let input = Array::vector((0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>()).unwrap();
+        let r#type = input.r#type();
+        let synchronous = scratch_copy::definition(&r#type).unwrap();
+        let asynchronous = async_copy::definition(&r#type).unwrap();
+        let context = Context::new();
+        for (definition, bytes) in [(&synchronous, 268), (&asynchronous, 272)] {
+            assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input.clone()]));
+            let module = lowered_module(definition);
+            assert_eq!(module.matches("tt.load").count(), 1);
+            assert_eq!(module.matches("tt.store").count(), 1);
+            assert!(module.contains("tensor<128xf32>"));
+            let kernel = definition.verify().unwrap();
+            let options = Options::default();
+            let schedule = KernelSchedule::new().with_maximum_scratch_bytes(bytes);
+            lower(&context, &kernel, &options, &schedule).unwrap();
+            let limited = schedule.with_maximum_scratch_bytes(bytes - 1);
+            assert!(matches!(lower(&context, &kernel, &options, &limited),
+                Err(Error::Unsupported { operation: "scratch", reason })
+                if reason == "aligned allocations exceed the scratch budget"));
+            let small = options.with_construction_limits(1024, 127).unwrap();
+            assert!(matches!(lower(&context, &kernel, &small, &schedule),
+                Err(Error::Unsupported { operation: "array", reason })
+                if reason == "physical tile exceeds the element budget"));
+        }
+        assert_eq!(lowered_module(&synchronous), lowered_module(&asynchronous));
+    }
+
+    #[test]
+    fn test_lower_private_scratch_snapshot() {
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let operation = tiled_call(vec![
+            (vector.clone(), KernelParameterAccess::ReadOnly, BoundaryPolicy::InBounds),
+            (vector.clone(), KernelParameterAccess::ReadOnly, BoundaryPolicy::InBounds),
+            (vector, KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
+        ]);
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let first = context.scratch::<f32>([3], 16)?;
+            let second = context.scratch::<f32>([3], 4)?;
+            let a = context.async_copy(&references[0], &first)?;
+            let b = context.async_copy(&references[1], &second)?;
+            context.wait(&b)?;
+            context.wait(&a)?;
+            let snapshot = first.read()?;
+            first.write(&second.read()?)?;
+            references[2].write(&snapshot)
+        })
+        .unwrap();
+        let input = Array::vector(vec![1f32, 2.0, 3.0]).unwrap();
+        let other = Array::vector(vec![4f32, 5.0, 6.0]).unwrap();
+        assert_eq!(definition.interpret(vec![input.clone(), other], 1), Ok(vec![input]));
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let mut loads = Vec::new();
+        let mut stores = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            match operation.name().as_str() {
+                Ok("tt.load") => loads.push(operation.result(0).unwrap().as_ref()),
+                Ok("tt.store") => stores.push(operation.operand_value(1).unwrap()),
+                _ => {}
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(loads.len(), 2);
+        assert_eq!(stores, [loads[0]]);
+
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(27);
+        assert!(matches!(lower(&context, &kernel, &Options::default(), &schedule),
+            Err(Error::Unsupported { operation: "scratch", reason })
+            if reason == "aligned allocations exceed the scratch budget"));
+    }
+
+    #[test]
+    fn test_lower_private_scratch_rejections() {
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let operation = tiled_call(vec![
+            (vector.clone(), KernelParameterAccess::ReadOnly, BoundaryPolicy::InBounds),
+            (vector, KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
+        ]);
+        let aligned = KernelDefinition::trace(operation.clone(), |(references, _)| {
+            let scratch = references[0].context().scratch::<f32>([3], 32)?;
+            scratch.write(&references[0].read()?)?;
+            references[1].write(&scratch.read()?)
+        })
+        .unwrap();
+        assert_eq!(rejection(&aligned), ("scratch", "alignment exceeds 16 bytes".to_owned()));
+
+        let integer = KernelDefinition::trace(operation.clone(), |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<i32>([3], 4)?;
+            scratch.write(&context.lift(ArrayIrValue::Array(Array::vector(vec![1i32; 3])?))?)?;
+            references[1].write(&references[0].read()?)
+        })
+        .unwrap();
+        assert_eq!(rejection(&integer), ("scratch", "requires unsharded dense row-major F32 device arrays".to_owned()));
+
+        let slice = KernelDefinition::trace(operation, |(references, _)| {
+            let scratch = references[0].context().scratch::<f32>([4], 4)?;
+            let tail = scratch.slice_ranges(&[Some(1..4)])?;
+            tail.write(&references[0].read()?)?;
+            references[1].write(&tail.read()?)
+        })
+        .unwrap();
+        assert_eq!(
+            rejection(&slice),
+            ("scratch", "requires private, initialized whole windows in the entry region".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_lower_nonpositive_exp_sum() {
+        let context = Context::new();
+        let r#type = ArrayType::new_static(DataType::F32, [5]);
+        let definition = nonpositive_exp_sum::definition(&r#type).unwrap();
+        let lowered =
+            lower(&context, &definition.verify().unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
+        assert_eq!(lowered.parameter_types, vec![r#type, ArrayType::scalar(DataType::F32)]);
+        let mut operations = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "math.exp" | "arith.extf" | "arith.select" | "tt.reduce" | "arith.addf" | "arith.truncf")
+            {
+                let output = operation.result(0).unwrap().r#type().unwrap().to_string();
+                if name != "arith.select" || output.ends_with("xf32>") || output.ends_with("xf64>") {
+                    operations.push(format!("{name} -> {output}"));
+                }
+            }
+            WalkResult::Advance
+        });
+        // The second select zeros physical padding even though each padded input compares equal to zero.
+        assert_eq!(
+            operations,
+            [
+                "math.exp -> tensor<8xf32>",
+                "arith.select -> tensor<8xf32>",
+                "arith.extf -> tensor<8xf64>",
+                "arith.select -> tensor<8xf64>",
+                "tt.reduce -> f64",
+                "arith.addf -> f64",
+                "arith.truncf -> f32",
+            ],
+        );
+
+        for values in [
+            vec![0.0f32, -17.0, -17.0],
+            vec![-0.0, 0.0, f32::NEG_INFINITY, f32::INFINITY, f32::NAN],
+            vec![-1.0, -10.0, -100.0, 1e10],
+        ] {
+            let expected = values.iter().copied().filter(|x| *x <= 0.0).map(|x| f64::from(x.exp())).sum::<f64>() as f32;
+            if values.len() == 3 {
+                // Both contributions are too small to change 1.0 individually when accumulated in F32.
+                assert_eq!(values.iter().map(|x| x.exp()).sum::<f32>(), 1.0);
+                assert_eq!(expected, 1.0 + f32::EPSILON);
+            }
+            let input = Array::vector(values).unwrap();
+            assert_eq!(nonpositive_exp_sum(&input), Ok(Array::scalar(expected).unwrap()));
+        }
+    }
+
+    #[test]
+    fn test_lower_nonpositive_exp_sum_rejections() {
+        let exponential = ArrayOperation::Exp(ExpOperation::new());
+        assert!(matches!(
+            lowered_array(exponential, vec![ArrayType::scalar(DataType::F64)]),
+            Err(Error::Unsupported { operation: "exp", reason })
+                if reason == "F64 tiles support only conversions and sum reductions"
+        ));
+        let accurate = ArrayOperation::Exp(ExpOperation::new().with_accuracy(Accuracy::Highest));
+        assert!(matches!(
+            lowered_array(accurate, vec![ArrayType::scalar(DataType::F32)]),
+            Err(Error::Unsupported { operation: "exp", reason })
+                if reason == "only default exponential accuracy is supported"
+        ));
+        let conversion = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I64, false));
+        assert!(matches!(
+            lowered_array(conversion, vec![ArrayType::scalar(DataType::F32)]),
+            Err(Error::Unsupported { reason, .. }) if reason == "only F32 and F64 conversions are supported"
+        ));
+    }
+
+    #[test]
+    fn test_lower_extract_negatives() {
+        let mut values = vec![-2.0f32; 128];
+        values.extend([3.0; 128]);
+        values.extend((0..128).map(|index| index as f32 - 64.0));
+        let retained = Array::vector(values.iter().map(|x| x.max(0.0)).collect::<Vec<_>>()).unwrap();
+        let negatives = Array::vector(values.iter().map(|x| x.min(0.0)).collect::<Vec<_>>()).unwrap();
+        let input = Array::vector(values).unwrap();
+        assert_eq!(extract_negatives(&input), Ok((retained, negatives)));
+        let definition = extract_negatives::definition(&input.r#type()).unwrap();
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert_eq!(ordering.promotions, [Promotion { parameter: 0, axis: 0 }]);
+        assert_eq!(ordering.barriers_before.len(), 1);
+        let context = Context::new();
+        let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
+        if DialectHandle::triton_ttg().is_err() {
+            assert!(matches!(lowered, Err(Error::Unsupported { operation: "masked_swap", reason })
+                if reason == "the linked native archive lacks TritonGPU barriers"));
+            return;
+        }
+        let lowered = lowered.unwrap();
+        assert_eq!(lowered.grid, [3, 1, 1]);
+        let mut operations = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "tt.load" | "ttg.barrier" | "tt.store")
+                || (name == "arith.select"
+                    && operation.result(0).unwrap().r#type().unwrap().to_string() == "tensor<128xf32>")
+            {
+                operations.push(name.to_owned());
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(operations, ["tt.load", "ttg.barrier", "arith.select", "arith.select", "tt.store", "tt.store"]);
+    }
+
+    #[test]
+    fn test_lower_extract_negatives_rejections() {
+        let definition = extract_negatives::definition(&ArrayType::new_static(DataType::F32, [384])).unwrap();
+        let parallel = definition.operation();
+        let grid = Grid::new(vec![GridAxis::sequential(3usize)]).unwrap();
+        let sequential = KernelCallOperation::new(grid, parallel.parameters().to_vec()).unwrap();
+        let mutable = definition.with_parameter_access(1, KernelParameterAccess::ReadWrite).unwrap();
+        for (call, computed, checked) in [
+            (&sequential, false, false),
+            (parallel, true, false),
+            (parallel, false, true),
+            (mutable.operation(), false, false),
+        ] {
+            let rejected = KernelDefinition::trace(call.clone(), |(references, _)| {
+                let context = references[0].context();
+                // An unrelated checked conversion can stop a thread before it reaches the barrier.
+                if checked {
+                    let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
+                    context.bind(
+                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(DimensionType::new(
+                            "extent",
+                            DimensionBounds::new(0, Some(4))?,
+                        ))),
+                        vec![],
+                        &[scalar],
+                    )?;
+                }
+                let value = references[0].read()?;
+                let mask = context.window_mask(&references[0])?;
+                let previous = context.masked_swap(&references[0], &value, &mask, 0.0f32)?;
+                let output = if computed { previous.add(&previous)? } else { previous };
+                references[1].write(&output)
+            })
+            .unwrap();
+            assert_eq!(rejected.body().effects().classes().contains(EffectClass::OrderedAssertion), checked);
+            assert_eq!(
+                rejection(&rejected),
+                (
+                    "reference_write",
+                    "values read from a read-write parameter may reach memory only elementwise through its own write"
+                        .to_owned(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn test_lower_private_scratch_and_arithmetic_native() {
+        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let compiler = Compiler::new();
+        let vector = ArrayType::new_static(DataType::F32, [67]);
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        for definition in [
+            scratch_copy::definition(&vector).unwrap(),
+            async_copy::definition(&vector).unwrap(),
+            nonpositive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
+            extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
+        ] {
+            // The native bridge rejects unresolved device functions, including any external math dependencies.
+            let kernel = definition.verify().unwrap();
+            let cuda = compiler.compile(&kernel, &Target::Cuda { major: 12, minor: 1 }, &options, &schedule).unwrap();
+            assert_eq!(cuda.parameter_types().len(), 2);
+            let Artifact::Cuda(artifact) = cuda.artifact() else { panic!("expected a CUDA artifact") };
+            let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
+            assert!(!ptx.contains(".extern .func"));
+            if !validate_memory_ordering(&kernel).unwrap().barriers_before.is_empty() {
+                assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
+            }
+            let rocm = compiler
+                .compile(&kernel, &Target::Rocm { architecture: "gfx942".into() }, &options, &schedule)
+                .unwrap();
+            let Artifact::Rocm(artifact) = rocm.artifact() else { panic!("expected a ROCm artifact") };
+            assert_eq!(artifact.parameter_count(), 2);
+        }
     }
 
     #[test]
@@ -5729,7 +6217,7 @@ mod tests {
                 vec![ArrayType::new_static(DataType::F32, [4])],
             ),
             Err(Error::Unsupported { operation: "array", reason })
-                if reason == "only F32, I64 and Boolean tile values are supported",
+                if reason == "only F32, F64, I64 and Boolean tile values are supported",
         ));
     }
 
@@ -5813,7 +6301,7 @@ mod tests {
         assert!(matches!(
             dot(DotOperation::matmul().with_accumulation_type(DataType::F16)),
             Err(Error::Unsupported { operation: "array", reason })
-                if reason == "only F32, I64 and Boolean tile values are supported",
+                if reason == "only F32, F64, I64 and Boolean tile values are supported",
         ));
         assert!(matches!(
             lowered_array(

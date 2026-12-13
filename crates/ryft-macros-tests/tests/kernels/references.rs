@@ -3,8 +3,13 @@
 use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
-use core_alias::{Add, Array, ArrayType, DataType, InstructionId, ProgramError, ReferenceRoot, TypeError};
-use kernels_alias::{KernelError, KernelInitializationError, KernelRead, KernelWrite};
+use core_alias::{
+    Add, Array, ArrayType, DataType, InstructionId, ProgramError, ReferenceRoot, ReferenceWrite, TypeError,
+};
+use kernels_alias::{
+    KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError, KernelRead,
+    KernelReferenceTarget, KernelWrite,
+};
 
 use super::views::update_cache;
 
@@ -26,6 +31,11 @@ fn copy<V>(source: &impl KernelRead<V>, destination: &mut impl KernelWrite<V>) -
 /// Reads the selected window without a fill.
 fn read<V>(source: &impl KernelRead<V>) -> Result<V, ProgramError> {
     source.load()
+}
+
+/// Returns which elements are valid in a selected parameter window, without accessing their contents.
+fn validity<V>(source: &impl KernelRead<V>) -> Result<V, ProgramError> {
+    source.window_mask()
 }
 
 /// Adds two read-only selections.
@@ -181,6 +191,117 @@ fn test_kernel_reference_helper_masked_window() {
     assert_eq!(
         unmasked::definition(&ArrayType::new_static(DataType::I32, [3])).map(|_| ()),
         Err(KernelError::Program(ProgramError::Type(error))),
+    );
+}
+
+#[test]
+fn test_kernel_reference_helper_window_mask() {
+    /// The first element of the second window may be entirely beyond the input.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn direct(
+        #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] input: &Array,
+        #[output(data_type = Boolean, shape = [2], block = [1], index = [i])] output: &mut Array,
+    ) {
+        output.store(input.slice([0..1]).window_mask());
+    }
+
+    /// The helper sees the same selection and window policy as the direct access.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn extracted(
+        #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] input: &Array,
+        #[output(data_type = Boolean, shape = [2], block = [1], index = [i])] output: &mut Array,
+    ) {
+        let first = input.slice([0..1]);
+        output.store(validity(&first));
+    }
+
+    for (extent, expected) in [(2, [true, false]), (3, [true, true])] {
+        let input = Array::vector(vec![1i32; extent]).unwrap();
+        let expected = Array::vector(expected.to_vec()).unwrap();
+        let argument = ArrayType::new_static(DataType::I32, [extent]);
+        let inline = direct::definition(&argument).unwrap();
+        let helper = extracted::definition(&argument).unwrap();
+        let explicit: KernelDefinition = KernelDefinition::trace(inline.operation().clone(), |(references, _)| {
+            let first = references[0].slice_ranges(&[Some(0..1)])?;
+            references[1].write(&references[0].context().window_mask(&first)?)
+        })
+        .unwrap();
+        for definition in [&inline, &helper] {
+            assert_eq!(definition.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+            assert_eq!(definition.body().to_string(), explicit.body().to_string());
+            assert_eq!(definition.references(), explicit.references());
+            assert_eq!(definition.effects(), explicit.effects());
+        }
+        assert_eq!(direct(&input), Ok(expected.clone()));
+        assert_eq!(extracted(&input), Ok(expected.clone()));
+        assert_eq!(explicit.interpret(vec![input], 2), Ok(vec![expected]));
+    }
+}
+
+#[test]
+fn test_kernel_reference_helper_selected_window_mask() {
+    /// A row index captured before rebinding selects either the valid row or the padded one in the last block.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn selected(
+        #[input(data_type = I32, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
+        #[input(data_type = I32, rank = 0)] row: &Array,
+        #[output(data_type = Boolean, shape = [2], block = [1], index = [i])] direct: &mut Array,
+        #[output(data_type = Boolean, shape = [2], block = [1], index = [i])] helper: &mut Array,
+    ) {
+        let mut position = row.load();
+        let line = input.slice([.., 1..3]).dynamic_index(0, position);
+        position = 0i32;
+        direct.index(0, 0).store(line.index(0, 0).window_mask());
+        helper.index(0, 0).store(validity(&line.dynamic_index(0, position)));
+    }
+
+    let matrix = Array::matrix(3, 3, (1i32..=9).collect()).unwrap();
+    for (row, mask) in [(0i32, [true, true]), (1, [true, false]), (-1, [true, false])] {
+        let expected = Array::vector(mask.to_vec()).unwrap();
+        assert_eq!(selected(&matrix, &Array::scalar(row).unwrap()), Ok((expected.clone(), expected)));
+    }
+}
+
+#[test]
+fn test_kernel_reference_helper_copy_reservations() {
+    /// Querying the validity of a pending destination does not read its contents. The wait makes its data readable.
+    #[kernel(crate = "kernels_alias")]
+    fn after_wait(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = Boolean, shape = [2])] mask: &mut Array,
+        #[output(data_type = I32, shape = [2])] result: &mut Array,
+    ) {
+        let staging = scratch::<i32>([4]);
+        let dst = staging.slice([1..3]);
+        let token = input.copy_to(dst);
+        mask.store(dst.window_mask());
+        token.wait();
+        result.store(read(&dst));
+    }
+
+    /// Reading the selected destination from a helper before the wait would observe incomplete data.
+    #[kernel(crate = "kernels_alias")]
+    fn before_wait(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [2])] result: &mut Array,
+    ) {
+        let staging = scratch::<i32>([4]);
+        let dst = staging.slice([1..3]);
+        let token = input.copy_to(dst);
+        result.store(read(&dst));
+        token.wait();
+    }
+
+    let input = Array::vector(vec![1i32, 2]).unwrap();
+    assert_eq!(after_wait(&input), Ok((Array::vector(vec![true, true]).unwrap(), input)));
+    let definition = before_wait::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
+    let region = definition.body().entry_region_ref().id();
+    assert_eq!(
+        definition.validate_for_staging(),
+        Err(KernelInitializationError::PendingCopyAccess {
+            instruction: InstructionId::new(region, 2),
+            token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 1), output_index: 0 },
+        }),
     );
 }
 

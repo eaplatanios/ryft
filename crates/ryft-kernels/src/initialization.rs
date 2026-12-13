@@ -164,7 +164,7 @@ use ryft_core::{
     ReferenceType, ReferenceViewOverlap, RegionId, RegionRef, Type, Typed, TypedProgram, ValueId,
 };
 
-use crate::calls::{KernelCallOperation, KernelError, KernelParameter};
+use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelError, KernelParameter};
 use crate::grids::{Grid, GridExecution};
 use crate::mappings::{BlockMapping, BlockMappingError, BlockWindow, BoundaryPolicy};
 use crate::memory::KernelMemoryError;
@@ -216,7 +216,14 @@ pub enum KernelInitializationError {
     #[error("kernel loop {instruction} requires an iteration bound")]
     UnboundedLoop { instruction: InstructionId },
 
-    #[error("kernel initialization does not support operation `{operation}` at {instruction}")]
+    #[error(
+        "kernel initialization does not support operation `{operation}` at {instruction}{}",
+        if *operation == KERNEL_CALL_OPERATION_NAME {
+            " (extract the computation into a Rust helper instead of launching a nested kernel)"
+        } else {
+            ""
+        }
+    )]
     UnsupportedOperation { operation: &'static str, instruction: InstructionId },
 
     #[error("invalid kernel extension memory contract at {instruction}: {message}")]
@@ -2210,7 +2217,6 @@ mod tests {
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow};
-    use crate::calls::KERNEL_CALL_OPERATION_NAME;
     use crate::grids::{GridAxis, GridError};
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
     use crate::memory::{
@@ -3324,6 +3330,14 @@ mod tests {
         assert_eq!(
             KernelInitializationError::UnsupportedOperation { operation: SCAN_OPERATION_NAME, instruction }.to_string(),
             format!("kernel initialization does not support operation `{SCAN_OPERATION_NAME}` at ^0[2]"),
+        );
+        assert_eq!(
+            KernelInitializationError::UnsupportedOperation { operation: KERNEL_CALL_OPERATION_NAME, instruction }
+                .to_string(),
+            format!(
+                "kernel initialization does not support operation `{KERNEL_CALL_OPERATION_NAME}` at ^0[2] \
+                 (extract the computation into a Rust helper instead of launching a nested kernel)",
+            ),
         );
         assert_eq!(
             KernelInitializationError::InvalidExtension {

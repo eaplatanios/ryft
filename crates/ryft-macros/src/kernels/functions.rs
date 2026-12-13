@@ -1,5 +1,5 @@
-//! Ordinary Rust functions invoked while tracing a kernel. The call site determines the number of results, so Rust
-//! can check the function's signature without the macro having to inspect its definition.
+//! Ordinary Rust functions invoked while tracing a kernel. The call site determines how to check the results.
+//! Rust resolves the function and checks its signature without the macro having to inspect its definition.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
@@ -11,6 +11,18 @@ use crate::helpers::idents::same_name;
 use super::{
     Binding, Boundary, GeneratedValue, KernelCodeGenerator, Scope, ValueKind, identifier, is_reserved, unparen,
 };
+
+/// Result contract imposed by the surrounding kernel syntax.
+pub(super) enum CallResults {
+    /// Validate and discard either unit or one array.
+    Statement,
+
+    /// Use one array as a staged expression.
+    Single,
+
+    /// Destructure a flat tuple of arrays, including any discarded members.
+    Tuple(usize),
+}
 
 impl KernelCodeGenerator {
     /// Generates a call that introduces fresh array bindings. Collect the names before extending the scope so the
@@ -87,7 +99,8 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(value, "kernel tuple results require a function call"));
         };
 
-        Ok(self.generate_scoped_value(value.span(), self.generate_call(call, scope, results)?.tokens))
+        let result = self.generate_call(call, scope, CallResults::Tuple(results))?;
+        Ok(self.generate_scoped_value(value.span(), result.tokens))
     }
 
     /// Calls a Rust function once with borrowed projected arrays. Evaluate the arguments in order, then check every
@@ -97,7 +110,7 @@ impl KernelCodeGenerator {
         path: &syn::Path,
         call: &syn::ExprCall,
         scope: &Scope,
-        results: usize,
+        results: CallResults,
     ) -> syn::Result<GeneratedValue> {
         if let Some(segment) = path.segments.iter().find(|segment| is_reserved(&segment.ident)) {
             return Err(syn::Error::new_spanned(&segment.ident, "kernel bodies cannot use reserved `__kernel_` names"));
@@ -117,8 +130,8 @@ impl KernelCodeGenerator {
                 ));
             }
 
-            // The enclosing function in the generated module has this name and would hide a glob import.
-            if name.unraw() == "definition" { quote!(super::#path) } else { quote!(#path) }
+            // Only the generated definition module introduces a function that can hide this glob import.
+            if self.inline.is_none() && name.unraw() == "definition" { quote!(super::#path) } else { quote!(#path) }
         } else {
             quote!(#path)
         };
@@ -157,21 +170,26 @@ impl KernelCodeGenerator {
         }
 
         let invocation = quote_spanned!(call.span()=> #function(#(#arguments),*));
-        if results == 0 {
-            let tokens = quote!({
-                #inputs
-                let __kernel_result: ::core::result::Result<(), #core::ProgramError> = #invocation;
-                __kernel_result?
-            });
-            return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
-        }
 
-        let names = (0..results)
-            .map(|index| format_ident!("__kernel_output_{index}", span = call.span()))
-            .collect::<Vec<_>>();
-        let outputs = names.iter().map(|name| quote!(#kernels::__private::kernel_output(&__kernel_context, #name)?));
-        let unpack = if results == 1 { quote!(#(#names)*) } else { quote_spanned!(call.span()=> (#(#names),*)) };
-        let values = if results == 1 { quote!(#(#outputs)*) } else { quote!((#(#outputs),*)) };
+        // Bind each result at the call so Rust points to the helper when its return type is incompatible.
+        let result = format_ident!("__kernel_output_0", span = call.span());
+        let (unpack, values) = match results {
+            CallResults::Statement => (
+                quote!(#result),
+                quote!(#kernels::__private::KernelStatementResult::discard(#result, &__kernel_context)?),
+            ),
+            CallResults::Single => {
+                (quote!(#result), quote!(#kernels::__private::kernel_output(&__kernel_context, #result)?))
+            }
+            CallResults::Tuple(count) => {
+                let names = (0..count)
+                    .map(|index| format_ident!("__kernel_output_{index}", span = call.span()))
+                    .collect::<Vec<_>>();
+                let unpack = quote_spanned!(call.span()=> (#(#names),*));
+                (unpack, quote!((#(#kernels::__private::kernel_output(&__kernel_context, #names)?),*)))
+            }
+        };
+
         let tokens = quote!({
             #inputs
             let __kernel_result: ::core::result::Result<_, #core::ProgramError> = #invocation;
@@ -200,7 +218,7 @@ impl KernelCodeGenerator {
                 (index, parameter.boundary())
             }
             ValueKind::Scratch(index) => (self.parameters.len() + index, Boundary::InBounds),
-            ValueKind::Dimension | ValueKind::Other => {
+            ValueKind::Token | ValueKind::Dimension | ValueKind::Other => {
                 return Err(syn::Error::new_spanned(
                     reference,
                     "kernel borrows require a parameter, scratch allocation, or view",
@@ -223,7 +241,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
 
-    use crate::kernels::tests::{generator, scope};
+    use crate::kernels::tests::{generator, scope, scoped};
 
     use super::*;
 
@@ -276,6 +294,28 @@ mod tests {
         assert_eq!(
             call(parse_quote!(empty())).unwrap_err().to_string(),
             "kernel functions require at least one staged argument",
+        );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_function_statement() {
+        let generator = generator();
+        let mut scope = scope();
+        let mut statement = |input| generator.generate_statement(&input, &mut scope).map(|tokens| tokens.to_string());
+        let value = scoped(quote!(accumulator.clone()));
+        let call = scoped(quote!({
+            let __kernel_input_0 = kernels::__private::kernel_input(&__kernel_context, #value)?;
+            let __kernel_result: ::core::result::Result<_, kernels::__private::core::ProgramError>
+                = self::zeros(&__kernel_input_0);
+            let __kernel_output_0 = __kernel_result?;
+            kernels::__private::KernelStatementResult::discard(__kernel_output_0, &__kernel_context)?
+        }));
+        assert_eq!(statement(parse_quote!(self::zeros(accumulator);)).unwrap(), quote!(#call;).to_string());
+        let builtin = scoped(quote!(kernels::KernelContextExtension::zeros::<f32>(&__kernel_context, [])?));
+        assert_eq!(statement(parse_quote!(zeros::<f32>([]);)).unwrap(), quote!(#builtin;).to_string());
+        assert_eq!(
+            statement(parse_quote!(zeros::<f32>();)).unwrap_err().to_string(),
+            "kernel `zeros` takes 1 argument but received 0",
         );
     }
 

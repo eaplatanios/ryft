@@ -355,11 +355,13 @@ pretrained models or a kernel compiler to a project:
 - **Add an Operation:** Start with a [composition of existing operations][core-composites]. To control how an operation
   translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
 - **Write a Kernel:** Start with [`#[kernel]`][kernel-example] to describe how each program reads and writes tiles.
-  You can [call Rust helpers][kernel-helpers] in the body and specialize the kernel on element types and tile sizes.
-  [`ryft-kernels`][ryft-kernels] verifies the resulting definition and runs portable kernels on the host. The
-  [`KernelCompiler`][kernels-compiler] adapters in [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic] and
-  [`ryft-triton`][ryft-triton] compile verified kernels. `ryft-cuda` and [`ryft-rocm`][ryft-rocm] also provide
-  GPU launchers.
+  Share arithmetic with a [Rust helper][kernel-helpers] or write it in kernel syntax with
+  [`#[kernel(inline)]`][kernel-inline]. Specialize element types, axes and tile sizes while tracing, or
+  [choose a bounded grid][kernel-grid] for an existing definition. [`ryft-kernels`][ryft-kernels] verifies the
+  definition and runs portable kernels on the host. The [`KernelCompiler`][kernels-compiler] adapters in
+  [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic] and [`ryft-triton`][ryft-triton] compile verified kernels.
+  See the [GPU adapter results][kernel-adapters] for tested operations, shapes and toolchains. `ryft-cuda` and
+  [`ryft-rocm`][ryft-rocm] also provide GPU launchers.
 
 ## Further Examples
 
@@ -383,8 +385,11 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [core-parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [experiments]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-experiments
+[kernel-adapters]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
 [kernel-example]: https://crates.io/crates/ryft-kernels#example
+[kernel-grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
 [kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
+[kernel-inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs

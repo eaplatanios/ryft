@@ -18,7 +18,7 @@ error: kernel locals cannot shadow an existing binding
 21 |     let input = input.load();
    |         ^^^^^
 
-error: kernel reduction axes require integer literals
+error: kernel reduction axes require integer literals or const parameters
   --> tests/kernels/error_bodies.rs:30:36
    |
 30 |     output.store(input.load().sum([input.shape()[0]]));
@@ -48,13 +48,13 @@ error: shape axis `1` is out of bounds for kernel input `input` with rank `1`
 57 |     output.store(scalar::<u32>(input.shape()[1]));
    |                                              ^
 
-error: kernel `argmax` requires an integer literal axis
+error: kernel `argmax` requires an integer literal or a const parameter
   --> tests/kernels/error_bodies.rs:65:38
    |
 65 |     output.store(input.load().argmax(input.shape()[0]));
    |                                      ^^^^^^^^^^^^^^^^
 
-error: kernel `dot` contracting axes require integer literals
+error: kernel `dot` contracting axes require integer literals or const parameters
   --> tests/kernels/error_bodies.rs:73:70
    |
 73 |     output.store(input.load().dot(input.load(), contracting = ([1], [axis])));
@@ -108,78 +108,138 @@ error: kernel capability `load_or` takes 1 argument but received 0
 132 |     output.store(input.load_or());
     |                  ^^^^^^^^^^^^^^^
 
-error: kernel views only support the accesses `load`, `load_or`, `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`
-   --> tests/kernels/error_bodies.rs:140:18
+error: tile views only support `load([indices])` and `store([indices], value)`
+   --> tests/kernels/error_bodies.rs:141:18
     |
-140 |     output.store(input.slice([0..1]).window_mask());
-    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+141 |     output.store(tiles.window_mask());
+    |                  ^^^^^^^^^^^^^^^^^^^
+
+error: tile views only support `load([indices])` and `store([indices], value)`
+   --> tests/kernels/error_bodies.rs:150:17
+    |
+150 |     let token = tiles.copy_to(output);
+    |                 ^^^^^^^^^^^^^^^^^^^^^
+
+error: a tile view cannot be a kernel copy destination
+   --> tests/kernels/error_bodies.rs:160:31
+    |
+160 |     let token = input.copy_to(tiles);
+    |                               ^^^^^
+
+error: kernel copy destination `input` is read-only
+   --> tests/kernels/error_bodies.rs:170:45
+    |
+170 |     let token = state.slice([0..1]).copy_to(row.slice([0..1]));
+    |                                             ^^^^^^^^^^^^^^^^^
 
 error: kernel slice ranges must be `start..end` or `..`
-   --> tests/kernels/error_bodies.rs:149:30
+   --> tests/kernels/error_bodies.rs:180:30
     |
-149 |     output.store(head.slice([0..=1]).load());
+180 |     output.store(head.slice([0..=1]).load());
     |                              ^^^^^
 
 error: cannot store through a read-only tile view
-   --> tests/kernels/error_bodies.rs:159:11
+   --> tests/kernels/error_bodies.rs:190:11
     |
-159 |     tiles.store([0], ones::<i32>([2]));
+190 |     tiles.store([0], ones::<i32>([2]));
     |           ^^^^^
 
 error: tile loads require a view declared with `pad(scalar)`
-   --> tests/kernels/error_bodies.rs:169:24
+   --> tests/kernels/error_bodies.rs:200:24
     |
-169 |     output.store(tiles.load([0]));
+200 |     output.store(tiles.load([0]));
     |                        ^^^^
 
 error: `load` cannot read the padding of the masked window of `input`, so use `load_or(fill)` instead
-   --> tests/kernels/error_bodies.rs:178:34
+   --> tests/kernels/error_bodies.rs:209:34
     |
-178 |     output.store(row.slice([..]).load());
+209 |     output.store(row.slice([..]).load());
     |                                  ^^^^
 
 error: kernel locals cannot shadow an existing binding
-   --> tests/kernels/error_bodies.rs:189:9
+   --> tests/kernels/error_bodies.rs:220:9
     |
-189 |     let r#source = second;
+220 |     let r#source = second;
     |         ^^^^^^^^
 
 error: kernel locals cannot shadow an existing binding
-   --> tests/kernels/error_bodies.rs:201:9
+   --> tests/kernels/error_bodies.rs:232:9
     |
-201 |     let source = second;
+232 |     let source = second;
     |         ^^^^^^
 
 error: unknown kernel binding `value`
-   --> tests/kernels/error_bodies.rs:210:18
+   --> tests/kernels/error_bodies.rs:241:18
     |
-210 |     output.store(value);
+241 |     output.store(value);
     |                  ^^^^^
 
 error: unknown kernel binding `missing`
-   --> tests/kernels/error_bodies.rs:215:5
+   --> tests/kernels/error_bodies.rs:246:5
     |
-215 |     missing = 1;
+246 |     missing = 1;
     |     ^^^^^^^
 
 error: kernel body macros are unsupported
-   --> tests/kernels/error_bodies.rs:220:26
+   --> tests/kernels/error_bodies.rs:251:26
     |
-220 |     output.store(zeros::<element!(super::Element)>([1]));
+251 |     output.store(zeros::<element!(super::Element)>([1]));
     |                          ^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[E0308]: mismatched types
-   --> tests/kernels/error_bodies.rs:228:48
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:268:23
     |
-223 | macro_rules! fill {
+268 |     output.store((i + 1typo) as i32);
+    |                       ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:273:23
+    |
+273 |     output.store(i == 1typo);
+    |                       ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:278:45
+    |
+278 |     state.store(state.load().sum_keep_dims([0typo]));
+    |                                             ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:283:38
+    |
+283 |     state.store(state.load().argmax(-1typo));
+    |                                      ^^^^^
+
+error: kernel reverse axes require integer literals or const parameters
+   --> tests/kernels/error_bodies.rs:288:39
+    |
+288 |     state.store(state.load().reverse([-1]));
+    |                                       ^^
+
+error: kernel transpose axes require integer literals or const parameters
+   --> tests/kernels/error_bodies.rs:293:47
+    |
+293 |     state.store(state.load().transpose([AXIS, i]));
+    |                                               ^
+
+error: a kernel copy token cannot cross a staged region boundary
+   --> tests/kernels/error_bodies.rs:303:9
+    |
+303 |         token.wait();
+    |         ^^^^^
+
+error[E0308]: mismatched types
+   --> tests/kernels/error_bodies.rs:259:48
+    |
+254 | macro_rules! fill {
 ...
-226 |         #[kernel(crate = "ryft_kernels")]
+257 |         #[kernel(crate = "ryft_kernels")]
     |                          -------------- arguments to this function are incorrect
-227 |         fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
-228 |             output.store(full::<$element>([1], 1.5));
+258 |         fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
+259 |             output.store(full::<$element>([1], 1.5));
     |                                                ^^^ expected `i32`, found floating-point number
 ...
-233 | fill!(i32);
+264 | fill!(i32);
     | ---------- in this macro invocation
     |
 note: method defined here

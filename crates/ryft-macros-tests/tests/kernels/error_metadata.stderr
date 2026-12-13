@@ -70,11 +70,65 @@ error: kernel data types must be `DataType` variants or declared element type pa
 86 | fn undeclared_element(#[output(data_type = T, shape = [])] output: &mut Array) {}
    |                                            ^
 
-error: kernel data types must be `DataType` variants or declared element type parameters
-  --> tests/kernels/error_metadata.rs:89:61
+error: symbolic grid extents cannot shadow kernel parameters, grid axes, or generic parameters
+  --> tests/kernels/error_metadata.rs:88:52
    |
-89 | fn size_as_element<const WIDTH: usize>(#[output(data_type = WIDTH, shape = [WIDTH])] output: &mut Array) {}
-   |                                                             ^^^^^
+88 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(state)))]
+   |                                                    ^^^^^
+
+error: symbolic grid extents cannot shadow kernel parameters, grid axes, or generic parameters
+  --> tests/kernels/error_metadata.rs:91:52
+   |
+91 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(r#j), j = 1))]
+   |                                                    ^^^
+
+error: symbolic grid extents cannot shadow kernel parameters, grid axes, or generic parameters
+  --> tests/kernels/error_metadata.rs:94:52
+   |
+94 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(WIDTH)))]
+   |                                                    ^^^^^
+
+error: symbolic grid extents cannot use generated kernel names
+  --> tests/kernels/error_metadata.rs:97:52
+   |
+97 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(__kernel_context)))]
+   |                                                    ^^^^^^^^^^^^^^^^
+
+error: kernel `symbolic` requires one dimension variable name
+   --> tests/kernels/error_metadata.rs:100:43
+    |
+100 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(rows + 1)))]
+    |                                           ^^^^^^^^^^^^^^^^^^
+
+error: symbolic grid extent cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:104:54
+    |
+104 | fn symbolic_shape(#[output(data_type = I32, shape = [rows])] output: &mut Array) {}
+    |                                                      ^^^^
+
+error: symbolic grid extent cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:108:31
+    |
+108 |     state.store(scalar::<i32>(rows));
+    |                               ^^^^
+
+error: kernel data types must be `DataType` variants or declared element type parameters
+   --> tests/kernels/error_metadata.rs:112:61
+    |
+112 | fn size_as_element<const WIDTH: usize>(#[output(data_type = WIDTH, shape = [WIDTH])] output: &mut Array) {}
+    |                                                             ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_metadata.rs:115:56
+    |
+115 | fn invalid_rank_suffix(#[inout(data_type = I32, rank = 1typo)] state: &mut Array) {}
+    |                                                        ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_metadata.rs:120:54
+    |
+120 |     #[output(data_type = I32, shape = [input.shape()[0typo]])] output: &mut Array,
+    |                                                      ^^^^^
 
 error[E0425]: cannot find value `j` in this scope
   --> tests/kernels/error_metadata.rs:60:62

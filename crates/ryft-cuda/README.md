@@ -158,15 +158,15 @@ directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras`, `nvidia-cuda-
 installed into one environment, or a CUDA 13.3+ toolkit). `tileiras` finds both companions from its own location.
 Admission and compilation read the versions that `tileiras` and `ptxas` report, reject older installations, and record
 the observed versions in the manifest together with the SHA-256 digest of `libnvvm`, which reports no version. The
-relocatable configuration key includes the schema, the digest of the Rust lowering sources, the SHA-256 digests of the
-installed `tileiras`, `ptxas`, and `libnvvm` files computed without starting compiler subprocesses, the target, the
-optimization and launch hint options, and the scratch bound, without embedding host file paths. A `Compiler` reads
-the versions and digests once, on its first probe, and keeps them after the files at its paths are replaced, so
-construct a new `Compiler` after updating the installation. `Compiler::from_configuration` restores a recorded
-configuration for ahead-of-time bundle and tuner checks without requiring an installed compiler. Ignored pipeline
-stage and buffering depth hints, process deadlines, and cancellation do not change the key. Every tool runs with an
-environment that holds only a search path with its own directory and a private temporary directory, the bytecode has
-version `13.3`, and compilation files stay in an isolated directory.
+relocatable configuration key includes the schema, the digest of the Rust lowering sources and shared private scratch
+analysis, the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files computed without starting
+compiler subprocesses, the target, the optimization and launch hint options, and the scratch bound. The key omits
+host file paths. A `Compiler` reads the versions and digests once, on its first probe, and keeps them after the files
+at its paths are replaced, so construct a new `Compiler` after updating the installation.
+`Compiler::from_configuration` restores a recorded configuration for ahead-of-time bundle and tuner checks without
+requiring an installed compiler. Ignored pipeline stage and buffering depth hints, process deadlines, and cancellation
+do not change the key. Each tool runs with an environment containing only a search path with its own directory and
+a private temporary directory. The bytecode has version `13.3`, and compilation files stay in an isolated directory.
 
 The adapter admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
 and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
@@ -221,12 +221,22 @@ Parameters require unsharded static dense device arrays. Intermediate values may
 | References | Read, write, swap, add/atomic add update with `bf16` on `sm_90`+, tile load/store, and masked accesses. |
 | Control    | Static grids, bounded loops with scalar predicates, and conditionals over arrays/dimensions/references. |
 
+The adapter promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts
+whole reads and writes of dense row-major `f32` device arrays without sharding, with alignment up to 16 bytes and
+the usual limit of four axes and 1,048,576 physical elements after padding. A copy from a whole, in-bounds,
+read-only parameter window takes its snapshot at issue and makes the destination available at the matching wait.
+The adapter masks padding and makes no guarantee of hardware overlap. It declines promotion for views, nested
+uses or effects beyond structured reference state. It rejects explicit scratch byte budgets because the compiler
+cannot certify its physical allocation.
+
+Scalar dimension conversion requires proof that every input fits the declared bounds. The adapter checks the
+element type or recognizes a signed `i64` loop counter with constant bounds, a strict upper test, a safe unit
+increment and an optional upper clamp. It rejects unproved conversions and standalone assertions because native
+code cannot reliably propagate failure. XLA preserves ordered assertion tokens even for proved conversions.
+These tokens do not consume CUDA kernel arguments.
+
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
-and results to zero. Explicit scratch, asynchronous copy, barriers, target extensions, and block-scaled dots are
-outside this subset. A scratch byte schedule bound is rejected because the compiler cannot certify its physical scratch
-allocation. Standalone `Assert` is unsupported. A dimension conversion that may fail requires a separately qualified
-failure path before later instructions can use its result. Ordered assertion tokens belong to the XLA execution
-contract and do not consume CUDA kernel arguments.
+and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
 
 The November 17, 2026 DGX Spark run covered partial vector tiles, scalar reduction, partial matrix multiplication,
 independent batches, read-write aliases, repeated inputs, and execution inside a local manual shard map. Its

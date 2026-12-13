@@ -1,12 +1,16 @@
 //! Specialization of kernel definitions and their portable callables by element type and static size.
 
+use indoc::indoc;
 use pretty_assertions::assert_eq;
 use ryft_core::{
-    Array, ArrayElement, ArrayType, DIMENSION_FROM_SCALAR_OPERATION_NAME, DataType, ProgramError, TypeError, Typed,
+    ADD_OPERATION_NAME, Array, ArrayElement, ArrayType, DIMENSION_FROM_SCALAR_OPERATION_NAME, DataType,
+    DimensionBounds, DimensionVariable, InstructionId, Operation, ProgramError, ReferenceRoot, Shape, TypeError, Typed,
     bf16,
 };
-use ryft_kernels::KernelError;
+use ryft_kernels::{KernelError, KernelInitializationError, WAIT_OPERATION_NAME};
 use ryft_macros::kernel;
+
+use super::helpers::{CALLS, count};
 
 /// Uses a shared input type and a separate accumulation type, with a static tile size on all three axes.
 #[kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
@@ -89,6 +93,28 @@ mod nested {
     {
         state.store(input.load());
     }
+}
+
+/// Source line of the addition emitted by each invocation of the inner loop.
+const PREFIX_ADD_LINE: u32 = line!() + 15;
+
+/// Reduces a static prefix in groups. The last group need not be full.
+#[kernel(crate = "kernels_alias", requires = WIDTH <= input.shape()[0])]
+fn prefix<const WIDTH: usize, const GROUP: usize, const ADD_BIAS: usize>(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[input(data_type = I32, rank = 0)] bias: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    #[specialize]
+    let mut total = if ADD_BIAS == 1 { count(bias.load()) } else { zeros::<i32>([]) };
+    #[unroll]
+    for group in 0..WIDTH.div_ceil(GROUP) {
+        #[unroll]
+        for i in group * GROUP..((group + 1) * GROUP).min(WIDTH) {
+            total += count(input.index(0, i).load());
+        }
+    }
+    output.store(total);
 }
 
 #[test]
@@ -239,5 +265,248 @@ fn test_kernel_specialized_literal_casts() {
         KernelError::Program(ProgramError::Type(TypeError::invalid(
             "kernel literal `256` is out of range for the element data type `u8`",
         ))),
+    );
+}
+
+#[test]
+fn test_kernel_unrolled_program() {
+    /// The empty prefix needs no input loads.
+    #[kernel(crate = "kernels_alias")]
+    fn empty(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[input(data_type = I32, rank = 0)] bias: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        output.store(zeros::<i32>([]));
+    }
+
+    /// An unbiased one-element prefix adds the first element to zero.
+    #[kernel(crate = "kernels_alias")]
+    fn one(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[input(data_type = I32, rank = 0)] bias: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        output.store(zeros::<i32>([]) + input.index(0, 0).load());
+    }
+
+    /// Three entries require one full group and one partial group when unrolled by two.
+    #[kernel(crate = "kernels_alias")]
+    fn three(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[input(data_type = I32, rank = 0)] bias: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        output.store(bias.load() + input.index(0, 0).load() + input.index(0, 1).load() + input.index(0, 2).load());
+    }
+
+    let input = Array::vector(vec![2i32, 5, 7]).unwrap();
+    let bias = Array::scalar(11i32).unwrap();
+    let arguments = (&input.r#type(), &bias.r#type());
+    for (unrolled, explicit, calls) in [
+        (prefix::definition::<0, 1, 0> as fn(_, _) -> _, empty::definition as fn(_, _) -> _, 0),
+        (prefix::definition::<1, 1, 0>, one::definition, 1),
+        (prefix::definition::<3, 2, 1>, three::definition, 4),
+    ] {
+        CALLS.set(0);
+        let definition = unrolled(arguments.0, arguments.1).unwrap();
+        assert_eq!(CALLS.get(), calls);
+        definition.verify().unwrap();
+        let reference = explicit(arguments.0, arguments.1).unwrap();
+        assert_eq!(definition.semantic_key().unwrap(), reference.semantic_key().unwrap());
+        assert_eq!(definition.body().to_string(), reference.body().to_string());
+    }
+    assert_eq!(prefix::<0, 1, 0, _>(&input, &bias), Ok(Array::scalar(0i32).unwrap()));
+    assert_eq!(prefix::<1, 1, 0, _>(&input, &bias), Ok(Array::scalar(2i32).unwrap()));
+    assert_eq!(prefix::<3, 2, 1, _>(&input, &bias), Ok(Array::scalar(25i32).unwrap()));
+
+    let full = prefix::definition::<3, 1, 1>(arguments.0, arguments.1).unwrap();
+    let unbiased = prefix::definition::<3, 1, 0>(arguments.0, arguments.1).unwrap();
+    assert_ne!(full.semantic_key().unwrap(), unbiased.semantic_key().unwrap());
+    let locations = full
+        .body()
+        .instructions()
+        .iter()
+        .filter(|instruction| instruction.operation().name() == ADD_OPERATION_NAME)
+        .map(|instruction| instruction.provenance().as_scope().unwrap().0.name())
+        .collect::<Vec<_>>();
+    assert_eq!(locations, vec![format!("{}:{PREFIX_ADD_LINE}:13", file!()); 3]);
+}
+
+#[test]
+fn test_kernel_unrolled_regions() {
+    /// Static assignments nested inside a staged loop must propagate to its enclosing region.
+    #[kernel(crate = "kernels_alias")]
+    fn nested<const COUNT: usize>(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let mut total = zeros::<i32>([]);
+        #[specialize]
+        if COUNT == 0 {
+            total = count(total);
+        } else if COUNT > 1 {
+            for step in 0..2 {
+                #[unroll]
+                for i in 0..COUNT {
+                    #[specialize]
+                    if i == 0 {
+                        total += scalar::<i32>(i + 1);
+                    } else {
+                        if step == 1 {
+                            total += scalar::<i32>(i);
+                        }
+                    }
+                }
+            }
+        }
+        output.store(total);
+    }
+    CALLS.set(0);
+    assert_eq!(nested::<3, Array>(), Ok(Array::scalar(5i32).unwrap()));
+    assert_eq!(nested::<1, Array>(), Ok(Array::scalar(0i32).unwrap()));
+    assert_eq!(CALLS.get(), 0);
+    assert_eq!(nested::<0, Array>(), Ok(Array::scalar(0i32).unwrap()));
+    assert_eq!(CALLS.get(), 1);
+}
+
+#[test]
+fn test_kernel_unrolled_copies() {
+    /// Each iteration creates a fresh destination and waits for its own copy.
+    #[kernel(crate = "kernels_alias")]
+    fn copied(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let mut total = zeros::<i32>([]);
+        #[unroll]
+        for i in 0..input.shape()[0] {
+            let staging = scratch::<i32>([input.shape()[0]]);
+            let token = input.copy_to(staging);
+            token.wait();
+            total += staging.index(0, i).load();
+        }
+        output.store(total);
+    }
+    let input = Array::vector(vec![2i32, 3]).unwrap();
+    let definition = copied::definition(&input.r#type()).unwrap();
+    definition.verify().unwrap();
+    assert_eq!(
+        definition.body().to_string(),
+        indoc! {"
+            lambda %0:ref<i32[2]>, %1:ref<i32[]> .
+            let %2:i32[] = zero [type=i32[]]
+                %3:ref<i32[2]> = scratch [alignment=4]
+                %4:ref<token[]> = async_copy %0 %3
+                () = wait %4
+                %5:i32[] = reference_read [transforms=[index(axis=0, index=0)]] %3
+                %6:i32[] = add %2 %5
+                %7:ref<i32[2]> = scratch [alignment=4]
+                %8:ref<token[]> = async_copy %0 %7
+                () = wait %8
+                %9:i32[] = reference_read [transforms=[index(axis=0, index=1)]] %7
+                %10:i32[] = add %6 %9
+                () = reference_write %1 %10
+            in ()"
+        },
+    );
+    assert_eq!(copied(&input), Ok(Array::scalar(5i32).unwrap()));
+}
+
+#[test]
+fn test_kernel_unrolled_wait() {
+    /// A copy made before an unrolled loop is consumed exactly once only when that loop has one iteration.
+    #[kernel(crate = "kernels_alias")]
+    fn consume<const N: usize>(
+        #[input(data_type = I32, rank = 0)] input: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let token = input.copy_to(output);
+        #[unroll]
+        for i in 0..N {
+            token.wait();
+        }
+    }
+
+    let scalar = ArrayType::scalar(DataType::I32);
+    let pending = consume::definition::<0>(&scalar).unwrap();
+    let instruction = InstructionId::new(pending.body().entry_region_ref().id(), 0);
+    assert_eq!(
+        pending.verify().map(|_| ()),
+        Err(KernelInitializationError::UnwaitedCopy {
+            token: ReferenceRoot::Allocation { instruction, output_index: 0 }
+        }),
+    );
+    consume::definition::<1>(&scalar).unwrap().verify().unwrap();
+    assert_eq!(
+        consume::definition::<2>(&scalar).unwrap_err(),
+        KernelError::Program(ProgramError::MalformedProgram(format!(
+            "`{WAIT_OPERATION_NAME}` consumes a reference whose alias family `{WAIT_OPERATION_NAME}` already consumed",
+        ))),
+    );
+}
+
+#[test]
+fn test_kernel_unrolled_budget() {
+    /// One outer loop iteration and all its inner loop iterations are charged separately.
+    #[kernel(crate = "kernels_alias")]
+    fn nested<const N: usize>(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let mut unchanged = zeros::<i32>([]);
+        #[unroll]
+        for i in 0..2 {
+            #[unroll]
+            for j in 0..N {
+                unchanged = count(unchanged);
+            }
+        }
+        output.store(unchanged);
+    }
+    CALLS.set(0);
+    nested::definition::<510>().unwrap().verify().unwrap();
+    assert_eq!(CALLS.replace(0), 1020);
+    nested::definition::<511>().unwrap().verify().unwrap();
+    assert_eq!(CALLS.replace(0), 1022);
+    assert_eq!(
+        nested::definition::<512>().unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid(
+            "kernel definition exceeds the limit of `1024` unrolled iterations",
+        ))),
+    );
+    assert_eq!(CALLS.replace(0), 1022);
+}
+
+#[test]
+fn test_kernel_static_metadata_errors() {
+    /// Short-circuiting in the condition and checked arithmetic in a range share the metadata evaluation rules.
+    #[kernel(crate = "kernels_alias")]
+    fn validated<const DIVISOR: usize, const END: usize>(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let mut total = zeros::<i32>([]);
+        #[specialize]
+        if input.shape()[0] > 0 && input.shape()[0] / DIVISOR == 2 {
+            #[unroll]
+            for i in 0..END + 1 {
+                total += scalar::<i32>(i);
+            }
+        }
+        output.store(total);
+    }
+    let empty = ArrayType::new_static(DataType::I32, [0]);
+    validated::definition::<0, { usize::MAX }>(&empty).unwrap().verify().unwrap();
+    let pair = ArrayType::new_static(DataType::I32, [2]);
+    let division = TypeError::invalid("kernel shape metadata arithmetic `2 / 0` divides by zero");
+    assert_eq!(
+        validated::definition::<0, 1>(&pair).unwrap_err(),
+        KernelError::Program(ProgramError::custom(KernelError::Type(division))),
+    );
+    let overflow = TypeError::invalid(format!("kernel shape metadata arithmetic `{} + 1` overflows", usize::MAX));
+    assert_eq!(
+        validated::definition::<1, { usize::MAX }>(&pair).unwrap_err(),
+        KernelError::Program(ProgramError::custom(KernelError::Type(overflow))),
+    );
+    let size = DimensionVariable::new("size", DimensionBounds::unbounded());
+    let dynamic = ArrayType::new(DataType::I32, Shape::new(vec![size.into()]));
+    assert_eq!(
+        validated::definition::<1, 1>(&dynamic).unwrap_err(),
+        KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape")),
     );
 }

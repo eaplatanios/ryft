@@ -85,7 +85,41 @@ fn duplicate_extension(#[output(data_type = I32, shape = [])] output: &mut Array
 #[kernel(crate = "ryft_kernels")]
 fn undeclared_element(#[output(data_type = T, shape = [])] output: &mut Array) {}
 
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(state)))]
+fn symbolic_parameter(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(r#j), j = 1))]
+fn symbolic_axis(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(WIDTH)))]
+fn symbolic_generic<const WIDTH: usize>(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(__kernel_context)))]
+fn symbolic_reserved(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(rows + 1)))]
+fn symbolic_expression(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(rows)))]
+fn symbolic_shape(#[output(data_type = I32, shape = [rows])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(rows)))]
+fn symbolic_scalar(#[inout(data_type = I32, rank = 0)] state: &mut Array) {
+    state.store(scalar::<i32>(rows));
+}
+
 #[kernel(crate = "ryft_kernels")]
 fn size_as_element<const WIDTH: usize>(#[output(data_type = WIDTH, shape = [WIDTH])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn invalid_rank_suffix(#[inout(data_type = I32, rank = 1typo)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels")]
+fn invalid_shape_axis_suffix(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [input.shape()[0typo]])] output: &mut Array,
+) {
+    output.store(input.load());
+}
 
 fn main() {}

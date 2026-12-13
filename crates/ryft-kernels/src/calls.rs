@@ -80,6 +80,7 @@ use ryft_core::{
     ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
 };
 
+use crate::authoring::with_kernel_unroll_budget;
 use crate::grids::{Grid, GridError, SerializedGridAxis};
 use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
@@ -1533,7 +1534,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
         );
         let (_, body) = TracingContext::<ArrayIrValue<Array>, KernelOperation<Extension>>::trace(
             |inputs| {
-                function(inputs)?;
+                with_kernel_unroll_budget(|| function(inputs))?;
                 Ok(Vec::<KernelTracer<Extension>>::new())
             },
             input_types,

@@ -149,4 +149,26 @@ fn single_assignment(#[output(data_type = I32, shape = [])] output: &mut Array) 
     output.store(value);
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn discarded_tuple(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    duplicate(1);
+    output.store(1);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn discarded_borrow(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    escape(&output);
+    output.store(1);
+}
+
+fn host_number<V>(_input: &V) -> Result<i32, ProgramError> {
+    Ok(1)
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn discarded_host_number(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    host_number(1);
+    output.store(1);
+}
+
 fn main() {}

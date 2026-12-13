@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `scalar::<T>` for static extents, composed slices and indices, dynamic tile loads and stores, configurable dot
   products, complex construction and conjugation, and `argmax`. Selecting an explicit operation family with
   `extension = E` generates the definition module alone.
+- Added `#[kernel(inline)]` to express reusable array computations in kernel syntax. Inline helpers share the caller's
+  staging context and operation family. A Rust helper used as a statement can now return unit or one array inside its
+  `Result`, whether or not it borrows a reference view.
+- Added `#[specialize]` for static branch selection and `#[unroll]` for bounded loops. Kernel const parameters can also
+  select axes in reductions, permutations, broadcasts, reversals and dot products.
+- Added `symbolic(name)` to grid declarations. The generated definition accepts bounded dimension variables, so a caller
+  can specialize the grid without tracing the body again.
+- Added `window_mask` and `copy_to` on named and inline reference views, including indexed and sliced windows.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in
   `mermaid` code fences in rustdoc comments, choosing a light or dark diagram theme to match the rustdoc theme. It is
   meant to be applied as `#[cfg_attr(doc, mermaid)]`. It loads a vendored Mermaid bundle that it writes into the
@@ -32,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Fixed staged conditions and loops capturing unrelated bindings, including copy tokens that had already been consumed.
+  Assignments now update the corresponding locals through nested regions.
+- Fixed invalid integer suffixes being accepted in ranks, shape axes, dimension arithmetic and comparisons.
 - Fixed `#[derive(Parameterized)]` for types containing optional parameter fields alongside other parameterized fields.
 
 ## [0.0.2] - 2026-03-02

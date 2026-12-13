@@ -110,9 +110,12 @@
 //! view, `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`]
 //! that clips the tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate
 //! on a subarray. Dynamic stores can update an initialized `inout` array but cannot establish output coverage.
-//! `output.store(value)` writes the window of the current program, while `load_where`, `store_where`, `swap_where`,
-//! `atomic_accumulate_where`, `scratch`, `scratch_aligned`, `copy_to`, and `wait` express masked accesses, local
-//! scratch allocations, and asynchronous copies.
+//! `output.store(value)` writes the window of the current program. Use `window_mask()` on a reference or view to
+//! identify its valid elements. The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where`
+//! take explicit masks. Allocate local storage with `scratch` or `scratch_aligned`. To copy between views, write
+//! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region
+//! before accessing the destination or modifying the source. The [initialization analysis](initialization) tracks
+//! the selected storage through aliases. An adapter can impose further restrictions on copies.
 //!
 //! `left.dot(right)` uses [`Dot`](ryft_core::Dot) with
 //! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). It contracts axis 1 of `left` with axis 0
@@ -125,17 +128,29 @@
 //!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
 //! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
-//! operations. Bounded `for` loops and `if` statements and expressions stage canonical control flow. The macro rejects
-//! syntax outside its subset with diagnostics at the offending tokens. Some other mistakes (e.g., a `tile_index`
-//! pattern whose binding count differs from the rank of the grid) are reported when the definition is built.
+//! operations. Axis lists can include `usize` const parameters. Bounded `for` loops and `if` statements and expressions
+//! stage canonical control flow. Each region takes the bindings it needs, including those used by nested regions and
+//! view selections. A branch forwards the previous value of any updated local it leaves untouched. The macro rejects
+//! unsupported syntax at the offending tokens. Some other mistakes (e.g., a `tile_index` pattern whose binding count
+//! differs from the rank of the grid) are reported when the definition is built.
 //!
-//! A kernel can specialize on a Rust [`ArrayElement`](ryft_core::ArrayElement) type and a constant tile width. Supply
-//! both arguments to the callable and to `definition`. The callable takes one additional type argument for the
+//! To select a branch while tracing, use `#[specialize]` on an `if` statement or on a `let` binding initialized by an
+//! `if` expression. To emit one sequence of operations per iteration, use `#[unroll]` on a bounded `for` loop. Both
+//! forms take static metadata such as argument extents, const parameters and enclosing unrolled indices. Only the
+//! selected branch and the entered iterations run their helpers. The definition shares a limit of 1,024 unrolled
+//! iterations across loops, regions and inline helpers.
+//!
+//! ## Specializing a Kernel
+//!
+//! A kernel can specialize on a Rust [`ArrayElement`](ryft_core::ArrayElement) type and a constant tile width.
+//! Supply both arguments to the callable and to `definition`. The callable takes one additional type argument for the
 //! [`KernelCall`] value, inferred here with `_`. With 5 elements and a tile width of 2, the last of the 3 programs
 //! loads one padding element from each input and publishes only the first element of its output tile.
 //!
 //! ```rust
+//! # use std::num::NonZeroUsize;
 //! # use ryft_core::{Array, ArrayElement, ArrayType, DataType, Dimension};
+//! # use ryft_kernels::KernelSchedule;
 //! # use ryft_macros::kernel;
 //!
 //! // This example depends on `ryft-kernels` directly rather than through the `ryft` facade and thus the `crate =`.
@@ -154,6 +169,10 @@
 //!     output.store(left_tiles.load([block]) + right_tiles.load([block]));
 //! }
 //!
+//! const fn schedule(stages: NonZeroUsize) -> KernelSchedule {
+//!     KernelSchedule::new().with_pipeline_stages(stages).with_maximum_scratch_bytes(4096)
+//! }
+//!
 //! # fn main() {
 //! let left = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0, 5.0]).unwrap();
 //! let right = Array::vector(vec![10.0f32, 20.0, 30.0, 40.0, 50.0]).unwrap();
@@ -165,8 +184,21 @@
 //! assert_eq!(definition.operation().grid().axes()[0].extent(), &Dimension::Static(3));
 //! let wider = tiled_add::definition::<f32, 4>(&vector, &vector).unwrap();
 //! assert_eq!(wider.operation().grid().axes()[0].extent(), &Dimension::Static(2));
+//! assert_ne!(definition.semantic_key().unwrap(), wider.semantic_key().unwrap());
+//!
+//! const ONE_STAGE: KernelSchedule = schedule(NonZeroUsize::new(1).unwrap());
+//! const EIGHT_STAGES: KernelSchedule = schedule(NonZeroUsize::new(8).unwrap());
+//! assert_ne!(ONE_STAGE, EIGHT_STAGES);
 //! # }
 //! ```
+//!
+//! Both [schedules](KernelSchedule) allow up to 4,096 bytes of scratch and request different pipeline stage counts.
+//! Pass either to [`VerifiedKernel::compile`] for the same definition. A compiler can require shared memory even
+//! without an explicit `scratch` allocation. Changing the schedule leaves the semantic key unchanged. The adapter's
+//! [configuration key](KernelCompiler::configuration_key) captures the choices it honors. Changing `WIDTH` above
+//! changes the grid and the semantic key.
+//!
+//! ## Declaring a Grid
 //!
 //! A `grid(...)` argument declares the grid explicitly instead, with one named axis per entry, each of which is
 //! parallel unless it is declared as `sequential(extent)`. Each parameter then declares its window with `block` and
@@ -225,13 +257,58 @@
 //! assert_eq!(executions, [GridExecution::Parallel, GridExecution::Parallel, GridExecution::Sequential]);
 //! ```
 //!
+//! ## Specializing a Grid After Tracing
+//!
+//! A symbolic extent lets one definition cover different numbers of blocks over the same arrays. For example, the
+//! following kernel doubles a prefix of a vector and retains the other elements. Its `inout` parameter supplies those
+//! original values. The [`DimensionVariable`](ryft_core::DimensionVariable) admits extents from 0 through 4 because its
+//! upper bound is exclusive. The `double` helper contributes an addition to the body at trace time.
+//!
+//! ```rust
+//! # use ryft_core::{Array, DimensionBounds, DimensionVariable, Typed};
+//! # use ryft_macros::kernel;
+//!
+//! #[kernel(inline, crate = "ryft_kernels")]
+//! fn double(values: &Array) -> Array {
+//!     values + values
+//! }
+//!
+//! #[kernel(crate = "ryft_kernels", grid(i = symbolic(count)))]
+//! fn double_prefix(
+//!     #[inout(data_type = F32, rank = 1, block = [1], index = [i])]
+//!     values: &mut Array,
+//! ) {
+//!     values.store(double(values.load()));
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let input = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0])?;
+//! let count = DimensionVariable::new("count", DimensionBounds::non_negative(Some(5))?);
+//! let definition = double_prefix::definition(&input.r#type(), &count)?;
+//! let prefix = definition.specialize_grid(&[2])?;
+//! assert_eq!(prefix.interpret(vec![input], 4)?, [Array::vector(vec![2.0f32, 4.0, 3.0, 4.0])?]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A symbolic grid generates only the definition module. Pass one variable per distinct symbolic name in order of first
+//! use. [`KernelDefinition::specialize_grid`] takes one concrete extent per axis, including repeated or fixed axes. It
+//! checks bounds and shared extents without retracing. Use [`KernelDefinition::specialize_prefetch`] to bind any
+//! prefetched values as well before verification, interpretation or compilation.
+//!
 //! ## Reusing Rust Functions
 //!
 //! A kernel can call a Rust function on staged arrays, passing each array as a borrowed
 //! [`ProjectedValue`](ryft_core::ProjectedValue). A helper can return one or several arrays and propagate
 //! [`ProgramError`](ryft_core::ProgramError)s. Use generic capability bounds to call the same helper inside and outside
-//! a loop or condition. The Rust code runs while tracing, including in both branches of a condition. The operations it
-//! stages run when the corresponding branch executes.
+//! a loop or condition. The Rust code runs while tracing, including in both branches of a staged condition. The
+//! operations it stages run when the corresponding branch executes. A helper used as a statement can return unit
+//! or one array inside the `Result`. The macro checks even discarded arrays against the current trace.
+//!
+//! Use `#[kernel(inline)]` for computations over staged arrays expressed in kernel syntax, as in `double` above.
+//! The helper takes one or more borrowed arrays and returns an array or a flat tuple of arrays. It shares the caller's
+//! staging context and operation family. Calling another kernel would stage a separate launch, which verification
+//! rejects inside a kernel.
 //!
 //! To let a helper read or write a view, pass it by reference. Here `mean` receives a row selected at runtime through
 //! [`KernelRead`], a scalar destination through [`KernelWrite`], and an array containing the row length.
@@ -293,13 +370,19 @@
 //! [`ReferenceView`](ryft_core::ReferenceView)s. [`KernelReferenceTarget::slice_ranges`] selects a static subwindow
 //! of either.
 //!
+//! A compiler can use [`VerifiedKernel::private_scratch`] to identify whole scratch allocations whose values
+//! can stay local to one program. It must still check target support, alignment and the scratch budget.
+//! Include [`PRIVATE_SCRATCH_SHA256`] in the compiler's configuration key when relying on this analysis.
+//!
 //! A [`KernelExtension`] adds target-specific operations whose semantics an adapter owns. Select a
 //! family `E` with `#[kernel(extension = E)]` to generate only the definition module. A helper can then bind a
 //! [`KernelOperation::Extension`] in the trace. Verify the resulting `KernelDefinition<E>` and compile it with
 //! a compatible adapter. For `ryft-xla`, pass the definition to `stage_kernel` and select the adapter with
 //! `KernelCompilerBinding::new_with_extensions`. The ordinary [`KernelCall`] interface uses the portable family.
 //! Asynchronous producers, commits, and waits declare a [`KernelExtensionCompletionProtocol`] in their
-//! [`KernelExtensionMemorySemantics`].
+//! [`KernelExtensionMemorySemantics`]. For example, `ryft_mosaic::kernels::gpu::tmem_matmul` allocates tensor memory,
+//! waits for multiplication to complete and releases the allocation before returning a staged array. Use explicit
+//! tracing for custom protocols that span several computations.
 //!
 //! # Qualification and Execution Bounds
 //!
@@ -378,7 +461,7 @@ pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
     KernelParameter, KernelTracer,
 };
-pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
+pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, PRIVATE_SCRATCH_SHA256, VerifiedKernel};
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
@@ -415,12 +498,17 @@ pub use validation::{
 /// cannot see which path its caller uses to reach other crates. Generated kernel bodies use
 /// [`ScalarLiteral`](authoring::ScalarLiteral) to convert unsuffixed numeric literals to the inferred element type.
 /// Calls to Rust helpers use [`kernel_input`](authoring::kernel_input) and [`kernel_output`](authoring::kernel_output)
-/// to check and convert staged arrays, and [`KernelReference`](authoring::references::KernelReference) to preserve
-/// the selected view and access permissions of each borrowed reference.
+/// to check and convert staged arrays. [`KernelStatementResult`](authoring::KernelStatementResult) checks discarded
+/// results. [`KernelReference`](authoring::references::KernelReference) preserves the selected view and access
+/// permissions of each borrowed reference. Static branches and unrolled loops use `kernel_input` to ensure that only
+/// staged arrays leave their scope. Each unrolled iteration calls
+/// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
-    pub use crate::authoring::{ScalarLiteral, kernel_input, kernel_output};
+    pub use crate::authoring::{
+        KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_unroll_iteration,
+    };
 }

@@ -1,14 +1,16 @@
 //! Direct typed TTIR compilation of verified portable kernels.
 //!
-//! The adapter admits static dense F32 arrays, masked global windows, arithmetic, reductions, bounded control flow,
-//! sequential grid axes, and in-place and atomic updates whose memory accesses need no ordering between the threads
-//! of one program. Floating-point dot uses IEEE input precision. Unsupported effects and memory contracts fail before
+//! The adapter admits static dense F32 arrays, masked global windows, private scratch, arithmetic, reductions,
+//! bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup barriers for
+//! supported cross-thread accesses. Floating-point dot uses IEEE input precision. Unsupported effects fail before
 //! native compilation. The linked native bridge compiles without creating a GPU context. Artifact deployment uses the
 //! corresponding runtime adapter.
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
+use ryft_kernels::PRIVATE_SCRATCH_SHA256;
 use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Configuration, portable admission, native compilation and artifact failures.
@@ -91,10 +93,10 @@ pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter, as recorded in
-/// compiler configurations. Native tool versions are recorded separately.
+/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter and the shared
+/// private scratch analysis, as recorded in compiler configurations. Native tool versions are recorded separately.
 pub fn lowering_sha256() -> String {
-    sources_sha256!(include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")).to_owned()
+    lowering_sha256_with_scratch(PRIVATE_SCRATCH_SHA256)
 }
 
 /// Version of the typed lowering, native bridge and physical argument contract.
@@ -303,6 +305,13 @@ impl CompiledKernel {
     }
 }
 
+/// Hashes the two fixed-width hexadecimal source digests in order.
+fn lowering_sha256_with_scratch(scratch: &str) -> String {
+    let local = sources_sha256!(include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs"));
+    let digest = Sha256::new().chain_update(local).chain_update(scratch).finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -310,7 +319,6 @@ mod tests {
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
-    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -348,8 +356,11 @@ mod tests {
             expected_hash.update((production.len() as u64).to_le_bytes());
             expected_hash.update(production.as_bytes());
         }
-        let expected: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        let local: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        let digest = Sha256::digest(format!("{local}{PRIVATE_SCRATCH_SHA256}"));
+        let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(lowering_sha256(), expected);
+        assert_ne!(lowering_sha256(), lowering_sha256_with_scratch(&"0".repeat(64)));
     }
 
     #[test]

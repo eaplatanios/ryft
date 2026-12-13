@@ -8,11 +8,15 @@
 - Direct typed Triton lowering and native compiler invocation for portable Ryft kernels.
 - Insert a workgroup barrier when reading a slice after a whole write to the same write-only window in a straight-line
   parallel grid.
+- Promote whole private F32 scratch windows to local values and support waited copies from read-only inputs.
+- Order a masked swap with a workgroup barrier when its old value goes directly to a separate output window.
+- Lower F32 exponentials and explicit F64 accumulation for sum reductions, masking physical padding before the sum.
 - XLA integration in `ryft_triton::xla` behind the `xla` feature, including `TritonCustomCallAdapter`, which moved from
   `ryft-xla` (whose `triton` feature was removed). It adapts ROCm artifacts through `ryft_rocm::xla`.
 
 ### Changed
 
+- Include the shared private scratch analysis in the compiler configuration digest.
 - Updated ROCm PJRT platform admission to HIP 7.17 from TheRock 10.2.0.
 - Updated CUDA 13 compiler and PJRT platform admission to CUDA 13.4, retaining PTX 9.0 for assembler 13.0.88.
 - Compile through the standard `ryft-xla-sys` C ABI using a cloned typed MLIR module instead of a standalone executable.

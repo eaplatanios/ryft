@@ -19,7 +19,7 @@ and track changes to compiler sources.
 | [`#[derive(Parameterized)]`](#parameters) | A struct or enum  | Lets Ryft visit and replace its parameters.        |
 | [`#[derive(Operation)]`](#operations)     | An operation enum | Forwards calls to the active variant's operation.  |
 | [`#[capability]`](#capabilities)          | A trait           | Checks the trait and can delegate to member types. |
-| [`#[kernel]`](#kernels)                   | A Rust function   | Traces a kernel and builds its definition.         |
+| [`#[kernel]`](#kernels)                   | A Rust function   | Traces a kernel or an inline helper.               |
 | [`#[mermaid]`](#documentation)            | A documented item | Renders Mermaid diagrams in rustdoc.               |
 | [`sources_sha256!`](#sources)             | Files and strings | Computes a SHA-256 digest at compile time.         |
 
@@ -271,6 +271,76 @@ Rust resolves the helper name, so you can import a function or qualify its path.
 helper runs when the definition is built. A host side effect such as printing a message can occur while tracing a branch
 that will never execute.
 
+A helper can also borrow storage. For example, `update(&source, &mut destination, value);` passes a readable view, a
+writable view and an array. Use `KernelRead` and `KernelWrite` from `ryft::kernels` to work with those views. A helper
+called as a statement can return unit or an array in its `Result`. The macro checks the array even when discarded.
+For multiple results, use a tuple pattern such as `let (_, total) = energy(samples.load());`.
+
+### Writing an Inline Helper
+
+For arithmetic used only inside kernels, write the helper in kernel syntax. Suppose you need just the total energy.
+The following version adds the squares individually for short signals and uses an array reduction for longer ones.
+You can run it with the same `ryft` dependency and default features disabled.
+
+```rust
+use ryft::{Array, ProgramError, kernel};
+
+#[kernel(inline)]
+fn square(values: &Array) -> Array {
+    values * values
+}
+
+#[kernel]
+fn signal_energy<const LIMIT: usize>(
+    #[input(data_type = F32, rank = 1)]
+    samples: &Array,
+    #[output(data_type = F32, shape = [])]
+    total: &mut Array,
+) {
+    #[specialize]
+    if samples.shape()[0] <= LIMIT {
+        let mut sum = zeros::<f32>([]);
+        #[unroll]
+        for i in 0..samples.shape()[0] {
+            sum += square(samples.index(0, i).load());
+        }
+        total.store(sum);
+    } else {
+        total.store(square(samples.load()).sum([0]));
+    }
+}
+
+fn main() -> Result<(), ProgramError> {
+    let samples = Array::vector(vec![-2.0f32, 1.0, 3.0])?;
+    let expected = Array::scalar(14.0f32)?;
+    assert_eq!(signal_energy::<3, _>(&samples)?, expected);
+    assert_eq!(signal_energy::<2, _>(&samples)?, expected);
+    Ok(())
+}
+```
+
+With `LIMIT = 3`, `#[specialize]` selects the first branch while tracing. `#[unroll]` visits the three indices, each
+a Rust `usize`, and `square` contributes a multiplication at each visit. With `LIMIT = 2`, only the second branch runs
+while tracing. This time `square` contributes one multiplication over the whole vector. Both programs produce 14 for
+these inputs. For other floating-point values the order of summation can affect rounding.
+
+The inline helper takes one or more borrowed arrays and returns one array or a flat tuple of arrays. It has no
+independent launch. Use a helper when sharing work between kernels because verification rejects a nested kernel call.
+An ordinary Rust function can still call the two kernels in sequence.
+
+### Choosing What to Specialize
+
+- Use `#[specialize]` and `#[unroll]` for choices determined by static extents and constants. The definition shares a
+  limit of 1,024 unrolled iterations across nested loops and helpers. Use a plain `for` to stage one loop body or a
+  plain `if` to choose a branch at execution time. Staged regions capture the values and references their operations
+  depend on, so an independent computation can run between `source.copy_to(buffer)` and the matching `token.wait()`.
+- A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
+  `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product.
+  The [attribute reference][kernel] lists the operations and their argument forms.
+- To defer the number of programs until after tracing, use a bounded [symbolic grid][grid]. To stage operations supplied
+  by a compiler adapter, use `#[kernel(extension = E)]`. Both forms generate only the definition module. Each adapter
+  checks which operations it can compile, including those in nested conditions and loops.
+
 ## Documentation
 
 Show how a signal's energy is computed on the rustdoc page for `energy`. Put this example in `src/lib.rs`, run
@@ -337,12 +407,14 @@ Comments and whitespace in the production code count toward the digest.
 - The [array operation families][families] show how `ArrayIrOperation` combines array and dimension operations.
   [`Dot`][dot] uses a capability projection for matrix multiplication.
 - The [kernel example][kernels] divides `square_samples` into tiles and compiles it with a GPU compiler adapter.
-- The [Triton adapter][triton] hashes three source files to identify the lowering used for a compiled kernel.
+- The [Triton adapter][triton] combines a digest of three source files with the digest of the scratch analysis it uses
+  when lowering a kernel.
 - The [macro reference][index] documents all seven macros and their supported attributes and inputs.
 
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
+[grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
 [kernels]: https://crates.io/crates/ryft-kernels#example

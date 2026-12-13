@@ -41,13 +41,29 @@ use std::num::NonZeroUsize;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
+use ryft_core::{
+    ArrayIrOperation, ArrayIrType, EffectClass, EffectClasses, Effects, EffectsSummary, InstructionId, Operation,
+};
+use ryft_macros::sources_sha256;
 
 use crate::calls::KernelDefinition;
 use crate::initialization::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
 };
-use crate::operations::{KernelExtension, NoKernelExtension};
+use crate::mappings::BoundaryPolicy;
+use crate::memory::ScratchOperation;
+use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
+use crate::validation::KernelParameterAccess;
+
+/// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::private_scratch`] and the memory,
+/// reference and initialization contracts it uses. Adapters that rely on this analysis should include this digest
+/// in their [configuration key](KernelCompiler::configuration_key) alongside their own lowering revision.
+pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
+    include_str!("compilation.rs"),
+    include_str!("memory.rs"),
+    include_str!("validation.rs"),
+    include_str!("initialization.rs"),
+);
 
 /// Compiler admission and invocation failures, distinct from invalid core semantics. Rejections distinguish unsupported
 /// semantic contracts in [`Self::Unsupported`], missing compiler installations in [`Self::Unavailable`], version or
@@ -245,6 +261,86 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
         Effects::explicit(self.call_effect_classes()).summary().union(self.definition.body().effects())
     }
 
+    /// Returns the allocation at `instruction` if a single program can represent its contents as a local value.
+    /// The scratch must be statically shaped and used directly in the entry region through whole reads, writes,
+    /// or copies from in-bounds read-only parameter windows. Copies snapshot their source at issue and publish the
+    /// snapshot at the matching wait. The verifier already rules out conflicting accesses and repeated waits.
+    ///
+    /// Returns [`None`] for other instructions, unproved initialization, aliases, partial accesses, or uses across
+    /// regions. The analysis also declines bodies with effects beyond structured reference state. A compiler must
+    /// still check the actual type, alignment, resource budget and target support before promoting the allocation.
+    /// Include [`PRIVATE_SCRATCH_SHA256`] in its configuration key when relying on this result.
+    pub fn private_scratch(&self, instruction: InstructionId) -> Option<&'o ScratchOperation> {
+        let body = self.definition.body().entry_region_ref();
+        if instruction.region() != body.id() {
+            return None;
+        }
+
+        let allocation = body.instructions().get(instruction.index())?;
+        let KernelOperation::Scratch(scratch) = allocation.operation() else { return None };
+
+        let effects = body.effects();
+        if effects.has_explicit_ordered_state() || effects.classes() != EffectClasses::single(EffectClass::OrderedState)
+        {
+            return None;
+        }
+
+        // An alias or a nested region would have to take the allocation as an input. Check every use of the original
+        // atom, including forwarding instructions that declare no direct memory access. Track the first complete
+        // initialization even for an empty launch, for which verification skips the coverage check.
+        let references = self.definition.references();
+        let slot = allocation.outputs()[0];
+        let mut initialized = false;
+        let mut pending = None;
+        for (index, access) in body.instructions().iter().enumerate().skip(instruction.index() + 1) {
+            let inputs = access.inputs();
+            if pending.is_some_and(|token| inputs.contains(&token)) {
+                if !matches!(access.operation(), KernelOperation::Wait(_)) {
+                    return None;
+                }
+
+                initialized = true;
+                pending = None;
+                continue;
+            }
+
+            if !inputs.contains(&slot) {
+                continue;
+            }
+
+            if pending.is_some() {
+                return None;
+            }
+
+            let id = InstructionId::new(body.id(), index);
+            let position = match access.operation() {
+                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)) if initialized => 0,
+                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)) => {
+                    initialized = true;
+                    0
+                }
+                KernelOperation::AsyncCopy(_) if inputs[1] == slot => {
+                    let source = body.input_ids().iter().position(|&input| input == inputs[0])?;
+                    let parameter = self.definition.operation().parameters().get(source)?;
+                    if references.parameter(source)?.access() != KernelParameterAccess::ReadOnly
+                        || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
+                        || !references.path(id, 0)?.is_root()
+                    {
+                        return None;
+                    }
+                    pending = Some(access.outputs()[0]);
+                    1
+                }
+                _ => return None,
+            };
+            if !references.path(id, position)?.is_root() {
+                return None;
+            }
+        }
+
+        (initialized && pending.is_none()).then_some(scratch)
+    }
+
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
     /// [`KernelCompiler::compile`]. The execution integration handles caching, native loading, and execution.
     ///
@@ -357,13 +453,14 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::error::Category;
 
-    use ryft_core::{Array, ArrayType, DataType, EffectClass, ReferenceRead, ReferenceWrite};
+    use ryft_core::{
+        Array, ArrayType, Context, DataType, PrintOperation, ProgramError, ReferenceRead, ReferenceRoot, ReferenceWrite,
+    };
 
-    use crate::authoring::{MappingExpression, ParameterWindow};
-    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelParameter};
+    use crate::authoring::{KernelContextExtension, KernelReferenceTarget, MappingExpression, ParameterWindow};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelError, KernelParameter};
     use crate::grids::{Grid, GridAxis};
-    use crate::mappings::BoundaryPolicy;
-    use crate::validation::KernelParameterAccess;
+    use crate::memory::WAIT_OPERATION_NAME;
 
     use super::*;
 
@@ -431,13 +528,16 @@ mod tests {
         }
     }
 
+    /// A single program copies a whole array from a read-only input to a write-only output.
+    fn copy_call(r#type: ArrayType) -> KernelCallOperation {
+        let input = KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap();
+        KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap()
+    }
+
     /// Traces a scalar copy whose only effects are the reference accesses in its body.
     fn copy_definition() -> KernelDefinition {
-        let input =
-            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly).unwrap();
-        let output =
-            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
-        let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        let call = copy_call(ArrayType::scalar(DataType::I32));
         KernelDefinition::trace(call, |(references, _)| {
             references[1].write(&references[0].read()?)?;
             Ok(())
@@ -747,6 +847,228 @@ mod tests {
         assert_eq!(verified.call_effect_classes(), EffectClasses::NONE);
         assert_eq!(verified.effects().classes(), state);
         assert_eq!(verified.effects(), definition.body().effects());
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch() {
+        let vector = ArrayType::new_static(DataType::F32, [67]);
+        let definition: KernelDefinition = KernelDefinition::trace(copy_call(vector.clone()), |(references, _)| {
+            let scratch = references[0].context().scratch::<f32>([67], 4)?;
+            scratch.write(&references[0].read()?)?;
+            references[1].write(&scratch.read()?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let region = definition.body().entry_region_ref();
+        let allocation = InstructionId::new(region.id(), 0);
+        assert_eq!(kernel.private_scratch(allocation), Some(&ScratchOperation::new(vector, 4).unwrap()));
+        assert_eq!(kernel.private_scratch(InstructionId::new(region.id(), 1)), None);
+        assert_eq!(kernel.private_scratch(InstructionId::new(region.id(), region.instructions().len())), None);
+        let input = Array::vector((0..67).map(|index| index as f32).collect()).unwrap();
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_async_copy() {
+        // The same source can be read while the copy is pending. A later write can reuse the destination after the wait
+        // without changing the value already read from it.
+        let vector = ArrayType::new_static(DataType::F32, [67]);
+        let definition: KernelDefinition = KernelDefinition::trace(copy_call(vector.clone()), |(references, _)| {
+            let context = references[0].context();
+            let staging = context.scratch::<f32>([67], 16)?;
+            let other = context.scratch::<f32>([67], 4)?;
+            let token = context.async_copy(&references[0], &staging)?;
+            other.write(&references[0].read()?)?;
+            context.wait(&token)?;
+            let snapshot = staging.read()?;
+            staging.write(&context.zeros::<f32>([67])?)?;
+            other.write(&snapshot)?;
+            references[1].write(&other.read()?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let region = definition.body().entry_region_ref().id();
+        let staging = InstructionId::new(region, 0);
+        let other = InstructionId::new(region, 1);
+        assert_eq!(kernel.private_scratch(staging), Some(&ScratchOperation::new(vector.clone(), 16).unwrap()));
+        assert_eq!(kernel.private_scratch(other), Some(&ScratchOperation::new(vector, 4).unwrap()));
+        assert_eq!(kernel.private_scratch(InstructionId::new(region, 2)), None);
+        let input = Array::vector(vec![3.5f32; 67]).unwrap();
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
+
+        // Even a read-write input that this body leaves unchanged lies outside the copy contract.
+        let mutable = definition.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
+        assert_eq!(mutable.verify().unwrap().private_scratch(staging), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_views() {
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let sliced: KernelDefinition = KernelDefinition::trace(copy_call(vector.clone()), |(references, _)| {
+            let scratch = references[0].context().scratch::<f32>([4], 4)?;
+            let tail = scratch.slice_ranges(&[Some(2..4)])?;
+            tail.write(&references[0].read()?)?;
+            references[1].write(&tail.read()?)
+        })
+        .unwrap();
+        let source_view: KernelDefinition = KernelDefinition::trace(copy_call(vector.clone()), |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<f32>([2], 4)?;
+            let source = references[0].slice_ranges(&[Some(0..2)])?;
+            let token = context.async_copy(&source, &scratch)?;
+            context.wait(&token)?;
+            references[1].write(&scratch.read()?)
+        })
+        .unwrap();
+        let destination_view: KernelDefinition = KernelDefinition::trace(copy_call(vector), |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<f32>([4], 4)?;
+            let destination = scratch.slice_ranges(&[Some(1..3)])?;
+            let token = context.async_copy(&references[0], &destination)?;
+            context.wait(&token)?;
+            references[1].write(&destination.read()?)
+        })
+        .unwrap();
+        for definition in [sliced, source_view, destination_view] {
+            let region = definition.body().entry_region_ref().id();
+            let kernel = definition.verify().unwrap();
+            assert_eq!(kernel.private_scratch(InstructionId::new(region, 0)), None);
+            let input = Array::vector(vec![1.0f32, 2.0]).unwrap();
+            assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
+        }
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_regions() {
+        // Neither the outer slot forwarded into the loop nor the inner allocation is private to the entry region.
+        let call = copy_call(ArrayType::scalar(DataType::I32));
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let outer = context.scratch::<i32>([], 4)?;
+            outer.write(&references[0].read()?)?;
+            context.for_loop(0..2, vec![outer.clone()], |index, inputs| {
+                let inner = index.context().scratch::<i32>([], 4)?;
+                inner.write(&inputs[0].read()?)?;
+                inputs[0].write(&inner.read()?)?;
+                Ok(inputs)
+            })?;
+            references[1].write(&outer.read()?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let body = definition.body().entry_region_ref();
+        let slots = body
+            .instructions_in_closure()
+            .filter(|(_, instruction)| matches!(instruction.operation(), KernelOperation::Scratch(_)))
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), 2);
+        assert_ne!(slots[0].region(), slots[1].region());
+        assert_eq!(kernel.private_scratch(slots[0]), None);
+        assert_eq!(kernel.private_scratch(slots[1]), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_other_effects() {
+        let call = copy_call(ArrayType::scalar(DataType::I32));
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<i32>([], 4)?;
+            scratch.write(&references[0].read()?)?;
+            let snapshot = scratch.read()?;
+            context.bind(PrintOperation::new("value"), vec![], std::slice::from_ref(&snapshot))?;
+            references[1].write(&snapshot)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        assert!(kernel.effects().classes().contains(EffectClass::OrderedIo));
+        let region = definition.body().entry_region_ref().id();
+        assert_eq!(kernel.private_scratch(InstructionId::new(region, 0)), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_requires_initialization() {
+        let call = copy_call(ArrayType::scalar(DataType::I32));
+        let uninitialized: KernelDefinition = KernelDefinition::trace(call.clone(), |(references, _)| {
+            let scratch = references[0].context().scratch::<i32>([], 4)?;
+            references[1].write(&scratch.read()?)
+        })
+        .unwrap();
+        let region = uninitialized.body().entry_region_ref().id();
+        assert_eq!(
+            uninitialized.verify().unwrap_err(),
+            KernelInitializationError::UninitializedRead {
+                instruction: InstructionId::new(region, 1),
+                root: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 0), output_index: 0 },
+            },
+        );
+        let pending: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<i32>([], 4)?;
+            let token = context.async_copy(&references[0], &scratch)?;
+            references[1].write(&scratch.read()?)?;
+            context.wait(&token)
+        })
+        .unwrap();
+        let region = pending.body().entry_region_ref().id();
+        assert_eq!(
+            pending.verify().unwrap_err(),
+            KernelInitializationError::PendingCopyAccess {
+                instruction: InstructionId::new(region, 2),
+                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 1), output_index: 0 },
+            },
+        );
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_empty_launch() {
+        // Verification skips coverage when there are no programs, but a compiler still needs a value for a load.
+        let grid = Grid::new(vec![GridAxis::parallel(0usize)]).unwrap();
+        let call = KernelCallOperation::new(grid, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(_, coordinates)| {
+            let scratch = coordinates[0].context().scratch::<i32>([], 4)?;
+            scratch.read()?;
+            Ok(())
+        })
+        .unwrap();
+        let region = definition.body().entry_region_ref();
+        assert!(matches!(region.instructions()[0].operation(), KernelOperation::Scratch(_)));
+        assert_eq!(definition.verify().unwrap().private_scratch(InstructionId::new(region.id(), 0)), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_requires_one_wait() {
+        let call = copy_call(ArrayType::scalar(DataType::I32));
+        let missing: KernelDefinition = KernelDefinition::trace(call.clone(), |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<i32>([], 4)?;
+            context.async_copy(&references[0], &scratch)?;
+            references[1].write(&references[0].read()?)
+        })
+        .unwrap();
+        let region = missing.body().entry_region_ref().id();
+        assert_eq!(
+            missing.verify().unwrap_err(),
+            KernelInitializationError::UnwaitedCopy {
+                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 1), output_index: 0 },
+            },
+        );
+
+        let repeated = KernelDefinition::<NoKernelExtension>::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<i32>([], 4)?;
+            let token = context.async_copy(&references[0], &scratch)?;
+            context.wait(&token)?;
+            context.wait(&token)?;
+            references[1].write(&scratch.read()?)
+        });
+        assert_eq!(
+            repeated.unwrap_err(),
+            KernelError::Program(ProgramError::MalformedProgram(format!(
+                "`{WAIT_OPERATION_NAME}` consumes a reference whose alias family `{WAIT_OPERATION_NAME}` already \
+                 consumed",
+            ))),
+        );
     }
 
     #[test]

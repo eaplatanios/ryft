@@ -157,6 +157,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     compiled independently. The callable builds this definition from the argument types with sharding removed,
 ///     because each kernel program runs on one device. The call itself retains the placement of its arguments.
 ///
+/// A [symbolic grid](#symbolic-grids) or a [target-specific operation family](#target-specific-operations) generates
+/// only the definition module. To share part of a computation across kernels, call a [Rust helper](#rust-helpers) or
+/// write an [inline helper](#inline-helpers) in kernel syntax. Both add operations to the caller's program.
+///
 /// For example, `add(&left, &right)` below returns the sum of two vectors on success. Calling
 /// `add::definition(&left_type, &right_type)` builds the corresponding definition without running the kernel.
 ///
@@ -219,9 +223,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Signatures
 ///
-/// Use a safe, synchronous Rust function without a return type, a `const fn` qualifier, or an explicit ABI. The body
-/// writes its results through at least one `output` or `inout` parameter. For a kernel with no arguments, specify
-/// the value type when calling it (e.g., `zero::<Array>()`). To stage such a kernel in an explicit context, import
+/// Use a safe, synchronous Rust function without a `const fn` qualifier or an explicit ABI. A kernel omits the return
+/// type and writes its results through at least one `output` or `inout` parameter. For a kernel with no arguments,
+/// specify the value type at the call site (e.g., `zero::<Array>()`). To stage it in an explicit context, import
 /// `KernelCallContext` from the [kernel namespace](#kernel-namespace) and call
 /// `context.call_projected_kernel(&definition, &[])`.
 ///
@@ -239,18 +243,24 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// Generic parameters must have distinct names and cannot shadow the kernel, `definition`, built-in types, kernel
 /// parameters or grid axes. The name `__KernelValue` and the prefix `__kernel_` are reserved.
 ///
+/// A const parameter such as `BLOCK` can change the windows and the semantic key of a kernel. To tune compilation
+/// of the same definition, keep a companion Rust `const fn` returning a `KernelSchedule` and pass its result to
+/// `VerifiedKernel::compile`. For example, `KernelSchedule::new().with_pipeline_stages(stages)` requests a
+/// `NonZeroUsize` stage count. The compiler checks which hints it supports.
+///
 /// All arguments of the attribute are optional:
 ///
-///   - `grid(name = extent, ...)` declares the grid axes in order. An extent is shape metadata. An axis is parallel by
-///     default, also written `parallel(extent)`. Use `sequential(extent)` for programs that run in order and may carry
-///     state between steps. Each axis name binds the current coordinate in the body. Without a grid or an output tile,
-///     the kernel runs a single program.
+///   - `grid(name = extent, ...)` declares the grid axes in order. An extent is shape metadata or a symbolic binding.
+///     An axis is parallel by default, also written `parallel(extent)`. Use `sequential(extent)` for programs that run
+///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without
+///     a grid or an output tile, the kernel runs a single program.
 ///   - `requires = ...` specifies a Boolean constraint on shape metadata.
 ///   - `extension = E` selects a [target-specific operation family](#target-specific-operations) and generates
 ///     only the definition module.
+///   - `inline` declares an [inline helper](#inline-helpers). It can be combined only with `crate`.
 ///   - `crate = "path"` selects the [kernel namespace](#kernel-namespace).
 ///
-/// Give each parameter a unique, immutable binding and exactly one of the annotations below. The array reference itself
+/// Give each kernel parameter a unique, immutable binding and exactly one annotation below. The array reference itself
 /// is mutable for results. Omit explicit lifetimes. Axis names and parameter names must be distinct, and the prefix
 /// `__kernel_` is reserved for generated bindings. In the annotations, `D` is an unqualified `DataType` variant (e.g.,
 /// `F32`) or an element type parameter, `R` is an integer literal, and `S` is shape metadata.
@@ -283,15 +293,36 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// binds the coordinates of the current tile with `let [row, column] = output.tile_index();` and its stores into the
 /// output write that tile.
 ///
+/// # Symbolic Grids
+///
+/// Use `symbolic(name)` for a bounded grid extent to be chosen after tracing. For example,
+/// `grid(i = symbolic(rows), j = sequential(symbolic(rows)), k = 2)` runs the same number of steps along `i` and `j`.
+/// The generated `definition` function takes one additional `&DimensionVariable` per distinct name in order of first
+/// use, after the argument types. In this example, call `update::definition(&input_type, &rows)` for a kernel named
+/// `update` with one input. Supply a variable with a finite, exclusive upper bound. Repeated uses share its identity.
+/// Two variables with the same display name can still have independent extents. Keep symbolic names distinct from
+/// arguments, grid axes, generic parameters and generated names.
+///
+/// Before verification or compilation, call `definition.specialize_grid(&[3, 3, 2])` to supply one extent per axis,
+/// including the repeated and static axes. Specialization checks the bounds and agreements without retracing the body.
+/// If the kernel also uses prefetched scalars, bind them with `specialize_prefetch`. The selected launch must still
+/// cover every write-only output. An `inout` parameter can retain elements outside the selected blocks. Symbolic
+/// names describe grid extents only. Array shapes, window sizes and tile sizes must remain static.
+///
 /// # Shape Metadata
 ///
-/// Grid extents, output shapes, block and tile shapes, the `requires` constraint, loop bounds, slice bounds, and shapes
-/// of constructed values are evaluated when building the definition. An input may supply only shape information. Use
-/// integer and Boolean literals, named constants, arrays, and `argument.shape()[axis]` for a static argument extent.
-/// The axis must be an integer literal below the declared rank. Arithmetic supports `+`, `-`, `*`, `/`, `%`,
-/// `div_ceil`, `min`, `max`, and `saturating_sub`. Overflow or division by zero in checked arithmetic returns an error.
-/// Constraints can combine comparisons using `&&` and `||`. Program coordinates and staged array values cannot
-/// determine static shapes.
+/// The definition evaluates static grid extents, output shapes, block and tile shapes, the `requires` constraint,
+/// loop bounds, slice bounds, and shapes of constructed values. Use integer and Boolean literals, named constants,
+/// arrays, and `argument.shape()[axis]` for a static argument extent. The axis must be a non-negative integer literal
+/// or a `usize` const parameter below the declared rank. Arithmetic supports `+`, `-`, `*`, `/`, `%`, `div_ceil`,
+/// `min`, `max`, and `saturating_sub`. Overflow or division by zero in checked arithmetic returns an error.
+/// Constraints can combine comparisons using `&&` and `||`. Program coordinates, prefetched values and staged arrays
+/// cannot determine static shapes.
+///
+/// In ranks, `argument.shape()[axis]` indices, axis lists and dimension arithmetic, integer literals can be unsuffixed
+/// or use a Rust integer suffix. For example, `rank = 2`, `rank = 0x2usize`, and `rank = 2_u8` declare the same rank.
+/// General shape expressions retain their Rust types, so use `input.shape()[0] + 1usize` to add one to an extent.
+/// [Array scalar literals](#scalar-literals) have separate conversion rules.
 ///
 /// Use `scalar::<T>(extent)` to stage a static `usize` expression as a rank-0 array. For example,
 /// `scalar::<u32>(keys.shape()[2])` makes the page size available for arithmetic with a `u32` array in a loop.
@@ -308,9 +339,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   - Declare values with `let` or `let mut`. A new binding cannot shadow a visible parameter, axis, local, or view.
 ///     Mutable locals support assignment and compound assignments `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, and `^=`.
 ///     A [Rust helper](#rust-helpers) can return several arrays to a tuple declaration or assignment.
-///   - A bounded `for index in start..end` loop stages a `while` loop with a signed 64-bit scalar index. An `if`
-///     statement stages a condition on a Boolean scalar. Each carries the visible bindings and updates mutable
-///     locals with the results. Both branches of a condition are traced, even when only one branch executes.
+///   - A bounded `for index in start..end` loop stages a `while` loop with a signed 64-bit scalar index. A loop with
+///     zero iterations preserves the incoming values. An `if` statement stages a condition on a Boolean scalar.
+///     Both branches are traced with the same inputs. A branch that leaves a mutable local untouched forwards its
+///     incoming value. See [static control flow](#static-control-flow) to make either decision while tracing.
 ///   - An `if` expression requires an `else` branch and a trailing value in each branch. It can declare branch-local
 ///     variables and access references. It cannot assign to locals declared outside the expression.
 ///   - In tiled kernels, bind coordinates with `let [row, column] = output.tile_index();` outside loops and conditions.
@@ -343,7 +375,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `left.dot::<T>(right)`                              | same contraction with result and accumulator type `T` |
 ///   | `left.dot(right, contracting = (a, b))`             | contract the specified pairs of axes                  |
 ///   | `value.reshape(shape)`                              | reshape preserving the element count                  |
-///   | `value.transpose(permutation)`                      | reorder axes according to a literal permutation       |
+///   | `value.transpose(permutation)`                      | reorder axes according to a static permutation        |
 ///   | `value.broadcast(shape, axes)`                      | map input axes to the listed output axes              |
 ///   | `value.reverse(axes)`                               | reverse elements along the listed axes                |
 ///   | `concatenate([left, right, ...], axis)`             | join one or more arrays along an axis                 |
@@ -355,7 +387,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `select(mask, on_true, on_false)`                   | elementwise selection                                 |
 ///   | `value.exp()` and other math functions              | elementwise math                                      |
 ///   | `real.complex(imaginary)`, `value.conjugate()`      | construct or conjugate complex values                 |
-///   | `value.reduce_max([0])` and other reductions        | reduction over literal axes                           |
+///   | `value.reduce_max([0])` and other reductions        | reduction over static axes                            |
 ///   | `value.argmax(axis)`                                | indices of the largest values along one axis          |
 ///   | `scalar::<T>(extent)`                               | rank-0 array from static shape metadata               |
 ///   | `zeros::<T>(shape)`, `ones::<T>(shape)`             | constants                                             |
@@ -372,15 +404,55 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// Conjugation negates the imaginary component of a complex array.
 ///
 /// The reductions are `reduce_sum` (also written `sum`), `reduce_product`, `reduce_mean`, `reduce_log_sum_exp`,
-/// `reduce_max`, `reduce_min`, `reduce_any`, and `reduce_all`. Append `_keep_dims` to any of these names to retain each
-/// reduced dimension at extent 1. Reduction axes, transpose permutations, broadcast axes, and reverse axes must be
-/// explicit arrays of integer literals. The axis of `concatenate` and `iota_nd` can use shape metadata. `argmax`
-/// accepts a single signed integer literal (e.g., `-1` for the last axis), removes that axis, and returns `i32`
-/// indices. The axis must be non-empty. Ties select the first maximum, and any NaN selects the first NaN.
+/// `reduce_max`, `reduce_min`, `reduce_any`, and `reduce_all`. Append `_keep_dims` to any of these names to retain
+/// each reduced dimension at extent 1. Reduction axes, transpose permutations, broadcast axes, reverse axes, and
+/// the axis lists of `dot` take explicit arrays of non-negative integer literals or `usize` const parameters. For
+/// example, a kernel with `const AXIS: usize` can call `values.sum([AXIS])` or `values.transpose([AXIS, 0])`.
+/// The axis of `concatenate` and `iota_nd` can use shape metadata. `argmax` accepts one signed integer literal
+/// (e.g., `-1` for the last axis) or a `usize` const parameter, removes that axis, and returns `i32` indices.
+/// The axis must be non-empty. Ties select the first maximum, and any NaN selects the first NaN.
 ///
 /// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and non-negative integer literals
 /// supports `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Casting a dimension first produces a signed
 /// 64-bit scalar array and then converts its element type. The target `usize` is available only for a dimension.
+///
+/// # Static Control Flow
+///
+/// Use `#[specialize]` on an `if` statement or a `let` binding initialized by an `if` expression to evaluate a static
+/// predicate once during tracing. Rust checks both branches, but only the selected branch emits operations or calls
+/// helpers. Use `#[unroll]` on a bounded `for` loop to trace its body once per iteration. For example, the following
+/// kernel sums a short vector with an optional bias:
+///
+/// ```rust,ignore
+/// use ryft::{Array, kernel};
+///
+/// #[kernel(requires = samples.shape()[0] == WIDTH)]
+/// fn total<const WIDTH: usize, const ADD_BIAS: usize>(
+///     #[input(data_type = F32, rank = 1)] samples: &Array,
+///     #[input(data_type = F32, rank = 0)] bias: &Array,
+///     #[output(data_type = F32, shape = [])] output: &mut Array,
+/// ) {
+///     #[specialize]
+///     let mut result = if ADD_BIAS == 1 { bias.load() } else { zeros::<f32>([]) };
+///
+///     #[unroll]
+///     for i in 0..WIDTH {
+///         result += samples.index(0, i).load();
+///     }
+///
+///     output.store(result);
+/// }
+/// ```
+///
+/// `total::<3, 0, _>(&samples, &bias)` still takes a bias argument. Its body contains three additions and no bias load.
+/// Both attributes accept [shape metadata](#shape-metadata), including indices of enclosing unrolled loops. An unrolled
+/// index is a `usize`. Use it directly in static selections or materialize it with `scalar::<T>(i)` for array
+/// arithmetic. A specialized initializer requires an `else` and an array result in each arm. Assignments to outer array
+/// locals persist. Keep scratch, views and copy tokens local to the branch or iteration that creates them.
+///
+/// A definition allows up to 1,024 entered iterations across all unrolled loops, including nested loops, inline
+/// helpers, and both branches of staged conditions. An unselected static branch or an empty unrolled loop uses none
+/// of this budget. Use a plain `for` loop to keep a larger computation compact.
 ///
 /// # Dot Products
 ///
@@ -393,8 +465,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 ///   - `contracting` pairs axes to sum over. The default is `([1], [0])`, even for higher ranks.
 ///   - `batch` pairs axes that must have equal extents and appear once in the output. The default is `([], [])`.
-///     Both options take two arrays of non-negative integer literals, one for each input. The output contains the
-///     batch axes in the specified order followed by the remaining axes of the left and then the right input.
+///     Both options take two arrays of axes, one for each input. With const parameters `K` and `N`, use
+///     `contracting = ([K], [N])`. The output contains the batch axes in the specified order followed by the remaining
+///     axes of the left and then the right input.
 ///   - `precision` is a Rust path convertible to `DotPrecision` (e.g., an input precision or an algorithm preset).
 ///     It controls how the contraction is computed. The optional type argument independently specifies the
 ///     accumulation and result element type. Each backend determines which configurations it can compile.
@@ -413,10 +486,25 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     empty axis fails.
 ///
 /// These views support `load`, `load_or`, `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`,
-/// `atomic_accumulate`, and `atomic_accumulate_where` under the original access and boundary rules. Declaring a view
-/// captures the reference, metadata and dynamic indices once. Reassigning an index local leaves the selection
-/// unchanged. The declaration itself accesses no storage. Later writes to the selected elements remain visible
-/// through the view.
+/// `atomic_accumulate`, `atomic_accumulate_where`, `window_mask`, and both arguments of `copy_to` under the original
+/// access and boundary rules. Declaring a view captures the reference, metadata and dynamic indices once. Reassigning
+/// an index local leaves the selection unchanged. The declaration itself accesses no storage. Later writes to the
+/// selected elements remain visible through the view.
+///
+/// `input.slice([0..2]).window_mask()` selects the first two entries of the validity mask for the current input
+/// window. If both entries are valid, `input.slice([0..2]).copy_to(buffer.slice([2..4])).wait();` copies those
+/// elements into scratch. The source and destination are evaluated once, in order. A copy can read a valid slice of
+/// a masked window, but fails verification if it could read padding. The destination must be writable. The copy clips
+/// writes to the valid part of a masked destination. Views of the same storage must be provably disjoint. A tile
+/// collection requires explicit tile indices and cannot be used as a whole reference for a mask or a copy.
+///
+/// To overlap independent work with a copy, bind `let token = source.copy_to(destination);` and issue `token.wait();`
+/// exactly once in the same region. A nested staged condition or loop cannot use the outer token, even inside a
+/// specialized branch or an unrolled loop. While the copy is outstanding, keep the source unchanged and leave the
+/// destination untouched. A staged region captures only its dependencies, including assignments and the references
+/// and indices behind any views it uses. A nearby `if` or `for` that uses independent data can run while the copy is
+/// outstanding or after the wait. The verifier still checks each access and each adapter determines which copies
+/// it can lower.
 ///
 /// To access fixed-size tiles at runtime positions, declare a tile view with `let tiles = source.tiles([4]).pad(0.0);`.
 /// A call to `tiles.load([i])` starts at element `4 * i` and fills missing elements with the padding literal. For
@@ -460,28 +548,53 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// reference as a projected array tracer. Generic capability bounds let a helper work both in the outer body and
 /// in nested conditions and loops.
 ///
-/// Return `Result<V, ProgramError>` for a single array or a flat tuple of arrays inside the `Result`. The macro
-/// propagates errors and checks that every result, including a discarded tuple member, is a live array in the current
-/// trace. A tuple assignment such as `(x, y) = combine(x, y);` evaluates the whole call before updating the distinct
-/// mutable locals. Use a `let` pattern to introduce new names. Tuple patterns are flat and accept at least two names
-/// or `_` placeholders.
+/// A standalone call such as `record(value);` can return `Result<(), ProgramError>` or `Result<V, ProgramError>`,
+/// with or without reference arguments. Use the call in an expression to keep a single array result. To return
+/// several arrays, wrap a flat tuple in the `Result`. A tuple assignment such as `(x, y) = combine(x, y);` evaluates
+/// the whole call before updating the distinct mutable locals. Use a `let` pattern to introduce new names. Even
+/// when discarding all the results, destructure the tuple explicitly, as in `let (_, _) = combine(x, y);`.
+/// The macro propagates errors and checks that every result, including each discarded array, is a live array in
+/// the current trace.
 ///
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
-/// two parameters and `&V` for the array value. A call with reference arguments used as a statement requires a
-/// `Result<(), ProgramError>`. To return arrays, use the call as an expression or a tuple initializer. Each borrow
-/// preserves the selected view and its access restrictions. Use `tile_load` and `tile_store` on borrowed tile views.
-/// Shared reads can overlap. If either borrow is mutable, views of the same storage must be provably disjoint.
-/// References and copy tokens cannot be returned.
+/// two parameters and `&V` for the array value. Each borrow preserves the selected view and its access restrictions.
+/// Use `tile_load` and `tile_store` on borrowed tile views. Shared reads can overlap. If either borrow is mutable,
+/// views of the same storage must be provably disjoint. References and copy tokens cannot be returned.
 ///
-/// Helpers execute trusted Rust code **while tracing**. Both branches of an `if` and the body of a zero-trip loop
-/// are traced. A host side effect in a helper therefore occurs even if the corresponding operations never execute.
-/// The usual initialization, effect and backend checks apply to the staged operations.
+/// Helpers execute trusted Rust code **while tracing**. Both branches of a staged `if` and the body of a staged
+/// zero-trip loop are traced. A host side effect in a helper can therefore occur even if the corresponding operations
+/// never execute. The usual initialization, effect and backend checks apply to the staged operations.
 ///
 /// The unqualified names `zeros`, `ones`, `full`, `scalar`, `iota`, `iota_nd`, `scratch`, `scratch_aligned`,
 /// `concatenate`, and `select` always select the built-ins. Use a qualified path such as `self::zeros(value)` for a
 /// helper with the same name or one hidden by a local binding. Rust resolves helper names, imports and module paths
 /// in the generated module. Calls on a receiver such as `value.exp()` use the corresponding built-in capability.
+///
+/// # Inline Helpers
+///
+/// Use `#[kernel(inline)]` to write a reusable function over staged arrays in kernel syntax. For example, the same
+/// butterfly computation can call this helper with `let (sum, difference) = combine(left.load(), right.load());`.
+///
+/// ```rust,ignore
+/// use ryft::{Array, kernel};
+///
+/// #[kernel(inline)]
+/// fn combine(left: &Array, right: &Array) -> (Array, Array) {
+///     (left + right, left - right)
+/// }
+/// ```
+///
+/// Declare one or more immutable `&Array` arguments without parameter annotations. Use a trailing expression that
+/// produces one `Array` or explicitly lists a flat tuple of arrays. The generated function takes its context from
+/// the first argument and adds operations directly to the current body, even inside a condition or loop. An inline
+/// helper has no independent definition or launch. The caller's grid, window mappings and target family still apply.
+///
+/// An inline helper can declare the same element type and size parameters as a kernel. Supply them in declaration
+/// order and let Rust infer the staging context and operation family. For example, call a helper declared with
+/// `<T: ArrayElement, const WIDTH: usize>` as `scale::<f32, 4, _, _>(values)`. The names `__KernelContext` and
+/// `__KernelExtension` are reserved for the inferred parameters. Use an ordinary Rust helper to run the same
+/// computation on eager arrays or to borrow a reference view.
 ///
 /// # Target-Specific Operations
 ///
@@ -489,8 +602,13 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// generates only `name::definition`, returning `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation
 /// and `#[cfg]` attributes apply to the module. Other function attributes apply to `definition`. A helper in that
 /// trace can bind `KernelOperation::Extension` through the context of its inputs. Verify the definition and pass it to
-/// a compiler that supports the family. The portable `KernelCall` interface accepts the default family only. For direct
-/// control over the call signature and tracing context, use `KernelDefinition::trace`.
+/// a compiler that supports the family. The portable `KernelCall` interface accepts the default family only.
+///
+/// For example, `ryft_mosaic::kernels::gpu` provides `nvfp4_matmul` and `tmem_matmul` for `GpuOperation`. Both helpers
+/// can trace inside staged conditions and loops. The compiler checks operation, region and device support separately.
+/// `tmem_matmul(left, right)` manages its tensor memory allocation and completion protocol within the call. Its
+/// native lowering requires the entry region of a kernel targeting a supported tensor memory architecture. Use
+/// `KernelDefinition::trace` for custom signatures and protocols that share resources across a larger computation.
 ///
 /// # Scalar Literals
 ///
@@ -534,14 +652,16 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// The macro reports independent signature and parameter errors together. It checks the grid against the parameters
 /// once the declarations are valid. Body bindings must be in scope. The macro checks built-in calls, and Rust resolves
-/// helper paths and checks their signatures. Body attributes, closures, computed callees and unbounded loops are
-/// unsupported. Macro invocations inside the body are also unsupported, including those inside type arguments.
-/// Rust resolves paths to types and constants during compilation.
+/// helper paths and checks their signatures. Only `#[specialize]` and `#[unroll]` are accepted as body attributes.
+/// Closures, computed callees, unbounded loops and macro invocations inside the body, including those inside type
+/// arguments, are unsupported. Rust resolves paths to types and constants during compilation.
 ///
 /// Building a definition can return a `KernelError` for incompatible types, invalid shape metadata, or a failure
 /// to trace the body. For example, the number of tile coordinates must equal the grid rank. The callable reports
 /// definition and invocation failures as `ProgramError`. Verification can impose further requirements on window
-/// coverage, initialization, and conflicting accesses before interpretation or compilation.
+/// coverage, initialization, and conflicting accesses before interpretation or compilation. Verification rejects a
+/// nested kernel call that survives in the body. Extract the shared arithmetic into a Rust or inline helper, or
+/// invoke the two kernels separately in the surrounding Rust function.
 ///
 /// # Kernel Namespace
 ///

@@ -6,8 +6,8 @@ use ryft_core::{
     InstructionId, Operation, ProgramError, ReferenceRead, ReferenceRoot, ReferenceView, TypeError,
 };
 use ryft_kernels::{
-    KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError, KernelMemoryError,
-    TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME,
+    ASYNC_COPY_OPERATION_NAME, KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError,
+    KernelMemoryError, KernelReferenceTarget, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME,
 };
 use ryft_macros::kernel;
 
@@ -202,6 +202,23 @@ fn short_tile(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
     dst.store([1], ones::<i32>([1]));
 }
 
+/// Copies a row into scratch, then splits it between two static views of the output.
+#[kernel(crate = "kernels_alias")]
+fn copy_slices(
+    #[input(data_type = I32, rank = 2)] input: &Array,
+    #[output(data_type = I32, shape = [4])] output: &mut Array,
+) {
+    let row = input.index(0, 1);
+    let staging = scratch_aligned::<i32>([4], 16);
+    let load = row.copy_to(staging);
+    load.wait();
+    let first = output.slice([0..2]);
+    let left = staging.slice([2..4]).copy_to(first);
+    let right = staging.slice([0..2]).copy_to(output.slice([2..4]));
+    right.wait();
+    left.wait();
+}
+
 #[test]
 fn test_update_cache() {
     let generated = update_cache::definition(
@@ -322,6 +339,217 @@ fn test_view_verification() {
     let matrix = ArrayType::new_static(DataType::I32, [2, 2]);
     let copy = copy_conflict::definition(&matrix, &matrix).unwrap();
     assert!(matches!(copy.validate_for_staging(), Err(KernelInitializationError::PendingCopyAccess { .. })));
+}
+
+#[test]
+fn test_copy_slices() {
+    let generated = copy_slices::definition(&ArrayType::new_static(DataType::I32, [2, 4])).unwrap();
+    let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
+        let context = references[0].context();
+        let staging = context.scratch::<i32>([4], 16)?;
+        let row = ReferenceView::new(references[0].clone())?.index(0, 1)?;
+        let load = context.async_copy(&row, &staging)?;
+        context.wait(&load)?;
+        let left =
+            context.async_copy(&staging.slice_ranges(&[Some(2..4)])?, &references[1].slice_ranges(&[Some(0..2)])?)?;
+        let right =
+            context.async_copy(&staging.slice_ranges(&[Some(0..2)])?, &references[1].slice_ranges(&[Some(2..4)])?)?;
+        context.wait(&right)?;
+        context.wait(&left)
+    })
+    .unwrap();
+    assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+    assert_eq!(generated.body().to_string(), explicit.body().to_string());
+    assert_eq!(generated.references(), explicit.references());
+    assert_eq!(generated.effects(), explicit.effects());
+    let input = Array::matrix(2, 4, (1i32..=8).collect()).unwrap();
+    let expected = Array::vector(vec![7i32, 8, 5, 6]).unwrap();
+    assert_eq!(copy_slices(&input), Ok(expected.clone()));
+    assert_eq!(explicit.interpret(vec![input], 1), Ok(vec![expected]));
+}
+
+#[test]
+fn test_copy_dynamic_indices() {
+    /// Two swaps make repeated or out-of-order evaluation of either selection visible.
+    #[kernel(crate = "kernels_alias")]
+    fn exchange(
+        #[inout(data_type = I32, rank = 0)] row: &mut Array,
+        #[input(data_type = I32, rank = 2)] source: &Array,
+        #[inout(data_type = I32, rank = 2)] destination: &mut Array,
+    ) {
+        let token = source
+            .dynamic_index(0, row.swap(1i32))
+            .slice([1..3])
+            .copy_to(destination.dynamic_index(0, row.swap(2i32)).slice([0..2]));
+        token.wait();
+    }
+
+    /// Captured row indices and roots are carried into a nested region even when their source bindings change.
+    #[kernel(crate = "kernels_alias")]
+    fn captured(
+        #[input(data_type = I32, rank = 0)] row: &Array,
+        #[input(data_type = I32, rank = 2)] source: &Array,
+        #[inout(data_type = I32, rank = 2)] destination: &mut Array,
+    ) {
+        let mut index = row.load();
+        let first = source.dynamic_index(0, index);
+        index += 1;
+        let second = destination.dynamic_index(0, index);
+        index += 1;
+        for i in 0..2 {
+            if i as i32 + 1 == index {
+                let token = first.slice([1..3]).copy_to(second.slice([0..2]));
+                token.wait();
+            }
+        }
+    }
+
+    let row = Array::scalar(0i32).unwrap();
+    let source = Array::matrix(3, 3, (1i32..=9).collect()).unwrap();
+    let destination = Array::matrix(3, 3, (10i32..=18).collect()).unwrap();
+    let expected = Array::matrix(3, 3, vec![10i32, 11, 12, 2, 3, 15, 16, 17, 18]).unwrap();
+    assert_eq!(exchange(&row, &source, &destination), Ok((Array::scalar(2i32).unwrap(), expected.clone())));
+    assert_eq!(captured(&row, &source, &destination), Ok(expected));
+}
+
+#[test]
+fn test_copy_overlap() {
+    /// The source remains readable until the wait, and the destination is readable after it.
+    #[kernel(crate = "kernels_alias")]
+    fn disjoint(
+        #[inout(data_type = I32, rank = 1)] data: &mut Array,
+        #[output(data_type = I32, shape = [2])] observed: &mut Array,
+    ) {
+        let left = data.slice([0..2]);
+        let right = data.slice([2..4]);
+        let token = left.copy_to(right);
+        let original = left.load();
+        token.wait();
+        observed.store(original + right.load());
+    }
+
+    /// The selected subranges have one element in common.
+    #[kernel(crate = "kernels_alias")]
+    fn overlapping(#[inout(data_type = I32, rank = 1)] data: &mut Array) {
+        let token = data.slice([0..2]).copy_to(data.slice([1..3]));
+        token.wait();
+    }
+
+    /// Distinct dynamic index operands do not establish disjointness.
+    #[kernel(crate = "kernels_alias")]
+    fn uncertain(#[inout(data_type = I32, rank = 1)] data: &mut Array) {
+        let token = data.dynamic_index(0, 0i32).copy_to(data.dynamic_index(0, 1i32));
+        token.wait();
+    }
+
+    let data = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
+    assert_eq!(
+        disjoint(&data),
+        Ok((Array::vector(vec![1i32, 2, 1, 2]).unwrap(), Array::vector(vec![2i32, 4]).unwrap())),
+    );
+    let vector = ArrayType::new_static(DataType::I32, [4]);
+    for definition in [overlapping::definition(&vector).unwrap(), uncertain::definition(&vector).unwrap()] {
+        let region = definition.body().entry_region_ref();
+        assert_eq!(
+            definition.validate_for_staging(),
+            Err(KernelInitializationError::OverlappingCopy { instruction: InstructionId::new(region.id(), 0) }),
+        );
+    }
+}
+
+#[test]
+fn test_copy_initialization() {
+    /// Completing one slice does not initialize its neighbors.
+    #[kernel(crate = "kernels_alias")]
+    fn partial(#[input(data_type = I32, rank = 1)] x: &Array, #[output(data_type = I32, shape = [3])] y: &mut Array) {
+        let token = x.copy_to(y.slice([1..3]));
+        token.wait();
+    }
+
+    /// A dynamic selection gets no definite coverage even for a constant index in a singleton dimension.
+    #[kernel(crate = "kernels_alias")]
+    fn dynamic(
+        #[input(data_type = I32, rank = 1)] x: &Array,
+        #[output(data_type = I32, shape = [1, 2])] y: &mut Array,
+    ) {
+        let token = x.copy_to(y.dynamic_index(0, 0i32));
+        token.wait();
+    }
+
+    /// Only initialized elements of a scratch allocation can be copied out of it.
+    #[kernel(crate = "kernels_alias")]
+    fn uninitialized(#[output(data_type = I32, shape = [2])] y: &mut Array) {
+        let x = scratch::<i32>([3]);
+        x.slice([0..2]).store(ones::<i32>([2]));
+        let token = x.slice([1..3]).copy_to(y);
+        token.wait();
+    }
+
+    let vector = ArrayType::new_static(DataType::I32, [2]);
+    for definition in [partial::definition(&vector).unwrap(), dynamic::definition(&vector).unwrap()] {
+        assert_eq!(definition.validate_for_staging(), Err(KernelInitializationError::IncompleteBody { parameter: 1 }));
+    }
+    let definition = uninitialized::definition().unwrap();
+    assert!(matches!(
+        definition.validate_for_staging(),
+        Err(KernelInitializationError::UninitializedRead { root: ReferenceRoot::Allocation { .. }, .. }),
+    ));
+}
+
+#[test]
+fn test_copy_masked_windows() {
+    /// The first element of both masked windows is valid.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn prefix(
+        #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] x: &Array,
+        #[output(data_type = I32, shape = [2], block = [1], index = [i])] y: &mut Array,
+    ) {
+        let token = x.slice([0..1]).copy_to(y);
+        token.wait();
+    }
+
+    /// Copying a source view that can include private padding is an unmasked read.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn suffix(
+        #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] x: &Array,
+        #[output(data_type = I32, shape = [2], block = [1], index = [i])] y: &mut Array,
+    ) {
+        let token = x.slice([1..2]).copy_to(y);
+        token.wait();
+    }
+
+    /// A dynamic selection requires the entire source window to be free of padding, even for a constant operand.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn dynamic(
+        #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] x: &Array,
+        #[output(data_type = I32, shape = [2], block = [1], index = [i])] y: &mut Array,
+    ) {
+        let token = x.dynamic_index(0, 0i32).copy_to(y.index(0, 0));
+        token.wait();
+    }
+
+    /// A wait publishes only valid elements of the destination window to the output.
+    #[kernel(crate = "kernels_alias", grid(i = 2))]
+    fn clipped(
+        #[input(data_type = I32, rank = 1, block = [2], index = [i])] x: &Array,
+        #[output(data_type = I32, shape = [3], block = [2], index = [i], boundary = masked)] y: &mut Array,
+    ) {
+        let token = x.copy_to(y.slice([..]));
+        token.wait();
+    }
+
+    let input = Array::vector(vec![1i32, 2, 3]).unwrap();
+    assert_eq!(prefix(&input), Ok(Array::vector(vec![1i32, 3]).unwrap()));
+    let vector = ArrayType::new_static(DataType::I32, [3]);
+    for invalid in [suffix::definition(&vector).unwrap(), dynamic::definition(&vector).unwrap()] {
+        assert_eq!(
+            invalid.validate_for_staging(),
+            Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
+                operation: ASYNC_COPY_OPERATION_NAME,
+            })),
+        );
+    }
+    assert_eq!(clipped(&Array::vector(vec![1i32, 2, 3, 4]).unwrap()), Ok(input));
 }
 
 #[test]

@@ -18,10 +18,9 @@ use ryft_core::{
 };
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
-use ryft_kernels::{
-    AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess,
-    ScratchOperation, WaitOperation,
-};
+#[cfg(feature = "mosaic-gpu")]
+use ryft_kernels::{AsyncCopyOperation, ScratchOperation, WaitOperation};
+use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_xla::{
     Array as XlaArray, CompilationOptions, CompiledKernel, DistributedKernel, DistributedKernelOptions,
@@ -372,6 +371,39 @@ fn attention_case() -> KernelCase {
     )
 }
 
+/// The same 18 original programs and argument shapes drive adapter admission and compiler-only checks.
+#[cfg(any(feature = "cutile", feature = "triton"))]
+fn macro_definitions() -> Vec<(&'static str, KernelDefinition)> {
+    let vector = |extent: usize| ArrayType::new_static(DataType::F32, [extent]);
+    let matrix = |rows: usize, columns: usize| ArrayType::new_static(DataType::F32, [rows, columns]);
+    vec![
+        ("vector_add", vector_add::definition(&vector(1003), &vector(1003)).unwrap()),
+        ("sum", sum::definition(&vector(257)).unwrap()),
+        ("matmul", matmul::definition(&matrix(33, 35), &matrix(35, 34)).unwrap()),
+        ("blocked_matmul", blocked_matmul::definition(&matrix(64, 96), &matrix(96, 32)).unwrap()),
+        ("masked_blocked_matmul", masked_blocked_matmul::definition(&matrix(33, 35), &matrix(35, 34)).unwrap()),
+        ("sum_and_difference", sum_and_difference::definition(&vector(256), &vector(256)).unwrap()),
+        ("add_in_place", add_in_place::definition(&vector(256), &vector(256)).unwrap()),
+        ("relu_in_place", relu_in_place::definition(&vector(256)).unwrap()),
+        ("double_in_place", double_in_place::definition(&vector(300)).unwrap()),
+        ("keep_weighted", keep_weighted::definition(&vector(256), &vector(256)).unwrap()),
+        ("extract_negatives", extract_negatives::definition(&vector(256)).unwrap()),
+        ("scratch_copy", scratch_copy::definition(&vector(67)).unwrap()),
+        ("async_copy", async_copy::definition(&vector(67)).unwrap()),
+        (
+            "gather_block",
+            gather_block::definition(&vector(512), &ArrayType::scalar(DataType::I32))
+                .unwrap()
+                .specialize_prefetch(&[Array::scalar(2i32).unwrap()])
+                .unwrap(),
+        ),
+        ("reverse_blocks", reverse_blocks::definition(&vector(384)).unwrap()),
+        ("parallel_sum", parallel_sum::definition(&vector(384), &ArrayType::scalar(DataType::F32)).unwrap()),
+        ("leading_columns", leading_columns::definition(&matrix(3, 4)).unwrap()),
+        ("nonpositive_exp_sum", nonpositive_exp_sum::definition(&vector(5)).unwrap()),
+    ]
+}
+
 /// One immutable source definition and independent scalar oracle shared by host and GPU verification.
 struct KernelCase {
     /// Human-readable diagnostic name.
@@ -386,7 +418,7 @@ struct KernelCase {
     /// Independent oracle for the single logical output.
     expected: Array,
 
-    /// The numerical contract for comparison with the interpreter and the completed cuTile result.
+    /// The numerical contract for comparison with the interpreter and completed device results.
     comparison: Comparison,
 }
 
@@ -399,6 +431,10 @@ enum Comparison {
     /// A reduction may return any NaN in positions where its oracle is NaN.
     #[cfg(feature = "cutile")]
     F32Reduction,
+
+    /// A finite exponential reduction with device-dependent last-bit rounding.
+    #[cfg(feature = "triton")]
+    ExponentialSum,
 
     /// The discriminating F32 dot fixtures can return their exact F32 or TF32 product on a device.
     DefaultDot,
@@ -431,12 +467,19 @@ impl KernelCase {
 }
 
 impl Comparison {
-    /// Checks finite elements and signed zeros bitwise, comparing a NaN by class only where the case allows it.
+    /// Checks the oracle bitwise unless the case allows a specific rounding or NaN representation difference.
     fn check(&self, name: &str, actual: &[u8], expected: &Array) {
         let bytes = expected.logical_bytes();
         assert_eq!(actual.len(), bytes.len(), "{name}");
         match self {
             Self::ExactBits => assert_eq!(actual, bytes.as_slice(), "{name}"),
+            #[cfg(feature = "triton")]
+            Self::ExponentialSum => {
+                let actual = f32::from_ne_bytes(actual.try_into().unwrap());
+                let expected = f32::from_ne_bytes(bytes.as_slice().try_into().unwrap());
+                // Allow four relative F32 epsilons for device exponential approximation and final rounding.
+                assert!((actual - expected).abs() <= 4.0 * f32::EPSILON * expected.abs(), "{name} got {actual}");
+            }
             Self::DefaultDot => {
                 // These fixtures contain one product of (1 + 2⁻¹²) and (1 + 2⁻¹³) per output.
                 // Both operands round to one under TF32. All other products are exactly zero.
@@ -469,8 +512,8 @@ impl Comparison {
     }
 }
 
-/// Exercises actual asynchronous global-to-scratch communication through canonical explicit builders.
-/// This case does not claim asynchronous syntax in the kernel macro.
+/// Explicitly stages the same copy at arbitrary rank for the Mosaic tensor memory accelerator fixtures.
+#[cfg(feature = "mosaic-gpu")]
 fn async_copy_case(shape: &[usize]) -> KernelCase {
     let elements = shape.iter().product();
     let input_type = ArrayType::new_static(DataType::F32, shape.to_vec());
@@ -550,6 +593,15 @@ fn kernel_cases() -> Vec<KernelCase> {
             }
         }
     }
+    // The periodic inputs above cancel exactly over 35 products. Exercise the same loop with nonzero results
+    // in all four output tiles and a distinctive contribution from each of the three final reduction entries.
+    let tail_left = (0..33 * 35).map(|index| (1 + index / 35) as f32).collect::<Vec<_>>();
+    let tail_right = (0..35 * 34)
+        .map(|index| (index % 34 + 1) as f32 * if index / 34 < 32 { 1.0 } else { (index / 34 - 30) as f32 })
+        .collect::<Vec<_>>();
+    let tail_expected = (0..33 * 34).map(|index| (41 * (index / 34 + 1) * (index % 34 + 1)) as f32).collect();
+    let copy_type = ArrayType::new_static(DataType::F32, [67]);
+    let data = (0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>();
     vec![
         vector,
         reduction,
@@ -559,7 +611,19 @@ fn kernel_cases() -> Vec<KernelCase> {
             vec![left, right],
             expected,
         ),
-        async_copy_case(&[67]),
+        KernelCase::from_f32(
+            "matmul_tail",
+            matmul::definition(&left_type, &right_type).unwrap(),
+            vec![tail_left, tail_right],
+            tail_expected,
+        ),
+        KernelCase::from_f32(
+            "scratch_copy",
+            scratch_copy::definition(&copy_type).unwrap(),
+            vec![data.clone()],
+            data.clone(),
+        ),
+        KernelCase::from_f32("async_copy", async_copy::definition(&copy_type).unwrap(), vec![data.clone()], data),
     ]
 }
 
@@ -676,11 +740,7 @@ fn test_generated_vector_cases() {
 
 #[test]
 fn test_macro_kernels_interpretation() {
-    for case in kernel_cases().into_iter().filter(|case| case.name != "async_copy").chain([
-        precision_case(),
-        highest_precision_case(),
-        batched_case(),
-    ]) {
+    for case in kernel_cases().into_iter().chain([precision_case(), highest_precision_case(), batched_case()]) {
         interpret_case(&case);
     }
 }
@@ -881,14 +941,28 @@ fn test_reverse_blocks() {
     assert_eq!(reverse_blocks(&Array::vector(input).unwrap()), Ok(Array::vector(expected).unwrap()));
 }
 
+/// Includes a nonzero initial value so overwriting the accumulator or contributing more than once is observable.
+fn parallel_sum_case(programs: usize) -> KernelCase {
+    // Retain the original three-block input. In the contention case every block contributes a positive sum.
+    let offset = if programs == 3 { 6.0 } else { 5.0 };
+    let input = (0..128 * programs).map(|index| (index % 13) as f32 - offset).collect::<Vec<_>>();
+    let expected = 10.0 + input.iter().sum::<f32>();
+    let vector = ArrayType::new_static(DataType::F32, [input.len()]);
+    KernelCase::from_f32(
+        "parallel_sum",
+        parallel_sum::definition(&vector, &ArrayType::scalar(DataType::F32)).unwrap(),
+        vec![input, vec![10.0]],
+        vec![expected],
+    )
+}
+
 #[test]
 fn test_parallel_sum() {
-    let input = (0..384).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
-    let expected = 10.0 + input.iter().sum::<f32>();
-    assert_eq!(
-        parallel_sum(&Array::vector(input).unwrap(), &Array::scalar(10.0f32).unwrap()),
-        Ok(Array::scalar(expected).unwrap()),
-    );
+    for programs in [3, 29] {
+        let case = parallel_sum_case(programs);
+        assert_eq!(parallel_sum(&case.inputs[0], &case.inputs[1]), Ok(case.expected.clone()));
+        interpret_case(&case);
+    }
 }
 
 #[test]
@@ -1759,6 +1833,27 @@ mod gpu {
     }
 
     #[test]
+    fn test_parallel_sum_on_cuda() {
+        if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut executed = false;
+        test_for_each_platform!(|_plugin, client, platform| {
+            if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
+                for programs in [3, 29] {
+                    for _ in 0..3 {
+                        let case = parallel_sum_case(programs);
+                        let expected = case.expected.elements::<f32>().unwrap();
+                        assert_eq!(execute_case(client, case, MosaicOptions::default()).unwrap(), expected);
+                    }
+                }
+                executed = true;
+            }
+        });
+        assert!(executed, "enabled Mosaic atomic qualification did not execute CUDA");
+    }
+
+    #[test]
     #[ignore = "device assertion failure must run in a separate process after positive GPU tests"]
     fn test_assertion_failure_on_cuda() {
         assert_eq!(env::var("RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE").as_deref(), Ok("1"));
@@ -1999,14 +2094,6 @@ mod cutile {
         Ok(())
     }
 
-    /// Uses a sequential grid for the contraction. The macro's general loop decodes its signed counter as a
-    /// dimension, which needs a runtime check on the current cuTile path.
-    fn masked_matmul_case(mut case: KernelCase) -> KernelCase {
-        case.definition =
-            masked_blocked_matmul::definition(&case.inputs[0].r#type(), &case.inputs[1].r#type()).unwrap();
-        case
-    }
-
     /// Selects the pinned CUDA platform explicitly; an enabled GPU request cannot pass without executing it.
     fn run(name: &str, repeated_input: bool) {
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
@@ -2021,9 +2108,14 @@ mod cutile {
                 } else if name == "batched_vector_add" {
                     batched_case()
                 } else if name == "matmul_precision" {
-                    masked_matmul_case(precision_case())
-                } else if name == "matmul" {
-                    masked_matmul_case(kernel_cases().into_iter().find(|case| case.name == name).unwrap())
+                    precision_case()
+                } else if name == "masked_blocked_matmul" {
+                    // Exercise the sequential contraction grid with the same nonzero edge tiles as the tiled loop.
+                    let mut case = kernel_cases().into_iter().find(|case| case.name == "matmul_tail").unwrap();
+                    case.name = "masked_blocked_matmul";
+                    case.definition =
+                        masked_blocked_matmul::definition(&case.inputs[0].r#type(), &case.inputs[1].r#type()).unwrap();
+                    case
                 } else {
                     kernel_cases().into_iter().find(|case| case.name == name).unwrap()
                 };
@@ -2075,6 +2167,22 @@ mod cutile {
     #[test]
     fn test_matmul_on_cuda() {
         run("matmul", false);
+        run("matmul_tail", false);
+    }
+
+    #[test]
+    fn test_masked_blocked_matmul_on_cuda() {
+        run("masked_blocked_matmul", false);
+    }
+
+    #[test]
+    fn test_scratch_copy_on_cuda() {
+        run("scratch_copy", false);
+    }
+
+    #[test]
+    fn test_async_copy_on_cuda() {
+        run("async_copy", false);
     }
 
     #[test]
@@ -2660,13 +2768,15 @@ mod cutile {
         let compiler = Compiler::new(PathBuf::from(tileiras));
         let target = Target::new(12, 1).unwrap();
         let mut cases = typed_cases();
-        cases.push(masked_matmul_case(precision_case()));
-        for case in cases {
-            let verified = case.definition.verify().unwrap();
-            verified
+        cases.push(precision_case());
+        let typed = cases.into_iter().map(|case| (case.name, case.definition));
+        for (name, definition) in macro_definitions().into_iter().chain(typed) {
+            definition
+                .verify()
+                .unwrap()
                 .compile(&compiler, &target, &CuTileOptions::default(), &KernelSchedule::default())
-                .unwrap_or_else(|error| panic!("cuTile compilation of {} failed: {error}", case.name));
-            eprintln!("cuTile compiled {}", case.name);
+                .unwrap_or_else(|error| panic!("cuTile compilation of {name} failed with {error}"));
+            eprintln!("cuTile compiled {name}");
         }
     }
 
@@ -3279,9 +3389,20 @@ mod triton {
     }
 
     /// Compiles the unchanged portable definition, disables its compiler, and executes a fresh-session reload.
-    fn execute_case(client: &'static crate::Client<'static>, case: KernelCase) {
-        interpret_case(&case);
-        let semantic = case.definition.semantic_key().unwrap();
+    fn execute_case(
+        client: &'static crate::Client<'static>,
+        name: &str,
+        definition: &KernelDefinition,
+        arguments: &[Array],
+        expected: &[Array],
+        comparison: Comparison,
+    ) {
+        let interpreted = definition.interpret(arguments.to_vec(), 1024).unwrap();
+        assert_eq!(interpreted.len(), expected.len(), "{name}");
+        for (output, expected) in interpreted.iter().zip(expected) {
+            comparison.check(name, &output.logical_bytes(), expected);
+        }
+        let semantic = definition.semantic_key().unwrap();
         let cancellation = Arc::new(AtomicBool::new(false));
         let compiler = Compiler::new().with_cancellation(cancellation.clone());
         let binding = KernelCompilerBinding::new(
@@ -3303,11 +3424,9 @@ mod triton {
         // capture.
         let producer = unsafe { kernel_session(client) }.unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-            |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
-            },
+            |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(stage_kernel(inputs[0].context(), definition, &inputs)?),
             vec![],
-            case.definition.operation().input_types(),
+            definition.operation().input_types(),
             CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )
         .unwrap();
@@ -3320,8 +3439,7 @@ mod triton {
         let runtime = session.clone();
         let restored = runtime.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
-        let inputs = case
-            .inputs
+        let inputs = arguments
             .iter()
             .map(|array| {
                 XlaArray::from_host_buffer(
@@ -3336,23 +3454,22 @@ mod triton {
             .collect::<Vec<_>>();
         for _ in 0..3 {
             let outputs = executable.execute(&runtime, inputs.iter().cloned().map(Value::Array).collect()).unwrap();
-            let Value::Array(output) = &outputs[0] else { panic!("expected array output") };
-            let bytes = output
-                .device_shard(device.id().unwrap())
-                .unwrap()
-                .buffer()
-                .unwrap()
-                .copy_to_host(None)
-                .unwrap()
-                .r#await()
-                .unwrap();
-            let values = bytes
-                .chunks_exact(size_of::<f32>())
-                .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-                .collect::<Vec<_>>();
-            assert_eq!(values, case.expected.elements::<f32>().unwrap(), "{}", case.name);
+            assert_eq!(outputs.len(), expected.len(), "{name}");
+            for (output, expected) in outputs.iter().zip(expected) {
+                let Value::Array(output) = output else { panic!("expected array output") };
+                let bytes = output
+                    .device_shard(device.id().unwrap())
+                    .unwrap()
+                    .buffer()
+                    .unwrap()
+                    .copy_to_host(None)
+                    .unwrap()
+                    .r#await()
+                    .unwrap();
+                comparison.check(name, &bytes, expected);
+            }
         }
-        for (input, expected) in inputs.iter().zip(&case.inputs) {
+        for (input, expected) in inputs.iter().zip(arguments) {
             let bytes = input
                 .device_shard(device.id().unwrap())
                 .unwrap()
@@ -3364,8 +3481,26 @@ mod triton {
                 .unwrap();
             assert_eq!(bytes, expected.logical_bytes());
         }
-        assert_eq!(case.definition.semantic_key().unwrap(), semantic);
-        eprintln!("Triton {}: exact output, unchanged inputs, compiler-disabled reload", case.name);
+        assert_eq!(definition.semantic_key().unwrap(), semantic);
+        eprintln!("Triton {name} matched its oracle and preserved inputs after reload");
+    }
+
+    #[test]
+    fn test_compiler_on_cuda() {
+        if env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let compiler = Compiler::new();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        for (name, definition) in macro_definitions() {
+            let compiled = definition
+                .verify()
+                .unwrap()
+                .compile(&compiler, &target, &TritonOptions::default(), &KernelSchedule::default())
+                .unwrap_or_else(|error| panic!("Triton compilation of {name} failed with {error}"));
+            assert_eq!(compiled.semantic_key(), definition.semantic_key().unwrap());
+            eprintln!("Triton compiled {name}");
+        }
     }
 
     /// Exercises the production adapter's complete HSACO path without loading HIP or requiring an AMD device.
@@ -3412,8 +3547,8 @@ mod triton {
     }
 
     #[test]
-    fn test_unsupported_scratch() {
-        let case = async_copy_case(&[67]);
+    fn test_scratch_budget() {
+        let case = kernel_cases().into_iter().find(|case| case.name == "async_copy").unwrap();
         let verified = case.definition.verify().unwrap();
         let compiler = Compiler::new();
         assert!(matches!(
@@ -3421,10 +3556,10 @@ mod triton {
                 &verified,
                 &Target::Cuda { major: 12, minor: 1 },
                 &TritonOptions::default(),
-                &KernelSchedule::default(),
+                &KernelSchedule::new().with_maximum_scratch_bytes(0),
             ),
             Err(KernelCompilationError::Unsupported { operation: "scratch", requested, .. })
-                if requested == "operation is outside the portable Triton subset",
+                if requested == "aligned allocations exceed the scratch budget",
         ));
     }
 
@@ -3453,12 +3588,56 @@ mod triton {
         let mut executed = false;
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
-                for case in kernel_cases().into_iter().filter(|case| case.name != "async_copy").chain([
-                    precision_case(),
-                    highest_precision_case(),
-                    batched_case(),
-                ]) {
-                    execute_case(client, case);
+                for case in
+                    kernel_cases().into_iter().chain([precision_case(), highest_precision_case(), batched_case()])
+                {
+                    execute_case(
+                        client,
+                        case.name,
+                        &case.definition,
+                        &case.inputs,
+                        &[case.expected],
+                        Comparison::ExactBits,
+                    );
+                }
+                let vector = ArrayType::new_static(DataType::F32, [256]);
+                let swap = extract_negatives::definition(&vector).unwrap();
+                for values in [
+                    (0..256).map(|index| (index % 9) as f32 - 4.0).collect::<Vec<_>>(),
+                    vec![-2.0; 256],
+                    vec![3.0; 256],
+                ] {
+                    let kept = values.iter().map(|value| value.max(0.0)).collect::<Vec<_>>();
+                    let negatives = values.iter().map(|value| value.min(0.0)).collect::<Vec<_>>();
+                    execute_case(
+                        client,
+                        "extract_negatives",
+                        &swap,
+                        &[Array::vector(values).unwrap()],
+                        &[Array::vector(kept).unwrap(), Array::vector(negatives).unwrap()],
+                        Comparison::ExactBits,
+                    );
+                }
+                for (values, expected, comparison) in [
+                    (vec![0.0f32, 1.5, f32::NEG_INFINITY, -0.0, 2.0], 2.0f32, Comparison::ExactBits),
+                    // Both small addends together change the final rounded sum.
+                    (vec![0.0, -17.0, -17.0], f32::from_bits(1.0f32.to_bits() + 1), Comparison::ExactBits),
+                    (
+                        vec![f32::NAN, -1.0, f32::INFINITY, -2.0, -0.0, 3.0, f32::NEG_INFINITY, 0.0],
+                        (2.0 + (-1.0f64).exp() + (-2.0f64).exp()) as f32,
+                        Comparison::ExponentialSum,
+                    ),
+                ] {
+                    let input = Array::vector(values).unwrap();
+                    let definition = nonpositive_exp_sum::definition(&input.r#type()).unwrap();
+                    execute_case(
+                        client,
+                        "nonpositive_exp_sum",
+                        &definition,
+                        &[input],
+                        &[Array::scalar(expected).unwrap()],
+                        comparison,
+                    );
                 }
                 executed = true;
             }
@@ -3501,10 +3680,10 @@ mod triton {
     }
 }
 
-/// Records which macro kernels each compiler adapter admits and lowers for a CUDA 12.1 target, as far as this is
-/// possible without a GPU or a native compiler invocation.
+/// Verifies lowering for CUDA compute capability 12.1 without requiring a GPU or invoking a native compiler.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod adapters {
+    use std::num::NonZeroUsize;
     use std::path::PathBuf;
 
     use pretty_assertions::assert_eq;
@@ -3512,8 +3691,13 @@ mod adapters {
     use ryft_kernels::{
         KernelCompilationError, KernelCompiler, KernelInitializationError, KernelSchedule, VerifiedKernel,
     };
-    use ryft_mosaic::kernels::gpu::{Compiler as MosaicCompiler, Options as MosaicOptions, Target as MosaicTarget};
-    use ryft_triton::kernels::{Compiler as TritonCompiler, Options as TritonOptions, Target as TritonTarget};
+    use ryft_mlir::DialectHandle;
+    use ryft_mosaic::kernels::gpu::{
+        Compiler as MosaicCompiler, Error as MosaicError, Options as MosaicOptions, Target as MosaicTarget,
+    };
+    use ryft_triton::kernels::{
+        Compiler as TritonCompiler, Error as TritonError, Options as TritonOptions, Target as TritonTarget,
+    };
 
     use super::*;
 
@@ -3521,96 +3705,70 @@ mod adapters {
     /// before it probes the compiler installation, so failing to find this executable means that lowering succeeded.
     const MISSING_TILEIRAS: &str = "/nonexistent/ryft/tileiras";
 
-    /// Admits a kernel through Mosaic GPU, builds and verifies its MLIR module, and serializes the module into the
-    /// bytes that XLA compiles. Returns `lowers` when every step succeeds and the debug rendering of the first error
-    /// otherwise.
-    fn mosaic(kernel: &VerifiedKernel<'_>) -> String {
+    /// Verifies the complete Mosaic module before serialization for XLA.
+    fn check_mosaic(name: &str, kernel: &VerifiedKernel<'_>) {
         let target = MosaicTarget::new(12, 1).unwrap();
         let options = MosaicOptions::default();
         let schedule = KernelSchedule::default();
-        if let Err(error) = MosaicCompiler.admit(kernel, &target, &options, &schedule) {
-            return format!("{error:?}");
-        }
+        MosaicCompiler
+            .admit(kernel, &target, &options, &schedule)
+            .unwrap_or_else(|error| panic!("{name} {error}"));
         let context = ryft_mlir::Context::new();
-        match MosaicCompiler.module(&context, kernel, &target, &options, &schedule) {
-            Ok(module) => assert_eq!(module.verify(), Ok(true)),
-            Err(error) => return format!("module: {error:?}"),
-        }
-        match MosaicCompiler.compile(kernel, &target, &options, &schedule) {
-            Ok(_) => "lowers".into(),
-            Err(error) => format!("compile: {error:?}"),
-        }
+        let module = MosaicCompiler.module(&context, kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(module.verify(), Ok(true), "{name}");
+        MosaicCompiler
+            .compile(kernel, &target, &options, &schedule)
+            .unwrap_or_else(|error| panic!("{name} {error}"));
     }
 
-    /// Admits a kernel through Triton, which lowers it to a verified Triton MLIR module and only then checks that the
-    /// linked native archive includes the CUDA compiler. Returns `lowers` when admission succeeds or fails only because
-    /// that compiler is not linked (e.g., on hosts without CUDA), and the debug rendering of its error otherwise.
-    fn triton(kernel: &VerifiedKernel<'_>) -> String {
+    /// Outcome of probing Triton admission for one verified definition.
+    #[derive(Debug)]
+    enum TritonResult {
+        MissingBarrier,
+        Lowered,
+        Admitted,
+    }
+
+    /// Triton checks native compiler availability after verifying the module. A missing barrier dialect fails
+    /// earlier and prevents lowering the masked swap even when only inspecting its IR.
+    fn check_triton(name: &str, kernel: &VerifiedKernel<'_>) -> TritonResult {
         let target = TritonTarget::Cuda { major: 12, minor: 1 };
-        match TritonCompiler::new().admit(kernel, &target, &TritonOptions::default(), &KernelSchedule::default()) {
-            Ok(()) => "lowers".into(),
-            Err(KernelCompilationError::Unavailable { message })
-                if message == "linked native archive does not include the requested Triton compiler target" =>
-            {
-                "lowers".into()
+        let result =
+            TritonCompiler::new().admit(kernel, &target, &TritonOptions::default(), &KernelSchedule::default());
+        if name == "extract_negatives" && DialectHandle::triton_ttg().is_err() {
+            assert!(matches!(
+                result,
+                Err(KernelCompilationError::Unsupported { operation: "masked_swap", requested, .. })
+                    if requested == "the linked native archive lacks TritonGPU barriers"
+            ));
+            return TritonResult::MissingBarrier;
+        }
+        match result {
+            Ok(()) => TritonResult::Admitted,
+            Err(KernelCompilationError::Unavailable { message }) => {
+                assert_eq!(message, "linked native archive does not include the requested Triton compiler target");
+                TritonResult::Lowered
             }
-            Err(error) => format!("{error:?}"),
+            Err(error) => panic!("Triton {name} {error}"),
         }
     }
 
-    /// Admits a kernel through cuTile with [`MISSING_TILEIRAS`]. Returns `lowers` when admission fails only because that
-    /// executable cannot be launched, and the debug rendering of its error otherwise.
-    fn cutile(kernel: &VerifiedKernel<'_>) -> String {
+    /// Only the expected compiler probe failure proves that this invocation finished lowering the original case.
+    fn check_cutile(name: &str, kernel: &VerifiedKernel<'_>) {
         let target = CuTileTarget::new(12, 1).unwrap();
         let compiler = CuTileCompiler::new(PathBuf::from(MISSING_TILEIRAS));
-        match compiler.admit(kernel, &target, &CuTileOptions::default(), &KernelSchedule::default()) {
-            Ok(()) => "lowers".into(),
-            Err(KernelCompilationError::Unavailable { message })
-                if message.starts_with(&format!("`{MISSING_TILEIRAS}`:")) =>
-            {
-                "lowers".into()
-            }
-            Err(error) => format!("{error:?}"),
-        }
-    }
-
-    /// Builds the definition of every macro kernel of this file that is reachable from this module, for small
-    /// argument types that the host interpretation tests also use.
-    fn definitions() -> Vec<(&'static str, KernelDefinition)> {
-        let vector = |extent: usize| ArrayType::new_static(DataType::F32, [extent]);
-        let matrix = |rows: usize, columns: usize| ArrayType::new_static(DataType::F32, [rows, columns]);
-        vec![
-            ("vector_add", vector_add::definition(&vector(1003), &vector(1003)).unwrap()),
-            ("sum", sum::definition(&vector(257)).unwrap()),
-            ("matmul", matmul::definition(&matrix(33, 35), &matrix(35, 34)).unwrap()),
-            ("blocked_matmul", blocked_matmul::definition(&matrix(64, 96), &matrix(96, 32)).unwrap()),
-            ("masked_blocked_matmul", masked_blocked_matmul::definition(&matrix(33, 35), &matrix(35, 34)).unwrap()),
-            ("sum_and_difference", sum_and_difference::definition(&vector(256), &vector(256)).unwrap()),
-            ("add_in_place", add_in_place::definition(&vector(256), &vector(256)).unwrap()),
-            ("relu_in_place", relu_in_place::definition(&vector(256)).unwrap()),
-            ("double_in_place", double_in_place::definition(&vector(300)).unwrap()),
-            ("keep_weighted", keep_weighted::definition(&vector(256), &vector(256)).unwrap()),
-            ("extract_negatives", extract_negatives::definition(&vector(256)).unwrap()),
-            ("scratch_copy", scratch_copy::definition(&vector(67)).unwrap()),
-            ("async_copy", async_copy::definition(&vector(67)).unwrap()),
-            (
-                "gather_block",
-                gather_block::definition(&vector(512), &ArrayType::scalar(DataType::I32))
-                    .unwrap()
-                    .specialize_prefetch(&[Array::scalar(2i32).unwrap()])
-                    .unwrap(),
-            ),
-            ("reverse_blocks", reverse_blocks::definition(&vector(384)).unwrap()),
-            ("parallel_sum", parallel_sum::definition(&vector(384), &ArrayType::scalar(DataType::F32)).unwrap()),
-            ("leading_columns", leading_columns::definition(&matrix(3, 4)).unwrap()),
-            ("nonpositive_exp_sum", nonpositive_exp_sum::definition(&vector(5)).unwrap()),
-        ]
+        let result = compiler.admit(kernel, &target, &CuTileOptions::default(), &KernelSchedule::default());
+        assert!(
+            matches!(&result, Err(KernelCompilationError::Unavailable { message })
+                if message.starts_with(&format!("`{MISSING_TILEIRAS}`:"))),
+            "cuTile {name} {result:?}",
+        );
     }
 
     #[test]
     fn test_adapter_admission() {
         // Verification requires every prefetched scalar to be specialized into a constant first, so no adapter
-        // receives a runtime prefetch, and `definitions` specializes `gather_block` to the block index 2.
+        // receives a runtime prefetch, and `macro_definitions` specializes `gather_block` to the block index 2.
         let definition =
             gather_block::definition(&ArrayType::new_static(DataType::F32, [512]), &ArrayType::scalar(DataType::I32))
                 .unwrap();
@@ -3619,99 +3777,109 @@ mod adapters {
             Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" }),
         ));
 
-        // Columns are Mosaic GPU, Triton, and cuTile, and every rejection is the debug rendering of its error.
-        let lowers = || "lowers".to_owned();
-        let mosaic_unsupported = |operation: &str| {
-            format!(
-                "Unsupported {{ owner: \"ryft_mosaic::kernels::gpu\", operation: {operation:?}, \
-                 requested: \"operation has no baseline GPU lowering\", capability: \"Mosaic GPU lowering\" }}",
-            )
+        let definitions = macro_definitions();
+        assert_eq!(definitions.len(), 18);
+        let mut triton_lowered = 0;
+        let mut triton_admitted = 0;
+        for (name, definition) in &definitions {
+            let kernel = definition.verify().unwrap_or_else(|error| panic!("{name} {error}"));
+            check_mosaic(name, &kernel);
+            check_cutile(name, &kernel);
+            let triton = check_triton(name, &kernel);
+            triton_lowered += usize::from(!matches!(triton, TritonResult::MissingBarrier));
+            triton_admitted += usize::from(matches!(triton, TritonResult::Admitted));
+            eprintln!("{name} admitted and serialized by Mosaic GPU, lowered by cuTile, Triton {triton:?}");
+        }
+
+        let barriers = DialectHandle::triton_ttg().is_ok();
+        let lowered = definitions.len() * 2 + triton_lowered;
+        assert_eq!(lowered, if barriers || triton_admitted > 0 { 54 } else { 53 });
+        assert!(triton_admitted == 0 || triton_admitted == definitions.len());
+        eprintln!("Mosaic GPU admitted 18, cuTile admitted 0 with missing tileiras, Triton admitted {triton_admitted}");
+        eprintln!("{lowered}/54 verified lowerings for CUDA compute capability 12.1");
+
+        // The device precision fixture uses the same loop with a contraction width of one.
+        let case = precision_case();
+        check_cutile(case.name, &case.definition.verify().unwrap());
+    }
+
+    #[test]
+    fn test_kernel_schedule() {
+        /// The tile width determines the program and is independent of the compiler's pipeline depth.
+        #[kernel(requires = left.shape()[0] == right.shape()[0])]
+        fn tiled_add<const WIDTH: usize>(
+            #[input(data_type = F32, rank = 1)] left: &Array,
+            #[input(data_type = F32, rank = 1)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)] output: &mut Array,
+        ) {
+            let [block] = output.tile_index();
+            let left_tiles = left.tiles([WIDTH]).pad(0.0);
+            let right_tiles = right.tiles([WIDTH]).pad(0.0);
+            output.store(left_tiles.load([block]) + right_tiles.load([block]));
+        }
+
+        /// Requests a specific stage count and allows up to 4 KiB of scratch storage.
+        const fn schedule(stages: NonZeroUsize) -> KernelSchedule {
+            KernelSchedule::new().with_pipeline_stages(stages).with_maximum_scratch_bytes(4096)
+        }
+
+        let vector = ArrayType::new_static(DataType::F32, [1003]);
+        let definition = tiled_add::definition::<256>(&vector, &vector).unwrap();
+        let key = definition.semantic_key().unwrap();
+        assert_eq!(key, vector_add::definition(&vector, &vector).unwrap().semantic_key().unwrap());
+        assert_ne!(key, tiled_add::definition::<128>(&vector, &vector).unwrap().semantic_key().unwrap());
+        let kernel = definition.verify().unwrap();
+        let one = schedule(NonZeroUsize::new(1).unwrap());
+        let eight = schedule(NonZeroUsize::new(8).unwrap());
+        let buffered = one.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+
+        // Mosaic records the stage count and ignores a buffering hint.
+        let target = MosaicTarget::new(12, 1).unwrap();
+        let options = MosaicOptions::default();
+        let configuration = |schedule| {
+            <MosaicCompiler as KernelCompiler>::configuration_key(&MosaicCompiler, &target, &options, schedule).unwrap()
         };
-        let triton_unsupported = |operation: &str, requested: &str| {
-            format!(
-                "Unsupported {{ owner: \"ryft_triton::kernels\", operation: {operation:?}, requested: {requested:?}, \
-                 capability: \"direct Triton lowering\" }}",
-            )
-        };
-        let cutile_unsupported = |operation: &str, requested: &str| {
-            format!(
-                "Unsupported {{ owner: \"ryft_cuda::kernels::cutile\", operation: {operation:?}, \
-                 requested: {requested:?}, capability: \"cuTile lowering\" }}",
-            )
-        };
-        // Triton orders no global memory access across the threads of one program without a CTA barrier, which
-        // ryft-mlir does not expose. It therefore keeps the carried output blocks of the blocked products in SSA
-        // values that it stores once, and it rejects the old values of the swap of `extract_negatives` because they
-        // are read from a read-write parameter and reach the store of another one.
-        let expected = vec![
-            ("vector_add", [lowers(), lowers(), lowers()]),
-            ("sum", [lowers(), lowers(), lowers()]),
-            (
-                "matmul",
-                [
-                    lowers(),
-                    lowers(),
-                    cutile_unsupported(
-                        "dimension_from_scalar",
-                        "checked dimension decoding requires a qualified failure path",
-                    ),
-                ],
-            ),
-            ("blocked_matmul", [lowers(), lowers(), lowers()]),
-            ("masked_blocked_matmul", [lowers(), lowers(), lowers()]),
-            ("sum_and_difference", [lowers(), lowers(), lowers()]),
-            ("add_in_place", [lowers(), lowers(), lowers()]),
-            ("relu_in_place", [lowers(), lowers(), lowers()]),
-            ("double_in_place", [lowers(), lowers(), lowers()]),
-            ("keep_weighted", [lowers(), lowers(), lowers()]),
-            (
-                "extract_negatives",
-                [
-                    lowers(),
-                    triton_unsupported(
-                        "reference_write",
-                        "values read from a read-write parameter may reach memory only elementwise through its own \
-                         write",
-                    ),
-                    lowers(),
-                ],
-            ),
-            (
-                "scratch_copy",
-                [
-                    lowers(),
-                    triton_unsupported("scratch", "operation is outside the portable Triton subset"),
-                    cutile_unsupported("scratch", "operation is outside the portable cuTile subset"),
-                ],
-            ),
-            (
-                "async_copy",
-                [
-                    lowers(),
-                    triton_unsupported("scratch", "operation is outside the portable Triton subset"),
-                    cutile_unsupported("scratch", "operation is outside the portable cuTile subset"),
-                ],
-            ),
-            ("gather_block", [lowers(), lowers(), lowers()]),
-            ("reverse_blocks", [lowers(), lowers(), lowers()]),
-            ("parallel_sum", [mosaic_unsupported("reference_atomic_add_update"), lowers(), lowers()]),
-            ("leading_columns", [lowers(), lowers(), lowers()]),
-            (
-                "nonpositive_exp_sum",
-                [
-                    lowers(),
-                    triton_unsupported("exp", "array operation or geometry is outside the portable Triton subset"),
-                    lowers(),
-                ],
-            ),
-        ];
-        let actual = definitions()
-            .iter()
-            .map(|(name, definition)| {
-                let kernel = definition.verify().unwrap();
-                (*name, [mosaic(&kernel), triton(&kernel), cutile(&kernel)])
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(actual, expected);
+        assert_ne!(configuration(&one), configuration(&eight));
+        assert_eq!(configuration(&one), configuration(&buffered));
+        for schedule in [&one, &eight] {
+            let compiled = MosaicCompiler.compile(&kernel, &target, &options, schedule).unwrap();
+            assert!(compiled.shared_memory_bytes() <= schedule.maximum_scratch_bytes().unwrap());
+        }
+        let zero = one.with_maximum_scratch_bytes(0);
+        assert!(matches!(
+            MosaicCompiler.compile(&kernel, &target, &options, &zero),
+            Err(KernelCompilationError::Compiler(MosaicError::SharedMemory { required: 16, maximum: 0 })),
+        ));
+
+        // Triton lowers both endpoint schedules before probing the native target. Invalid schedules fail
+        // independently of that target's availability.
+        let target = TritonTarget::Cuda { major: 12, minor: 1 };
+        let triton = TritonCompiler::new();
+        let options = TritonOptions::default();
+        for schedule in [&one, &eight] {
+            match triton.admit(&kernel, &target, &options, schedule) {
+                Ok(()) => {}
+                Err(KernelCompilationError::Unavailable { message }) => {
+                    assert_eq!(message, "linked native archive does not include the requested Triton compiler target");
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        for invalid in [schedule(NonZeroUsize::new(9).unwrap()), buffered] {
+            assert!(matches!(
+                triton.configuration_key(&target, &options, &invalid),
+                Err(KernelCompilationError::Compiler(TritonError::Invalid { message }))
+                    if message == "Triton supports at most eight pipeline stages and no buffering-depth override",
+            ));
+        }
+
+        // cuTile cannot guarantee a maximum scratch allocation, including an explicit zero limit.
+        let compiler = CuTileCompiler::new(PathBuf::from(MISSING_TILEIRAS));
+        assert!(matches!(
+            compiler.admit(&kernel, &CuTileTarget::new(12, 1).unwrap(), &CuTileOptions::default(), &zero),
+            Err(KernelCompilationError::Unsupported { operation: "kernel_call", requested, .. })
+                if requested == "cuTile does not expose a validated compiler scratch-memory bound",
+        ));
+        assert_eq!(definition.semantic_key().unwrap(), key);
     }
 }

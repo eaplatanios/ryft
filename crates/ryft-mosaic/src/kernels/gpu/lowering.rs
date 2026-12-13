@@ -12,6 +12,10 @@
 //! [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) stores that same validity predicate for every element of
 //! an ordinary memory view without accessing the view.
 //!
+//! An atomic addition requires a whole, naturally aligned global F32 scalar with exclusive atomic access.
+//! Thread zero in the first block of each program issues the update once, even when two blocks execute the
+//! same program. The other threads participate in the barrier before the update's shared storage can be reused.
+//!
 //! The host rejects an in-bounds tile load whose window leaves its source view and any tile load whose window limit
 //! exceeds the canonical dimension width, and the native module cannot report such a failure at run time. Admission
 //! therefore requires the start bounds of every tile load to rule it out, so an admitted in-bounds load reads only
@@ -27,8 +31,8 @@ use ryft_core::{
     ReferenceTransform, RegionRef, Typed, ValueId, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
-    GridExecution, KernelExtension, KernelOperation, KernelSchedule, TILE_LOAD_OPERATION_NAME, TileLoadWindowError,
-    VerifiedKernel,
+    BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule,
+    TILE_LOAD_OPERATION_NAME, TileLoadWindowError, VerifiedKernel,
 };
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvvm, scf};
 use ryft_mlir::{
@@ -216,6 +220,38 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             block.append_operation(memref::store(value, buffer.value, &[index], false, None, self.location)?)?;
         }
+        Ok(())
+    }
+
+    /// Runs a collective operation on the first warp or a scalar operation on its first thread. When `leader`
+    /// is set, a two-block cluster elects only its first block. Both launch dimensions other than X are one.
+    fn with_participants<F>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        warp: bool,
+        leader: bool,
+        function: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
+    {
+        let limit = self.index(block, if warp { 32 } else { 1 })?;
+        let predicate = append(
+            block,
+            arith::cmpi(self.thread, limit, arith::IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
+        )?;
+        let predicate = if let Some(rank) = self.cluster_rank.filter(|_| leader) {
+            let zero = self.index(block, 0)?;
+            let elected =
+                append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
+            append(block, arith::andi(predicate, elected, self.location)?)?
+        } else {
+            predicate
+        };
+        let mut body = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+        function(self, &mut body)?;
+        body.append_operation(scf::r#yield(&[], self.location)?)?;
+        block.append_operation(scf::r#if(predicate, &[], body.try_into()?, None, self.location)?)?;
         Ok(())
     }
 
@@ -519,6 +555,45 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                         error => error,
                     },
                 )?;
+                true
+            }
+            KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(operation)) => {
+                let definition = kernel.definition();
+                let entry = definition.body().entry_region_ref();
+                let unsupported =
+                    |reason: &str| Error::Unsupported { operation: operation.name(), reason: reason.to_owned() };
+                if instruction_id.region() != entry.id() || !operation.transforms().is_empty() {
+                    return Err(unsupported(
+                        "atomic addition requires an untransformed kernel parameter in the entry region",
+                    ));
+                }
+                let index = entry
+                    .input_ids()
+                    .iter()
+                    .position(|input| *input == instruction.inputs()[0])
+                    .ok_or_else(|| unsupported("atomic addition requires a global kernel parameter"))?;
+                let parameter = &definition.operation().parameters()[index];
+                if parameter.access() != KernelParameterAccess::ReadWrite
+                    || !definition.references().parameter(index).unwrap().is_atomic_only()
+                {
+                    return Err(unsupported(
+                        "atomic addition requires a read-write parameter with only atomic accesses",
+                    ));
+                }
+                // The dense ABI checked by Plan::new supplies an aligned base pointer. A whole scalar starts
+                // at element zero, so no slice, padding or offset can change that alignment.
+                let update = entry.atoms()[instruction.inputs()[1].index()].r#type();
+                let ArrayIrType::Array(update) = update.as_ref() else { unreachable!() };
+                if parameter.r#type().rank() != 0
+                    || parameter.r#type().data_type() != DataType::F32
+                    || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
+                    || update.rank() != 0
+                    || update.data_type() != DataType::F32
+                {
+                    return Err(unsupported(
+                        "atomic addition requires an in-bounds F32 scalar and an F32 scalar update",
+                    ));
+                }
                 true
             }
             KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
@@ -1439,6 +1514,23 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.add_update(block, inputs[0].reference(), inputs[1].array())?;
                     vec![]
                 }
+                KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_)) => {
+                    let destination = inputs[0].reference();
+                    self.with_participants(block, false, true, |lowering, body| {
+                        let zero = lowering.index(body, 0)?;
+                        let update = lowering.load(body, inputs[1].array(), zero)?;
+                        body.append_operation(memref::atomic_rmw(
+                            arith::AtomicRmwKind::AddFloat,
+                            update,
+                            destination.buffer.value,
+                            &[destination.offset],
+                            lowering.location,
+                        )?)?;
+                        Ok(())
+                    })?;
+                    self.barrier(block)?;
+                    vec![]
+                }
                 KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output().clone())?)],
                 KernelOperation::AsyncCopy(_) => {
                     // Admission proved that both transform chains select the entire physical storage of their roots.
@@ -1710,20 +1802,90 @@ mod tests {
     use ryft_core::{
         AddOperation, ArrayIrType, CastOperation, Condition, ConditionOperation, Context as CoreContext,
         DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DimensionValue,
-        DimensionVariable, EffectClasses, GuardOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, Placeholder,
-        ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, RegionId, Reshape,
-        WhileOperation,
+        DimensionVariable, EffectClasses, GuardOperation, Layout, MAX_DIMENSION_EXTENT, NestedTracingContext,
+        Placeholder, ProgramBuilder, ProgramError, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
+        ReferenceWriteOperation, RegionId, Reshape, StridedLayout, WhileOperation,
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation,
         KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, MappingExpression,
         MaskedLoadOperation, ParameterWindow, ScratchOperation, TileLoadOperation, WaitOperation,
     };
+    use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
-    use ryft_mlir::{BlockArgumentRef, OperationResultRef, Region, WalkOrder, WalkResult};
+    use ryft_mlir::{
+        Attribute, BlockArgumentRef, IntegerAttributeRef, OperationRef, OperationResultRef, Region, WalkOrder,
+        WalkResult,
+    };
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
     use super::*;
+
+    /// Contributes one block reduction to a shared global scalar per logical grid point.
+    #[kernel(crate = "ryft_kernels", grid(i = input.shape()[0].div_ceil(128)))]
+    fn parallel_sum(
+        #[input(data_type = F32, rank = 1, block = [128], index = [i])] input: &Array,
+        #[inout(data_type = F32, rank = 0)] total: &mut Array,
+    ) {
+        total.atomic_accumulate(input.load().reduce_sum([0]));
+    }
+
+    /// Returns the operation that supplied `value` for the elected lane's guard.
+    fn producer<'o, 'c, 't>(value: ValueRef<'o, 'c, 't>) -> OperationRef<'o, 'c, 't> {
+        value.cast::<OperationResultRef>().unwrap().operation().unwrap()
+    }
+
+    /// Checks the exact election predicate for an update. A block contributes only when its rank is zero.
+    fn assert_atomic_leader(operation: OperationRef<'_, '_, '_>, blocks: u32) {
+        let guard = operation.parent_operation().unwrap().unwrap();
+        assert_eq!(guard.name().as_str(), Ok("scf.if"));
+        let predicate = producer(guard.operand_value(0).unwrap());
+        let thread = if blocks == 2 {
+            assert_eq!(predicate.name().as_str(), Ok("arith.andi"));
+            let leader = producer(predicate.operand_value(1).unwrap());
+            assert_eq!(leader.name().as_str(), Ok("arith.cmpi"));
+            assert_eq!(
+                leader
+                    .attribute("predicate")
+                    .unwrap()
+                    .unwrap()
+                    .cast::<IntegerAttributeRef>()
+                    .unwrap()
+                    .signless_value(),
+                arith::IntegerComparisonPredicate::Equal as i64,
+            );
+            let rank = producer(leader.operand_value(0).unwrap());
+            assert_eq!(rank.name().as_str(), Ok("arith.remui"));
+            assert_eq!(rank.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 0);
+            assert_eq!(
+                producer(rank.operand_value(1).unwrap()).attribute("value").unwrap().unwrap().to_string(),
+                "2 : index"
+            );
+            assert_eq!(
+                producer(leader.operand_value(1).unwrap()).attribute("value").unwrap().unwrap().to_string(),
+                "0 : index"
+            );
+            producer(predicate.operand_value(0).unwrap())
+        } else {
+            predicate
+        };
+        assert_eq!(thread.name().as_str(), Ok("arith.cmpi"));
+        assert_eq!(
+            thread
+                .attribute("predicate")
+                .unwrap()
+                .unwrap()
+                .cast::<IntegerAttributeRef>()
+                .unwrap()
+                .signless_value(),
+            arith::IntegerComparisonPredicate::UnsignedLessThan as i64,
+        );
+        assert_eq!(thread.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 3);
+        assert_eq!(
+            producer(thread.operand_value(1).unwrap()).attribute("value").unwrap().unwrap().to_string(),
+            "1 : index"
+        );
+    }
 
     /// Extracts a small structural snapshot of native control flow, independent of SSA printer numbering.
     fn control_snapshot(module: &Module<'_, '_>) -> Vec<String> {
@@ -2371,6 +2533,137 @@ mod tests {
             ],
         );
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_module_reference_atomic_add_update() {
+        for (programs, blocks) in [(3, 1), (29, 1), (3, 2)] {
+            let vector_type = ArrayType::new_static(DataType::F32, [programs * 128]);
+            let scalar_type = ArrayType::scalar(DataType::F32);
+            let definition = parallel_sum::definition(&vector_type, &scalar_type).unwrap();
+            // These small integers and every partial sum are exactly representable in F32 in any order.
+            let elements = (0..programs * 128).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
+            let expected = Array::scalar(10.0f32 + elements.iter().sum::<f32>()).unwrap();
+            let inputs = vec![Array::vector(elements).unwrap(), Array::scalar(10.0f32).unwrap()];
+            for _ in 0..3 {
+                assert_eq!(definition.interpret(inputs.clone(), programs), Ok(vec![expected.clone()]));
+            }
+            let verified = definition.verify().unwrap();
+            let context = Context::new();
+            let target = Target::new(9, 0).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let (module, arguments, slots, _) =
+                module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            assert_eq!(arguments, vec![vector_type, scalar_type.clone(), scalar_type]);
+            assert_eq!(slots, vec![0, 2]);
+            let mut atomics = 0;
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                if operation.name().as_str() == Ok("memref.atomic_rmw") {
+                    atomics += 1;
+                    let kind = operation.attribute("kind").unwrap().unwrap();
+                    assert_eq!(
+                        kind.cast::<arith::AtomicRmwKindAttributeRef>().unwrap().value(),
+                        Ok(arith::AtomicRmwKind::AddFloat),
+                    );
+                    assert_eq!(operation.operand_value(1).unwrap().r#type().unwrap().to_string(), "memref<1xf32>");
+                    assert_atomic_leader(operation, blocks);
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(atomics, 1);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_validate_reference_atomic_add_update() {
+        let definition = |update: Array, mixed: bool| {
+            let parameter =
+                KernelParameter::whole_array(update.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+            let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter]).unwrap();
+            KernelDefinition::trace(operation, |(references, _)| {
+                let input = if mixed {
+                    references[0].read()?
+                } else {
+                    references[0].context().lift(ArrayIrValue::Array(update))?
+                };
+                references[0].atomic_add_update(&input)
+            })
+            .unwrap()
+        };
+        for update in [Array::scalar(1f64).unwrap(), Array::scalar(1i32).unwrap(), Array::vector(vec![1f32]).unwrap()] {
+            assert_eq!(
+                rejection(&definition(update, false)),
+                (
+                    "reference_atomic_add_update",
+                    "atomic addition requires an in-bounds F32 scalar and an F32 scalar update".to_owned(),
+                )
+            );
+        }
+        // One grid point makes the mixed accesses legal to the verifier. The adapter still rejects them.
+        assert_eq!(
+            rejection(&definition(Array::scalar(1f32).unwrap(), true)),
+            (
+                "reference_atomic_add_update",
+                "atomic addition requires a read-write parameter with only atomic accesses".to_owned(),
+            )
+        );
+
+        #[kernel(crate = "ryft_kernels")]
+        fn indexed(#[inout(data_type = F32, rank = 1)] total: &mut Array) {
+            total.index(0, 0).atomic_accumulate(1.0f32);
+        }
+        #[kernel(crate = "ryft_kernels")]
+        fn nested(
+            #[input(data_type = Boolean, rank = 0)] active: &Array,
+            #[inout(data_type = F32, rank = 0)] total: &mut Array,
+        ) {
+            if active.load() {
+                total.atomic_accumulate(1.0f32);
+            }
+        }
+        let invalid_destination = (
+            "reference_atomic_add_update",
+            "atomic addition requires an untransformed kernel parameter in the entry region".to_owned(),
+        );
+        assert_eq!(
+            rejection(&indexed::definition(&ArrayType::new_static(DataType::F32, [1])).unwrap()),
+            invalid_destination
+        );
+        let definition =
+            nested::definition(&ArrayType::scalar(DataType::Boolean), &ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(rejection(&definition), invalid_destination);
+
+        #[kernel(crate = "ryft_kernels")]
+        fn local(#[output(data_type = F32, shape = [])] output: &mut Array) {
+            let total = scratch::<f32>([]);
+            total.store(0.0f32);
+            total.atomic_accumulate(1.0f32);
+            output.store(total.load());
+        }
+        assert_eq!(
+            rejection(&local::definition().unwrap()),
+            ("reference_atomic_add_update", "atomic addition requires a global kernel parameter".to_owned()),
+        );
+
+        let input =
+            ArrayType::new_static(DataType::F32, [384]).with_layout(Layout::Strided(StridedLayout::new(vec![8])));
+        let definition = parallel_sum::definition(&input, &ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(rejection(&definition), ("array", "requires untiled dense row-major arrays".to_owned()));
+
+        #[kernel(crate = "ryft_kernels")]
+        fn masked(
+            #[input(data_type = Boolean, rank = 0)] active: &Array,
+            #[inout(data_type = F32, rank = 0)] total: &mut Array,
+        ) {
+            total.atomic_accumulate_where(1.0f32, active.load());
+        }
+        let definition =
+            masked::definition(&ArrayType::scalar(DataType::Boolean), &ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(
+            rejection(&definition),
+            ("masked_atomic_add_update", "operation has no baseline GPU lowering".to_owned()),
+        );
     }
 
     #[test]

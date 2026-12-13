@@ -63,9 +63,9 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
                 message: "cuTile artifact belongs to a different kernel definition".to_owned(),
             });
         }
-        // Infallible `DimensionFromScalar` instructions (e.g., `u32` to an unbounded dimension) still carry
-        // `EffectClass::OrderedAssertion` in the core program even after `lowering::lower` has rejected every fallible
-        // assertion and boundary check, so preserve the XLA assertion token chain whenever the verified kernel has it.
+        // A `DimensionFromScalar` proved safe by the input type or by loop bounds may still carry
+        // `EffectClass::OrderedAssertion` in the core program. Preserve the verified XLA assertion token chain
+        // even when lowering has eliminated the check.
         let assertions = kernel.effects().classes().contains(EffectClass::OrderedAssertion);
         CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, output.arguments())
             .with_row_major_layouts(true)
@@ -127,7 +127,7 @@ mod tests {
     use ryft_pjrt::Version;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
 
-    use crate::kernels::cutile::tests::{fixture_output, fixture_output_for};
+    use crate::kernels::cutile::tests::{fixture_output, fixture_output_for, partial_matmul};
 
     use super::*;
 
@@ -272,6 +272,14 @@ mod tests {
         let (dimension_decoded, _) =
             CudaKernelCustomCallAdapter::from_custom_call(&dimension_verified, &dimension_raw).unwrap();
         assert!(dimension_decoded.assertions());
+
+        // Loop bounds justify the two checked tile indices, but the enclosing call still sequences assertions.
+        let product = partial_matmul();
+        let verified = product.verify().unwrap();
+        let output = fixture_output_for(&verified);
+        let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
+        assert_eq!(raw.effect_class(), Some(EffectClass::OrderedAssertion));
+        assert!(CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap().0.assertions());
 
         // Unspecialized scalar prefetch is rejected during kernel verification before custom call adaptation.
         let unspecialized_call = KernelCallOperation::from_windows(

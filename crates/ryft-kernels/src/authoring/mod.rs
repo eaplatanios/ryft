@@ -47,6 +47,7 @@
 //! The macro generates checked shape expressions directly. It preserves the spelling of unsuffixed scalar literals
 //! until staging determines their element data type.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
 
@@ -1661,6 +1662,42 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
 
 impl<C: Context<Type = ArrayIrType>> KernelContextExtension for C {}
 
+/// The result of a Rust helper called as a statement in a [`kernel`](ryft_macros::kernel). A helper may return unit
+/// or an array independently of how it receives its inputs. A tuple requires an explicit destructuring pattern.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a kernel helper statement must return unit or one staged array inside `Result`",
+    note = "destructure multiple results explicitly, using `_` for discarded array results"
+)]
+pub trait KernelStatementResult<C: StagingContext<Type = ArrayIrType>>: sealed::Sealed {
+    /// Checks the discarded value just as a used array result would be checked by [`kernel_output`].
+    fn discard(self, context: &C) -> Result<(), ProgramError>;
+}
+
+impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    #[inline]
+    fn discard(self, _context: &C) -> Result<(), ProgramError> {
+        Ok(())
+    }
+}
+
+impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
+    #[inline]
+    fn discard(self, context: &C) -> Result<(), ProgramError> {
+        kernel_output(context, self).map(|_| ())
+    }
+}
+
+/// Only unit and projected arrays have checked discard semantics in generated kernel bodies.
+mod sealed {
+    /// Prevents helpers from bypassing array validation by providing their own conversion.
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for () {}
+
+impl<C: StagingContext<Type = ArrayIrType>> sealed::Sealed for ProjectedValue<ArrayType, Tracer<C>> {}
+
 /// Projects a live array from the current trace for a Rust function called by a kernel body.
 #[doc(hidden)]
 pub fn kernel_input<C: StagingContext<Type = ArrayIrType>>(
@@ -1685,6 +1722,45 @@ pub fn kernel_output<C: StagingContext<Type = ArrayIrType>>(
         return Err(TypeError::invalid("kernel helper result type does not match its staged array").into());
     }
     Ok(value.into_value())
+}
+
+/// Limits the work of tracing explicit loop unrolling across the whole definition, including inline functions.
+const MAXIMUM_UNROLLED_ITERATIONS: usize = 1024;
+
+thread_local! {
+    /// Tracing runs synchronously on the thread building the definition. Every nested region and inline function
+    /// shares that definition's budget, even when called through an ordinary Rust function.
+    static UNROLL_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Charges a single iteration of a loop marked with `#[unroll]`, before entering its body.
+#[doc(hidden)]
+pub fn kernel_unroll_iteration() -> Result<(), ProgramError> {
+    let remaining = UNROLL_BUDGET.get().ok_or_else(|| TypeError::invalid("unrolling requires a kernel definition"))?;
+    let remaining = remaining.checked_sub(1).ok_or_else(|| {
+        TypeError::invalid(format!(
+            "kernel definition exceeds the limit of `{MAXIMUM_UNROLLED_ITERATIONS}` unrolled iterations",
+        ))
+    })?;
+    UNROLL_BUDGET.set(Some(remaining));
+    Ok(())
+}
+
+/// Runs one definition's tracing closure with a fresh unrolling budget. A nested definition has its own budget and
+/// restores the enclosing definition's count on return, error or unwind.
+pub(crate) fn with_kernel_unroll_budget<T>(function: impl FnOnce() -> T) -> T {
+    /// Restores the enclosing definition even if a Rust helper panics.
+    struct Restore(Option<usize>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNROLL_BUDGET.set(self.0);
+        }
+    }
+
+    let _restore = Restore(UNROLL_BUDGET.replace(Some(MAXIMUM_UNROLLED_ITERATIONS)));
+
+    function()
 }
 
 /// A reference and its statically shaped view. Keep the transforms and their bindings together so each operation uses
@@ -6111,6 +6187,25 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_statement_result_discard() {
+        let context = TestContext::new();
+        let array = ArrayType::scalar(DataType::I32);
+        let value = context.input(ArrayIrType::Array(array.clone()));
+        let result = kernel_input(&context, value.clone()).unwrap();
+        assert_eq!(().discard(&context), Ok(()));
+        assert_eq!(result.clone().discard(&context), Ok(()));
+        assert_eq!(result.discard(&TestContext::new()), Err(ProgramError::MismatchedProgramBuilders));
+
+        let forged = ProjectedValue::new(value, ArrayType::scalar(DataType::F32));
+        assert_eq!(
+            forged.discard(&context),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged array"))),
+        );
+        let invalid = Tracer::new(context.clone(), TracerState::Poison, ArrayIrType::Array(array.clone()));
+        assert_eq!(ProjectedValue::new(invalid, array).discard(&context), Err(ProgramError::PoisonedValue));
+    }
+
+    #[test]
     fn test_kernel_input() {
         let context = TestContext::new();
         let array = ArrayType::scalar(DataType::F32);
@@ -6136,6 +6231,34 @@ mod tests {
             kernel_output(&context, forged),
             Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged array"))),
         );
+    }
+
+    #[test]
+    fn test_kernel_unroll_iteration() {
+        let outside = Err(ProgramError::Type(TypeError::invalid("unrolling requires a kernel definition")));
+        assert_eq!(kernel_unroll_iteration(), outside);
+        with_kernel_unroll_budget(|| {
+            for _ in 0..1024 {
+                kernel_unroll_iteration().unwrap();
+            }
+            let exhausted = Err(ProgramError::Type(TypeError::invalid(
+                "kernel definition exceeds the limit of `1024` unrolled iterations",
+            )));
+            assert_eq!(kernel_unroll_iteration(), exhausted);
+            assert_eq!(with_kernel_unroll_budget(kernel_unroll_iteration), Ok(()));
+            assert_eq!(kernel_unroll_iteration(), exhausted);
+        });
+        assert_eq!(kernel_unroll_iteration(), outside);
+    }
+
+    #[test]
+    fn test_with_kernel_unroll_budget() {
+        with_kernel_unroll_budget(|| {
+            kernel_unroll_iteration().unwrap();
+            assert!(std::panic::catch_unwind(|| with_kernel_unroll_budget(|| panic!("trace failed"))).is_err());
+            assert_eq!(UNROLL_BUDGET.get(), Some(1023));
+        });
+        assert_eq!(UNROLL_BUDGET.get(), None);
     }
 
     #[test]

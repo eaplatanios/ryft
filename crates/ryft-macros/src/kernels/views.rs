@@ -12,9 +12,17 @@ use super::{
 /// A view of an immutable root. Each transform takes the previous transform's output as its input.
 #[derive(Clone)]
 pub(super) struct View {
+    /// Immutable reference binding used as the root in each region.
     source: syn::Ident,
+
+    /// Access permissions inherited from the original reference.
     kind: ValueKind,
+
+    /// Selections applied in source order.
     transforms: Vec<Transform>,
+
+    /// Positions of the bindings holding the dynamic indices of this view and its parent selections.
+    dynamic_indices: Vec<usize>,
 }
 
 /// Arguments are inline expressions or bindings evaluated once when the view is declared.
@@ -92,6 +100,7 @@ impl KernelCodeGenerator {
         let mut declaration = TokenStream::new();
 
         if scope.binding(&view.source).is_some_and(|binding| binding.mutable) {
+            scope.read_binding(&view.source)?;
             let source = std::mem::replace(&mut view.source, format_ident!("__kernel_{}_source", name));
             let binding = &view.source;
             declaration.extend(quote!(let #binding = #source.clone();));
@@ -122,6 +131,7 @@ impl KernelCodeGenerator {
                     *index = quote!(#index_binding);
 
                     if matches!(transform, Transform::DynamicIndex { .. }) {
+                        view.dynamic_indices.push(scope.bindings.len());
                         scope.bindings.push(Binding::local(index_binding, false));
                     }
                 }
@@ -193,7 +203,12 @@ impl KernelCodeGenerator {
             view.clone()
         } else {
             let binding = scope.binding(&name).ok_or_else(invalid_root)?;
-            View { source: binding.name.clone(), kind: binding.kind, transforms: Vec::new() }
+            View {
+                source: binding.name.clone(),
+                kind: binding.kind,
+                transforms: Vec::new(),
+                dynamic_indices: Vec::new(),
+            }
         };
 
         let prefix = view.transforms.len();
@@ -267,24 +282,30 @@ impl KernelCodeGenerator {
     ) -> syn::Result<GeneratedValue> {
         if let Some(name) = identifier(expression) {
             if let Some(tiles) = scope.tile(&name) {
-                return Ok(self.generate_view_target(&tiles.target));
+                return self.generate_view_target(&tiles.target, scope);
             }
 
             if let Some(view) = scope.view(&name) {
-                return Ok(self.generate_view_target(view));
+                return self.generate_view_target(view, scope);
             }
         }
 
         if is_view(expression) {
             let (view, _) = self.extract_view(expression, scope)?;
-            return Ok(self.generate_view_target(&view));
+            return self.generate_view_target(&view, scope);
         }
 
         self.generate_value(expression, scope)
     }
 
     /// Rebuilds a single reference path at the access, using the innermost region's root and dynamic indices.
-    fn generate_view_target(&self, view: &View) -> GeneratedValue {
+    fn generate_view_target(&self, view: &View, scope: &Scope) -> syn::Result<GeneratedValue> {
+        // A named view may be reconstructed several regions below its declaration.
+        scope.read_binding(&view.source)?;
+        for &index in &view.dynamic_indices {
+            scope.capture(index);
+        }
+
         let Self { kernels, core, .. } = self;
         let source = &view.source;
         let mut tokens = quote!(#source);
@@ -302,7 +323,7 @@ impl KernelCodeGenerator {
             };
         }
 
-        GeneratedValue { tokens, kind: view.kind }
+        Ok(GeneratedValue { tokens, kind: view.kind })
     }
 
     /// Accesses a tile at one staged coordinate per remaining axis. The context checks the block shape and
@@ -352,7 +373,7 @@ impl KernelCodeGenerator {
             .iter()
             .map(|index| self.generate_value(index, scope))
             .collect::<syn::Result<Vec<_>>>()?;
-        let target = self.generate_view_target(&view.target);
+        let target = self.generate_view_target(&view.target, scope)?;
         let shape = &view.shape;
         if load {
             let Some(padding) = &view.padding else {

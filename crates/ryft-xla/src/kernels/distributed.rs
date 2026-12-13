@@ -1,4 +1,4 @@
-//! Coordinated multi-process execution of ahead-of-time loaded kernels through explicit host transfers.
+//! Coordinated multi-process execution of loaded kernels through explicit host transfers.
 //!
 //! [`DistributedKernel`] executes one [`LoadedKernel`] per round across every process of a [`DistributedRuntime`],
 //! using the runtime's key-value store for preflight agreement, bounded input transfers, and terminal completion
@@ -1047,7 +1047,7 @@ mod tests {
     use ryft_pjrt::load_cpu_plugin;
 
     use crate::distributed::tests::{run_cpu_processes, test_process};
-    use crate::kernels::compilation::tests::executable_bundle;
+    use crate::kernels::compilation::tests::kernel_with_executable;
     use crate::kernels::tests::{binding, cpu_binding};
     use crate::tests::{
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
@@ -1064,11 +1064,11 @@ mod tests {
         Session::builder().client(client).build().unwrap().with_device_mesh(mesh)
     }
 
-    /// Produces a real scalar identity loaded on the CPU through the AOT persistence fixture.
+    /// Loads a compiled scalar identity on the CPU using the specified compiler configuration.
     fn loaded(session: &Session, mesh: &DeviceMesh, compiler_options: u32) -> LoadedKernel {
         let compiler = binding(compiler_options);
-        let bundle = executable_bundle(session, mesh, DataType::I32, false, &compiler);
-        session.load_kernel(&bundle, &compiler, mesh).unwrap()
+        let compiled = kernel_with_executable(session, mesh, DataType::I32, false, &compiler);
+        session.load_kernel(&compiled, &compiler, mesh).unwrap()
     }
 
     /// Loads a scalar identity on the calling test's CPU client.
@@ -1096,8 +1096,8 @@ mod tests {
         .unwrap();
         let compiler = cpu_binding(b"chunk-limit-compiler", ADD_ONE_CUSTOM_CALL_TARGET, 1);
         let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(compiler.clone());
-        let bundle = session.compile_kernel(&definition, options, 1).unwrap();
-        session.load_kernel(&bundle, &compiler, mesh).unwrap()
+        let compiled = session.compile_kernel(&definition, options, 1).unwrap();
+        session.load_kernel(&compiled, &compiler, mesh).unwrap()
     }
 
     /// Uploads a scalar to the default mesh of a single-device session.
@@ -1199,7 +1199,7 @@ mod tests {
     fn test_distributed_kernel_error() {
         let reporting_pjrt = PjrtError::unavailable("store down");
         let pjrt_error = PjrtError::invalid_argument("bad pjrt");
-        let compiled_kernel_error = CompiledKernelError::Invalid { message: "bad bundle".to_owned() };
+        let compiled_kernel_error = CompiledKernelError::Invalid { message: "checksum mismatch".to_owned() };
         let xla_error = Error::from(ProgramError::PoisonedValue);
         let json_error = serde_json::from_str::<u32>("invalid").unwrap_err();
         let json_message = json_error.to_string();
@@ -1496,8 +1496,8 @@ mod tests {
 
         // Oversized kernel identities exceeding the 64 KiB coordination metadata cap are rejected.
         let oversized_binding = cpu_binding(&vec![100u8; 64 * 1024], "ryft.test.oversized", 1);
-        let oversized_bundle = executable_bundle(&session, mesh, DataType::I32, false, &oversized_binding);
-        let oversized_kernel = session.load_kernel(&oversized_bundle, &oversized_binding, mesh).unwrap();
+        let compiled = kernel_with_executable(&session, mesh, DataType::I32, false, &oversized_binding);
+        let oversized_kernel = session.load_kernel(&compiled, &oversized_binding, mesh).unwrap();
         assert!(matches!(
             DistributedKernel::new(&runtime, &oversized_kernel, options),
             Err(DistributedKernelError::Invalid { message })

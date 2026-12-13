@@ -7,6 +7,15 @@
 //! Uniform control flow preserves barrier participation. Admission rejects unsupported operations and memory layouts
 //! before source compilation. The native Mosaic runtime owns subsequent PTX/cubin compilation and execution.
 //!
+//! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and
+//! compiler selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper
+//! calls. Both can be traced in nested regions. Native tensor memory operations require the entry region.
+//!
+//! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an F32 scalar to a
+//! naturally aligned global F32 scalar. Declare `total` as an in-bounds read-write parameter and access it only
+//! through whole-scalar atomic additions. Each logical program issues each addition once, including in a two-block
+//! cluster. The order of additions across programs can change floating-point rounding.
+//!
 //! # Native instruction selection
 //!
 //! [`Options::with_mma`] selects [`Mma::Wgmma`] for compatible portable dot and scaled-dot operations. The latter
@@ -41,10 +50,12 @@ use ryft_mlir::{Context, Module};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod authoring;
 mod lowering;
 mod operations;
 mod tmem;
 
+pub use authoring::{nvfp4_matmul, tmem_matmul};
 pub use operations::GpuOperation;
 pub use tmem::TmemOperation;
 
@@ -419,6 +430,7 @@ impl From<Error> for KernelCompilationError<Error> {
 /// Hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU adapter.
 const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("mod.rs"),
+    include_str!("authoring.rs"),
     include_str!("lowering.rs"),
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
@@ -711,6 +723,7 @@ mod tests {
         let mut expected_hash = Sha256::new();
         for source in [
             include_str!("mod.rs"),
+            include_str!("authoring.rs"),
             include_str!("lowering.rs"),
             include_str!("lowering/arrays.rs"),
             include_str!("lowering/dimensions.rs"),

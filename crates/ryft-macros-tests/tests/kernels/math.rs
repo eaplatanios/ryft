@@ -6,7 +6,7 @@ use core_alias::operations::Complex as _;
 use core_alias::{
     ARG_MAX_OPERATION_NAME, ArgMax, Array, ArrayType, COMPLEX_OPERATION_NAME, Complex, Conjugate, DOT_OPERATION_NAME,
     DataType, Dot, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotPrecision, ProgramError,
-    ReferenceRead, ReferenceWrite, TypeError, Typed, bf16,
+    REDUCE_OPERATION_NAME, ReferenceRead, ReferenceWrite, TypeError, Typed, bf16,
 };
 use kernels_alias::KernelParameterAccess::{ReadOnly, WriteOnly};
 use kernels_alias::{Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
@@ -51,6 +51,127 @@ fn check_dot(
     })
     .unwrap();
     check_definition(generated, vec![left, right], explicit, expected);
+}
+
+#[test]
+fn test_kernel_integer_metadata() {
+    // Forward both expression and literal fragments through the attribute and the staged body.
+    macro_rules! define_kernel {
+        ($rank:literal, $axis:expr, $offset:literal, $first:expr) => {
+            /// Preserves the first element and replaces the rest with their one-based positions.
+            #[ryft_macros::kernel(crate = "kernels_alias", grid(i = input.shape()[$axis]))]
+            fn positions(
+                #[input(data_type = I32, rank = $rank, block = [1], index = [i])] input: &Array,
+                #[output(data_type = I32, shape = [input.shape()[$axis]], block = [1], index = [i])] output: &mut Array,
+            ) {
+                let position = $offset + i;
+                output.store(select($first == i, input.load(), (position as i32).broadcast([1], [])));
+            }
+        };
+    }
+
+    define_kernel!(0b0_1u16, (0o0_i8), 0x01_u64, (0usize));
+    let input = Array::vector(vec![9i32, 8, 7]).unwrap();
+    assert_eq!(positions(&input), Array::vector(vec![9i32, 2, 3]));
+}
+
+#[test]
+fn test_kernel_permutation_axes() {
+    /// Transposes a matrix and reverses the leading result axis.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn literal(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[1], input.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(input.load().transpose([1, 0]).reverse([0]));
+    }
+
+    /// Uses the same axis parameters for output extents and staged operations.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn permute<const FIRST: usize, const SECOND: usize>(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[FIRST], input.shape()[SECOND]])] output: &mut Array,
+    ) {
+        output.store(input.load().transpose([FIRST, SECOND]).reverse([SECOND]));
+    }
+
+    let input = Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+    let matrix = input.r#type().into_owned();
+    check_definition(
+        permute::definition::<1, 0>(&matrix).unwrap(),
+        vec![input],
+        literal::definition(&matrix).unwrap(),
+        Array::matrix(3, 2, vec![3i32, 6, 2, 5, 1, 4]).unwrap(),
+    );
+    let error = TypeError::invalid("shape axis `2` is out of bounds for kernel input `input` with rank `2`");
+    assert_eq!(permute::definition::<2, 0>(&matrix).map(|_| ()), Err(KernelError::Type(error)));
+}
+
+#[test]
+fn test_kernel_reduction_and_broadcast_axes() {
+    /// Repeats the sum of each row along the columns.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn literal(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [2, 3])] output: &mut Array,
+    ) {
+        output.store(input.load().sum([1]).broadcast([2, 3], [0]));
+    }
+
+    /// Preserves the surviving dimension during broadcasting.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn repeated<const REDUCED: usize, const RETAINED: usize>(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [2, 3])] output: &mut Array,
+    ) {
+        output.store(input.load().sum([REDUCED]).broadcast([2, 3], [RETAINED]));
+    }
+
+    let input = Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(repeated::<0, 1, _>(&input), Array::matrix(2, 3, vec![5i32, 7, 9, 5, 7, 9]));
+    let matrix = input.r#type().into_owned();
+    check_definition(
+        repeated::definition::<1, 0>(&matrix).unwrap(),
+        vec![input],
+        literal::definition(&matrix).unwrap(),
+        Array::matrix(2, 3, vec![6i32, 6, 6, 15, 15, 15]).unwrap(),
+    );
+}
+
+#[test]
+fn test_kernel_reduction_keep_dims_axes() {
+    /// Reduces an empty dimension while retaining its position in the shape.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn keep<const AXIS: usize>(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [2, 1])] output: &mut Array,
+    ) {
+        output.store(input.load().sum_keep_dims([AXIS]));
+    }
+
+    /// Checks a mixed list before restoring any dimensions.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn both<const AXIS: usize>(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [1, 1])] output: &mut Array,
+    ) {
+        output.store(input.load().reduce_sum_keep_dims([0, AXIS]));
+    }
+
+    let empty = Array::matrix(2, 0, Vec::<i32>::new()).unwrap();
+    assert_eq!(keep::<1, _>(&empty), Array::matrix(2, 1, vec![0i32, 0]));
+    let input = Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(both::<1, _>(&input), Array::matrix(1, 1, vec![21i32]));
+    let error = TypeError::invalid(format!("`{REDUCE_OPERATION_NAME}` contains duplicate axis 0"));
+    assert_eq!(
+        both::definition::<0>(&input.r#type()).map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(error)))
+    );
+    let error = TypeError::invalid(format!("`{REDUCE_OPERATION_NAME}` axis 2 is out of bounds for rank 2"));
+    assert_eq!(
+        keep::definition::<2>(&input.r#type()).map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(error)))
+    );
 }
 
 #[test]
@@ -148,6 +269,21 @@ fn test_kernel_dot_batched() {
         ));
     }
 
+    /// Specializes the batch and contracting axes together with the accumulation type.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn specialized<T: core_alias::ArrayElement, const K: usize, const N: usize, const B: usize>(
+        #[input(data_type = BF16, rank = 3)] left: &Array,
+        #[input(data_type = BF16, rank = 3)] right: &Array,
+        #[output(data_type = T, shape = [left.shape()[B], left.shape()[1], right.shape()[2]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<T>(
+            right.load(),
+            contracting = ([K], [N]),
+            batch = ([B], [B]),
+            precision = self::PRECISION,
+        ));
+    }
+
     // The first sum, 257, rounds to 256 if the product is accumulated in BF16 and only widened afterwards.
     let left = Array::from_elements(
         ArrayType::new_static(DataType::BF16, [2, 1, 2]),
@@ -159,14 +295,23 @@ fn test_kernel_dot_batched() {
         &[1.0, 0.0, 1.0, 1.0, 2.0, -1.0, 1.0, 4.0].map(bf16::from_f32),
     )
     .unwrap();
+    let literal = batched::definition(&left.r#type(), &right.r#type()).unwrap();
+    let expected =
+        Array::from_elements(ArrayType::new_static(DataType::F32, [2, 1, 2]), &[257f32, 1.0, -1.0, 14.0]).unwrap();
+    check_definition(
+        specialized::definition::<f32, 2, 1, 0>(&left.r#type(), &right.r#type()).unwrap(),
+        vec![left.clone(), right.clone()],
+        literal.clone(),
+        expected.clone(),
+    );
     check_dot(
-        batched::definition(&left.r#type(), &right.r#type()).unwrap(),
+        literal,
         left,
         right,
         DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
         PRECISION.into(),
         Some(DataType::F32),
-        Array::from_elements(ArrayType::new_static(DataType::F32, [2, 1, 2]), &[257f32, 1.0, -1.0, 14.0]).unwrap(),
+        expected,
     );
 }
 
@@ -218,6 +363,15 @@ fn test_kernel_dot_input_order() {
 
 #[test]
 fn test_kernel_dot_invalid_configuration() {
+    /// Only the left-hand side specifies a contracting axis.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn mismatched<const AXIS: usize>(
+        #[input(data_type = F32, rank = 2)] input: &Array,
+        #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+    ) {
+        output.store(input.load().dot(input.load(), contracting = ([AXIS], [])));
+    }
+
     /// The left-hand side has no third axis.
     #[ryft_macros::kernel(crate = "kernels_alias")]
     fn invalid_axis(
@@ -246,6 +400,10 @@ fn test_kernel_dot_invalid_configuration() {
     }
 
     let matrix = ArrayType::new_static(DataType::F32, [2, 2]);
+    let error = TypeError::invalid(format!(
+        "`{DOT_OPERATION_NAME}` contracting dimensions have different lengths on the two inputs",
+    ));
+    assert_eq!(mismatched::definition::<1>(&matrix).map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
     let error = TypeError::invalid(format!("`{DOT_OPERATION_NAME}` left-hand side dimension index out of bounds"));
     assert_eq!(invalid_axis::definition(&matrix).map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
     let error = TypeError::invalid(format!(
@@ -335,6 +493,15 @@ fn test_kernel_complex() {
 
 #[test]
 fn test_kernel_argmax() {
+    /// Selects maxima along a specialized non-negative axis.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn specialized<const AXIS: usize>(
+        #[input(data_type = F32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(input.load().argmax(AXIS));
+    }
+
     /// Selects the first maximum in each row using a negative axis.
     #[ryft_macros::kernel(crate = "kernels_alias")]
     fn indices(
@@ -356,6 +523,7 @@ fn test_kernel_argmax() {
     let input = Array::matrix(2, 3, vec![5f32, 5.0, 0.0, 3.0, 4.0, 6.0]).unwrap();
     let expected = Array::vector(vec![0i32, 2]).unwrap();
     assert_eq!(indices(&input), input.argmax(1));
+    assert_eq!(specialized::<1, _>(&input), Ok(expected.clone()));
     let explicit = KernelDefinition::trace(operation(&[&input], &expected), |(references, _)| {
         references[1].write(&references[0].read()?.argmax(1)?)
     })
@@ -363,6 +531,13 @@ fn test_kernel_argmax() {
     check_definition(indices::definition(&input.r#type()).unwrap(), vec![input], explicit, expected);
 
     let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
+    // The largest unsigned parameter must never alias the valid signed axis `-1`.
+    let error =
+        TypeError::invalid(format!("`{ARG_MAX_OPERATION_NAME}` axis {} is out of bounds for rank 2", usize::MAX,));
+    assert_eq!(
+        specialized::definition::<{ usize::MAX }>(&matrix).map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(error))),
+    );
     let error = TypeError::invalid(format!("`{ARG_MAX_OPERATION_NAME}` axis -3 is out of bounds for rank 2"));
     assert_eq!(invalid_axis::definition(&matrix).map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
     let empty = ArrayType::new_static(DataType::F32, [2, 0]);

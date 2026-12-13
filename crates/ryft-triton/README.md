@@ -35,16 +35,25 @@ exact ABI contract. A full native build with CUDA configuration disabled has not
 
 The initial portable subset uses static, unsharded, dense row-major F32 device parameters, one global pointer per
 logical parameter, and at most four axes per tile. AMD kernels admit one through 64 physical parameters. Immutable
-intermediates may also use I64 and Boolean values.
+intermediates may also use I64 and Boolean values. F32 tiles can be widened to F64 for sum reductions and narrowed
+back to F32. The exponential uses default F32 accuracy. Reductions replace padding with zero after the exponential.
 The lowerer supports masked loads/stores, indexed and tiled references, arithmetic, comparisons, selection,
-broadcasting, transpose, power-of-two reshape, FP32 sum reduction, IEEE FP32 matrix multiplication, static parallel
+broadcasting, transpose, power-of-two reshape, IEEE FP32 matrix multiplication, static parallel
 grids and bounded control flow. Physical power-of-two padding is masked before reductions and contractions.
 
-In a straight-line parallel grid, the lowerer can read a slice after a whole write to the same write-only window.
-It inserts a workgroup barrier that orders global reads and writes. Other access patterns still follow the promotion
-and admission rules in the lowerer. Zero-element physical parameters, unspecialized scalar prefetch, dynamic array
-extents, unsupported sharding, asynchronous copies, scratch-memory operations, block-scaled dot and backend extensions
-are rejected. CUDA retains checked-dimension assertions. AMD assertion hostcalls remain outside the qualified runtime
+Private, unaliased scratch windows of the same dense F32 device type can live in local values. Every access must
+use the whole window in the entry region. A copy from an in-bounds read-only parameter captures its source at issue
+and makes the value available at its matching wait. Hardware overlap is not guaranteed. The maximum alignment is
+16 bytes. The sum of the logical allocations rounded up to their requested alignments and the native shared memory
+requirement must each fit the schedule's scratch budget.
+
+In an assertion-free, straight-line parallel grid the lowerer can read a slice after a whole write to the same
+write-only window. It can also store the old value of a masked swap on a promoted read-write window directly to
+a distinct whole write-only window. Both require a workgroup barrier that orders global reads and writes and fail
+admission if the archive lacks that operation. Other access patterns follow the promotion and admission rules in
+the lowerer. Zero-element physical parameters, unspecialized scalar prefetch, dynamic array extents, unsupported
+sharding, block-scaled dot and backend extensions are rejected. CUDA retains checked-dimension assertions.
+AMD assertion hostcalls remain outside the qualified runtime
 contract. Batched indexed references use the existing portable transform. Custom derivative,
 rematerialization, tuning and distributed composition remain subject to the same canonical verification and target
 admission; selecting Triton does not add a new transform policy or silently select another backend.
@@ -87,7 +96,8 @@ buffer ABI, including restored executables, and coordinates graph capture across
 ## Persistence and deployment
 
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
-architecture, warp count, pipeline stages and scratch budget. It contains no executable hash or subprocess protocol.
+architecture, warp count, pipeline stages and scratch budget. The lowering digest covers both the adapter and the
+shared private scratch analysis. It contains no executable hash or subprocess protocol.
 The schema stays at 1 until the first release, so records from earlier development builds are rejected by their
 contents and must be regenerated, together with any AOT bundle or tuning record that depends on them.
 Cancellation and output-capture limits do not change emitted-code identity.

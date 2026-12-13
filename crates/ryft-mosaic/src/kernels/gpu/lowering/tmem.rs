@@ -111,7 +111,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.tmem_event(thread, SynchronizationEvent::AllocateTensorMemory { value: owner })?;
         }
         let pointer = self.tmem_shared_pointer(block, address_slot)?;
-        self.tmem_participants(block, true, false, |lowering, body| {
+        self.with_participants(block, true, false, |lowering, body| {
             let columns = lowering.tmem_integer(body, 32, columns as u64)?;
             body.append_operation(nvvm::tcgen05_alloc(
                 &[pointer, columns],
@@ -206,7 +206,7 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
         }
         let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
-        self.tmem_participants(block, false, false, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             let one = lowering.tmem_integer(body, 32, 1)?;
             body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
             body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
@@ -246,7 +246,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 | ((columns as u64 / 8) << 17)
                 | (if collective { 16 } else { 8 } << 24)
         };
-        self.tmem_participants(block, false, true, |lowering, body| {
+        self.with_participants(block, false, true, |lowering, body| {
             for group in 0..contraction / (32 / element_bytes) {
                 let descriptor = lowering.tmem_integer(
                     body,
@@ -487,7 +487,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
         let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
-        self.tmem_participants(block, false, false, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             let one = lowering.tmem_integer(body, 32, 1)?;
             body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
             body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
@@ -507,7 +507,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let address = self.mma_descriptor_address(block, transport)?;
         let fields = self.tmem_integer(block, 64, (1 << 46) | (8 << 32))?;
         let descriptor = append(block, arith::ori(address, fields, self.location)?)?;
-        self.tmem_participants(block, false, true, |lowering, body| {
+        self.with_participants(block, false, true, |lowering, body| {
             for row_tile in 0..row_tiles {
                 for block_tile in 0..block_tiles {
                     let offset =
@@ -584,7 +584,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if token.committed {
             return Err(unsupported("tensor-memory completion token has already been committed"));
         }
-        self.tmem_participants(block, false, true, |lowering, body| {
+        self.with_participants(block, false, true, |lowering, body| {
             let mut operands = vec![token.barrier];
             if lowering.cluster_rank.is_some() {
                 operands.push(lowering.tmem_integer(body, 16, 3)?);
@@ -621,7 +621,7 @@ impl<'c, 't> Lowering<'c, 't> {
             return Err(unsupported("tensor-memory completion token must be committed before waiting"));
         }
         self.tmem_event(0, SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
-        self.tmem_participants(block, false, false, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             let phase = lowering.tmem_integer(body, 32, 0)?;
             let ticks = lowering.tmem_integer(body, 32, 10_000_000)?;
             body.append_operation(nvvm::mbarrier_try_wait_parity(
@@ -651,7 +651,7 @@ impl<'c, 't> Lowering<'c, 't> {
             false,
             self.location,
         )?)?;
-        self.tmem_participants(block, false, false, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             body.append_operation(nvvm::mbarrier_inval(&[token.barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
@@ -740,7 +740,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for thread in 0..32 {
             self.tmem_event(thread, SynchronizationEvent::ReleaseTensorMemory { value: value.owner })?;
         }
-        self.tmem_participants(block, true, false, |lowering, body| {
+        self.with_participants(block, true, false, |lowering, body| {
             let columns = lowering.tmem_integer(body, 32, value.columns as u64)?;
             body.append_operation(nvvm::tcgen05_dealloc(
                 &[value.address, columns],
@@ -756,7 +756,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Relinquishes the CTA's allocation permit after its final logical grid iteration and all releases.
     pub(super) fn tmem_relinquish(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
-        self.tmem_participants(block, true, false, |lowering, body| {
+        self.with_participants(block, true, false, |lowering, body| {
             body.append_operation(nvvm::tcgen05_relinquish_alloc_permit(
                 &[],
                 &[],
@@ -832,44 +832,62 @@ impl<'c, 't> Lowering<'c, 't> {
             )?,
         )
     }
-
-    /// Selects the full first warp for collective resource operations, or its first thread for async issue/control.
-    fn tmem_participants<F>(
-        &mut self,
-        block: &mut DetachedBlock<'c, 't>,
-        warp: bool,
-        leader: bool,
-        function: F,
-    ) -> Result<(), Error>
-    where
-        F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
-    {
-        let limit = self.index(block, if warp { 32 } else { 1 })?;
-        let predicate = append(
-            block,
-            arith::cmpi(self.thread, limit, arith::IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
-        )?;
-        let predicate = if let Some(rank) = self.cluster_rank.filter(|_| leader) {
-            let zero = self.index(block, 0)?;
-            let elected =
-                append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
-            append(block, arith::andi(predicate, elected, self.location)?)?
-        } else {
-            predicate
-        };
-        let mut body = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-        function(self, &mut body)?;
-        body.append_operation(scf::r#yield(&[], self.location)?)?;
-        block.append_operation(scf::r#if(predicate, &[], body.try_into()?, None, self.location)?)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    #[cfg(feature = "xla")]
+    use ryft_core::TracingContext;
+    use ryft_core::{
+        AddOperation, Array, ArrayElement, ArrayIrValue, ArrayOperation, Context as CoreContext, MulOperation,
+        ReferenceRead, ReferenceWrite, bf16, f16,
+    };
+    #[cfg(feature = "xla")]
+    use ryft_kernels::KernelExtension;
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
+        KernelSchedule,
+    };
+    use ryft_macros::kernel;
+    use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
+    #[cfg(feature = "xla")]
+    use ryft_xla::{Constant, Operation as XlaOperation, Tracer, stage_kernel};
+
+    use crate::kernels::gpu::authoring::tmem_matmul;
+    use crate::kernels::gpu::lowering::module;
+    use crate::kernels::gpu::operations::GpuOperation;
+    use crate::kernels::gpu::tmem::TmemOperation;
+    use crate::kernels::gpu::{Compiler, Options};
 
     use super::*;
+
+    /// Selects the element type at definition time while keeping the native F32 accumulation contract.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn product<T: ArrayElement>(
+        #[input(data_type = T, rank = 2)] left: &Array,
+        #[input(data_type = T, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(tmem_matmul(left.load(), right.load()));
+    }
+
+    /// Exercises the same scoped product in a region nested inside a loop.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn nested_product(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[input(data_type = Boolean, rank = 0)] enabled: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        let mut result = zeros::<f32>([left.shape()[0], right.shape()[1]]);
+        for index in 0..2 {
+            if enabled.load() & (index == 0) {
+                result = tmem_matmul(left.load(), right.load());
+            }
+        }
+        output.store(result);
+    }
 
     #[test]
     fn test_admit() {
@@ -905,15 +923,6 @@ mod tests {
 
     #[test]
     fn test_tmem_native_lifetime() {
-        use ryft_core::{Context as CoreContext, ReferenceRead, ReferenceWrite};
-        use ryft_kernels::{
-            Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
-            KernelSchedule,
-        };
-        use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
-
-        use crate::kernels::gpu::{Compiler, GpuOperation, Options, TmemOperation};
-
         for (data_type, rows) in
             [(DataType::F16, 128), (DataType::BF16, 128), (DataType::F16, 256), (DataType::BF16, 256)]
         {
@@ -938,7 +947,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+            let explicit = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let left = references[0].read()?;
                 let right = references[1].read()?;
@@ -972,15 +981,28 @@ mod tests {
                         std::slice::from_ref(&destination),
                     )?
                     .remove(0);
-                references[2].write(&result)?;
                 context.bind(
                     KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
                     vec![],
                     &[destination],
                 )?;
-                Ok(())
+                references[2].write(&result)
             })
             .unwrap();
+            let left = ArrayType::new_static(data_type, [rows, 16]);
+            let right = ArrayType::new_static(data_type, [16, 32]);
+            let definition = match data_type {
+                DataType::F16 => product::definition::<f16>(&left, &right),
+                DataType::BF16 => product::definition::<bf16>(&left, &right),
+                _ => unreachable!(),
+            }
+            .unwrap();
+            explicit.verify().unwrap();
+            assert_eq!(definition.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+            assert_eq!(definition.body().to_string(), explicit.body().to_string());
+            assert_eq!(definition.operation().output_types(), explicit.operation().output_types());
+            assert_eq!(definition.effects(), explicit.effects());
+            assert_eq!(definition.references(), explicit.references());
             let verified = definition.verify().unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
@@ -1017,6 +1039,79 @@ mod tests {
                 &operations[operations.len() - 2..],
                 &["nvvm.tcgen05.dealloc", "nvvm.tcgen05.relinquish_alloc_permit"]
             );
+            assert!(!module::serialize(&module).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_tmem_native_lifetime_nested() {
+        let definition = nested_product::definition(
+            &ArrayType::new_static(DataType::BF16, [128, 16]),
+            &ArrayType::new_static(DataType::BF16, [16, 32]),
+            &ArrayType::scalar(DataType::Boolean),
+        )
+        .unwrap();
+        let verified = definition.verify().unwrap();
+        let operations = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .filter_map(|(id, instruction)| match instruction.operation() {
+                KernelOperation::Extension(GpuOperation::Tmem(operation)) => Some((id, *operation)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let region = operations[0].0.region();
+        assert_ne!(region, definition.body().entry_region_ref().id());
+        assert!(operations.iter().all(|(id, _)| id.region() == region));
+        assert_eq!(
+            operations.iter().map(|(_, operation)| *operation).collect::<Vec<_>>(),
+            vec![
+                TmemOperation::Allocate { rows: 128, columns: 32 },
+                TmemOperation::Mma { accumulate: false },
+                TmemOperation::Commit,
+                TmemOperation::Wait,
+                TmemOperation::Load,
+                TmemOperation::Release,
+            ]
+        );
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        assert!(matches!(
+            Compiler.module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+                if reason == "tensor-memory operations must remain in the kernel entry region",
+        ));
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_tmem_native_lifetime_xla() {
+        let definition = product::definition::<bf16>(
+            &ArrayType::new_static(DataType::BF16, [128, 16]),
+            &ArrayType::new_static(DataType::BF16, [16, 32]),
+        )
+        .unwrap();
+        let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
+            |inputs: Vec<Tracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
+            definition.operation().input_types(),
+        )
+        .unwrap();
+        assert_eq!(outputs, definition.operation().output_types());
+        let [call] = program.instructions() else { panic!("expected one kernel call") };
+        let body = program.region_ref(call.regions()[0]).unwrap();
+        assert_eq!(body.effects(), definition.body().effects());
+        assert_eq!(body.instructions().len(), definition.body().instructions().len());
+        for (staged, original) in body.instructions().iter().zip(definition.body().instructions()) {
+            let KernelOperation::Extension(expected) = original.operation() else { continue };
+            let XlaOperation::Kernel(operation) = staged.operation() else { panic!("expected a kernel operation") };
+            let KernelOperation::Extension(extension) = operation.operation() else {
+                panic!("expected a tensor memory operation");
+            };
+            assert_eq!(extension.memory_semantics().unwrap(), expected.memory_semantics().unwrap());
+            assert_eq!(GpuOperation::try_from(extension.clone()).unwrap(), *expected);
+            assert_eq!(staged.inputs(), original.inputs());
+            assert_eq!(staged.outputs(), original.outputs());
         }
     }
 
@@ -1043,18 +1138,6 @@ mod tests {
 
     #[test]
     fn test_tmem_native_block_scaled_lifetime() {
-        use ryft_core::{
-            AddOperation, Array, ArrayIrValue, ArrayOperation, Context as CoreContext, MulOperation, ReferenceRead,
-            ReferenceWrite,
-        };
-        use ryft_kernels::{
-            Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
-            KernelSchedule,
-        };
-        use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
-
-        use crate::kernels::gpu::{Compiler, GpuOperation, Options, TmemOperation};
-
         for (rows, packed, post_scale) in
             [(128, false, false), (256, false, false), (128, true, false), (256, true, false), (128, true, true)]
         {
