@@ -7,7 +7,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 ## Code Style
 
 - Prioritize correctness and clarity first. Optimize performance only when needed and explicit.
-- Prefer extending existing modules over creating new small files.
+- Prefer extending existing modules over creating new small files. When a module gains its first submodule in a
+  separate file, move the parent from `name.rs` to `name/mod.rs` and place its children in the same directory.
+  Keep crate roots such as `lib.rs` and `main.rs` in place.
 - Order inherent functions as constructors, `with_*` builder functions, field accessors, mutators, extraction or
   consuming functions, then private helpers. Place `with_*` functions immediately after constructors. Keep private
   constructors with constructors, merge adjacent inherent impl blocks with identical bounds, and order the corresponding
