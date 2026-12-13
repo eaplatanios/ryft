@@ -420,21 +420,19 @@ impl<Extension: Operation<Type = Type>> CompiledKernel<Extension> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Extends [`CustomCallOperation`] with validation of the identity recorded by [`CompiledKernel`].
 pub trait CustomCallOperationKernelExtension {
     /// Validates the compiler identity annotations of a custom call against its verified source.
     ///
     /// A compiled call must carry the current schema and both SHA-256 digests. The semantic digest must identify
     /// `kernel`. Supply the producer and adapter keys in `expected_configuration` to check the configuration digest.
-    /// For staged calls the producer key includes the execution facts. A raw call may omit all three
-    /// annotations only when `expected_configuration` is [`None`]. Matching digests do not authenticate a native image.
+    /// For staged calls the producer key includes the execution facts. A raw call may omit all three annotations only
+    /// when `expected_configuration` is [`None`]. Matching digests do not authenticate a native image.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelCallError::Invalid`] for missing, duplicated, malformed, or mismatched identity annotations
-    /// and [`KernelCallError::Type`] if computing the semantic key fails.
+    /// Returns [`KernelCallError::Invalid`] for missing, duplicated, malformed, or mismatched identity annotations and
+    /// [`KernelCallError::Type`] if computing the semantic key fails.
     fn validate_kernel_identity<Extension: PortableKernelExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -508,15 +506,15 @@ impl CustomCallOperationKernelExtension for CustomCallOperation {
 
 /// Extends [`KernelCallOperation`] with buffer validation for XLA custom call adapters.
 pub trait KernelCallOperationExtension {
-    /// Checks that every parameter is a dense row-major device buffer. Adapters whose kernels assume fixed
-    /// row-major strides use this check before binding a custom call. The layout must satisfy
-    /// [`ArrayType::has_contiguous_row_major_layout`], which excludes explicit byte strides. `owner` names
-    /// the integration in diagnostics.
+    /// Checks that every parameter is a dense row-major device buffer. Adapters whose kernels assume
+    /// fixed row-major strides use this check before binding a custom call. The layout must satisfy
+    /// [`ArrayType::has_contiguous_row_major_layout`], which excludes explicit byte strides.
+    /// `owner` names the integration in diagnostics.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelCallError::Invalid`] if a parameter is outside device memory or its layout is not
-    /// untiled, dense, and row-major.
+    /// Returns [`KernelCallError::Invalid`] if a parameter is outside device memory or its layout is not untiled,
+    /// dense, and row-major.
     fn validate_dense_row_major_buffers(&self, owner: &str) -> Result<(), KernelCallError>;
 }
 
@@ -538,56 +536,12 @@ impl KernelCallOperationExtension for KernelCallOperation {
                 });
             }
         }
+
         Ok(())
     }
 }
 
-/// Looks up the invocation context and its session-owned runtime data for a platform kernel handler. The pointer
-/// is borrowed from the submitting runtime through the invocation's completion. A consumer may interpret it only
-/// as the type its provider registered with `type_id`.
-///
-/// # Errors
-///
-/// Returns [`FfiError::InvalidArgument`] if a direct invocation does not supply the runtime required by `owner`.
-pub fn kernel_runtime_data<'o>(
-    frame: &FfiCallFrame<'o>,
-    type_id: FfiTypeId,
-    owner: &str,
-) -> Result<(FfiExecutionContext<'o>, *mut c_void), FfiError> {
-    let missing = || FfiError::invalid_argument(format!("missing session {owner} runtime"));
-    let context = frame.context().map_err(|_| missing())?;
-    let data = context.user_data(type_id).map_err(|_| missing())?.data;
-    if data.is_null() {
-        return Err(missing());
-    }
-    Ok((context, data))
-}
-
-/// Checks the element type and dimensions of a live FFI buffer against a compiler's static buffer signature.
-///
-/// # Errors
-///
-/// Returns [`FfiError::InvalidArgument`] naming `owner` when the element type or any dimension differs.
-pub fn validate_kernel_buffer(
-    buffer: &FfiBuffer<'_>,
-    element_type: FfiBufferType,
-    dimensions: &[usize],
-    owner: &str,
-) -> Result<(), FfiError> {
-    if buffer.element_type() != element_type
-        || buffer.rank() != dimensions.len()
-        || buffer
-            .dimensions()
-            .iter()
-            .zip(dimensions)
-            .any(|(&actual, &expected)| usize::try_from(actual) != Ok(expected))
-    {
-        return Err(FfiError::invalid_argument(format!(
-            "{owner} buffer differs from its declared element type or shape",
-        )));
-    }
-    Ok(())
-}
+// TODO(eaplatanios): Review from here onwards.
 
 /// Compiles a verified kernel and builds the custom call shared by direct and staged XLA compilation.
 trait VerifiedKernelCompilationExtension {
@@ -735,6 +689,53 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
 
         Ok(custom_call)
     }
+}
+
+/// Looks up the invocation context and its session-owned runtime data for a platform kernel handler. The pointer
+/// is borrowed from the submitting runtime through the invocation's completion. A consumer may interpret it only
+/// as the type its provider registered with `type_id`.
+///
+/// # Errors
+///
+/// Returns [`FfiError::InvalidArgument`] if a direct invocation does not supply the runtime required by `owner`.
+pub fn kernel_runtime_data<'o>(
+    frame: &FfiCallFrame<'o>,
+    type_id: FfiTypeId,
+    owner: &str,
+) -> Result<(FfiExecutionContext<'o>, *mut c_void), FfiError> {
+    let missing = || FfiError::invalid_argument(format!("missing session {owner} runtime"));
+    let context = frame.context().map_err(|_| missing())?;
+    let data = context.user_data(type_id).map_err(|_| missing())?.data;
+    if data.is_null() {
+        return Err(missing());
+    }
+    Ok((context, data))
+}
+
+/// Checks the element type and dimensions of a live FFI buffer against a compiler's static buffer signature.
+///
+/// # Errors
+///
+/// Returns [`FfiError::InvalidArgument`] naming `owner` when the element type or any dimension differs.
+pub fn validate_kernel_buffer(
+    buffer: &FfiBuffer<'_>,
+    element_type: FfiBufferType,
+    dimensions: &[usize],
+    owner: &str,
+) -> Result<(), FfiError> {
+    if buffer.element_type() != element_type
+        || buffer.rank() != dimensions.len()
+        || buffer
+            .dimensions()
+            .iter()
+            .zip(dimensions)
+            .any(|(&actual, &expected)| usize::try_from(actual) != Ok(expected))
+    {
+        return Err(FfiError::invalid_argument(format!(
+            "{owner} buffer differs from its declared element type or shape",
+        )));
+    }
+    Ok(())
 }
 
 /// Returns whether the custom call carries the Ryft kernel schema marker.
