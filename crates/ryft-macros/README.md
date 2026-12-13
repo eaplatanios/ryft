@@ -100,8 +100,9 @@ struct Layer<P: Parameter> {
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

@@ -32,7 +32,7 @@ publication barrier. Cooperative work between an outstanding copy and its wait i
 copy groups and barriers with its deterministic synchronization simulator; portable kernel qualification retains
 responsibility for logical initialization and reference lifetimes. This baseline mode does not select TMA, warpgroup
 or cluster communication. Advanced options and exact `GpuOperation`/`TmemOperation` families admit those mechanisms
-under their separate dtype, geometry, architecture and lifetime contracts; see [the GPU module](src/kernels/gpu/mod.rs).
+under their separate dtype, geometry, architecture and lifetime contracts; see [the GPU module][gpu].
 
 The compiler reports conservative shared-memory requirements for all live source allocations and temporary arrays.
 `Target` and `KernelSchedule` constrain these allocations before compilation. Generated shared allocations have explicit
@@ -44,11 +44,16 @@ Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::m
 verified MLIR, or compile it to obtain binary source and its exact hash. XLA execution is configured separately
 through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla` feature enables together with the
 `GpuOperation` conversions for `ryft_xla` staging. Macro-authored vector addition, reduction and tiled matrix
-multiplication are in [`experimental/src/kernels.rs`](../experimental/src/kernels.rs), alongside an explicit
+multiplication are in [`experimental/src/kernels.rs`][experimental-kernels], alongside an explicit
 asynchronous-copy fixture.
 
 The portable authoring, verification and interpretation contract that this adapter compiles is documented by the
-[`ryft-kernels`](../ryft-kernels/README.md) crate and its rustdoc. [Pinned surface review tooling](tools/README.md)
-detects upstream GPU source changes without accepting them automatically. Implementation status and hardware
-qualification are tracked in [`plan-pallas.md`](../../plan-pallas.md), Phases 14–15 and 20; no documentation claim
-stabilizes an experimental upstream ABI.
+[`ryft-kernels`][ryft-kernels] crate and its rustdoc. [Pinned surface review tooling][tools]
+detects upstream GPU source changes without accepting them automatically. The [Mosaic GPU contract][xla-sys-mosaic]
+describes the native runtime requirements. The upstream ABI remains experimental.
+
+[experimental-kernels]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
+[gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
+[ryft-kernels]: https://crates.io/crates/ryft-kernels
+[tools]: https://docs.rs/crate/ryft-mosaic/latest/source/tools/README.md
+[xla-sys-mosaic]: https://crates.io/crates/ryft-xla-sys#mosaic-gpu-contract

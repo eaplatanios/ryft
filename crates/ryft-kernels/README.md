@@ -11,16 +11,16 @@
 
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
 that the kernel writes every output element and that parallel blocks can run without data races. You can run the same
-kernel with the reference interpreter on the CPU or compile it for a GPU using a
-[kernel compiler adapter](src/compilation.rs) such as cuTile, Mosaic GPU or Triton.
+kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler adapter][compiler]
+such as cuTile, Mosaic GPU or Triton.
 
 ## Example
 
 To estimate the average power of a signal, you can square each sample and take the mean. This kernel handles the first
 step. It squares the samples in blocks of two, called _tiles_. With five samples, the last tile is only half full.
 
-The only dependency is [`ryft`](../ryft). Set `default-features = false` in its Cargo dependency entry to run the
-example without XLA or a GPU.
+The only dependency is [`ryft`][ryft]. Set `default-features = false` in its Cargo dependency entry to run the example
+without XLA or a GPU.
 
 ```rust
 use ryft::{Array, kernel};
@@ -54,7 +54,7 @@ array back.
 
 The call to `square_samples(&samples)` runs the reference interpreter. To compile the same kernel with Mosaic GPU, add
 `ryft-mosaic` to your dependencies and insert the following code just before `Ok(())` in `main`. This step uses the
-[native MLIR libraries](../ryft-xla-sys/README.md#example) and works on a host without a GPU:
+[native MLIR libraries][xla-sys-example] and works on a host without a GPU:
 
 ```rust
 use ryft::Typed;
@@ -92,8 +92,8 @@ Change the module in the last `use` statement and the values of `compiler` and `
 
 Both adapters return a GPU artifact through `compiled.artifact()`. Replace the Mosaic assertion with
 `assert_eq!(compiled.parameter_types().len(), 2);` to check that the kernel takes one input and one output buffer.
-The [cuTile example](../ryft/examples/cutile_kernel.rs) shows how to launch a compiled kernel and compare its
-output with the reference result.
+The [cuTile example][cutile-example] shows how to launch a compiled kernel and compare its output with the reference
+result.
 
 ## How a Kernel Works
 
@@ -114,9 +114,9 @@ works for every tile. When the kernel stores the result, `boundary = masked` ski
 
 ### From Rust to a Running Kernel
 
-The [`#[kernel]` macro](../ryft-macros/src/lib.rs) generates two functions. Calling `square_samples`
-with a host array runs the kernel. Calling `square_samples::definition` with the input array's type builds
-a [`ryft::kernels::KernelDefinition`](src/calls.rs) you can inspect without running the kernel.
+The [`#[kernel]` macro][macros-lib] generates two functions. Calling `square_samples` with a host array runs the kernel.
+Calling `square_samples::definition` with the input array's type builds a [`ryft::kernels::KernelDefinition`][calls] you
+can inspect without running the kernel.
 
 ```text
                   `#[kernel]` function + input types
@@ -141,49 +141,66 @@ a [`ryft::kernels::KernelDefinition`](src/calls.rs) you can inspect without runn
 
 The definition separates the work across the grid from the work at each point in two parts:
 
-- **The call** describes the grid and the arrays each program can read or write. A [`BlockMapping`](src/mappings.rs)
-  selects the part of an array that a program can access, called its _window_. In this example, the input window covers
-  all five samples. The output window covers only the tile for the current grid point.
+- **The call** describes the grid and the arrays each program can read or write. A [`BlockMapping`][mappings] selects
+  the part of an array that a program can access, called its _window_. In this example, the input window covers all five
+  samples. The output window covers only the tile for the current grid point.
 - **The body** describes what one program does with those windows. Ryft records the load, multiplication, and store
-  as a [`ryft-core`](../ryft-core) program. This lets Ryft [add a batch axis](src/transforms.rs) or
-  [save and reload the definition](src/serialization.rs) before choosing a device.
+  as a [`ryft-core`][ryft-core] program. This lets Ryft [add a batch axis][transforms] or
+  [save and reload the definition][serialization] before choosing a device.
 
 ### Verification and Execution
 
-Both execution paths use the same [verification checks](src/initialization.rs). Ryft checks that the kernel reads only
+Both execution paths use the same [verification checks][initialization]. Ryft checks that the kernel reads only
 initialized values, respects array boundaries, writes every output element, and avoids data races. In this example, the
 three programs write positions 0 and 1, positions 2 and 3, and position 4. They can run in parallel because their writes
 never overlap.
 
-- **On the host**, the [interpreter](src/interpretation.rs) runs the body once per grid point and returns the output
-  arrays. Use `KernelDefinition::interpret_with_trace` to inspect the operations and memory accesses at each grid point.
+- **On the host**, the [interpreter][interpretation] runs the body once per grid point and returns the output arrays.
+  Use `KernelDefinition::interpret_with_trace` to inspect the operations and memory accesses at each grid point.
 - **For a device**, call `definition.verify()` to get a `VerifiedKernel`. Its `compile` method uses a
-  [`KernelCompiler`](src/compilation.rs) to check target support and compile the kernel for that device.
+  [`KernelCompiler`][compiler] to check target support and compile the kernel for that device.
 
 Ryft can check many tiled kernels without visiting every grid point. If verification needs to examine more points
 than the default budget allows, it returns `KernelInitializationError::QualificationLimit`. Use
 `definition.verify_with_limit(maximum_programs)` to choose a different budget.
 
-When you trace a function that calls `square_samples`, Ryft records the kernel call in the surrounding program.
-To run it with [`ryft-xla`](../ryft-xla/src/kernels), pass a `KernelCompilerBinding` in `CompilationOptions`.
-The binding specifies the compiler, target, options, schedule and verification budget, along with the adapter
-that turns the compiler output into an XLA custom call. The session needs a matching runtime to launch it.
-Differentiation requires [explicit derivative rules or a pure fallback program](../ryft-xla/src/kernels/staging.rs).
+When you trace a function that calls `square_samples`, Ryft records the kernel call in the surrounding program. To run
+it with [`ryft-xla`][xla-kernels], pass a `KernelCompilerBinding` in `CompilationOptions`. The binding specifies the
+compiler, target, options, schedule and verification budget, along with the adapter that turns the compiler output into
+an XLA custom call. The session needs a matching runtime to launch it. Differentiation requires
+[explicit derivative rules or a pure fallback program][xla-staging].
 
 ## Further Examples
 
-- The [blocked matrix multiplication example](src/lib.rs) uses a sequential grid axis to carry a running sum across
-  tiles. The same guide covers the Rust syntax supported by `#[kernel]` and how to limit the work done by the verifier.
-- The [cuTile example](../ryft/examples/cutile_kernel.rs) runs the same kernel on the host and an NVIDIA GPU and
-  compares the results.
-- The [paged attention example](../ryft/examples/paged_decode.rs) shows how a kernel follows a page table to
-  read the keys and values for one sequence and share them across several query heads.
+- The [blocked matrix multiplication example][lib] uses a sequential grid axis to carry a running sum across tiles.
+  The same guide covers the Rust syntax supported by `#[kernel]` and how to limit the work done by the verifier.
+- The [cuTile example][cutile-example] runs the same kernel on the host and an NVIDIA GPU and compares the results.
+- The [paged attention example][paged-decode] shows how a kernel follows a page table to read the keys and values for
+  one sequence and share them across several query heads.
+
+[calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
+[compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
+[interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
+[lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
+[macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
+[mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
+[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode.rs
+[ryft]: https://crates.io/crates/ryft
+[ryft-core]: https://crates.io/crates/ryft-core
+[serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
+[transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
+[xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
+[xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
+[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

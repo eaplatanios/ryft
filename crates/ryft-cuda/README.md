@@ -89,7 +89,7 @@ At a high level, a typical workflow for working with `ryft-cuda` has four steps.
    `launch` function with the artifact and launch frame.
 4. **Wait & Clean Up:** Synchronize through the framework that owns the stream before accessing results or releasing
    allocations. Call `clear_context`, `clear_current_context`, or `clear` before retiring a context, or `shutdown`
-   before destroying all context owners. The [crate documentation](src/lib.rs) includes an integration example showing
+   before destroying all context owners. The [crate documentation][lib] includes an integration example showing
    enqueue, synchronization, and shutdown.
 
 ### Execution and Ownership
@@ -288,11 +288,14 @@ RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
   cargo test -p ryft-experimental --features cutile,cuda-13 --lib kernels::cutile:: -- --test-threads=1
 ```
 
+[lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
+
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

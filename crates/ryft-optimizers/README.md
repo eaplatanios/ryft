@@ -16,7 +16,7 @@
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
 
-`ryft-optimizers` hosts gradient-based optimizers for [`ryft-core`](../ryft-core) parameter structures. Its design
+`ryft-optimizers` hosts gradient-based optimizers for [`ryft-core`][ryft-core] parameter structures. Its design
 follows [Optax](https://optax.readthedocs.io/). An optimizer is a pure transformation from gradients and a state to
 updates and a new state, and larger optimizers (e.g., AdamW) are chains of smaller ones.
 
@@ -47,11 +47,14 @@ for _ in 0..200 {
 }
 ```
 
+[ryft-core]: https://crates.io/crates/ryft-core
+
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

@@ -13,7 +13,7 @@
   Modular and customizable checkpointing support for Ryft
 </p>
 
-`ryft-checkpoints` saves, loads, and imports the parameter structures of [`ryft-core`](../ryft-core). It follows the v1 API
+`ryft-checkpoints` saves, loads, and imports the parameter structures of [`ryft-core`][ryft-core]. It follows the v1 API
 of [Orbax](https://orbax.readthedocs.io/): free functions (`save`, `save_async`, `load`, and their checkpointables
 counterparts) that take an explicit `Context`, checkpoints of named checkpointables that handlers save and load, and a
 `training::Checkpointer` that manages the atomically saved step checkpoints of a training run (i.e., save decision and
@@ -27,7 +27,7 @@ in other storage. These features change what it includes:
 
 - `safetensors` (enabled by default) stores the arrays of checkpoints in the safetensors file format. Without it, the
   storage format is whatever implementation of `ArrayFormat` the caller provides.
-- `xla` adds a dependency on [`ryft-xla`](../ryft-xla), a leaf handler that loads checkpoints directly into the
+- `xla` adds a dependency on [`ryft-xla`][ryft-xla], a leaf handler that loads checkpoints directly into the
   buffers of XLA devices, with a sharding per leaf, and reads them back for saving, and a process barrier over the
   coordination service of a distributed XLA runtime. The platform features of `ryft-xla` (i.e., `cuda-12`, `cuda-13`,
   `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) are forwarded under the same names and enable `xla`.
@@ -43,7 +43,7 @@ in other storage. These features change what it includes:
 
 The following imports the arrays of a Hugging Face safetensors checkpoint, keeps the latest two step checkpoints of
 a training run that starts from them, and loads the latest one back. It works with the `model.safetensors` file of
-any model on the Hugging Face Hub, and it is the body of the [`hugging_face`](examples/hugging_face.rs) example:
+any model on the Hugging Face Hub, and it is the body of the [`hugging_face`][hugging-face] example:
 
 ```sh
 hf download openai-community/gpt2 model.safetensors --local-dir gpt2
@@ -112,11 +112,16 @@ leaves in an `Importer`. Checkpoints that are not tied to training steps are sav
 `load` functions, and `save_checkpointables` stores further named values (e.g., a JSON configuration) next to the
 parameters.
 
+[hugging-face]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-checkpoints/examples/hugging_face.rs
+[ryft-core]: https://crates.io/crates/ryft-core
+[ryft-xla]: https://crates.io/crates/ryft-xla
+
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

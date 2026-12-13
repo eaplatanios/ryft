@@ -20,8 +20,8 @@ Suppose you're writing a compiler for a signal processor. It needs a function th
 You know the shape and type of the samples. Can you build the function and check its result type before you have
 any data?
 
-The only dependency is [`ryft`](../ryft). Its default `xla` feature exposes `ryft::mlir`. The first build may download
-the [native library](../ryft-xla-sys/README.md#example), which includes MLIR and the StableHLO dialect.
+The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::mlir`. The first build may download
+the [native library][xla-sys-example], which includes MLIR and the StableHLO dialect.
 
 ```rust
 use ryft::mlir::dialects::{builtin, func, stable_hlo};
@@ -68,7 +68,7 @@ module {
 
 The printer calls the argument `%arg0` and the product `%0`. Each is one value of type `tensor<3xf32>`, a vector of
 three 32-bit floats. When a caller supplies `[-2, 0, 3]`, the function will return `[4, 0, 9]`. The
-[PJRT example](../ryft-pjrt/README.md#example) runs this program.
+[PJRT example][pjrt-example] runs this program.
 
 ## How an MLIR Program Works
 
@@ -89,39 +89,38 @@ Containment                                                Data Flow
                 └── `func.return`                        `func.return`
 ```
 
-An [operation](src/operations/operation.rs) can contain [regions](src/regions.rs), each made up of
-[blocks](src/blocks.rs). A block has arguments and an ordered sequence of operations. Here the module's body block
-contains one function. The function's entry block contains the multiplication and the return. A [value](src/values.rs)
-comes from a block argument or an operation result. `block.argument(0)?` gives you `%arg0`. Both inputs of the
-multiplication refer to that same value. `product.result(0)?` gives you the entire vector `%0`, which `func::r#return`
-passes back to the caller. The index counts results of the operation.
+An [operation][operations] can contain [regions][regions], each made up of [blocks][blocks]. A block has arguments and
+an ordered sequence of operations. Here the module's body block contains one function. The function's entry block
+contains the multiplication and the return. A [value][values] comes from a block argument or an operation result.
+`block.argument(0)?` gives you `%arg0`. Both inputs of the multiplication refer to that same value. `product.result(0)?`
+gives you the entire vector `%0`, which `func::r#return` passes back to the caller. The index counts results of the
+operation.
 
 ### How Dialects Fit Together
 
-The [`func` dialect](src/dialects/func) defines functions and returns. [StableHLO](src/dialects/stable_hlo) defines the
+The [`func` dialect][func] defines functions and returns. [StableHLO][stablehlo] defines the
 [elementwise multiplication](https://openxla.org/stablehlo/spec#multiply). Both dialects use the built-in tensor type,
 so they can exchange a value directly.
 
-The [`stable_hlo::multiply` constructor](src/dialects/stable_hlo/operations/arithmetic.rs) loads the dialect and uses
-the generic `OperationBuilder` to request type inference. The typed operation exposes `lhs()` and `rhs()` through
-`MultiplyOperation`. The common `Operation` interface lets a tool visit operations and read their inputs, results,
-and attributes across dialects.
+The [`stable_hlo::multiply` constructor][stablehlo-arithmetic] loads the dialect and uses the generic `OperationBuilder`
+to request type inference. The typed operation exposes `lhs()` and `rhs()` through `MultiplyOperation`. The common
+`Operation` interface lets a tool visit operations and read their inputs, results, and attributes across dialects.
 
 ### Who Owns the Program?
 
-The [`Context`](src/context.rs) owns shared objects such as types, attributes, and locations. `vector` is a reference
-to a type in that context. `unknown_location()` lets us construct operations without a source file or line number.
+The [`Context`][context] owns shared objects such as types, attributes, and locations. `vector` is a reference to a type
+in that context. `unknown_location()` lets us construct operations without a source file or line number.
 
 `stable_hlo::multiply` creates a detached operation that you own. `append_operation` moves it into the block and returns
 an `OperationRef` to the inserted operation. Copying that reference leaves the operation in place. `block.try_into()?`
-moves the block into a region, `func::func` takes the region, and the [module](src/modules.rs) takes the function.
-The context must outlive the module.
+moves the block into a region, `func::func` takes the region, and the [module][modules] takes the function. The context
+must outlive the module.
 
 ### Transforming the Program
 
-A _pass_ analyzes or rewrites the program. The [pass manager](src/passes/pass_manager.rs) runs a sequence
-of passes on an operation. Here `module.as_operation()?` gives it the entire module. We run one
-[canonicalization pass](src/dialects/builtin/passes.rs), which can remove unused computations.
+A _pass_ analyzes or rewrites the program. The [pass manager][pass-manager] runs a sequence of passes on an operation.
+Here `module.as_operation()?` gives it the entire module. We run one [canonicalization pass][builtin-passes], which can
+remove unused computations.
 
 Try replacing `product.result(0)?` with `samples` in the call to `func::r#return`. The module still verifies because
 both values have the declared result type. The function now returns its input unchanged.
@@ -137,26 +136,46 @@ module {
 The multiplication disappeared. Nothing uses its result, and it has no side effects. This is why you should look up
 operations again after a pass that can replace or remove them.
 
-Ryft uses these interfaces at different stages of compilation. [`ryft-xla`](../ryft-xla/src/lowering) translates Ryft
-programs into StableHLO. [`ryft-mosaic`](../ryft-mosaic/src/kernels/gpu/lowering/module.rs) uses passes to extract GPU
-kernels into functions and prepare them for serialization.
+Ryft uses these interfaces at different stages of compilation. [`ryft-xla`][xla-lowering] translates Ryft programs into
+StableHLO. [`ryft-mosaic`][mosaic-gpu-module] uses passes to extract GPU kernels into functions and prepare them for
+serialization.
 
 ## Further Examples
 
-- [StableHLO matrix multiplication](../ryft/examples/stable_hlo_matmul.rs) builds a function with two arguments,
-  serializes it with `module.as_operation()?.bytecode()`, and hands it to PJRT for compilation and execution.
-- The [operation traversal tests](src/operations/operation.rs) show how to inspect a module in different orders.
-  You can start with `context.parse_module` when you already have MLIR text. Keep `walk` callbacks read-only.
-  Mutating the context during the walk can panic.
-- The [pass manager tests](src/passes/pass_manager.rs) build a pipeline and enable verification between passes.
-  The [dialect registry](src/dialects/registry.rs) lets you choose which [dialects](src/dialects/mod.rs) a
-  context can load.
+- [StableHLO matrix multiplication][stablehlo-matmul] builds a function with two arguments, serializes it with
+  `module.as_operation()?.bytecode()`, and hands it to PJRT for compilation and execution.
+- The [operation traversal tests][operations] show how to inspect a module in different orders. You can start with
+  `context.parse_module` when you already have MLIR text. Keep `walk` callbacks read-only. Mutating the context during
+  the walk can panic.
+- The [pass manager tests][pass-manager] build a pipeline and enable verification between passes. The
+  [dialect registry][dialect-registry] lets you choose which [dialects][dialects] a context can load.
+
+[blocks]: https://docs.rs/crate/ryft-mlir/latest/source/src/blocks.rs
+[builtin-passes]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/builtin/passes.rs
+[context]: https://docs.rs/crate/ryft-mlir/latest/source/src/context.rs
+[dialect-registry]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/registry.rs
+[dialects]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/mod.rs
+[func]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/func/
+[modules]: https://docs.rs/crate/ryft-mlir/latest/source/src/modules.rs
+[mosaic-gpu-module]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/lowering/module.rs
+[operations]: https://docs.rs/crate/ryft-mlir/latest/source/src/operations/operation.rs
+[pass-manager]: https://docs.rs/crate/ryft-mlir/latest/source/src/passes/pass_manager.rs
+[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[regions]: https://docs.rs/crate/ryft-mlir/latest/source/src/regions.rs
+[ryft]: https://crates.io/crates/ryft
+[stablehlo]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/
+[stablehlo-arithmetic]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/arithmetic.rs
+[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
+[values]: https://docs.rs/crate/ryft-mlir/latest/source/src/values.rs
+[xla-lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
+[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

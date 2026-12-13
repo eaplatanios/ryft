@@ -53,7 +53,7 @@ admission; selecting Triton does not add a new transform policy or silently sele
 
 On Linux, combine this crate with the `cuda-12`, `cuda-13`, or `rocm-10` feature of `ryft-xla-sys` (e.g., through
 `ryft-xla`) to select the matching precompiled `ryft-xla-sys` archive. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply
-another compatible build. See the [`ryft-xla-sys` README](../ryft-xla-sys/README.md#native-triton-compiler) for
+another compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for
 selection and platform support. CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support.
 `Compiler::new()` requires no executable path and does not initialize a GPU runtime.
 
@@ -131,3 +131,5 @@ for all three AMD targets and a whole-array IEEE dot for `gfx942`, then validate
 `ryft-rocm`. The separate
 `kernels::tuning::test_triton_on_cuda` test uses the existing tuner with explicit one- and two-stage schedules and
 completed numerical samples; timings include host readback and do not imply cross-backend performance rankings.
+
+[xla-sys-triton]: https://crates.io/crates/ryft-xla-sys#native-triton-compiler
