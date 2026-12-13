@@ -9,11 +9,15 @@
 //!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
 //!   - [`KernelCallOperation::from_windows`] constructs a call from a [`Grid`], one [`ParameterWindow`] per parameter,
 //!     and the types of its scalar prefetch values. A window is the whole array or a block whose starts are
-//!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor lowers each
-//!     window into a [`BlockMapping`]. For calls without grid axes or scalar prefetch values,
-//!     [`KernelParameter::whole_array`] creates a parameter whose window covers the entire array.
+//!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor
+//!     lowers each window into a [`BlockMapping`].
+//!   - [`KernelCallOperation::from_tiled_output`] derives a parallel grid from the output shape and tile shape.
+//!     Each grid point writes a disjoint output tile and can read every input in full.
+//!   - [`KernelParameter::whole_array`] creates a parameter that covers the entire array for calls without grid axes
+//!     or scalar prefetch values.
 //!   - [`KernelReferenceTarget`] lets tile and memory operations accept both root references and [`ReferenceView`]s.
-//!     [`reference_slice`] selects a static subwindow. [`KernelFill`] supplies fills for masked loads and swaps.
+//!     [`KernelReferenceTarget::slice_ranges`] selects a static subwindow of either. [`KernelFill`] supplies fill
+//!     values for masked loads and swaps.
 //!   - [`KernelContextExtension`] stages operations in a kernel body. [`KernelContextExtension::zeros`],
 //!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`] build
 //!     tiles. [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
@@ -37,8 +41,8 @@
 //! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with
 //! the full output shape.
 //!
-//! The generated `definition` functions and body expressions also use hidden helpers to check static shape metadata,
-//! construct the call of a tiled kernel, and convert unsuffixed scalar literals.
+//! The macro generates checked shape expressions directly. It preserves the spelling of unsuffixed scalar literals
+//! until staging determines their element data type.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -669,6 +673,67 @@ pub trait KernelReferenceTarget<V: Value<Type = ArrayIrType>> {
 
     /// Returns the dynamic binding values of [`Self::transforms`] in order.
     fn bindings(&self) -> Vec<V>;
+
+    /// Returns a [`ReferenceView`] that selects one static range per axis of this target's referent. Each entry in
+    /// `ranges` is a half-open range of elements or [`None`] for the entire axis. Slicing an existing view preserves
+    /// its transforms and dynamic bindings in order and appends the new slice.
+    ///
+    /// Constructing the view stages nothing. Accesses through [`ReferenceRead`](ryft_core::ReferenceRead),
+    /// [`ReferenceWrite`](ryft_core::ReferenceWrite), [`ReferenceSwap`](ryft_core::ReferenceSwap),
+    /// [`ReferenceAddUpdate`](ryft_core::ReferenceAddUpdate), and the tile and masked memory functions
+    /// of [`KernelContextExtension`] apply the combined transform path to the root reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] when the target is not a reference with a static referent shape, when the
+    /// number of ranges differs from the referent rank, or when a range is decreasing or exceeds its axis.
+    fn slice_ranges(
+        &self,
+        ranges: &[Option<Range<usize>>],
+    ) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
+        let StaticReference { root, transforms, bindings, dimensions, .. } =
+            StaticReference::new(self, ReferenceAccessMode::Read)?;
+
+        if ranges.len() != dimensions.len() {
+            return Err(TypeError::invalid(format!(
+                "kernel slice has {} ranges but its reference has rank {}",
+                ranges.len(),
+                dimensions.len(),
+            ))
+            .into());
+        }
+
+        let axes = ranges
+            .iter()
+            .zip(&dimensions)
+            .map(|(range, &extent)| {
+                let range = range.clone().unwrap_or(0..extent);
+                let size = range.end.checked_sub(range.start).ok_or_else(|| {
+                    TypeError::invalid(format!("kernel slice range `{}..{}` is decreasing", range.start, range.end))
+                })?;
+                Ok(ArraySliceAxis::new(range.start, size, 1))
+            })
+            .collect::<Result<Vec<_>, ProgramError>>()?;
+
+        let mut view = ReferenceView::new(root.clone())?;
+        let mut bindings = bindings.into_iter();
+        for transform in transforms {
+            let binding_count = transform.binding_count();
+            let transform_bindings = bindings.by_ref().take(binding_count).collect::<Vec<_>>();
+            if transform_bindings.len() != binding_count {
+                return Err(
+                    TypeError::invalid("reference target transform bindings do not match its transforms").into()
+                );
+            }
+            view = view.with_bound_transform(transform, transform_bindings)?;
+        }
+
+        if bindings.next().is_some() {
+            return Err(TypeError::invalid("reference target has trailing transform bindings").into());
+        }
+
+        view.with_bound_transform(ArrayReferenceTransform::Slice { axes }, vec![])
+    }
 }
 
 impl<V: Value<Type = ArrayIrType>> KernelReferenceTarget<V> for V {
@@ -1584,130 +1649,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
 
 impl<C: Context<Type = ArrayIrType>> KernelContextExtension for C {}
 
-/// Returns a [`ReferenceView`] of `reference` that selects one static range of elements per axis of its referent,
-/// where [`None`] selects a whole axis. `reference` may be a root reference or an existing [`ReferenceView`], whose
-/// ordered transforms and bindings are preserved ahead of the new slice. Constructing the view stages nothing.
-/// Accesses through the [`ReferenceRead`](ryft_core::ReferenceRead), [`ReferenceWrite`](ryft_core::ReferenceWrite),
-/// [`ReferenceSwap`](ryft_core::ReferenceSwap), and [`ReferenceAddUpdate`](ryft_core::ReferenceAddUpdate) capabilities
-/// of the view, as well as the tile and masked memory functions of [`KernelContextExtension`], apply the combined
-/// transform path to the root reference.
-///
-/// # Parameters
-///
-///   - `reference`: Root reference or existing [`ReferenceView`] with a static referent shape.
-///   - `ranges`: One static element range per referent axis, or `None` for the full extent of that axis.
-///
-/// # Errors
-///
-/// Returns [`ProgramError::Type`] when `reference` is not a reference with a static referent shape, when the number
-/// of ranges differs from the referent rank, when a range is decreasing, or when a range exceeds its axis.
-pub fn reference_slice<V: Value<Type = ArrayIrType>>(
-    reference: &impl KernelReferenceTarget<V>,
-    ranges: &[Option<Range<usize>>],
-) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
-    let StaticReference { root, transforms, bindings, dimensions, .. } =
-        StaticReference::new(reference, ReferenceAccessMode::Read)?;
-
-    if ranges.len() != dimensions.len() {
-        return Err(TypeError::invalid(format!(
-            "kernel slice has {} ranges but its reference has rank {}",
-            ranges.len(),
-            dimensions.len(),
-        ))
-        .into());
-    }
-
-    let axes = ranges
-        .iter()
-        .zip(&dimensions)
-        .map(|(range, &extent)| {
-            let range = range.clone().unwrap_or(0..extent);
-            let size = range.end.checked_sub(range.start).ok_or_else(|| {
-                TypeError::invalid(format!("kernel slice range `{}..{}` is decreasing", range.start, range.end))
-            })?;
-            Ok(ArraySliceAxis::new(range.start, size, 1))
-        })
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-
-    let mut view = ReferenceView::new(root.clone())?;
-    let mut bindings = bindings.into_iter();
-    for transform in transforms {
-        let binding_count = transform.binding_count();
-        let transform_bindings = bindings.by_ref().take(binding_count).collect::<Vec<_>>();
-        if transform_bindings.len() != binding_count {
-            return Err(TypeError::invalid("reference target transform bindings do not match its transforms").into());
-        }
-        view = view.with_bound_transform(transform, transform_bindings)?;
-    }
-
-    if bindings.next().is_some() {
-        return Err(TypeError::invalid("reference target has trailing transform bindings").into());
-    }
-
-    view.with_bound_transform(ArrayReferenceTransform::Slice { axes }, vec![])
-}
-
 // TODO(eaplatanios): Review from here onwards.
-
-/// Returns one static array extent for generated shape metadata after checking the axis index and static extent.
-///
-/// # Errors
-///
-/// Returns [`KernelError::Type`] when `axis` is out of range or its extent is dynamic.
-#[doc(hidden)]
-pub fn static_extent(r#type: &ArrayType, axis: usize) -> Result<usize, KernelError> {
-    let dimension =
-        r#type.shape().dimensions().get(axis).ok_or_else(|| {
-            KernelError::Type(TypeError::invalid("kernel shape metadata axis exceeds the input rank"))
-        })?;
-    match dimension {
-        Dimension::Static(extent) => Ok(*extent),
-        Dimension::Dynamic(_) => {
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata requires a static axis extent")))
-        }
-    }
-}
-
-/// Returns the ceiling of `extent` divided by `divisor` for static kernel shape metadata.
-///
-/// # Errors
-///
-/// Returns [`KernelError::Type`] if `divisor` is zero.
-#[doc(hidden)]
-pub fn shape_div_ceil(extent: usize, divisor: usize) -> Result<usize, KernelError> {
-    if divisor == 0 {
-        return Err(KernelError::Type(TypeError::invalid("kernel shape ceiling division requires a positive divisor")));
-    }
-    Ok(extent.div_ceil(divisor))
-}
-
-/// Returns `left operator right` for static kernel shape metadata, where `operator` is one of `+`, `-`, `*`, `/`, and
-/// `%`.
-///
-/// # Errors
-///
-/// Returns [`KernelError::Type`] for an unsupported operator, arithmetic overflow, or division by zero.
-#[doc(hidden)]
-pub fn shape_arithmetic(left: usize, operator: char, right: usize) -> Result<usize, KernelError> {
-    let result = match operator {
-        '+' => left.checked_add(right),
-        '-' => left.checked_sub(right),
-        '*' => left.checked_mul(right),
-        '/' => left.checked_div(right),
-        '%' => left.checked_rem(right),
-        _ => {
-            return Err(KernelError::Type(TypeError::invalid(format!(
-                "unsupported kernel shape metadata operator `{operator}`",
-            ))));
-        }
-    };
-    result.ok_or_else(|| {
-        let failure = if right == 0 && matches!(operator, '/' | '%') { "divides by zero" } else { "overflows" };
-        KernelError::Type(TypeError::invalid(format!(
-            "kernel shape metadata arithmetic `{left} {operator} {right}` {failure}",
-        )))
-    })
-}
 
 /// A reference and its statically shaped view. Keep the transforms and their bindings together so each
 /// operation uses the same path for type inference and staging, even for a nested [`ReferenceView`].
@@ -1730,7 +1672,10 @@ struct StaticReference<'o, V> {
 
 impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
     /// Resolves the path and checks that it supports `mode` before staging any operations.
-    fn new(reference: &'o impl KernelReferenceTarget<V>, mode: ReferenceAccessMode) -> Result<Self, ProgramError> {
+    fn new<R: KernelReferenceTarget<V> + ?Sized>(
+        reference: &'o R,
+        mode: ReferenceAccessMode,
+    ) -> Result<Self, ProgramError> {
         let root = reference.root();
         let root_type = root.r#type();
         let ArrayIrType::Reference(root_reference) = root_type.as_ref() else {
@@ -2338,7 +2283,7 @@ mod tests {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context();
-                let view = reference_slice(&inputs[0], &[Some(1..4)])?;
+                let view = inputs[0].slice_ranges(&[Some(1..4)])?;
                 let index = context.lift(TestValue::Dimension(DimensionValue::constant(1)?))?;
                 Ok(vec![context.tile_load(&view, [2], &[index], fill)?])
             },
@@ -3830,7 +3775,7 @@ mod tests {
                 let context = inputs[0].context().clone();
                 let dynamic_row = ReferenceView::new(inputs[0].clone())?.dynamic_index(0, &inputs[1])?;
                 let nested_row = ReferenceView::new(dynamic_row)?.slice(&[ArraySliceAxis::new(0, 2, 1)])?;
-                let sliced = reference_slice(&inputs[2], &[Some(1..3)])?;
+                let sliced = inputs[2].slice_ranges(&[Some(1..3)])?;
                 let validity = context.window_mask(&nested_row)?;
                 let loaded = context.masked_load_or(&nested_row, 0i32)?;
                 let swapped = context.masked_swap(&sliced, &loaded, &validity, -1i32)?;
@@ -3887,7 +3832,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_slice() {
+    fn test_kernel_reference_target_slice_ranges() {
         let operation = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
@@ -3906,7 +3851,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-            let view = reference_slice(&references[0], &[None, Some(1..3)])?;
+            let view = references[0].slice_ranges(&[None, Some(1..3)])?;
             let value: Tracer<_> = view.read()?;
             references[1].write(&value)
         })
@@ -3926,15 +3871,14 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_slice_composed() {
-        // `reference_slice` composes over an existing `ReferenceView`, preserving prior static and dynamic transforms
-        // and bindings ahead of the new slice.
+    fn test_kernel_reference_target_slice_ranges_composed() {
+        // The new slice follows all existing transforms and keeps the dynamic row index bound to its transform.
         let (_, composed) = TestContext::trace(
             |inputs: Vec<_>| {
-                let first = reference_slice(&inputs[0], &[None, Some(1..4)])?;
-                let second = reference_slice(&first, &[Some(1..2), Some(0..2)])?;
+                let first = inputs[0].slice_ranges(&[None, Some(1..4)])?;
+                let second = first.slice_ranges(&[Some(1..2), Some(0..2)])?;
                 let dynamic_row = ReferenceView::new(inputs[0].clone())?.dynamic_index(0, &inputs[1])?;
-                let row_slice = reference_slice(&dynamic_row, &[Some(1..3)])?;
+                let row_slice = dynamic_row.slice_ranges(&[Some(1..3)])?;
                 Ok(vec![second.read()?, row_slice.read()?])
             },
             vec![
@@ -3963,18 +3907,18 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_slice_invalid_ranges() {
+    fn test_kernel_reference_target_slice_ranges_invalid_ranges() {
         let matrix = TestValue::Reference(ArrayReference::new(Array::matrix(2, 3, vec![0i32; 6]).unwrap()));
         assert_eq!(
-            reference_slice(&matrix, &[None]).unwrap_err(),
+            matrix.slice_ranges(&[None]).unwrap_err(),
             ProgramError::Type(TypeError::invalid("kernel slice has 1 ranges but its reference has rank 2")),
         );
         assert_eq!(
-            reference_slice(&matrix, &[None, Some(Range { start: 2, end: 1 })]).unwrap_err(),
+            matrix.slice_ranges(&[None, Some(Range { start: 2, end: 1 })]).unwrap_err(),
             ProgramError::Type(TypeError::invalid("kernel slice range `2..1` is decreasing")),
         );
         assert_eq!(
-            reference_slice(&matrix, &[None, Some(1..4)]).unwrap_err(),
+            matrix.slice_ranges(&[None, Some(1..4)]).unwrap_err(),
             ProgramError::Type(TypeError::invalid(
                 "reference slice on axis 1 with start 1 and size 3 exceeds input size 3",
             )),
@@ -5205,7 +5149,7 @@ mod tests {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context();
-                let view = reference_slice(&inputs[0], &[Some(1..4)])?;
+                let view = inputs[0].slice_ranges(&[Some(1..4)])?;
                 context.tile_store(&view, [2], std::slice::from_ref(&inputs[1]), &inputs[2])?;
                 Ok(Vec::<Tracer<_>>::new())
             },
@@ -5708,7 +5652,7 @@ mod tests {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context();
-                let view = reference_slice(&inputs[0], &[Some(1..4)])?;
+                let view = inputs[0].slice_ranges(&[Some(1..4)])?;
                 context.masked_atomic_accumulate(&view, &inputs[1], &inputs[2])?;
                 Ok(Vec::<Tracer<_>>::new())
             },
@@ -5921,7 +5865,7 @@ mod tests {
             let target = ArrayReference::new(Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap());
             let matrix = ReferenceView::new(TestValue::Reference(target.clone())).unwrap();
             let selected = matrix.dynamic_index(0, &row).unwrap();
-            let view = reference_slice(&selected, &[Some(1..3)]).unwrap();
+            let view = selected.slice_ranges(&[Some(1..3)]).unwrap();
             assert_eq!(context.accumulate(&view, &value, boundary), Ok(()));
             assert_eq!(target.read(), Ok(Array::matrix(2, 3, vec![1i32, 2, 3, 4, 15, 16]).unwrap()));
         }
@@ -5988,91 +5932,5 @@ mod tests {
 
         let program = trace_masked_accumulation([MAX_DIMENSION_EXTENT, 4]);
         assert_eq!(program.to_string(), rendering.replace("65536, 65536", &format!("{MAX_DIMENSION_EXTENT}, 4")));
-    }
-
-    #[test]
-    fn test_static_extent() {
-        let r#type = ArrayType::new_static(DataType::F32, [0, 3]);
-        assert_eq!(static_extent(&r#type, 0), Ok(0));
-        assert_eq!(static_extent(&r#type, 1), Ok(3));
-        assert_eq!(
-            static_extent(&r#type, 2),
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata axis exceeds the input rank"))),
-        );
-    }
-
-    #[test]
-    fn test_static_extent_partially_dynamic_shape() {
-        let mixed = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![DimensionVariable::new("n", DimensionBounds::unbounded()).into(), Dimension::Static(5)]),
-        );
-        assert_eq!(static_extent(&mixed, 1), Ok(5));
-        assert_eq!(
-            static_extent(&mixed, 0),
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata requires a static axis extent"))),
-        );
-        assert_eq!(
-            static_extent(&mixed, 2),
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata axis exceeds the input rank"))),
-        );
-    }
-
-    #[test]
-    fn test_shape_div_ceil() {
-        assert_eq!(shape_div_ceil(0, 32), Ok(0));
-        assert_eq!(shape_div_ceil(32, 32), Ok(1));
-        assert_eq!(shape_div_ceil(33, 32), Ok(2));
-        assert_eq!(shape_div_ceil(usize::MAX, 2), Ok(usize::MAX / 2 + 1));
-        assert_eq!(
-            shape_div_ceil(1, 0),
-            Err(KernelError::Type(TypeError::invalid("kernel shape ceiling division requires a positive divisor"))),
-        );
-    }
-
-    #[test]
-    fn test_shape_arithmetic() {
-        assert_eq!(shape_arithmetic(3, '+', 2), Ok(5));
-        assert_eq!(shape_arithmetic(3, '-', 2), Ok(1));
-        assert_eq!(shape_arithmetic(3, '*', 2), Ok(6));
-        assert_eq!(shape_arithmetic(7, '/', 2), Ok(3));
-        assert_eq!(shape_arithmetic(7, '%', 2), Ok(1));
-        assert_eq!(
-            shape_arithmetic(4, '<', 2),
-            Err(KernelError::Type(TypeError::invalid("unsupported kernel shape metadata operator `<`"))),
-        );
-    }
-
-    #[test]
-    fn test_shape_arithmetic_overflow() {
-        let maximum = usize::MAX;
-        assert_eq!(
-            shape_arithmetic(maximum, '+', 1),
-            Err(KernelError::Type(TypeError::invalid(format!(
-                "kernel shape metadata arithmetic `{maximum} + 1` overflows",
-            )))),
-        );
-        assert_eq!(
-            shape_arithmetic(0, '-', 1),
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `0 - 1` overflows"))),
-        );
-        assert_eq!(
-            shape_arithmetic(maximum, '*', 2),
-            Err(KernelError::Type(TypeError::invalid(format!(
-                "kernel shape metadata arithmetic `{maximum} * 2` overflows",
-            )))),
-        );
-    }
-
-    #[test]
-    fn test_shape_arithmetic_division_by_zero() {
-        assert_eq!(
-            shape_arithmetic(4, '/', 0),
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 / 0` divides by zero"))),
-        );
-        assert_eq!(
-            shape_arithmetic(4, '%', 0),
-            Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 % 0` divides by zero"))),
-        );
     }
 }

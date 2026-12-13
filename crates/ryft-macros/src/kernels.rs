@@ -191,7 +191,11 @@ impl KernelCodeGenerator {
     ///         // ...
     ///         let __kernel_output_type = core::ArrayType::new_static(
     ///             core::DataType::F32,
-    ///             [::ryft::kernels::__private::static_extent(input, 0usize)?],
+    ///             [input.shape().dimensions()[0usize].value().ok_or_else(|| {
+    ///                 ::ryft::kernels::KernelError::Type(core::TypeError::invalid(
+    ///                     "kernel shape metadata requires a static axis extent",
+    ///                 ))
+    ///             })?],
     ///         )
     ///         .with_memory(input.memory());
     ///         let __kernel_operation = { /* Whole-array parameters on a rank-0 grid. */ };
@@ -1098,7 +1102,7 @@ impl KernelCodeGenerator {
     ///     where errors are converted into `ProgramError`s. Otherwise, the expression is evaluated in the
     ///     `definition` function.
     fn generate_shape(&self, expression: &syn::Expr, traced: bool) -> syn::Result<TokenStream> {
-        let kernels = &self.kernels;
+        let Self { kernels, core, .. } = self;
         match expression {
             syn::Expr::Lit(literal) if matches!(literal.lit, syn::Lit::Int(_) | syn::Lit::Bool(_)) => {
                 Ok(quote!(#literal))
@@ -1142,12 +1146,14 @@ impl KernelCodeGenerator {
                 let left = self.generate_shape(&binary.left, traced)?;
                 let right = self.generate_shape(&binary.right, traced)?;
                 let operator = &binary.op;
-                let arithmetic = match operator {
-                    syn::BinOp::Add(_) => '+',
-                    syn::BinOp::Sub(_) => '-',
-                    syn::BinOp::Mul(_) => '*',
-                    syn::BinOp::Div(_) => '/',
-                    syn::BinOp::Rem(_) => '%',
+                // Unsigned division and remainder can only fail on a zero divisor. Select the checked operation and
+                // its diagnostic here, leaving comparisons and short-circuiting Boolean operators intact.
+                let (method, failure) = match operator {
+                    syn::BinOp::Add(_) => (quote!(checked_add), "overflows"),
+                    syn::BinOp::Sub(_) => (quote!(checked_sub), "overflows"),
+                    syn::BinOp::Mul(_) => (quote!(checked_mul), "overflows"),
+                    syn::BinOp::Div(_) => (quote!(checked_div), "divides by zero"),
+                    syn::BinOp::Rem(_) => (quote!(checked_rem), "divides by zero"),
                     syn::BinOp::Eq(_)
                     | syn::BinOp::Ne(_)
                     | syn::BinOp::Lt(_)
@@ -1158,8 +1164,19 @@ impl KernelCodeGenerator {
                     | syn::BinOp::Or(_) => return Ok(quote!(#left #operator #right)),
                     _ => return Err(syn::Error::new_spanned(operator, "unsupported shape metadata operator")),
                 };
-                let call = quote!(#kernels::__private::shape_arithmetic(#left, #arithmetic, #right));
-                Ok(self.generate_shape_result(call, traced))
+                let message =
+                    format!("kernel shape metadata arithmetic `{{}} {} {{}}` {failure}", operator.to_token_stream());
+
+                // Evaluate both inputs once, in order, even when the diagnostic needs their values.
+                let result = quote!({
+                    let (__kernel_left, __kernel_right) = (#left, #right);
+                    ::core::primitive::usize::#method(__kernel_left, __kernel_right).ok_or_else(|| {
+                        #kernels::KernelError::Type(#core::TypeError::invalid(
+                            ::std::format!(#message, __kernel_left, __kernel_right),
+                        ))
+                    })
+                });
+                Ok(self.generate_shape_result(result, traced))
             }
             syn::Expr::Index(index) => self.generate_shape_extent(index, traced),
             syn::Expr::MethodCall(call)
@@ -1167,7 +1184,19 @@ impl KernelCodeGenerator {
             {
                 let extent = self.generate_shape(&call.receiver, traced)?;
                 let divisor = self.generate_shape(&call.args[0], traced)?;
-                Ok(self.generate_shape_result(quote!(#kernels::__private::shape_div_ceil(#extent, #divisor)), traced))
+                let result = quote! {
+                    match (#extent, #divisor) {
+                        (_, 0) => ::core::result::Result::Err(#kernels::KernelError::Type(
+                            #core::TypeError::invalid(
+                                "kernel shape ceiling division requires a positive divisor",
+                            ),
+                        )),
+                        (__kernel_extent, __kernel_divisor) => ::core::result::Result::Ok(
+                            ::core::primitive::usize::div_ceil(__kernel_extent, __kernel_divisor),
+                        ),
+                    }
+                };
+                Ok(self.generate_shape_result(result, traced))
             }
             syn::Expr::MethodCall(call)
                 if (call.method == "min" || call.method == "max")
@@ -1193,7 +1222,7 @@ impl KernelCodeGenerator {
     /// Generates the evaluation of an argument extent written as `argument.shape()[axis]` in shape metadata. Refer to
     /// [`KernelCodeGenerator::generate_shape`] for more information.
     fn generate_shape_extent(&self, index: &syn::ExprIndex, traced: bool) -> syn::Result<TokenStream> {
-        let kernels = &self.kernels;
+        let Self { kernels, core, .. } = self;
         let syn::Expr::MethodCall(call) = ungroup(&index.expr) else {
             return Err(syn::Error::new_spanned(index, "shape metadata requires `input.shape()[axis]`"));
         };
@@ -1217,15 +1246,23 @@ impl KernelCodeGenerator {
                 format!("shape axis `{axis}` is out of bounds for kernel input `{name}` with rank `{rank}`"),
             ));
         }
-        let shape = if traced { format_ident!("__kernel_{}_metadata", name) } else { name };
-        Ok(self.generate_shape_result(quote!(#kernels::__private::static_extent(#shape, #axis)), traced))
+        // The generated definition checks the actual rank against the declared rank before evaluating any shape
+        // expression. Only the selected axis needs a static extent, even when other axes are dynamic.
+        let input = if traced { format_ident!("__kernel_{}_metadata", name) } else { name };
+        let result = quote! {
+            #input.shape().dimensions()[#axis].value().ok_or_else(|| {
+                #kernels::KernelError::Type(#core::TypeError::invalid(
+                    "kernel shape metadata requires a static axis extent",
+                ))
+            })
+        };
+        Ok(self.generate_shape_result(result, traced))
     }
 
-    /// Generates the propagation of the error of a fallible shape metadata `call`, converting it into a `ProgramError`
-    /// when the call is `traced` inside the kernel body.
-    fn generate_shape_result(&self, call: TokenStream, traced: bool) -> TokenStream {
+    /// Propagates a shape metadata error as a `KernelError` in the definition or as a `ProgramError` in a traced body.
+    fn generate_shape_result(&self, result: TokenStream, traced: bool) -> TokenStream {
         let core = &self.core;
-        if traced { quote!(#call.map_err(#core::ProgramError::custom)?) } else { quote!(#call?) }
+        if traced { quote!(#result.map_err(#core::ProgramError::custom)?) } else { quote!(#result?) }
     }
 
     /// Generates the lowering of the provided kernel body statements, which declare their bindings in `scope`.
@@ -1726,7 +1763,7 @@ impl KernelCodeGenerator {
         };
         let tokens = if let Some(SliceView { source, ranges, kind }) = view {
             let kernels = &self.kernels;
-            let tokens = quote!(#kernels::reference_slice(&#source, &[#(#ranges),*])?);
+            let tokens = quote!(#kernels::KernelReferenceTarget::slice_ranges(&#source, &[#(#ranges),*])?);
             self.generate_reference_access(call, &method, GeneratedValue { tokens, kind }, scope)?
         } else if method == "slice" {
             return Err(syn::Error::new_spanned(call, SLICE_ACCESSES));
@@ -2998,8 +3035,8 @@ struct TileView {
     padding: syn::Expr,
 }
 
-/// Static sub-window of a reference written as `reference.slice([ranges])`, whose accesses are lowered through the
-/// `ReferenceView` that `reference_slice` returns. A slice stages nothing until it is accessed.
+/// Static subwindow of a reference written as `reference.slice([ranges])`. Accesses use the `ReferenceView` returned
+/// by `KernelReferenceTarget::slice_ranges`. A slice stages nothing until it is accessed.
 #[derive(Clone)]
 struct SliceView {
     /// Name of the immutable binding of the sliced reference, which is either the binding that the slice was taken from
@@ -3286,6 +3323,18 @@ mod tests {
         )
     }
 
+    /// Returns the expected lookup of one axis on an input type before the enclosing expression propagates errors.
+    fn input_extent(input: &str, axis: usize) -> TokenStream {
+        let input = format_ident!("{input}");
+        quote! {
+            #input.shape().dimensions()[#axis].value().ok_or_else(|| {
+                kernels::KernelError::Type(kernels::__private::core::TypeError::invalid(
+                    "kernel shape metadata requires a static axis extent",
+                ))
+            })
+        }
+    }
+
     /// Returns the construction of the provenance scope that the generated code records for each source location.
     fn provenance() -> TokenStream {
         quote! {
@@ -3357,6 +3406,7 @@ mod tests {
 
     #[test]
     fn test_kernel_code_generator_generate_kernel_impl() {
+        let extent = input_extent("input", 0);
         let input = scoped(quote!(input.clone()));
         let output = scoped(quote!(output.clone()));
         let load = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#input))?));
@@ -3422,7 +3472,7 @@ mod tests {
                         }
                         let __kernel_output_type = kernels::__private::core::ArrayType::new_static(
                             kernels::__private::core::DataType::F32,
-                            [kernels::__private::static_extent(input, 0usize)?]
+                            [#extent?]
                         )
                         .with_memory(input.memory());
                         let __kernel_operation = {
@@ -4024,6 +4074,8 @@ mod tests {
         // after the input types.
         let mut generator = generator();
         generator.requirement = Some(parse_quote!(left.shape()[0] == indices.shape()[0]));
+        let rows = input_extent("left", 0);
+        let count = input_extent("indices", 0);
         let operation = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("gather");
         assert_eq!(
@@ -4059,9 +4111,7 @@ mod tests {
                                 ),
                             ));
                         }
-                        if !(kernels::__private::static_extent(left, 0usize)?
-                            == kernels::__private::static_extent(indices, 0usize)?)
-                        {
+                        if !(#rows? == #count?) {
                             return ::core::result::Result::Err(kernels::KernelError::Type(
                                 kernels::__private::core::TypeError::invalid(
                                     "kernel shape requirement is not satisfied"
@@ -4070,7 +4120,7 @@ mod tests {
                         }
                         let __kernel_output_type = kernels::__private::core::ArrayType::new_static(
                             kernels::__private::core::DataType::F32,
-                            [kernels::__private::static_extent(indices, 0usize)?, 32]
+                            [#count?, 32]
                         )
                         .with_memory(left.memory());
                         let __kernel_operation = #operation;
@@ -4101,6 +4151,7 @@ mod tests {
         let generator = mapped_generator();
         let operation = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("update");
+        let rows = input_extent("left", 0);
         let check = |name: &str, kind: &str, data_type: &str, rank: usize| {
             let name = format_ident!("{}", name);
             let message = format!("kernel {kind} `{name}` requires data type `{data_type}` and rank `{rank}`");
@@ -4135,7 +4186,7 @@ mod tests {
                         #(#checks)*
                         let __kernel_output_type = kernels::__private::core::ArrayType::new_static(
                             kernels::__private::core::DataType::I32,
-                            [kernels::__private::static_extent(left, 0usize)?]
+                            [#rows?]
                         )
                         .with_memory(left.memory());
                         let __kernel_operation = #operation;
@@ -4202,15 +4253,15 @@ mod tests {
         );
 
         // Every other kernel constructs a mapped call over its grid.
+        let generator = mapped_generator();
+        let blocks = generator.generate_shape(&parse_quote!(left.shape()[0].div_ceil(8)), false).unwrap();
         assert_eq!(
-            mapped_generator().generate_operation().unwrap().to_string(),
+            generator.generate_operation().unwrap().to_string(),
             quote! {
                 kernels::KernelCallOperation::from_windows(
                     kernels::Grid::new(::std::vec![
                         kernels::GridAxis::new(
-                            kernels::__private::core::Dimension::Static(
-                                kernels::__private::shape_div_ceil(kernels::__private::static_extent(left, 0usize)?, 8)?
-                            ),
+                            kernels::__private::core::Dimension::Static(#blocks),
                             kernels::GridExecution::Parallel,
                         )
                         .with_name("i")?,
@@ -4274,6 +4325,7 @@ mod tests {
         };
 
         // Grid coordinates, prefetched values, and constants combine through operators and functions.
+        let columns = input_extent("left", 1);
         assert_eq!(
             mapping(parse_quote!((k % 2).max(offset).saturating_sub(i / 2).min(left.shape()[1]))),
             Ok(quote! {
@@ -4282,7 +4334,7 @@ mod tests {
                     .saturating_sub(
                         kernels::MappingExpression::GridCoordinate(0usize) / kernels::MappingExpression::Constant(2)
                     )
-                    .min(kernels::MappingExpression::Constant(kernels::__private::static_extent(left, 1usize)?))
+                    .min(kernels::MappingExpression::Constant(#columns?))
             }
             .to_string()),
         );
@@ -4323,45 +4375,71 @@ mod tests {
                 .map_err(|error| error.to_string())
         };
 
-        // Shape metadata is evaluated from the `definition` function parameters or, inside the traced body, from their
-        // metadata bindings, and expressions forwarded through declarative macros are supported.
+        // The definition reads the argument type directly. Guard the divisor before calling `usize::div_ceil`.
+        let columns = input_extent("left", 1);
         assert_eq!(
             shape(parse_quote!([left.shape()[1].div_ceil(32), (8)]), false),
             Ok(quote!([
-                kernels::__private::shape_div_ceil(kernels::__private::static_extent(left, 1usize)?, 32)?,
+                match (#columns?, 32) {
+                    (_, 0) => ::core::result::Result::Err(kernels::KernelError::Type(
+                        kernels::__private::core::TypeError::invalid(
+                            "kernel shape ceiling division requires a positive divisor",
+                        ),
+                    )),
+                    (__kernel_extent, __kernel_divisor) => ::core::result::Result::Ok(
+                        ::core::primitive::usize::div_ceil(__kernel_extent, __kernel_divisor),
+                    ),
+                }?,
                 (8)
             ])
             .to_string()),
         );
+        assert_eq!(shape(invisible_group(quote!(32)), false), Ok(quote!((32)).to_string()));
+
+        // Inside the traced body the argument names refer to references. Read their metadata bindings and convert
+        // errors to `ProgramError`s without evaluating the right-hand side of a short-circuiting operator eagerly.
+        let rows = input_extent("__kernel_left_metadata", 0);
+        let count = input_extent("__kernel_indices_metadata", 0);
         assert_eq!(
             shape(parse_quote!(left.shape()[0] == indices.shape()[0] && true), true),
             Ok(quote! {
-                kernels::__private::static_extent(__kernel_left_metadata, 0usize)
-                    .map_err(kernels::__private::core::ProgramError::custom)?
-                    == kernels::__private::static_extent(__kernel_indices_metadata, 0usize)
-                        .map_err(kernels::__private::core::ProgramError::custom)?
+                #rows.map_err(kernels::__private::core::ProgramError::custom)?
+                    == #count.map_err(kernels::__private::core::ProgramError::custom)?
                     && true
             }
             .to_string()),
         );
-        assert_eq!(shape(invisible_group(quote!(32)), false), Ok(quote!((32)).to_string()));
+
+        // Each nested arithmetic expression occurs once, including when its result is part of a diagnostic.
+        let checked = |left: TokenStream, method: TokenStream, right: TokenStream, message: &str| {
+            quote!({
+                let (__kernel_left, __kernel_right) = (#left, #right);
+                ::core::primitive::usize::#method(__kernel_left, __kernel_right).ok_or_else(|| {
+                    kernels::KernelError::Type(kernels::__private::core::TypeError::invalid(
+                        ::std::format!(#message, __kernel_left, __kernel_right),
+                    ))
+                })
+            })
+        };
+        let extent = input_extent("left", 0);
+        let product = checked(
+            quote!(#extent?),
+            quote!(checked_mul),
+            quote!(2),
+            "kernel shape metadata arithmetic `{} * {}` overflows",
+        );
+        let sum = checked(
+            quote!(#product?),
+            quote!(checked_add),
+            quote!(BLOCK),
+            "kernel shape metadata arithmetic `{} + {}` overflows",
+        );
         assert_eq!(
             shape(parse_quote!((left.shape()[0] * 2 + BLOCK).min(64).max(1).saturating_sub(0)), false),
             Ok(quote! {
                 ::core::primitive::usize::saturating_sub(
                     <::core::primitive::usize as ::core::cmp::Ord>::max(
-                        <::core::primitive::usize as ::core::cmp::Ord>::min(
-                            (kernels::__private::shape_arithmetic(
-                                kernels::__private::shape_arithmetic(
-                                    kernels::__private::static_extent(left, 0usize)?,
-                                    '*',
-                                    2
-                                )?,
-                                '+',
-                                BLOCK
-                            )?),
-                            64
-                        ),
+                        <::core::primitive::usize as ::core::cmp::Ord>::min((#sum?), 64),
                         1
                     ),
                     0
@@ -4369,20 +4447,15 @@ mod tests {
             }
             .to_string()),
         );
-
-        // Arithmetic is checked, and its errors inside the traced body are converted into `ProgramError`s.
+        let difference = checked(
+            quote!(#rows.map_err(kernels::__private::core::ProgramError::custom)?),
+            quote!(checked_sub),
+            quote!(1),
+            "kernel shape metadata arithmetic `{} - {}` overflows",
+        );
         assert_eq!(
             shape(parse_quote!(left.shape()[0] - 1), true),
-            Ok(quote! {
-                kernels::__private::shape_arithmetic(
-                    kernels::__private::static_extent(__kernel_left_metadata, 0usize)
-                        .map_err(kernels::__private::core::ProgramError::custom)?,
-                    '-',
-                    1
-                )
-                .map_err(kernels::__private::core::ProgramError::custom)?
-            }
-            .to_string()),
+            Ok(quote!(#difference.map_err(kernels::__private::core::ProgramError::custom)?).to_string()),
         );
 
         // Shape metadata rejects arbitrary calls and axes outside the declared argument ranks.
@@ -4640,16 +4713,10 @@ mod tests {
         assert_eq!(rank, 2);
         assert_eq!(element.to_compact_string(), "::core::primitive::f32");
         assert!(!convert_padding);
+        let columns = input_extent("__kernel_left_metadata", 1);
         assert_eq!(
             shape.to_string(),
-            quote! {
-                [
-                    8,
-                    kernels::__private::static_extent(__kernel_left_metadata, 1usize)
-                        .map_err(kernels::__private::core::ProgramError::custom)?
-                ]
-            }
-            .to_string(),
+            quote!([8, #columns.map_err(kernels::__private::core::ProgramError::custom)?]).to_string(),
         );
         assert_eq!(padding.to_compact_string(), "-1.0");
 
@@ -4683,6 +4750,7 @@ mod tests {
             generator.extract_slice_view(&call, &scope)
         };
         let SliceView { source, ranges, kind } = view(parse_quote!(left.slice([.., 1..left.shape()[1]]))).unwrap();
+        let columns = input_extent("__kernel_left_metadata", 1);
         assert_eq!(source, "left");
         assert_eq!(kind, ValueKind::Parameter(0));
         assert_eq!(
@@ -4691,8 +4759,7 @@ mod tests {
                 quote!(::core::option::Option::None).to_string(),
                 quote! {
                     ::core::option::Option::Some(
-                        1..kernels::__private::static_extent(__kernel_left_metadata, 1usize)
-                            .map_err(kernels::__private::core::ProgramError::custom)?
+                        1..#columns.map_err(kernels::__private::core::ProgramError::custom)?
                     )
                 }
                 .to_string(),
@@ -4735,6 +4802,7 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_generate_loop() {
         let generator = generator();
+        let blocks = generator.generate_shape(&parse_quote!(left.shape()[1].div_ceil(32)), true).unwrap();
         let provenance = provenance();
         let left = scoped(quote!(left.clone()));
         let load = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#left))?));
@@ -4754,12 +4822,7 @@ mod tests {
                 let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
                     kernels::KernelContextExtension::for_loop(
                         &__kernel_context,
-                        0..kernels::__private::shape_div_ceil(
-                            kernels::__private::static_extent(__kernel_left_metadata, 1usize)
-                                .map_err(kernels::__private::core::ProgramError::custom)?,
-                            32
-                        )
-                        .map_err(kernels::__private::core::ProgramError::custom)?,
+                        0..#blocks,
                         ::std::vec![left.clone(), indices.clone(), output.clone(), accumulator.clone()],
                         |depth, __kernel_values| {
                             let __kernel_context = depth.context().clone();
@@ -5000,7 +5063,7 @@ mod tests {
             mapped_call(parse_quote!(state.slice([0..4]).load())),
             Ok(quote! {
                 kernels::__private::core::ReferenceRead::read(
-                    &(kernels::reference_slice(&state, &[::core::option::Option::Some(0..4)])?)
+                    &(kernels::KernelReferenceTarget::slice_ranges(&state, &[::core::option::Option::Some(0..4)])?)
                 )?
             }
             .to_string()),
@@ -5230,7 +5293,7 @@ mod tests {
                 .map(|access| access.tokens.to_string())
                 .map_err(|error| error.to_string())
         };
-        let reference = quote!(kernels::reference_slice(&left, &[::core::option::Option::None])?);
+        let reference = quote!(kernels::KernelReferenceTarget::slice_ranges(&left, &[::core::option::Option::None])?);
         let accumulator = scoped(quote!(accumulator.clone()));
         assert_eq!(
             access(parse_quote!(head.load())),
@@ -5467,10 +5530,8 @@ mod tests {
                 .map(|call| call.tokens.to_string())
                 .map_err(|error| error.to_string())
         };
-        let extent = quote! {
-            kernels::__private::static_extent(__kernel_indices_metadata, 0usize)
-                .map_err(kernels::__private::core::ProgramError::custom)?
-        };
+        let count = input_extent("__kernel_indices_metadata", 0);
+        let extent = quote!(#count.map_err(kernels::__private::core::ProgramError::custom)?);
         assert_eq!(
             call(parse_quote!(zeros::<Element>([8, indices.shape()[0]]))),
             Ok(quote!(kernels::KernelContextExtension::zeros::<Element>(&__kernel_context, [8, #extent])?).to_string()),

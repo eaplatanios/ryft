@@ -10,10 +10,11 @@ use pretty_assertions::assert_eq;
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
     Clamp, Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType,
-    Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp, LogicalMesh, Logistic, Max, Memory,
-    MeshAxis, MeshAxisType, Min, NestedTracingContext, Pow, ProgramError, ProjectedValue,
-    REFERENCE_WRITE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
-    Round, Rsqrt, Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
+    Dimension, DimensionBounds, DimensionVariable, Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log,
+    LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, NestedTracingContext, Pow,
+    ProgramError, ProjectedValue, REFERENCE_WRITE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate,
+    ReferenceRead, ReferenceWrite, Round, Rsqrt, Select, Shape, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer,
+    TracingContext, TypeError, Typed, bf16, f16,
 };
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelContextExtension, KernelDefinition,
@@ -1048,6 +1049,27 @@ fn rows_per_column(
     output.store(column.load().reshape([input.shape()[0] / input.shape()[1]]));
 }
 
+/// Uses small input extents to exercise shape arithmetic at the limit of `usize` without allocating large arrays.
+#[ryft_macros::kernel(
+    crate = "kernels_alias",
+    requires = (usize::MAX * input.shape()[0] + input.shape()[1]).div_ceil(input.shape()[2]) == usize::MAX / 2 + 1,
+)]
+fn checked_shape_limits(
+    #[input(data_type = F32, rank = 3)] input: &Array,
+    #[output(data_type = F32, shape = [])] output: &mut Array,
+) {
+    output.store(input.load().sum([0, 1, 2]));
+}
+
+/// Counts the rows left over after grouping a matrix's rows into square blocks.
+#[ryft_macros::kernel(crate = "kernels_alias")]
+fn remaining_rows(
+    #[input(data_type = F32, rank = 2)] input: &Array,
+    #[output(data_type = F32, shape = [])] output: &mut Array,
+) {
+    output.store(ones::<f32>([input.shape()[0] % input.shape()[1]]).sum([0]));
+}
+
 /// Computes an attention block `softmax(queries · keysᵀ) · values` with optional causal masking through a
 /// value-producing `if` expression, reshapes the output block, and atomically accumulates masked row sums.
 #[ryft_macros::kernel(
@@ -1337,6 +1359,31 @@ fn test_kernel_definition_validation() {
 }
 
 #[test]
+fn test_kernel_definition_partially_dynamic_shape() {
+    let keys = ArrayType::new(
+        DataType::F32,
+        Shape::new(vec![DimensionVariable::new("rows", DimensionBounds::unbounded()).into(), Dimension::Static(2)]),
+    );
+    let definition = |width| {
+        attention_softmax_block::definition(
+            &ArrayType::scalar(DataType::Boolean),
+            &ArrayType::new_static(DataType::F32, [2, width]),
+            &keys,
+            &ArrayType::new_static(DataType::F32, [2, 2]),
+            &ArrayType::new_static(DataType::F32, [2]),
+        )
+        .map(|_| ())
+    };
+
+    // A width mismatch short-circuits the requirement before it reads the dynamic row count.
+    assert_eq!(definition(3), Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))));
+    assert_eq!(
+        definition(2),
+        Err(KernelError::Type(TypeError::invalid("kernel shape metadata requires a static axis extent"))),
+    );
+}
+
+#[test]
 fn test_kernel_matmul() {
     for (rows, depth, columns) in [(0, 0, 0), (0, 2, 3), (2, 0, 3), (2, 3, 0), (1, 1, 1), (2, 3, 4), (3, 2, 5)] {
         let (left, right, product) = matmul_case(rows, depth, columns);
@@ -1375,9 +1422,18 @@ fn test_kernel_higher_rank_dot_invalid_contraction() {
 #[test]
 fn test_kernel_tiled_matmul() {
     // The shapes cover empty outputs, partial edge tiles, and reductions over several tiles.
-    for (rows, depth, columns) in
-        [(0, 0, 0), (0, 2, 3), (2, 0, 3), (2, 3, 0), (1, 1, 1), (2, 3, 4), (3, 2, 5), (1, 33, 2), (33, 35, 34)]
-    {
+    for (rows, depth, columns) in [
+        (0, 0, 0),
+        (0, 2, 3),
+        (2, 0, 3),
+        (2, 3, 0),
+        (1, 1, 1),
+        (2, 3, 4),
+        (3, 2, 5),
+        (1, 32, 2),
+        (1, 33, 2),
+        (33, 35, 34),
+    ] {
         let (left, right, product) = matmul_case(rows, depth, columns);
         assert_eq!(tiled_matmul(&left, &right), Ok(product));
     }
@@ -2301,6 +2357,42 @@ fn test_kernel_checked_shape_arithmetic() {
         Err(division.clone()),
     );
     assert_eq!(rows_per_column(&Array::matrix(4, 0, Vec::<f32>::new()).unwrap()), Err(ProgramError::custom(division)));
+}
+
+#[test]
+fn test_kernel_checked_shape_limits() {
+    let definition =
+        |shape: [usize; 3]| checked_shape_limits::definition(&ArrayType::new_static(DataType::F32, shape)).map(|_| ());
+    let maximum = usize::MAX;
+    assert_eq!(definition([1, 0, 2]), Ok(()));
+
+    // The numerator must be evaluated before the zero divisor is rejected.
+    assert_eq!(
+        definition([2, 0, 0]),
+        Err(KernelError::Type(TypeError::invalid(format!(
+            "kernel shape metadata arithmetic `{maximum} * 2` overflows"
+        )))),
+    );
+    assert_eq!(
+        definition([1, 1, 0]),
+        Err(KernelError::Type(TypeError::invalid(format!(
+            "kernel shape metadata arithmetic `{maximum} + 1` overflows"
+        )))),
+    );
+    assert_eq!(
+        definition([1, 0, 0]),
+        Err(KernelError::Type(TypeError::invalid("kernel shape ceiling division requires a positive divisor"))),
+    );
+}
+
+#[test]
+fn test_kernel_traced_shape_arithmetic() {
+    assert_eq!(remaining_rows(&Array::matrix(7, 2, vec![0.0f32; 14]).unwrap()), Ok(Array::scalar(1.0f32).unwrap()));
+    let error = KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 % 0` divides by zero"));
+    assert_eq!(
+        remaining_rows::definition(&ArrayType::new_static(DataType::F32, [4, 0])).map(|_| ()),
+        Err(KernelError::Program(ProgramError::custom(error))),
+    );
 }
 
 #[test]

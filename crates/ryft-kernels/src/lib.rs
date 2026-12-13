@@ -212,11 +212,17 @@
 //! [`BlockMapping`]s, and [`KernelContextExtension`] stages the same operations that the macro uses.
 //! [`KernelCallOperation::from_windows`] constructs a call from a grid and one [`ParameterWindow`] per parameter.
 //! It builds the mapping programs from block indices or element starts expressed as [`MappingExpression`]s over
-//! the grid coordinates and scalar prefetch values. Within a body, [`WindowMaskOperation`] identifies the valid
-//! elements of a window. A [`MaskedStoreOperation`] under that mask initializes a masked output window completely.
-//! The [`indexing`] and [`memory`] modules also provide dynamically positioned tile loads and stores, scratch
-//! storage, masked loads, swaps, atomic updates, and asynchronous copies. The tile and memory functions of
-//! [`KernelContextExtension`] accept both root references and [`ReferenceView`](ryft_core::ReferenceView)s.
+//! the grid coordinates and scalar prefetch values. For read-only inputs and a single tiled output,
+//! [`KernelCallOperation::from_tiled_output`] derives a parallel grid from the output shape and tile shape.
+//! Each grid point can read the full input arrays and writes one output tile.
+//!
+//! Within a body, [`WindowMaskOperation`] identifies the valid elements of a window. A [`MaskedStoreOperation`] under
+//! that mask initializes a masked output window completely. The [`indexing`] and [`memory`] modules also provide
+//! dynamically positioned tile loads and stores, scratch storage, masked loads, swaps, atomic updates, and
+//! asynchronous copies. The tile and memory functions of [`KernelContextExtension`] accept both root references and
+//! [`ReferenceView`](ryft_core::ReferenceView)s. [`KernelReferenceTarget::slice_ranges`] selects a static subwindow
+//! of either.
+//!
 //! A [`KernelExtension`] adds target-specific operations whose semantics an adapter owns. Its asynchronous producers,
 //! commits, and waits declare a [`KernelExtensionCompletionProtocol`] in their [`KernelExtensionMemorySemantics`].
 //!
@@ -291,7 +297,7 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill,
-    KernelReferenceTarget, MappingExpression, ParameterWindow, reference_slice,
+    KernelReferenceTarget, MappingExpression, ParameterWindow,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
@@ -331,13 +337,12 @@ pub use validation::{
 
 /// Macro support re-exports used by the code that [`kernel`](ryft_macros::kernel) generates, which are not public API.
 /// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
-/// cannot see which path its caller uses to reach other crates. Generated callables and `definition` functions also
-/// call the checked shape metadata helpers (i.e., [`static_extent`](authoring::static_extent),
-/// [`shape_div_ceil`](authoring::shape_div_ceil), and [`shape_arithmetic`](authoring::shape_arithmetic)) and the
-/// conversion functions of [`ScalarLiteral`](authoring::ScalarLiteral) for unsuffixed numeric literals.
+/// cannot see which path its caller uses to reach other crates. Generated kernel bodies use
+/// [`ScalarLiteral`](authoring::ScalarLiteral) to convert unsuffixed numeric literals at
+/// the inferred element type.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
-    pub use crate::authoring::{ScalarLiteral, shape_arithmetic, shape_div_ceil, static_extent};
+    pub use crate::authoring::ScalarLiteral;
 }
