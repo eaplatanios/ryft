@@ -97,9 +97,10 @@ compiler bindings and AOT bundles.
 
 Save the bytes returned by `KernelCompiler::configuration_key` alongside the `KernelAotBundle`. At deployment,
 `Compiler::from_configuration` validates those recorded bytes without querying the linked compiler.
-Use it to reconstruct the same target/options/schedule binding for `KernelAotBundle::load`. It cannot compile new
-kernels. The deployment still requires the matching PJRT plugin and CUDA or HIP runtime. Persisted artifacts contain
-native executable code; their digests detect corruption and are not a producer-authentication mechanism.
+Use the restored compiler to reconstruct the same target, options, and schedule binding for `Session::load_kernel`.
+The restored compiler cannot compile new kernels. The deployment still requires the matching PJRT plugin and CUDA
+or HIP runtime. Persisted artifacts contain native executable code. Their digests detect corruption and provide no
+producer authentication.
 
 ## Verification and examples
 

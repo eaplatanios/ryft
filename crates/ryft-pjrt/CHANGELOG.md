@@ -82,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   no context is supplied.
 - Added the unsafe `FfiExecutionContext::user_data_unchecked` for integrations that guarantee a live execution context
   themselves, without the `EXECUTION_CONTEXT_OPTION` marker.
+- Added `FfiBuffer::validate_type_and_shape` to check an XLA FFI buffer's element type and dimensions without
+  accessing its data.
 
 ### Changed
 

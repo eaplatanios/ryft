@@ -73,15 +73,17 @@
 //!
 //! # Ahead-of-Time Deployment
 //!
-//! For ahead-of-time (AOT) deployment, [`KernelAotBundle::compile`] packages checked portable source, a
-//! [`KernelCompilationReport`], StableHLO, compatibility metadata, and the complete serialized XLA executable,
-//! including native backend artifacts. The core source codec determines which kernels the bundle can store and
-//! reports unsupported source before native compilation. [`KernelAotBundle::from_bytes`] decodes and validates the
-//! bundle. [`KernelAotBundle::load`] checks the supplied compiler binding's identity and the live execution
-//! environment before loading the executable. This path returns a [`LoadedKernel`] for synchronous or asynchronous
-//! execution without invoking the compiler. Callers can explicitly recompile the retained source if compatibility
-//! changes. Load bundles from trusted sources because their checksums detect corruption and provide no producer
-//! authentication.
+//! [`Session::compile_kernel`](crate::Session::compile_kernel) compiles a standalone program ahead of time so that a
+//! compatible session can run it later without invoking the kernel compiler. The resulting [`KernelAotBundle`] packages
+//! the complete serialized XLA executable, including native backend artifacts, with the verified source, StableHLO,
+//! compatibility metadata, and a [`KernelCompilationReport`]. The core source codec rejects unsupported source before
+//! native compilation.
+//!
+//! Pass the bundle directly to [`Session::load_kernel`](crate::Session::load_kernel) or use
+//! [`KernelAotBundle::serialize`] and [`KernelAotBundle::deserialize`] to store it between sessions. Loading checks
+//! the compiler binding and live environment and returns a [`LoadedKernel`] for synchronous or asynchronous execution.
+//! If compatibility changes, callers can explicitly recompile the retained definition. Load bundles from trusted
+//! sources because their checksums detect corruption and provide no producer authentication.
 //!
 //! # Distributed Execution
 //!
@@ -314,6 +316,9 @@ where
 /// no constructor falls back to another compiler. The retained definition prevents an opaque payload from masquerading
 /// as an unverified kernel. Binding emits the selected custom call only after validating the exact logical inputs. Its
 /// attributes participate in existing compilation and persistence keys based on StableHLO.
+///
+/// [`Self::bind`] stages the custom call inside a program that XLA still needs to compile. To compile a standalone
+/// executable and retain it in a [`KernelAotBundle`], use [`Session::compile_kernel`](crate::Session::compile_kernel).
 #[derive(Clone, Debug)]
 pub struct CompiledKernel<Extension: Operation<Type = Type> = NoKernelExtension> {
     /// Immutable body and boundary verified before compilation and custom call construction.

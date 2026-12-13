@@ -413,8 +413,10 @@ pub use validation::{
 /// Macro support re-exports used by the code that [`kernel`](ryft_macros::kernel) generates, which are not public API.
 /// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
 /// cannot see which path its caller uses to reach other crates. Generated kernel bodies use
-/// [`ScalarLiteral`](authoring::ScalarLiteral) to convert unsuffixed numeric literals at
-/// the inferred element type.
+/// [`ScalarLiteral`](authoring::ScalarLiteral) to convert unsuffixed numeric literals to the inferred element type.
+/// Calls to Rust helpers use [`kernel_input`](authoring::kernel_input) and [`kernel_output`](authoring::kernel_output)
+/// to check and convert staged arrays, and [`KernelReference`](authoring::references::KernelReference) to preserve
+/// the selected view and access permissions of each borrowed reference.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;

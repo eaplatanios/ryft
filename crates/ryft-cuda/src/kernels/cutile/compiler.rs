@@ -1252,8 +1252,10 @@ mod tests {
         let (_guard, directory) = directory();
         let options = Options::default().with_maximum_diagnostic_bytes(3).unwrap();
         assert_eq!(run(&compiler, &directory, "printf abc", &options).unwrap(), ("abc".into(), "".into()));
+
+        // Keep stdout at the limit so the supervisor cannot terminate the child before it writes to stderr.
         assert!(matches!(
-            run(&compiler, &directory, "printf abcd; printf wxyz >&2", &options),
+            run(&compiler, &directory, "printf abc; printf wxyz >&2", &options),
             Err(Error::Tool { reason, stdout, stderr })
                 if reason == "exceeded the diagnostic capture limit" && stdout == "abc" && stderr == "wxy",
         ));

@@ -94,6 +94,18 @@ error: kernel borrows require a parameter, scratch allocation, or view
 122 |     read(&token);
     |          ^^^^^^
 
+error: kernel tuples require at least two results
+   --> tests/kernels/error_helpers.rs:141:9
+    |
+141 |     let (value,) = duplicate(1);
+    |         ^^^^^^^^
+
+error: kernel tuples require at least two results
+   --> tests/kernels/error_helpers.rs:148:5
+    |
+148 |     (value,) = duplicate(value);
+    |     ^^^^^^^^
+
 error[E0425]: cannot find function `duplciate` in this scope
   --> tests/kernels/error_helpers.rs:14:18
    |

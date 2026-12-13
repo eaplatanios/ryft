@@ -1047,7 +1047,6 @@ mod tests {
     use ryft_pjrt::load_cpu_plugin;
 
     use crate::distributed::tests::{run_cpu_processes, test_process};
-    use crate::kernels::aot::KernelAotBundle;
     use crate::kernels::aot::tests::executable_bundle;
     use crate::kernels::tests::{binding, cpu_binding};
     use crate::tests::{
@@ -1068,9 +1067,8 @@ mod tests {
     /// Produces a real scalar identity loaded on the CPU through the AOT persistence fixture.
     fn loaded(session: &Session, mesh: &DeviceMesh, compiler_options: u32) -> LoadedKernel {
         let compiler = binding(compiler_options);
-        executable_bundle(session, mesh, DataType::I32, false, &compiler)
-            .load(session, &compiler, mesh)
-            .unwrap()
+        let bundle = executable_bundle(session, mesh, DataType::I32, false, &compiler);
+        session.load_kernel(&bundle, &compiler, mesh).unwrap()
     }
 
     /// Loads a scalar identity on the calling test's CPU client.
@@ -1079,7 +1077,7 @@ mod tests {
         loaded(&session, session.device_mesh().unwrap(), 1)
     }
 
-    /// Produces a loaded `u8[length]` kernel on the CPU through [`KernelAotBundle::compile`].
+    /// Produces a loaded `u8[length]` kernel on the CPU through [`Session::compile_kernel`].
     fn loaded_byte_vector_kernel(session: &Session, mesh: &DeviceMesh, length: usize) -> LoadedKernel {
         ensure_add_one_handler_registered(session.client()).unwrap();
         let r#type = ArrayType::new_static(DataType::U8, [length]);
@@ -1097,15 +1095,9 @@ mod tests {
         })
         .unwrap();
         let compiler = cpu_binding(b"chunk-limit-compiler", ADD_ONE_CUSTOM_CALL_TARGET, 1);
-        KernelAotBundle::compile(
-            &definition,
-            session,
-            CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(compiler.clone()),
-            1,
-        )
-        .unwrap()
-        .load(session, &compiler, mesh)
-        .unwrap()
+        let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(compiler.clone());
+        let bundle = session.compile_kernel(&definition, options, 1).unwrap();
+        session.load_kernel(&bundle, &compiler, mesh).unwrap()
     }
 
     /// Uploads a scalar to the default mesh of a single-device session.
@@ -1504,9 +1496,8 @@ mod tests {
 
         // Oversized kernel identities exceeding the 64 KiB coordination metadata cap are rejected.
         let oversized_binding = cpu_binding(&vec![100u8; 64 * 1024], "ryft.test.oversized", 1);
-        let oversized_kernel = executable_bundle(&session, mesh, DataType::I32, false, &oversized_binding)
-            .load(&session, &oversized_binding, mesh)
-            .unwrap();
+        let oversized_bundle = executable_bundle(&session, mesh, DataType::I32, false, &oversized_binding);
+        let oversized_kernel = session.load_kernel(&oversized_bundle, &oversized_binding, mesh).unwrap();
         assert!(matches!(
             DistributedKernel::new(&runtime, &oversized_kernel, options),
             Err(DistributedKernelError::Invalid { message })

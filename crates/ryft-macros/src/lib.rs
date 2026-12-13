@@ -433,8 +433,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Rust Helpers
 ///
-/// Call a named Rust function on staged arrays to reuse a computation. For example, a helper can compute two
-/// outputs from one pair of inputs:
+/// Call a named Rust function on staged arrays to reuse a computation. For example, a helper can compute two outputs
+/// from one pair of inputs:
 ///
 /// ```rust,ignore
 /// use ryft::{Add, Array, ProgramError, Sub, kernel};
@@ -486,7 +486,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// # Target-Specific Operations
 ///
 /// Use `#[kernel(extension = self::GpuOperation)]` to trace a body with an adapter's operation family. The macro
-/// generates only `name::definition`, returning `Result<KernelDefinition<GpuOperation>, KernelError>`. A helper in that
+/// generates only `name::definition`, returning `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation
+/// and `#[cfg]` attributes apply to the module. Other function attributes apply to `definition`. A helper in that
 /// trace can bind `KernelOperation::Extension` through the context of its inputs. Verify the definition and pass it to
 /// a compiler that supports the family. The portable `KernelCall` interface accepts the default family only. For direct
 /// control over the call signature and tracing context, use `KernelDefinition::trace`.

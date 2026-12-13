@@ -136,4 +136,17 @@ fn escaping_borrow(
     y.store(escaped);
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn single_binding(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    let (value,) = duplicate(1);
+    output.store(value);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn single_assignment(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    let mut value = 0;
+    (value,) = duplicate(value);
+    output.store(value);
+}
+
 fn main() {}

@@ -8,9 +8,9 @@
 //! [`runtime_provider`](crate::xla::runtime_provider). Direct manifest restoration via
 //! [`CompiledKernel::from_manifest`] validates the recorded compiler configuration, including
 //! [`lowering_sha256`](crate::kernels::cutile::lowering_sha256), and lowers the [`VerifiedKernel`] again to verify that
-//! the emitted Tile IR bytecode matches the recorded source digest. An ahead-of-time
-//! [`KernelAotBundle`](ryft_xla::KernelAotBundle) requires the exact compiler and adapter configuration before it loads
-//! the native executable. Neither route requires the compiler to run.
+//! the emitted Tile IR bytecode matches the recorded source digest. Before loading the native executable,
+//! [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler and adapter configuration against the
+//! [`KernelAotBundle`](ryft_xla::KernelAotBundle). Neither route requires the compiler to run.
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
 use ryft_kernels::VerifiedKernel;

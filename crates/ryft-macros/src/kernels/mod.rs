@@ -477,9 +477,13 @@ impl KernelCodeGenerator {
         let Self { kernels, core, .. } = self;
         let visibility = &function.vis;
         let name = &function.sig.ident;
-        let module_attributes = function.attrs.iter().filter(|attribute| {
-            attribute.path().is_ident("cfg") || (self.extension.is_some() && attribute.path().is_ident("doc"))
-        });
+        // Without a callable the module owns the kernel documentation and `definition` is the only function
+        // that can receive the remaining attributes (e.g., `#[allow(...)]`, `#[deprecated]`, and `#[inline]`).
+        let (module_attributes, definition_attributes): (Vec<_>, Vec<_>) = function
+            .attrs
+            .iter()
+            .filter(|attribute| self.extension.is_some() || attribute.path().is_ident("cfg"))
+            .partition(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("doc"));
         let extension = self.extension.as_ref().map(|path| quote!(<#path>));
         let module_documentation = if self.extension.is_some() {
             format!(" Definition of the `{name}` kernel for verification and compilation with its operation family.")
@@ -601,6 +605,7 @@ impl KernelCodeGenerator {
 
                 #[doc = #definition_documentation]
                 #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
+                #(#definition_attributes)*
                 pub fn definition #generics(#(#arguments: &#core::ArrayType),*)
                     -> ::core::result::Result<#kernels::KernelDefinition #extension, #kernels::KernelError>
                 #constraints
@@ -3921,7 +3926,10 @@ mod tests {
             quote!(crate = "self::kernels", extension = super::Family<self::Operation>),
             quote! {
                 /// Uses a custom operation family.
+                #[allow(dead_code)]
                 #[cfg(feature = "kernels")]
+                #[deprecated(note = "use the new kernel")]
+                #[inline]
                 pub fn copy(
                     #[input(data_type = F32, rank = 1)] input: &Array,
                     #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
@@ -3948,6 +3956,19 @@ mod tests {
             panic!("expected a single definition and its imports");
         };
         assert_eq!(definition.sig.ident, "definition");
+        let (_, documentation) = definition_documentation("copy");
+        let attributes = &definition.attrs;
+        assert_eq!(
+            quote!(#(#attributes)*).to_string(),
+            quote! {
+                #[doc = #documentation]
+                #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
+                #[allow(dead_code)]
+                #[deprecated(note = "use the new kernel")]
+                #[inline]
+            }
+            .to_string(),
+        );
         assert_eq!(
             definition.sig.output.to_compact_string(),
             quote! {
@@ -6017,7 +6038,11 @@ mod tests {
             error(quote!(extension = self::First, extension = self::Second)),
             "duplicate ryft attribute `extension`",
         );
-        assert_eq!(error(quote!(extension = "Operation")), "kernel `extension` requires an operation family type path",);
+        assert_eq!(
+            error(quote!(extension = "Operation")),
+            "kernel `extension` requires an operation family \
+             type path",
+        );
         assert_eq!(error(quote!(requires = true, requires = false)), "duplicate ryft attribute `requires`");
         assert_eq!(error(quote!(crate = kernels)), "expected ryft `crate` attribute to be a string: `crate = \"...\"`");
         assert_eq!(
@@ -6094,7 +6119,7 @@ mod tests {
 
     #[test]
     fn test_kernel_parser_validate_body() {
-        // Outer attributes belong to the callable. Both inner attributes and attributes on statements are rejected.
+        // Outer attributes belong to the generated items. Inner attributes and attributes on statements are rejected.
         assert!(KernelParser::validate_body(&function()).is_ok());
         for function in [
             parse_quote!(

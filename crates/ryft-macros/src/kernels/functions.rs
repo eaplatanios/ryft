@@ -1,7 +1,7 @@
 //! Ordinary Rust functions invoked while tracing a kernel. The call site determines the number of results, so Rust
 //! can check the function's signature without the macro having to inspect its definition.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
@@ -35,7 +35,7 @@ impl KernelCodeGenerator {
             bindings.push(Binding::local(name.clone(), pattern.mutability.is_some()));
         }
 
-        let result = self.generate_tuple(value, tuple.elems.len(), scope)?;
+        let result = self.generate_tuple(tuple.span(), tuple.elems.len(), value, scope)?;
         scope.bindings.extend(bindings);
 
         Ok(quote!(let #tuple = #result;))
@@ -62,7 +62,7 @@ impl KernelCodeGenerator {
             indices.push(index);
         }
 
-        let result = self.generate_tuple(value, tuple.elems.len(), scope)?;
+        let result = self.generate_tuple(tuple.span(), tuple.elems.len(), value, scope)?;
         for index in indices {
             scope.bindings[index].assigned = true;
             scope.bindings[index].kind = ValueKind::Other;
@@ -72,14 +72,20 @@ impl KernelCodeGenerator {
     }
 
     /// Generates the right-hand side of a tuple binding or assignment under the call's source location.
-    fn generate_tuple(&self, value: &syn::Expr, results: usize, scope: &Scope) -> syn::Result<TokenStream> {
+    fn generate_tuple(
+        &self,
+        target: Span,
+        results: usize,
+        value: &syn::Expr,
+        scope: &Scope,
+    ) -> syn::Result<TokenStream> {
+        if results < 2 {
+            return Err(syn::Error::new(target, "kernel tuples require at least two results"));
+        }
+
         let syn::Expr::Call(call) = unparen(value) else {
             return Err(syn::Error::new_spanned(value, "kernel tuple results require a function call"));
         };
-
-        if results < 2 {
-            return Err(syn::Error::new_spanned(value, "kernel tuples require at least two results"));
-        }
 
         Ok(self.generate_scoped_value(value.span(), self.generate_call(call, scope, results)?.tokens))
     }

@@ -732,7 +732,8 @@ mod math {
             assert!(matches!(
                 Compiler.admit(&definition.verify().unwrap(), &target, &options, &schedule),
                 Err(KernelCompilationError::Unsupported { operation, requested, .. })
-                    if operation == name && requested == "operation or its metadata has no baseline scalar implementation",
+                    if operation == name && requested == "operation or its metadata has no baseline scalar \
+                                                          implementation",
             ));
         }
     }
@@ -952,24 +953,19 @@ fn execute_aot_case(
     // SAFETY: This session compiles only the fixed add kernel through this test's selected binding, without graph
     // capture.
     let producer = unsafe { kernel_session(client) }.unwrap();
-    let bundle = KernelAotBundle::compile(
-        &definition,
-        &producer,
-        CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding.clone()),
-        1024,
-    )
-    .unwrap();
+    let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding.clone());
+    let bundle = producer.compile_kernel(&definition, options, 1024).unwrap();
     assert!(bundle.stable_hlo().contains("ryft.kernel.semantic"));
     assert_eq!(bundle.report().semantic_digest().len(), 64);
     let report = bundle.report().clone();
-    let bytes = bundle.to_bytes().unwrap();
+    let bytes = bundle.serialize().unwrap();
     drop(bundle);
     drop(producer);
-    let restored = KernelAotBundle::from_bytes(&bytes, 1024).unwrap();
+    let restored = KernelAotBundle::deserialize(&bytes, 1024).unwrap();
     // SAFETY: This session loads only the bundle the fixture just compiled and serialized. The test never captures
     // graphs.
     let runtime = unsafe { kernel_session(client) }.unwrap();
-    let loaded = restored.load(&runtime, &deployment_binding, &mesh).unwrap();
+    let loaded = runtime.load_kernel(&restored, &deployment_binding, &mesh).unwrap();
     let inputs: Vec<_> = [1.0f32, 2.0]
         .into_iter()
         .map(|value| {

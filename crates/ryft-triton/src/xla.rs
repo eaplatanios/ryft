@@ -387,9 +387,9 @@ mod tests {
         }
     }
 
-    // The loader of `ryft_xla::KernelAotBundle` rejects a bundle whose recorded binding configuration differs from
-    // that of the binding it loads with, which `ryft-xla` covers. This test covers the Triton part, which is that a
-    // binding of the current compiler differs from one of the historical subprocess compiler.
+    // `ryft-xla` tests that `Session::load_kernel` rejects a bundle when its recorded binding configuration differs
+    // from the supplied one. Here we check that the current Triton compiler and the historical subprocess compiler
+    // produce different binding configurations.
     #[test]
     fn test_kernel_compiler_binding_configuration_triton_historical_schema() {
         let target = Target::Cuda { major: 12, minor: 1 };
