@@ -524,7 +524,7 @@ impl Session {
             analysis,
         };
 
-        let manifest = Manifest { configuration, execution, semantic_digest, stable_hlo, report };
+        let manifest = Manifest { semantic_digest, configuration, execution, stable_hlo, report };
 
         KernelAotBundle::validate_bundle_sizes(&manifest, &source, &executable)?;
 
@@ -731,14 +731,14 @@ impl Debug for LoadedKernel {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    /// Canonical semantic digest, checked after decoding the source.
+    semantic_digest: String,
+
     /// Exact compiler binding configuration, without querying its compiler installation.
     configuration: Vec<u8>,
 
     /// Exact live platform, plugin, and selected device facts.
     execution: Vec<u8>,
-
-    /// Canonical semantic digest, checked after decoding the source.
-    semantic_digest: String,
 
     /// StableHLO emitted by the ordinary lowering, including selected artifacts and source locations.
     stable_hlo: String,
@@ -753,6 +753,8 @@ pub(super) mod tests {
     use std::sync::OnceLock;
 
     use pretty_assertions::assert_eq;
+    use serde_json::Value as JsonValue;
+
     use ryft_core::{
         AddOperation, Array as CoreArray, ArrayIrValue, ArrayOperation, CUSTOM_CALL_OPERATION_NAME, CompilationTracer,
         Context, CustomCallOperation, DataType, Device, EffectClass, EffectClasses, Effects, Error as CoreError,
@@ -767,7 +769,6 @@ pub(super) mod tests {
         XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
     };
     use ryft_pjrt::{Client, Error as PjrtError};
-    use serde_json::Value as JsonValue;
 
     use crate::kernels::tests::{binding, cpu_binding, definition, mapping_assertion_definition};
     use crate::kernels::unbound_kernel_axis_message;
@@ -937,9 +938,9 @@ pub(super) mod tests {
             source: serde_json::to_vec(&definition).unwrap(),
             effects: verified.effects(),
             manifest: Manifest {
+                semantic_digest: report.semantic_digest.clone(),
                 configuration,
                 execution: b"fixture execution facts".to_vec(),
-                semantic_digest: report.semantic_digest.clone(),
                 stable_hlo: "module {}".to_owned(),
                 report,
             },
