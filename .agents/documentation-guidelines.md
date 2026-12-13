@@ -117,3 +117,9 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
   uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
   imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.
+- In published READMEs, use absolute links for destinations outside the page. Link to another package's README
+  at `https://crates.io/crates/<package>#<heading>` and to packaged source at
+  `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo archive, including
+  the trailing slash on directory URLs. For repository-only files, link to a verified public GitHub revision.
+  Use `blob` for files and `tree` for directories. Keep local section links as `#heading`. Prefer Markdown reference
+  links for long or repeated URLs. Check the rendered links, especially when a package shares the root README.

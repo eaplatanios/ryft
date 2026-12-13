@@ -896,9 +896,10 @@ when regeneration clears it.
   no network access during the build and no other workspace members enabling features.
 - Run `cargo package --locked --no-verify` with an explicit package list in a clean checkout. Inspect each
   archive's normalized manifest, README, licenses and `NOTICE`. Confirm that the facade's `../../README.md`
-  is present at the normalized path. Compare packaged README text with its source and check how relative links,
-  `<picture>` sources, pinned image URLs, examples and license links render on GitHub and the registry.
-  Use stable absolute URLs where the two renderers resolve a path differently.
+  is present at the normalized path. Compare packaged README text with its source. Follow the
+  [README link guidelines](.agents/documentation-guidelines.md#readme-files) and check the rendered links against
+  the destination packages' headings, their archived source files and public repository revisions. Verify the
+  `<picture>` sources, pinned image URLs, examples and license links on GitHub and the registry.
 - Packaging proves file inclusion. Also build the unpacked crates and run their consumer recipes against a
   staged registry or the actual released dependencies. Check install order, coordinated version requirements,
   public docs.rs builds and the published package links. Never claim a successful release from a local
