@@ -253,17 +253,19 @@ impl KernelAotBundle {
         validate_kernel_effects(&effects)?;
 
         if options.profile_guided_optimization().is_some() {
-            return Err(Self::invalid("ahead-of-time compilation options cannot enable profile-guided optimization"));
+            return Err(KernelAotError::Invalid {
+                message: "ahead-of-time compilation options cannot enable profile-guided optimization".to_owned(),
+            });
         }
 
         // The source codec bounds literal storage, but JSON can expand each literal byte into several characters.
         let source = encode_bounded_metadata(definition, Self::MAXIMUM_JSON_BYTES)?
-            .ok_or_else(|| Self::invalid("source exceeds the bundle size limit"))?
+            .ok_or_else(|| KernelAotError::Invalid { message: "source exceeds the bundle size limit".to_owned() })?
             .into_bytes();
         let binding = options
             .kernel_compiler_binding()
             .or_else(|| session.compilation_options().kernel_compiler_binding())
-            .ok_or_else(|| Self::invalid("a compiler binding is required"))?;
+            .ok_or_else(|| KernelAotError::Invalid { message: "a compiler binding is required".to_owned() })?;
         let configuration = binding.configuration().to_vec();
 
         let facts = KernelExecutionFacts::from_target(session.target()?, options.mesh())?;
@@ -275,7 +277,7 @@ impl KernelAotBundle {
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Self::invalid(error.to_string()))?;
+            .map_err(|error| KernelAotError::Invalid { message: error.to_string() })?;
 
         validate_kernel_input_placements(&input_array_types, &options)?;
 
@@ -291,7 +293,7 @@ impl KernelAotBundle {
         // The printed module is already a lower bound on the encoded JSON section. An embedded binary image
         // can fit its runtime contract and exceed this limit after MLIR escapes its bytes.
         if stable_hlo.len() > Self::MAXIMUM_JSON_BYTES {
-            return Err(Self::invalid("encoded JSON section exceeds the size limit"));
+            return Err(KernelAotError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() });
         }
 
         let stable_hlo = stable_hlo.to_owned();
@@ -301,9 +303,9 @@ impl KernelAotBundle {
         let compiled = session.compilation_cache().compile(session, &lowered)?;
         let compilation_duration = start.elapsed();
 
-        let executable = session
-            .serialize_program(compiled.as_ref())?
-            .ok_or_else(|| Self::invalid("the plugin does not support executable serialization"))?;
+        let executable = session.serialize_program(compiled.as_ref())?.ok_or_else(|| KernelAotError::Invalid {
+            message: "the plugin does not support executable serialization".to_owned(),
+        })?;
         let executable_function = ExecutableFunction::<Session, Vec<Type>, Vec<Type>>::new(
             Arc::clone(&compiled),
             Vec::new(),
@@ -360,32 +362,32 @@ impl KernelAotBundle {
     /// kernel declares unsupported effects.
     pub fn from_bytes(bytes: &[u8], maximum_programs: usize) -> Result<Self, KernelAotError> {
         if bytes.len() < Self::HEADER_BYTES || bytes.len() > Self::MAXIMUM_BYTES || &bytes[..8] != Self::MAGIC {
-            return Err(Self::invalid("unsupported schema or bundle size"));
+            return Err(KernelAotError::Invalid { message: "unsupported schema or bundle size".to_owned() });
         }
 
         if bytes[Self::CHECKSUM_OFFSET..Self::HEADER_BYTES] != Self::checksum(bytes) {
-            return Err(Self::invalid("bundle checksum mismatch"));
+            return Err(KernelAotError::Invalid { message: "bundle checksum mismatch".to_owned() });
         }
 
         let mut offset = Self::HEADER_BYTES;
         let mut sections = Vec::with_capacity(3);
         for start in [8, 16, 24] {
             let length = usize::try_from(u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()))
-                .map_err(|_| Self::invalid("section length is not addressable"))?;
+                .map_err(|_| KernelAotError::Invalid { message: "section length is not addressable".to_owned() })?;
             let end = offset
                 .checked_add(length)
                 .filter(|end| *end <= bytes.len())
-                .ok_or_else(|| Self::invalid("section exceeds the bundle boundary"))?;
+                .ok_or_else(|| KernelAotError::Invalid { message: "section exceeds the bundle boundary".to_owned() })?;
             sections.push(&bytes[offset..end]);
             offset = end;
         }
 
         if offset != bytes.len() || sections.iter().any(|section| section.is_empty()) {
-            return Err(Self::invalid("empty section or trailing bundle bytes"));
+            return Err(KernelAotError::Invalid { message: "empty section or trailing bundle bytes".to_owned() });
         }
 
         if sections[0].len() > Self::MAXIMUM_JSON_BYTES || sections[1].len() > Self::MAXIMUM_JSON_BYTES {
-            return Err(Self::invalid("encoded JSON section exceeds the size limit"));
+            return Err(KernelAotError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() });
         }
 
         let manifest: Manifest = serde_json::from_slice(sections[0])?;
@@ -398,11 +400,11 @@ impl KernelAotBundle {
         let semantic_digest = Self::digest(&definition)?;
 
         if manifest.semantic_digest != semantic_digest || manifest.report.semantic_digest != semantic_digest {
-            return Err(Self::invalid("source semantic identity mismatch"));
+            return Err(KernelAotError::Invalid { message: "source semantic identity mismatch".to_owned() });
         }
 
         if manifest.report.configuration_digest != hex::encode(Sha256::digest(&manifest.configuration)) {
-            return Err(Self::invalid("report configuration identity mismatch"));
+            return Err(KernelAotError::Invalid { message: "report configuration identity mismatch".to_owned() });
         }
 
         Ok(Self { definition, effects, source: sections[1].to_vec(), executable: sections[2].to_vec(), manifest })
@@ -478,39 +480,76 @@ impl KernelAotBundle {
         mesh: &DeviceMesh,
     ) -> Result<LoadedKernel, KernelAotError> {
         if binding.configuration() != self.manifest.configuration {
-            return Err(Self::invalid("compiler binding configuration mismatch"));
+            return Err(KernelAotError::Invalid { message: "compiler binding configuration mismatch".to_owned() });
         }
+
         let facts = KernelExecutionFacts::from_target(session.target()?, mesh)?;
         if facts.configuration_key()? != self.manifest.execution {
-            return Err(Self::invalid("live execution compatibility mismatch"));
+            return Err(KernelAotError::Invalid { message: "live execution compatibility mismatch".to_owned() });
         }
-        // A bundle has no lowering to bind the executable to, so it loads the stored contract with its own devices,
-        // which the mesh check below compares with `mesh`.
-        let program = session.load_compiled_program(&self.executable)?.ok_or_else(|| {
-            Self::invalid("the plugin does not support executable deserialization or rejected the stored executable")
+
+        // Both `compile` and `from_bytes` retain the serialized executable in the bundle. Without a live lowering to
+        // bind it to, the session restores the stored invocation and devices, which we check against the requested mesh
+        // and the kernel definition below.
+        let program = session.load_compiled_program(&self.executable)?.ok_or_else(|| KernelAotError::Invalid {
+            message: "the plugin does not support executable deserialization or rejected the stored executable"
+                .to_owned(),
         })?;
-        let boundary_mismatch = || Self::invalid("loaded executable boundary differs from the kernel bundle");
-        let boundary_mapping = program.invocation().boundary_mapping();
-        if program.invocation().mesh() != mesh
-            || boundary_mapping.has_ordered_io()
-            || boundary_mapping.has_unordered_io()
-        {
+
+        let boundary_mismatch = || KernelAotError::Invalid {
+            message: "loaded executable boundary differs from the kernel bundle".to_owned(),
+        };
+        let invocation = program.invocation();
+        let boundary_mapping = invocation.boundary_mapping();
+        if invocation.mesh() != mesh || boundary_mapping.has_ordered_io() || boundary_mapping.has_unordered_io() {
             return Err(boundary_mismatch());
         }
-        let inputs = Self::expected_input_types(&self.definition, program.input_types(), mesh)?;
-        // Match the declared outputs before the executable resolves any automatic layout requests.
-        let outputs = Self::expected_output_types(&self.definition, program.invocation().output_types(), mesh)?;
-        if !program.matches_stateless_signature(&inputs, &outputs) {
+
+        // Start with the kernel's public signature and check both counts before pairing types by position. Use the
+        // declared outputs because the executable may have chosen concrete layouts for automatic layout requests.
+        let operation = self.definition.operation();
+        let mut input_types = operation.parameter_input_types().cloned().collect::<Vec<_>>();
+        let mut output_types = operation.parameter_output_types().cloned().collect::<Vec<_>>();
+        if input_types.len() != program.input_types().len() || output_types.len() != invocation.output_types().len() {
             return Err(boundary_mismatch());
         }
+
+        // A standalone kernel has no enclosing `shard_map` to bind manual axes. Accept input shardings on this mesh
+        // only if each device receives the entire input.
+        let bound_axes = BTreeMap::new();
+        for (index, (expected, actual)) in input_types.iter_mut().zip(program.input_types()).enumerate() {
+            if let Some(sharding) = actual.sharding() {
+                if sharding.mesh() != mesh.logical_mesh() {
+                    return Err(boundary_mismatch());
+                }
+                validate_kernel_input_sharding(index, sharding, &bound_axes).map_err(|_| boundary_mismatch())?;
+                *expected = expected.clone().with_sharding(sharding.clone()).map_err(|_| boundary_mismatch())?;
+            }
+        }
+
+        // Outputs can use any valid sharding on this mesh. Keep the kernel's other type information so that the
+        // signature check still detects differences in the declared shapes, element types, and layouts.
+        for (expected, actual) in output_types.iter_mut().zip(invocation.output_types()) {
+            if let Some(sharding) = actual.sharding() {
+                if sharding.mesh() != mesh.logical_mesh() {
+                    return Err(boundary_mismatch());
+                }
+                *expected = expected.clone().with_sharding(sharding.clone()).map_err(|_| boundary_mismatch())?;
+            }
+        }
+
+        if !program.matches_stateless_signature(&input_types, &output_types) {
+            return Err(boundary_mismatch());
+        }
+
         // The declared types omit splits along auto mesh axes. Check the placements the executable actually receives
         // as well. Unread inputs have no executable placement.
-        let bound_axes = BTreeMap::new();
         for (index, sharding) in program.input_shardings().iter().enumerate() {
             if let Some(sharding) = sharding {
                 validate_kernel_input_sharding(index, sharding, &bound_axes).map_err(|_| boundary_mismatch())?;
             }
         }
+
         Ok(LoadedKernel {
             session: session.clone(),
             program: Arc::new(program),
@@ -522,7 +561,8 @@ impl KernelAotBundle {
 
     /// Computes the canonical source identity independently of its transport encoding and diagnostic provenance.
     fn digest(definition: &KernelDefinition) -> Result<String, KernelAotError> {
-        Ok(hex::encode(Sha256::digest(definition.semantic_key().map_err(|error| Self::invalid(error.to_string()))?)))
+        let key = definition.semantic_key().map_err(|error| KernelAotError::Invalid { message: error.to_string() })?;
+        Ok(hex::encode(Sha256::digest(key)))
     }
 
     /// Computes the checksum of a bundle whose complete header is present. The magic has its own schema check.
@@ -541,86 +581,27 @@ impl KernelAotBundle {
         executable: &[u8],
     ) -> Result<(String, usize), KernelAotError> {
         if source.is_empty() || executable.is_empty() {
-            return Err(Self::invalid("empty bundle section"));
+            return Err(KernelAotError::Invalid { message: "empty bundle section".to_owned() });
         }
 
-        let oversized = || Self::invalid("encoded JSON section exceeds the size limit");
+        let oversized =
+            || KernelAotError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() };
         if source.len() > Self::MAXIMUM_JSON_BYTES {
             return Err(oversized());
         }
 
         let manifest = encode_bounded_metadata(manifest, Self::MAXIMUM_JSON_BYTES)?.ok_or_else(oversized)?;
         if manifest.is_empty() {
-            return Err(Self::invalid("empty bundle section"));
+            return Err(KernelAotError::Invalid { message: "empty bundle section".to_owned() });
         }
 
         let size = [manifest.len(), source.len(), executable.len()]
             .into_iter()
             .try_fold(Self::HEADER_BYTES, |size, length| size.checked_add(length))
             .filter(|size| *size <= Self::MAXIMUM_BYTES)
-            .ok_or_else(|| Self::invalid("bundle exceeds the size limit"))?;
+            .ok_or_else(|| KernelAotError::Invalid { message: "bundle exceeds the size limit".to_owned() })?;
 
         Ok((manifest, size))
-    }
-
-    /// Derives the expected public input types for `definition` on `mesh`, permitting replicated shardings on `mesh`
-    /// that match `actual_inputs`.
-    fn expected_input_types(
-        definition: &KernelDefinition,
-        actual_inputs: &[ArrayType],
-        mesh: &DeviceMesh,
-    ) -> Result<Vec<ArrayType>, KernelAotError> {
-        let definition_inputs = definition.operation().parameter_input_types().cloned().collect::<Vec<_>>();
-        let boundary_mismatch = || Self::invalid("loaded executable boundary differs from the kernel bundle");
-        if actual_inputs.len() != definition_inputs.len() {
-            return Err(boundary_mismatch());
-        }
-        let empty_bound_axes = BTreeMap::new();
-        definition_inputs
-            .into_iter()
-            .zip(actual_inputs)
-            .enumerate()
-            .map(|(index, (expected, actual))| match actual.sharding() {
-                None => Ok(expected),
-                Some(sharding)
-                    if sharding.mesh() == mesh.logical_mesh()
-                        && validate_kernel_input_sharding(index, sharding, &empty_bound_axes).is_ok() =>
-                {
-                    expected.with_sharding(sharding.clone()).map_err(|_| boundary_mismatch())
-                }
-                Some(_) => Err(boundary_mismatch()),
-            })
-            .collect()
-    }
-
-    /// Derives the expected public output types for `definition` on `mesh`, permitting valid shardings on `mesh` that
-    /// match `actual_outputs`.
-    fn expected_output_types(
-        definition: &KernelDefinition,
-        actual_outputs: &[ArrayType],
-        mesh: &DeviceMesh,
-    ) -> Result<Vec<ArrayType>, KernelAotError> {
-        let definition_outputs = definition.operation().parameter_output_types().cloned().collect::<Vec<_>>();
-        let boundary_mismatch = || Self::invalid("loaded executable boundary differs from the kernel bundle");
-        if actual_outputs.len() != definition_outputs.len() {
-            return Err(boundary_mismatch());
-        }
-        definition_outputs
-            .into_iter()
-            .zip(actual_outputs)
-            .map(|(expected, actual)| match actual.sharding() {
-                None => Ok(expected),
-                Some(sharding) if sharding.mesh() == mesh.logical_mesh() => {
-                    expected.with_sharding(sharding.clone()).map_err(|_| boundary_mismatch())
-                }
-                Some(_) => Err(boundary_mismatch()),
-            })
-            .collect()
-    }
-
-    /// Constructs an exact diagnostic owned by the bundle.
-    fn invalid(message: impl Into<String>) -> KernelAotError {
-        KernelAotError::Invalid { message: message.into() }
     }
 }
 
@@ -636,7 +617,7 @@ pub struct LoadedKernel {
     /// Exact identity of the source and the compiler binding, used by distributed preflight.
     identity: Vec<u8>,
 
-    /// Live plugin and local topology identity checked by the AOT loader.
+    /// Live plugin and local topology identity checked by the Ahead-Of-Time (AOT) compilation loader.
     execution: Vec<u8>,
 
     /// Verified source effects, checked again before distributed execution.
@@ -676,27 +657,31 @@ impl LoadedKernel {
     /// # Errors
     ///
     /// Returns [`KernelAotError::Xla`] if input validation, submission, or execution fails.
+    #[inline]
     pub fn execute(&self, inputs: Vec<Array>) -> Result<Vec<Array>, KernelAotError> {
         self.execute_async(inputs)?.block_until_ready().map_err(|error| Error::from(error).into())
     }
 
-    /// Submits ordinary array inputs and returns the [`Execution`] handle that carries the completion. Pending
-    /// uploads, input retention, aliases, and device failures use XLA's canonical invocation path.
+    /// Submits ordinary array inputs and returns the [`Execution`] handle that carries the completion. Pending uploads,
+    /// input retention, aliases, and device failures use XLA's canonical invocation path.
     ///
     /// # Errors
     ///
     /// Returns [`KernelAotError::Xla`] if input validation or submission fails.
+    #[inline]
     pub fn execute_async(&self, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, KernelAotError> {
         Ok(self.session.execute_async_using_arrays(&self.program, inputs)?)
     }
 
     /// Borrows the existing session, canonical boundary, and identities for execution coordinated by the host.
+    #[inline]
     pub(super) fn distributed_parts(&self) -> (&Session, &[ArrayType], &DeviceMesh, &[u8], &[u8]) {
         let invocation = self.program.invocation();
         (&self.session, invocation.logical_input_types(), invocation.mesh(), &self.identity, &self.execution)
     }
 
     /// Rejects external effects that cannot be rolled back by discarding functional outputs.
+    #[inline]
     pub(super) fn validate_distributed_effects(&self) -> Result<(), KernelAotError> {
         validate_kernel_effects(&self.effects)?;
         Ok(())
