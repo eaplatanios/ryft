@@ -154,7 +154,12 @@ impl KernelCompilationReport {
         &self.configuration_digest
     }
 
-    /// Returns the deduplicated instruction provenance descriptions, in source order.
+    /// Returns the distinct provenance descriptions of instructions in the kernel body in order of first occurrence.
+    /// The report omits unknown provenance and empty descriptions. See [`Provenance`](ryft_core::Provenance) for how
+    /// scopes and fused origins are formatted. For example, if a kernel reads an input, adds a constant, and writes the
+    /// result under the scopes `storage`, `add`, and `storage`, respectively, this function returns
+    /// `["storage", "add"]`. The [`kernel`](ryft_macros::kernel) macro uses source locations
+    /// (e.g., `"src/kernels.rs:42:13"`) as scopes.
     #[inline]
     pub fn provenance(&self) -> &[String] {
         &self.provenance
