@@ -62,4 +62,14 @@ fn unknown_axis(
 ) {
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn unused_views(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    let head = input.slice([0..MISSING_BOUND]);
+    let tiles = input.tiles([MISSING_EXTENT]).pad(0);
+    output.store(input.load());
+}
+
 fn main() {}

@@ -95,3 +95,29 @@ error: unknown kernel binding `missing`
     |
 127 |     missing = 1;
     |     ^^^^^^^
+
+error: kernel body macros are unsupported
+   --> tests/kernels/error_bodies.rs:132:26
+    |
+132 |     output.store(zeros::<element!(super::Element)>([1]));
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+   --> tests/kernels/error_bodies.rs:140:48
+    |
+135 | macro_rules! fill {
+...
+138 |         #[kernel(crate = "ryft_kernels")]
+    |                          -------------- arguments to this function are incorrect
+139 |         fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
+140 |             output.store(full::<$element>([1], 1.5));
+    |                                                ^^^ expected `i32`, found floating-point number
+...
+145 | fill!(i32);
+    | ---------- in this macro invocation
+    |
+note: method defined here
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring.rs
+    |
+    |     fn full<T: ArrayElement>(&self, shape: impl Into<Vec<usize>>, value: T) -> Result<Self::Value, ProgramError>
+    |        ^^^^

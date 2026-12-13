@@ -57,3 +57,15 @@ error[E0425]: cannot find value `j` in this scope
    |
 60 |     #[input(data_type = F32, rank = 1, block = [2], start = [j * 2])] input: &Array,
    |                                                              ^ not found in this scope
+
+error[E0425]: cannot find value `MISSING_BOUND` in this scope
+  --> tests/kernels/error_metadata.rs:70:32
+   |
+70 |     let head = input.slice([0..MISSING_BOUND]);
+   |                                ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find value `MISSING_EXTENT` in this scope
+  --> tests/kernels/error_metadata.rs:71:30
+   |
+71 |     let tiles = input.tiles([MISSING_EXTENT]).pad(0);
+   |                              ^^^^^^^^^^^^^^ not found in this scope

@@ -111,11 +111,12 @@ local checkout paths out of the setup.
 Put essential setup next to the code. Explain ownership where the example transfers or borrows a resource.
 Keep detailed ABI, build, troubleshooting and qualification material in clearly named sections between the
 explanation and Further Examples, or link to its authoritative home. Preserve existing native contracts.
-Keep navigation lists and feature inventories off the path to the first program. The
-[`ryft-core` README](crates/ryft-core/README.md) introduces the workspace before its example. Group crates
-by role, put a small logo before each linked name and separate repository-only tools from public libraries.
-Link directly to the example from the introduction. For a command-line tool, show a complete command with
-an observable outcome.
+Keep navigation lists and feature inventories off the path to the first program. For a command-line tool,
+show a complete command with an observable outcome.
+
+In the [root README](README.md), introduce the workspace before the training example. Group crates by role,
+put a small logo before each linked name and separate repository-only tools from public libraries. Link directly
+to the training example from the overview.
 
 When readers need to choose among distinct tools, open with a short comparison that links to each example.
 Use a heading for each tool or related group in place of a single `## Example` section. State shared dependencies

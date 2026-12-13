@@ -1,4 +1,4 @@
-error: unsupported `kernel` argument (expected `crate = "..."`, `requires = ...`, or `grid(...)`)
+error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `requires = ...`, or `grid(...)`)
  --> tests/kernels/error_signatures.rs:3:34
   |
 3 | #[kernel(crate = "ryft_kernels", schedule = [1])]
@@ -69,3 +69,24 @@ error: kernel `input` and `prefetch` parameters must use `&Array`, and kernel `o
    |
 48 |     #[prefetch(data_type = I32)] offset: &mut Array,
    |                                          ^^^^^^^^^^
+
+error: kernel functions must be safe, synchronous, non-generic, and return through output parameters
+  --> tests/kernels/error_signatures.rs:54:1
+   |
+54 | / fn independent_errors<T>(
+55 | |     #[input(data_type = F32, ranks = 1)] input: &Array,
+56 | |     #[output(data_type = F32, shapes = [1])] output: &mut Array,
+57 | | ) {
+   | |_^
+
+error: unsupported `input` metadata `ranks` (expected `data_type`, `rank`, `block`, `index`, `start`, or `boundary`)
+  --> tests/kernels/error_signatures.rs:55:30
+   |
+55 |     #[input(data_type = F32, ranks = 1)] input: &Array,
+   |                              ^^^^^
+
+error: unsupported `output` metadata `shapes` (expected `data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`)
+  --> tests/kernels/error_signatures.rs:56:31
+   |
+56 |     #[output(data_type = F32, shapes = [1])] output: &mut Array,
+   |                               ^^^^^^

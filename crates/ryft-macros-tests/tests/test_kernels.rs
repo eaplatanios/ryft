@@ -935,6 +935,7 @@ mod capabilities {
 
 const BF16_TILE: usize = 2;
 const COORDINATE_BLOCK: usize = 2;
+const COORDINATE_TILE: &[usize; 1] = &[COORDINATE_BLOCK];
 
 /// Loads a masked input through a parenthesized local alias and accumulates it into a masked `inout` parameter
 /// through both a parenthesized receiver and a local alias.
@@ -1022,7 +1023,7 @@ fn shifted_coordinate_tiles(
     output: &mut Array,
 ) {
     let [row] = output.tile_index();
-    let tiles = input.tiles([COORDINATE_BLOCK]).pad(0);
+    let tiles = input.tiles(COORDINATE_TILE).pad(0);
     let current = tiles.load([row]);
     let next = tiles.load([row + 1]);
     let offset = (row as i32).broadcast([COORDINATE_BLOCK], []);
@@ -1602,6 +1603,79 @@ fn test_kernel_declarative_macro_fragments() {
     let input = Array::vector((0..33).map(|index| index as f32 - 16.0).collect::<Vec<_>>()).unwrap();
     let expected = Array::vector((0..33).map(|index| 2.0 * (index as f32 - 16.0)).collect::<Vec<_>>()).unwrap();
     assert_eq!(scale(&input), Ok(expected));
+}
+
+#[test]
+fn test_kernel_declarative_macro_types_and_statements() {
+    macro_rules! transform {
+        // Both the type and the conditional statement arrive wrapped in invisible groups.
+        ($array:ty, $element:ty, $value:ident, $update:expr) => {
+            /// Casts the input and updates the result inside a loop.
+            #[ryft_macros::kernel(crate = "kernels_alias")]
+            fn transform(
+                #[input(data_type = F32, rank = 1)] input: &$array,
+                #[output(data_type = I32, shape = [(input.shape())[(0)]])] output: &mut $array,
+            ) {
+                let mut $value = input.load() as $element;
+                (for _index in 0..2 {
+                    $update;
+                });
+                output.store($value);
+            }
+        };
+    }
+    transform!(
+        Array,
+        i32,
+        value,
+        if true {
+            (value += 1);
+        }
+    );
+    let input = Array::vector(vec![1.0f32, 3.0]).unwrap();
+    assert_eq!(transform(&input), Ok(Array::vector(vec![3i32, 5]).unwrap()));
+}
+
+#[test]
+#[deny(unused_variables, unused_assignments)]
+fn test_kernel_generated_bindings() {
+    /// Uses the input only for its shape and reads a mutable local in both branches without updating it.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn fill(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        let mut value = zeros::<::core::primitive::i32>([input.shape()[0]]);
+        value += 1;
+        if true {
+            output.store(value);
+        } else {
+            output.store(value);
+        }
+    }
+    let input = Array::vector(vec![4i32, 5]).unwrap();
+    assert_eq!(fill(&input), Ok(Array::vector(vec![1i32, 1]).unwrap()));
+}
+
+#[test]
+fn test_kernel_reduction_macro_hygiene() {
+    // This macro is intentionally unused. The generated reduction must resolve its own `unreachable!` invocation.
+    #[allow(unused_macros)]
+    macro_rules! unreachable {
+        () => {
+            compile_error!("the reduction resolved a caller-defined macro")
+        };
+    }
+
+    /// Reduces a vector to a single-element vector.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn total(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [1])] output: &mut Array,
+    ) {
+        output.store(input.load().sum_keep_dims([0]));
+    }
+    assert_eq!(total(&Array::vector(vec![2i32, 3]).unwrap()), Ok(Array::vector(vec![5i32]).unwrap()));
 }
 
 #[test]
@@ -2395,6 +2469,30 @@ fn test_kernel_traced_shape_arithmetic() {
         sum_remaining_rows::definition(&ArrayType::new_static(DataType::F32, [4, 0])).map(|_| ()),
         Err(KernelError::Program(ProgramError::custom(error))),
     );
+}
+
+#[test]
+fn test_kernel_unused_view_metadata() {
+    /// Evaluates a slice bound and a tile shape without staging any accesses through either view.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn copy(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        let head = input.slice([0..input.shape()[0] - 1]);
+        let tiles = input.tiles([2 / (input.shape()[0] - 1)]).pad(0);
+        output.store(input.load());
+    }
+    let definition = |size| copy::definition(&ArrayType::new_static(DataType::I32, [size])).map(|_| ());
+    for (size, message) in [
+        (0, "kernel shape metadata arithmetic `0 - 1` overflows"),
+        (1, "kernel shape metadata arithmetic `2 / 0` divides by zero"),
+    ] {
+        let error = KernelError::Type(TypeError::invalid(message));
+        assert_eq!(definition(size), Err(KernelError::Program(ProgramError::custom(error))));
+    }
+    let input = Array::vector(vec![2i32, 3]).unwrap();
+    assert_eq!(copy(&input), Ok(input));
 }
 
 #[test]

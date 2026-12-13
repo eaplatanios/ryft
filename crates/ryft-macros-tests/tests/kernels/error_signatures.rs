@@ -50,4 +50,11 @@ fn mutable_prefetch(
 ) {
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn independent_errors<T>(
+    #[input(data_type = F32, ranks = 1)] input: &Array,
+    #[output(data_type = F32, shapes = [1])] output: &mut Array,
+) {
+}
+
 fn main() {}

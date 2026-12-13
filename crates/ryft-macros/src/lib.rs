@@ -271,13 +271,18 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// # Shape Metadata
 ///
 /// Grid extents, output shapes, block and tile shapes, the `requires` constraint, loop bounds, slice bounds, and shapes
-/// of constructed values are evaluated when building the definition. Use integer and Boolean literals, named constants,
-/// arrays, and `argument.shape()[axis]` for a static argument extent. The axis must be an integer literal below the
-/// declared rank. Arithmetic supports `+`, `-`, `*`, `/`, `%`, `div_ceil`, `min`, `max`, and `saturating_sub`. Overflow
-/// or division by zero in checked arithmetic returns an error. Constraints can combine comparisons using `&&` and `||`.
-/// Program coordinates and staged array values cannot determine static shapes.
+/// of constructed values are evaluated when building the definition. An input may supply only shape information. Use
+/// integer and Boolean literals, named constants, arrays, and `argument.shape()[axis]` for a static argument extent.
+/// The axis must be an integer literal below the declared rank. Arithmetic supports `+`, `-`, `*`, `/`, `%`,
+/// `div_ceil`, `min`, `max`, and `saturating_sub`. Overflow or division by zero in checked arithmetic returns an error.
+/// Constraints can combine comparisons using `&&` and `||`. Program coordinates and staged array values cannot
+/// determine static shapes.
 ///
 /// # Bodies
+///
+/// Parentheses and fragments forwarded by a declarative macro preserve the meaning of individual statements and types.
+/// For example, `(value += 1);` is a compound assignment and a forwarded `$element:ty` of `i32` in
+/// `full::<$element>(shape, literal)` requires an integer literal just like `full::<i32>(shape, literal)`.
 ///
 ///   - Declare values with `let` or `let mut`. A new binding cannot shadow a visible parameter, axis, local, or view.
 ///     Mutable locals support assignment and compound assignments `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, and `^=`.
@@ -349,8 +354,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// inline or declared as `let tail = param.slice([1..4, ..]);`, selects one static range per axis. Each range is either
 /// `start..end` or `..` for a whole axis. Slices support only `load`, `load_or`, `load_where`, `store`, `store_where`,
 /// `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`. A slice cannot be sliced
-/// again. Slices and tile views retain the reference their source named at declaration. Reassigning the source local
-/// leaves an existing view unchanged. Writes to the original reference remain visible.
+/// again. Declaring a view evaluates its bounds or its tile shape and padding once, even if the view is never used.
+/// The declaration itself does not access the array. Slices and tile views retain the reference their source named
+/// at declaration. Reassigning the source local leaves an existing view unchanged. Writes to the original reference
+/// remain visible.
 ///
 /// # Scalar Literals
 ///
@@ -387,13 +394,16 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// A fill value with a type suffix has its own type and is converted to the element type of the reference. The value
 /// of `full::<T>` and the padding of a tile view are Rust literals of their element type when that type is a Rust
 /// primitive (e.g., `pad(0.0)` and not `pad(0)` for an `f32` parameter), and are converted by this rule otherwise
-/// (e.g., for `bf16`).
+/// (e.g., for `bf16`). Primitive names can also be qualified through `core::primitive` or `std::primitive`.
+/// The macro cannot resolve Rust type aliases when selecting the literal conversion.
 ///
 /// # Errors
 ///
-/// The macro reports the first unsupported signature, annotation, or body construct at its source. Body bindings must
-/// be in scope. Calls must use a supported name and argument count. Body attributes, arbitrary Rust calls, macros,
-/// closures, and unbounded loops are unsupported. Rust resolves paths to types and constants during compilation.
+/// The macro reports independent signature and parameter errors together. It checks the grid against the parameters
+/// once the declarations are valid. Body bindings must be in scope, and calls must use a supported name and argument
+/// count. Body attributes, arbitrary Rust calls, closures, and unbounded loops are unsupported. Macro invocations
+/// inside the body are also unsupported, including those inside type arguments. Rust resolves paths to types and
+/// constants during compilation.
 ///
 /// Building a definition can return a `KernelError` for incompatible types, invalid shape metadata, or a failure
 /// to trace the body. For example, the number of tile coordinates must equal the grid rank. The callable reports

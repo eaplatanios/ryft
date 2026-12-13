@@ -127,4 +127,21 @@ fn unknown_target(#[output(data_type = I32, shape = [])] output: &mut Array) {
     missing = 1;
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn nested_macro(#[output(data_type = I32, shape = [1])] output: &mut Array) {
+    output.store(zeros::<element!(super::Element)>([1]));
+}
+
+macro_rules! fill {
+    // Forwarding a primitive type preserves Rust's type checking of its fill literal.
+    ($element:ty) => {
+        #[kernel(crate = "ryft_kernels")]
+        fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
+            output.store(full::<$element>([1], 1.5));
+        }
+    };
+}
+
+fill!(i32);
+
 fn main() {}
