@@ -63,15 +63,76 @@ The bounds `Mul + Reduce` name the two [capabilities](src/operations/mod.rs) tha
 share a Rust type `A` even when their shapes differ. For instance, summing the squares of three samples takes a vector
 to a scalar. Both are [`Array`](src/arrays/arrays.rs) values when you call `energy` directly.
 
-## How Program Transformations Work
+## Architecture
+
+Ryft separates the operations a function requests from how those operations run. In Rust, a function's trait bounds
+specify which operations it needs. The values passed to the function determine how Ryft interprets them. This design
+draws on [JAX](https://docs.jax.dev/en/latest/). The [Autodidax tutorial](https://docs.jax.dev/en/latest/autodidax.html)
+shows how to build composable transformations by giving the same primitive operations different interpretations, and
+formed most of the inspiration behind building Ryft in the first place. In fact, large part of my goal when I started
+building Ryft was to better understand how JAX works and what a strongly typed variant of that design could look like.
+
+### Values and Operations
+
+A [`Value`](src/programs/values.rs) can be a concrete array or a _tracer_ that represents a value during a
+transformation. Both can implement the same capabilities. For example, `Mul` lets a function request a product.
+An [`Operation`](src/programs/operations.rs) describes that calculation independently of any particular inputs.
+It defines how to infer output types from input types and declares any effects. Each operation also supplies rules
+for the transformations it supports, such as the product rule for differentiation.
+
+A [`Domain`](src/contexts.rs) specifies which types, values, constants and operations can appear together. For example,
+the [array intermediate representation](src/arrays/mod.rs) lets arrays, dimensions and references flow through the same
+program. For dynamic shapes, a program can take an array's length as a separate input.
+
+### How Transformations Compose
+
+A built-in array can multiply its elements directly. A tracer passes the operation and its inputs to a
+[`Context`](src/contexts.rs). Applying an operation in a context is called _binding_. The context can compute
+the result, record an instruction, or apply a transformation rule and pass the resulting operations to its parent.
+
+```text
+                             Operation and inputs
+                                       │
+                                       ▼
+                                `Context::bind`  ◄──────────────────────────────────┐
+                                       │                                            │
+            ┌──────────────────────────┴──────────────────────────┐                 │
+            ▼                          ▼                          ▼                 │
+     Eager evaluation               Staging                Transformation           │
+            │                          │                          │                 │
+            ▼                          ▼                          ▼                 │
+     Compute results         Record an instruction     Rewrite for the parent       │
+                                                                  │                 │
+                                                                  └─────────────────┘
+```
+
+Nesting contexts lets transformations compose. For example, a batching rule can turn a sum over a vector into one sum
+per row of a matrix. An eager parent computes those sums immediately. A tracing parent records the matrix operation.
+The batching rule is the same in both cases.
+
+### Programs and Backends
+
+Tracing produces an immutable, typed [`Program`](src/programs/mod.rs). Its instructions connect operation inputs to
+earlier results, program inputs or constants. Nested regions hold computations such as loop bodies. At the boundary,
+[`Parameterized`](src/parameters.rs) connects individual program values to the fields of Rust structs and tuples.
+This lets Ryft differentiate a model and return its gradients in a struct with the same fields.
+
+You can replay a program in another context with [`Program::interpret_in_context`](src/interpretation.rs) or transform
+the program itself. For example, [`Program::batched`](src/arrays/batching.rs) rewrites a recorded array program to
+handle a batch without calling the original Rust function again.
+
+For [just-in-time compilation](src/compilation/mod.rs), `ryft-core` manages input signatures, specialization and
+executable reuse. Each backend implements [`CompilationDomain`](src/compilation/domains.rs) to lower the program,
+compile it and run the executable. In [`ryft-xla`](../ryft-xla/README.md), the
+[`Session`](../ryft-xla/src/compilation/domains.rs) provides that implementation.
+
+## How Ryft Transforms the Energy Function
 
 ### Recording and Replaying a Calculation
 
-Calling `energy(next)` computes the answer immediately. [`trace(energy, samples.clone())`](src/tracing.rs)
-runs the same Rust function once with a _tracer_ representing a vector of three 32-bit floats. A tracer is a
-[value](src/programs/values.rs) that passes operations to the context handling the transformation. Here the context
-records the operations. Only the type of `samples` matters, so the numbers `[-2, 0, 3]` stay out of the recorded
-program.
+[`trace(energy, samples.clone())`](src/tracing.rs) runs `energy` once with a tracer representing a vector of three
+32-bit floats. Only the type of `samples` matters. The numbers `[-2, 0, 3]` stay out of the recorded program, so
+the same instructions work for `next`.
 
 | Step               | Shape | With `samples` | With `next` |
 |--------------------|-------|----------------|-------------|
@@ -79,18 +140,17 @@ program.
 | Square each sample | `[3]` | `[4, 0, 9]`    | `[1, 4, 4]` |
 | Sum along axis 0   | `[]`  | `13`           | `9`         |
 
-`trace` returns the inferred output type and a [`Program`](src/programs/mod.rs). Each instruction records an operation
-and the values it reads and produces. Both inputs of the multiplication refer to the same program input. The reduction
-reads the product and returns a scalar. [`program.interpret(next)`](src/interpretation.rs) replays those instructions
-with new data. Ordinary Rust code in `energy` runs during tracing, so a Rust print statement there would run once when
-recording and stay silent during replay.
+`trace` returns the inferred output type and the program. Both inputs of the multiplication refer to the same
+program input, and the sum reads the product. [`program.interpret(next)`](src/interpretation.rs) replays those
+instructions with new data. Ordinary Rust code runs during tracing, so a Rust print statement in `energy` would
+run once during recording and stay silent during replay.
 
 ### Following the Same Operations Backward
 
 [`differentiate_at(samples)`](src/differentiation/mod.rs) selects the values to vary. `value_and_gradient` computes the
 energy and the rate of change with respect to each sample. Ryft uses the operations' derivative rules to build a linear
 program that describes how small input changes affect the output. Reverse mode works backward through that program,
-starting with a weight of 1 on the scalar energy:
+starting with a weight of 1 on the scalar energy.
 
 1. The [sum](src/operations/reductions.rs) gives each square a weight of 1.
 2. In a [product](src/operations/arithmetic.rs), each input gets the other input's value times that weight.
@@ -110,9 +170,34 @@ and `None` lets Ryft infer that there are two recordings. Inside `energy`, each 
 therefore translates axis 0 of the sum to axis 1 of the matrix. The second `BatchAxis::new(0)` stacks the two scalar
 results into `[13, 9]`.
 
-The same distinction matters for training. Batching a gradient calculation gives one gradient per example.
-Differentiating the mean loss gives a single gradient for the shared model parameters. With
-[`Parameterized`](src/parameters.rs), that gradient can have the same nested Rust structure as the model.
+### Tracing a Batched Function
+
+To see the two contexts at work, insert these lines before the final assertion in `main`. The outer `trace` records the
+operations that the inner `batch` produces.
+
+```rust
+let (_, batched) = trace(
+    |x| Ok(batch(energy, x, BatchAxis::new(0), BatchAxis::new(0), None)?),
+    recordings.clone(),
+)?;
+println!("{batched}");
+assert_eq!(batched.interpret(recordings.clone())?, energies);
+```
+
+The printed program names each value with a number. The input `%0` is the entire matrix of recordings.
+
+```text
+lambda %0:f32[2, 3] .
+let %1:f32[2, 3] = mul %0 %0
+    %2:f32[2] = reduce [kind=sum, axes=[1]] %1
+in (%2)
+```
+
+The program contains one multiplication and one reduction for the whole batch. The `axes=[1]` in the recorded
+instruction is the result of the batching rule. Replaying the program now computes both energies directly.
+
+The order of transformations matters. In training, batching a gradient calculation gives one gradient per example.
+Differentiating the mean of the batched losses gives one gradient for the shared model parameters.
 
 ## Further Examples
 

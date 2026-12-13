@@ -9,39 +9,179 @@
   </picture>
 </h1>
 
-<p align="center">
-  XLA backend for Ryft
-</p>
+`ryft-xla` runs [Ryft array operations](../ryft-core) on CPUs and accelerators through [XLA](https://openxla.org/xla).
+A session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA
+a whole function to optimize and reuse.
 
-> [!WARNING]
-> `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
+## Example
 
-This crate provides an XLA backend functionality for Ryft. It builds on [`ryft-core`](../ryft-core) for core
-abstractions, [`ryft-mlir`](../ryft-mlir) for MLIR bindings, and [`ryft-pjrt`](../ryft-pjrt) for the PJRT runtime
-interface. `ryft-xla` is where traced Ryft programs are lowered to [StableHLO](https://openxla.org/stablehlo),
-partitioned via [Shardy](https://github.com/openxla/shardy), and executed through PJRT.
+A sensor sends a stream of short recordings. We'll use the [same energy function](../ryft-core/README.md#example) as in
+`ryft-core` to sum the squares of each recording. The first two recordings have three samples each. The third adds a
+silent sample to the second. Does that change the energy? Can all three use the same compiled code?
 
-Note that this crate forwards the following feature flags directly to `ryft-pjrt`: `cuda-12`, `cuda-13`, `rocm-10`,
-`tpu`, `neuron`, `metal`, and `mps`. For information on what those flags represent and guidance on how to use them,
-refer to [`crates/ryft-xla-sys/README.md`](../ryft-xla-sys/README.md).
+The only dependency is [`ryft`](../ryft). Its default `xla` feature exposes `ryft::xla`. The first build may download
+the [native XLA library](../ryft-xla-sys/README.md#example), which includes the CPU plugin.
 
-On CUDA, printing or checking an assertion that reads device data requires the CUDA 12.8 driver entry point
-`cuMemcpyBatchAsync`. Refer to the
-[CUDA copy semantics](https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__MEM.html) for how
-source access order lets the callback finish reading each borrowed operand before returning, even if a later stream
-synchronization fails. When the driver lacks that entry point, the callback returns `Unavailable` for non-empty
-operand reads.
+```rust
+use ryft::xla::{CompilationOptions, Error, PlacementOptions, Platform, Session, jit};
+use ryft::{Array, ArrayType, Mul, ProgramError, Reduce, ReductionKind};
 
-Kernel platform integrations live in the crates of their platforms (e.g., the `xla` feature of
-[`ryft-cuda`](../ryft-cuda)), not in this crate. Sessions install no platform kernel runtime, so add
-the provider that such a crate exposes as `xla::runtime_provider()` to the session's `RuntimeExtensions` with
-`RuntimeExtensions::with_provider`. The CUDA and ROCm providers require an unsafe attestation for all native kernels
-executed by sessions using the provider. Their safety contracts cover persisted executables, buffer accesses, and
-capture on shared device contexts through teardown.
+/// For a signal x, the energy is E(x) = ∑ᵢ xᵢ² = ‖x‖₂².
+fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
+    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+}
 
-## Coming Soon
+fn main() -> Result<(), Error> {
+    let session = Session::builder().platform(Platform::Cpu).build()?;
 
-`ryft-xla` is expected to grow into the main home for XLA-specific functionality.
+    // Use one CPU device. The first call to `execute` supplies the shape for compilation.
+    let options = CompilationOptions::new(session.mesh([])?);
+    let compiled = jit::<_, ArrayType, ArrayType, _>(|(), samples| Ok(energy(samples)?), &session, options);
+
+    let signals = [
+        // The first two recordings share a specialization for three samples.
+        (Array::vector(vec![-2.0f32, 0.0, 3.0])?, 13.0),
+        (Array::vector(vec![1.0f32, 2.0, 2.0])?, 9.0),
+        // Adding a zero preserves the energy but requires a specialization for four samples.
+        (Array::vector(vec![1.0f32, 2.0, 2.0, 0.0])?, 9.0),
+    ];
+    for (samples, expected) in signals {
+        let input = session.place(samples, PlacementOptions::default())?;
+        let output = compiled.execute((), input)?;
+
+        // Reading the scalar on the host waits for the device to finish computing it.
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![expected]);
+    }
+
+    let statistics = compiled.statistics();
+    assert_eq!(statistics.dispatch_misses, 2);
+    assert_eq!(statistics.dispatch_hits, 1);
+    Ok(())
+}
+```
+
+[`jit`](src/compilation/functions.rs) sets up just-in-time compilation and returns a _dispatcher_. On each call to
+`compiled.execute`, it selects a version of `energy` for the input, called a _specialization_. The second recording
+changes every sample while keeping the input type, so it reuses the first version. Appending zero leaves the energy
+unchanged but changes the shape. That requires another specialization here.
+
+The two `ArrayType` arguments tell `jit` that the function takes one array and returns one array. They describe
+the input and output structures, so a vector input and a scalar output can both use `ArrayType`. Rust infers the
+static argument type from `|(), samples|`. Passing `()` means there are no static parameters.
+
+## How a Session Runs a Function
+
+### Placing an Array
+
+`Array::vector` creates a host array. [`session.place`](src/arrays/placement.rs) turns it into a
+[`ryft::xla::Array`](src/arrays/mod.rs) belonging to the [session](src/sessions/mod.rs). With the defaults here, Ryft
+uploads the samples to the first device this process can use. The array is free to move if a computation needs it on
+another device.
+
+A _mesh_ identifies the devices a computation can use. `session.mesh([])?` gives this function one device with no
+named axes. `CompilationOptions::new` sets that mesh for the function, leaving the session's default mesh unset. Across
+multiple devices, _sharding_ describes which slice or replica of a logical array each device holds. Ryft tracks the
+whole array and uses [PJRT buffers](../ryft-pjrt/README.md#example) for its local shards.
+
+### From a Rust Function to an Executable
+
+Calling `energy(input)` directly on a device array submits the multiplication and reduction as separate programs.
+The session caches these small programs. With `jit`, Ryft traces both operations into one
+[program](../ryft-core/src/programs/mod.rs) so XLA can optimize them together.
+The compiled code and the input data meet at execution time:
+
+```text
+          Prepare each specialization                       Supply data on every call
+
+              `energy` + input type                          `ryft::Array` on the host
+                        │                                                │
+                        ▼                                                ▼
+                Trace a `Program`                                 `session.place`
+                        │                                                │
+                        ▼                                                ▼
+               Lower to StableHLO                               `ryft::xla::Array`
+                        │                                                │
+                        ▼                                                │
+          Find or compile an executable                                  │
+                        │                                                │
+                        └───────────────────────┬────────────────────────┘
+                                                ▼
+                                       Run the executable
+                                                │
+                                                ▼
+                                       `ryft::xla::Array`
+```
+
+[Lowering](src/lowering) translates the recorded operations into [StableHLO](https://openxla.org/stablehlo/spec) using
+[`ryft-mlir`](../ryft-mlir/README.md#example). For partitioned computations, Ryft can also express sharding constraints
+with [Shardy](https://openxla.org/shardy). The session checks its compilation cache and asks PJRT to compile the program
+when it needs a new executable.
+
+`compiled.execute` returns a device array while work may still be pending. Pass it directly to the next device
+computation to keep the result there. Here [`copy_to_host`](src/arrays/host.rs) waits for the data and returns
+a `ryft::Array` so that Rust can check the scalar. To wait for work already submitted to the session without
+copying its results, use `session.synchronize()?`.
+
+### What Gets Reused?
+
+The first type argument of `jit` describes static parameters. Here `()` means there are none. The two `ArrayType`
+arguments describe the input and output, each a single array. The dispatcher considers static values, the structure and
+types of the inputs, and relevant placement information. With the data type and placement fixed in this example, only
+the shape changes which specialization runs.
+
+| Samples           | Input shape | Sum of squares | Dispatcher action         |
+|-------------------|-------------|---------------:|---------------------------|
+| `[-2, 0, 3]`      | `[3]`       |             13 | Miss. Prepare version A.  |
+| `[1, 2, 2]`       | `[3]`       |              9 | Hit. Reuse version A.     |
+| `[1, 2, 2, 0]`    | `[4]`       |              9 | Miss. Prepare version B.  |
+
+A hit skips tracing and lowering. A miss means this dispatcher needs to prepare a specialization. Even then, the session
+may already have a compatible executable from another compilation. That is why the two misses in `compiled.statistics()`
+count [dispatch decisions](src/compilation/keys.rs) separately from compiler runs.
+
+Try adding `(Array::vector(vec![4.0f32, 5.0, 0.0])?, 41.0)` to `signals` and changing the expected hit count to two.
+Keeping the dispatcher outside the loop lets it reuse version A even after running version B.
+
+### Composing Functions
+
+`compiled.execute((), input)` runs a specialization on concrete arrays. Inside a larger function you can use
+`compiled.call((), samples)` to record a call with the surrounding computation. Ryft can then batch or differentiate
+through the call, and the enclosing program can compile the transformed calculation as a whole.
+
+## Running on an Accelerator
+
+Enable the PJRT plugin's [Cargo feature on `ryft`](../ryft/Cargo.toml) and select its
+[platform](src/sessions/platforms.rs) on the session builder. For example, enable `cuda-13` and replace `Platform::Cpu`
+with `Platform::Cuda`. The features `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` forward to
+`ryft-pjrt`. Check the [plugin and runtime requirements](../ryft-xla-sys/README.md#dependencies) before building.
+
+`Session::new()?` uses `Platform::Auto`. It tries enabled accelerators and falls back to the CPU when none provides a
+usable device. Check `session.target()?.platform_name()` to see which platform it chose. Select a specific platform when
+initialization errors should be visible.
+
+On CUDA, a print or assertion callback that reads non-empty device data requires the CUDA 12.8 driver entry point
+[`cuMemcpyBatchAsync`](https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__MEM.html). Its source
+access order lets the [callback](src/devices.rs) finish reading borrowed inputs before it returns, even if stream
+synchronization later fails. Without that entry point the callback reports `Unavailable`.
+
+### Native Kernels
+
+The session starts without a platform kernel runtime. For a custom kernel that needs one, enable the platform crate's
+`xla` feature and add its `xla::runtime_provider()` through
+[`RuntimeExtensions::with_provider`](src/sessions/runtimes.rs). The [CUDA](../ryft-cuda/src/xla/mod.rs) and
+[ROCm](../ryft-rocm/src/xla.rs) providers are unsafe to install. The caller must control every program submitted through
+the provider, including restored executables and programs submitted through session clones. Check each kernel's calling
+convention, buffer bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes. Exclude
+graph capture in shared contexts during launch and module cleanup, including session teardown.
+
+## Further Examples
+
+- The [compilation guide](src/compilation/mod.rs) explains when to use `stage` to compose functions or `compile` to
+  prepare one known signature in advance. The [dispatcher tests](src/compilation/functions.rs) show how to report the
+  reason for a miss.
+- The [multilayer perceptron](../ryft/examples/mlp.rs) runs the same training loop with built-in and XLA arrays.
+- The [cuTile example](../ryft/examples/cutile_kernel.rs) stages a kernel for a CUDA device, installs its runtime and
+  checks the result against the host interpreter.
 
 #### License
 
