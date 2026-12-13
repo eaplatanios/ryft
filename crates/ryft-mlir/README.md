@@ -9,146 +9,119 @@
   </picture>
 </h1>
 
-<p align="center">
-  Rust bindings for MLIR
-</p>
+`ryft-mlir` lets you build, inspect, and transform [MLIR](https://mlir.llvm.org/docs/LangRef/) programs from Rust.
+You can start with a program written as text or construct it one operation at a time. Either way, you can ask the same
+questions about its operations, their inputs, and the types of their results.
 
-This crate provides high-level Rust bindings for [MLIR](https://mlir.llvm.org/) and a growing set of MLIR dialects
-used by XLA-related tooling (including [StableHLO](https://openxla.org/stablehlo) and Shardy). It wraps the MLIR C API
-exposed by `ryft-xla-sys` with ownership-aware Rust types for contexts, modules, attributes, types, values, operations,
-regions/blocks, pass managers, and the execution engine. `ryft-mlir` is intended to make building and transforming MLIR
-programs ergonomic in Rust.
+## Example
 
-This crate currently does not define crate-specific feature flags. Native artifact and toolchain configuration is
-handled by `ryft-xla-sys`. For more information on artifact loading and platform support, refer to
-[`crates/ryft-xla-sys/README.md`](../ryft-xla-sys/README.md).
+A signal processor squares three samples at a time. Before compiling it, check that the multiplication produces three
+32-bit floats. You can check this without choosing a device or providing any sample values.
 
-## Introduction
-
-The following is an example for how you can create an MLIR context, load the `func` and `stablehlo` dialects,
-parse a StableHLO module, and verify it:
+The only dependency is [`ryft`](../ryft). Its default `xla` feature exposes `ryft::mlir`. The first build may download
+the [native library](../ryft-xla-sys/README.md#example), which includes MLIR and the StableHLO dialect.
 
 ```rust
-use ryft_mlir::*;
+use ryft::mlir::{Context, DialectHandle, Error, Operation, WalkOrder, WalkResult};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Error> {
     let context = Context::new();
-    context.load_dialect(DialectHandle::func());
-    context.load_dialect(DialectHandle::stable_hlo());
-    let module = context
-        .parse_module(
-            r#"
-            module {
-              func.func @main(%lhs: tensor<2x1xi32>, %rhs: tensor<2x1xi32>) -> tensor<2x1xi32> {
-                %0 = stablehlo.add %lhs, %rhs : tensor<2x1xi32>
-                return %0 : tensor<2x1xi32>
-              }
-            }
-            "#,
-        )?;
-    assert!(module.verify());
-    println!("{module}");
+    context.load_dialect(DialectHandle::func()?)?;
+    context.load_dialect(DialectHandle::stable_hlo()?)?;
+    let module = context.parse_module(
+        r#"
+        module {
+          func.func @square(%samples: tensor<3xf32>) -> tensor<3xf32> {
+            %squares = stablehlo.multiply %samples, %samples : tensor<3xf32>
+            return %squares : tensor<3xf32>
+          }
+        }
+        "#,
+    )?;
+    assert!(module.verify()?);
+
+    let multiply = context.identifier("stablehlo.multiply");
+    let mut product = None;
+    module.as_operation()?.walk(WalkOrder::PreOrder, |op| {
+        if op.name() == multiply {
+            product = Some(op);
+            return WalkResult::Interrupt;
+        }
+        WalkResult::Advance
+    });
+
+    let product = product.ok_or_else(|| Error::invalid_argument("missing multiplication"))?;
+    assert_eq!(product.result_type(0)?, context.parse_type("tensor<3xf32>")?);
     Ok(())
 }
 ```
 
-At a high level, a typical workflow for working with `ryft-mlir` looks as follows:
+`module.verify()?` checks that the program follows the rules of its operations. A valid program could still multiply
+four samples at a time. The second assertion checks the specific property we care about. Result 0 of the multiplication
+must have type `tensor<3xf32>`, a rank-1 array with three 32-bit floating-point elements.
 
-1. **Create a Context:** Construct a `Context` (or `Context::new_with_registry(..)` if you need explicit dialect
-   registration behavior) and configure threading as needed.
-2. **Load/Register Dialects:** Use `DialectHandle`/`DialectRegistry` APIs to make dialects available before IR
-   construction or parsing.
-3. **Build or Parse IR:** Build modules/operations programmatically via typed APIs (e.g., dialect-specific constructors)
-   or parse textual MLIR via `context.parse_module(..)` and `context.parse_operation(..)`.
-4. **Transform and Validate:** Run pass pipelines using `PassManager`, then validate with operation/module verification.
-5. **Lower and/or Execute:** Lower to target dialects and optionally use `ExecutionEngine`, or hand StableHLO programs
-   to [`ryft-pjrt`](../ryft-pjrt) for PJRT compilation and execution.
+## How Module Inspection Works
 
-The following is an example showing how to run optimization passes on an MLIR module:
+### Reading the Program
 
-```rust
-use ryft_mlir::*;
+A [context](src/context.rs) owns the types, attributes, and identifiers used throughout a program. A _dialect_
+defines a family of operations. Here [`func`](src/dialects/func) supplies functions and returns, and
+[`stablehlo`](src/dialects/stable_hlo) supplies the [multiplication](https://openxla.org/stablehlo/spec#multiply).
+Loading both dialects lets the parser recognize their syntax and the verifier check their rules.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let context = Context::new();
-    context.load_dialect(DialectHandle::arith());
-    context.load_dialect(DialectHandle::func());
-    let module = context
-        .parse_module(
-            r#"
-            module {
-              func.func @main() -> i32 {
-                %0 = arith.constant 7 : i32
-                %1 = arith.constant 7 : i32
-                %2 = arith.addi %0, %1 : i32
-                return %2 : i32
-              }
-            }
-            "#,
-        )?;
-    let mut pass_manager = context.pass_manager();
-    pass_manager.add_pass(ryft::mlir::dialects::builtin::passes::create_transforms_cse_pass());
-    pass_manager.add_pass(ryft::mlir::dialects::builtin::passes::create_transforms_canonicalizer_pass());
-    assert!(pass_manager.run(&module.as_operation()).is_success());
-    Ok(())
-}
+`%samples` names the function argument. The multiplication reads that value twice and defines a new value, `%squares`.
+For an input of `[-2, 0, 3]` the result would be `[4, 0, 9]`. The function returns a vector of three squares. Summing
+them to get the energy would require another operation.
+
+### Finding the Multiplication
+
+A [module](src/modules.rs) contains a body block. The block in this example contains one function. That function has its
+own region with one [block](src/blocks.rs), which holds two operations in order.
+
+```text
+`builtin.module`
+└── body block
+    └── `func.func @square`
+        └── entry block with argument `%samples`
+            ├── `%squares = stablehlo.multiply %samples, %samples`
+            └── `func.return %squares`
 ```
 
-## Roadmap / TODOs
+`module.as_operation()?` gives the [walker](src/operations/operation.rs) a starting point. `WalkOrder::PreOrder` visits
+a parent before its children. The callback advances past the module and function and stops at the first operation named
+`stablehlo.multiply`. It would find the same operation if the text used `%0` in place of `%squares`.
 
-- Support more MLIR dialects:
-    - [x] `affine`
-    - [x] `arith`
-    - [x] `async`
-    - [x] `builtin`
-    - [x] `cf`
-    - [ ] `chlo`
-    - [x] `emit_c`
-    - [x] `func`
-    - [x] `gpu`
-    - [x] `index`
-    - [x] `linalg`
-    - [x] `llvm`
-    - [x] `memref`
-    - [ ] `mhlo`
-    - [x] `mosaic_gpu`
-    - [x] `mosaic_tpu`
-    - [x] `nvgpu`
-    - [x] `pdl`
-    - [x] `quant`
-    - [x] `scf`
-    - [x] `shape`
-    - [/] `shardy`: Current support for the Shardy dialect is only partial and aimed at attributes and operations that
-      are relevant when building StableHLO programs to be compiled by XLA, and not covering attributes and operations
-      that are internal to the Shardy compiler. Also, the current support was added hastily and is likely to change as
-      we start using these attributes and operations in practice.
-    - [x] `sparse_tensor`
-    - [x] `stable_hlo`
-        - [ ] For `stable_hlo::bitcast_convert` can we have the constructor only require the output data type and infer
-          the output shape automatically?
-        - [ ] For `stable_hlo::dynamic_broadcast` we should be able to use `known_expanding_dimensions` and
-          `known_non_expanding_dimensions` to refine the inferred output shape. Also, we may be able to leverage the
-          fact that certain dimensions are size 1 or not.
-        - [ ] For `stable_hlo::dynamic_gather` can we infer the output shape automatically? Or at least part of it?
-        - [ ] Add setters for StableHLO operation attributes (and more broadly perhaps).
-            - Should we maybe add a `StableHloOperation` trait and then implement Shardy setters for that trait?
-        - [ ] Add checks for operation arguments when constructing them to prevent panics and return informative errors:
-            - https://openxla.org/stablehlo/spec
-            - https://github.com/openxla/stablehlo/blob/4c0d4841519aed22e3689c30b72a0e4228051249/stablehlo/dialect/StablehloOps.cpp
-    - [x] `tensor`
-    - [/] `triton`
-      - [x] `tt`
-      - [ ] `tti`
-      - [ ] `ttg`
-      - [ ] `ttng`
-      - [ ] `nvg`
-      - [ ] `nvws`
-      - [ ] `amdg`
-      - [ ] `gluon`
-      - [ ] `proton`
-      - [ ] `proton_gpu`
-    - [x] `transform`
-    - [ ] `versioned_hlo`
+The multiplication has one [result](src/values.rs), so `product.result_type(0)?` asks for the type of the whole vector.
+The index counts results of the operation. All three samples belong to that one result.
+
+Try changing every `3xf32` inside the module to `4xf32` while leaving the assertion alone. Verification still succeeds
+because the function and its operations agree on the new type. The type comparison fails because the Rust program still
+expects three samples.
+
+### Who Owns the Operations?
+
+The [parser](src/modules.rs) returns an owning `Module`. The `OperationRef` saved in `product` borrows the operation
+inside that module. Copying the reference leaves the operation where it is. The module must stay alive while you inspect
+the operation, and the context must outlive the module.
+
+When constructing a program in Rust, a [typed constructor](src/dialects/stable_hlo/operations/arithmetic.rs) such as
+`stable_hlo::multiply` returns a detached operation that you own. Appending it to a block transfers ownership and gives
+you a reference to the inserted operation. You can then pass its result to the next operation.
+
+Keep the walk read-only. The callback runs while the context is borrowed, and trying to mutate the context there can
+panic. To transform the program, finish inspecting it, run a [pass manager](src/passes/pass_manager.rs), then verify the
+module and look up the results again. A pass can replace or remove operations.
+
+## Further Examples
+
+- The [StableHLO matrix multiplication example](../ryft/examples/stable_hlo_matmul.rs) constructs a module using typed
+  Rust functions, serializes it to MLIR bytecode, and uses [`ryft-pjrt`](../ryft-pjrt) to compile and run it on the CPU.
+- The [pass manager tests](src/passes/pass_manager.rs) build a pipeline, enable verification, and run passes on a
+  module. The [built-in passes](src/dialects/builtin/passes.rs) include common subexpression elimination and
+  canonicalization.
+- The [dialect registry examples](src/dialects/registry.rs) show how to make dialects available to a context before
+  loading them. The [dialect modules](src/dialects/mod.rs) list the bindings, including [Shardy](src/dialects/shardy)
+  for describing how to partition arrays.
 
 #### License
 
