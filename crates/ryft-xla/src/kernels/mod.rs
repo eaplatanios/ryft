@@ -11,8 +11,8 @@
 //! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
 //! validate and translate those outputs into custom calls. To retain the verified source alongside the selected
 //! custom call, use [`CompiledKernel::from_compiler`] or [`CompiledKernel::from_output`]. Use [`CompiledKernel::bind`]
-//! to stage that call. Adapters can check buffer layouts with [`KernelCallOperationExtension`] and validate a
-//! previously compiled call's identity with [`CustomCallOperationKernelExtension`].
+//! to stage that call. Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
+//! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
 //!
 //! Differentiation requires an explicit [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], or pure
 //! [`stage_kernel_with_fallback`] contract, or custom derivative rules retained with [`stage_kernel_with_rules`].
@@ -349,7 +349,7 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         let configuration = compiler
             .configuration_key(target, options, schedule)
             .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-        let output = kernel.compile_with_expected_configuration(compiler, target, options, schedule, &configuration)?;
+        let output = kernel.compile_and_check_configuration(compiler, target, options, schedule, &configuration)?;
         Self::from_output(kernel, &configuration, &output, adapter)
     }
 
@@ -420,8 +420,13 @@ impl<Extension: Operation<Type = Type>> CompiledKernel<Extension> {
     }
 }
 
-/// Extends [`CustomCallOperation`] with validation of the identity recorded by [`CompiledKernel`].
+/// Extends [`CustomCallOperation`] with functions for inspecting and validating Ryft kernel identity annotations.
 pub trait CustomCallOperationKernelExtension {
+    /// Returns whether this custom call carries the `ryft.kernel.schema` attribute. Its presence marks
+    /// the call as a kernel even if the schema value is malformed or other annotations are missing.
+    /// Use [`Self::validate_kernel_identity`] to check the annotations against a verified kernel.
+    fn has_kernel_attribute(&self) -> bool;
+
     /// Validates the compiler identity annotations of a custom call against its verified source.
     ///
     /// A compiled call must carry the current schema and both SHA-256 digests. The semantic digest must identify
@@ -441,6 +446,11 @@ pub trait CustomCallOperationKernelExtension {
 }
 
 impl CustomCallOperationKernelExtension for CustomCallOperation {
+    #[inline]
+    fn has_kernel_attribute(&self) -> bool {
+        self.attributes().iter().any(|(name, _)| name == KERNEL_SCHEMA_ATTRIBUTE)
+    }
+
     fn validate_kernel_identity<Extension: PortableKernelExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -541,22 +551,21 @@ impl KernelCallOperationExtension for KernelCallOperation {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Compiles a verified kernel and builds the custom call shared by direct and staged XLA compilation.
 trait VerifiedKernelCompilationExtension {
     /// Kernel extension used by the operations in this verified kernel.
     type Extension: PortableKernelExtension;
 
-    /// Compiles against a configuration captured by the caller. A compiler can discover a different tool version during
-    /// compilation, in which case the output cannot be cached under the original key.
-    fn compile_with_expected_configuration<E, C>(
+    /// Compiles this kernel, then checks that the compiler's configuration key still matches `expected_configuration`.
+    /// A compiler may discover a different tool version during compilation, in which case the output cannot be
+    /// cached under the original key.
+    fn compile_and_check_configuration<E, C>(
         &self,
         compiler: &C,
         target: &C::Target,
         options: &C::Options,
         schedule: &KernelSchedule,
-        configuration: &[u8],
+        expected_configuration: &[u8],
     ) -> Result<C::Output, KernelCallError>
     where
         E: 'static + std::error::Error + Send + Sync,
@@ -575,13 +584,13 @@ trait VerifiedKernelCompilationExtension {
 impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for VerifiedKernel<'_, Extension> {
     type Extension = Extension;
 
-    fn compile_with_expected_configuration<E, C>(
+    fn compile_and_check_configuration<E, C>(
         &self,
         compiler: &C,
         target: &C::Target,
         options: &C::Options,
         schedule: &KernelSchedule,
-        configuration: &[u8],
+        expected_configuration: &[u8],
     ) -> Result<C::Output, KernelCallError>
     where
         E: 'static + std::error::Error + Send + Sync,
@@ -590,10 +599,10 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
         let output = self
             .compile(compiler, target, options, schedule)
             .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-        let current = compiler
+        let current_configuration = compiler
             .configuration_key(target, options, schedule)
             .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-        if current != configuration {
+        if current_configuration != expected_configuration {
             return Err(KernelCallError::Invalid {
                 message: "kernel compiler configuration changed during compilation".to_owned(),
             });
@@ -691,6 +700,8 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
     }
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// Looks up the invocation context and its session-owned runtime data for a platform kernel handler. The pointer
 /// is borrowed from the submitting runtime through the invocation's completion. A consumer may interpret it only
 /// as the type its provider registered with `type_id`.
@@ -736,11 +747,6 @@ pub fn validate_kernel_buffer(
         )));
     }
     Ok(())
-}
-
-/// Returns whether the custom call carries the Ryft kernel schema marker.
-pub(crate) fn is_kernel_custom_call(operation: &CustomCallOperation) -> bool {
-    operation.attributes().iter().any(|(name, _)| name == KERNEL_SCHEMA_ATTRIBUTE)
 }
 
 /// Returns the custom call for `operation` adapted to the placement of `input_types`.
@@ -1926,6 +1932,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_custom_call_operation_has_kernel_marker() {
+        let raw = CustomCallOperation::new("ryft.test.raw", vec![]);
+        assert!(!raw.has_kernel_attribute());
+        assert!(!raw.clone().with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, "digest").has_kernel_attribute());
+        assert!(raw.with_attribute(KERNEL_SCHEMA_ATTRIBUTE, "malformed").has_kernel_attribute());
+        assert!(compiled_copy().custom_call().has_kernel_attribute());
+    }
+
+    #[test]
     fn test_custom_call_operation_validate_kernel_identity() {
         let definition = definition();
         let verified = definition.verify().unwrap();
@@ -2195,14 +2210,6 @@ pub(crate) mod tests {
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "test buffer differs from its declared element type or shape",
         ));
-    }
-
-    #[test]
-    fn test_is_kernel_custom_call() {
-        let raw = CustomCallOperation::new("ryft.test.raw", vec![]);
-        assert!(!is_kernel_custom_call(&raw));
-        let marked = raw.with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION));
-        assert!(is_kernel_custom_call(&marked));
     }
 
     #[test]

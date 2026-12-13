@@ -50,8 +50,8 @@ use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
 use serde_json::{Value as JsonValue, json};
 
 use crate::kernels::{
-    KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension, encode_length_prefixed_pair,
-    is_kernel_custom_call, placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
+    CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
+    encode_length_prefixed_pair, placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -1187,7 +1187,7 @@ impl KernelCompilerBinding {
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
             let verified = definition.verify_with_limit(maximum_programs)?;
-            let output = verified.compile_with_expected_configuration(
+            let output = verified.compile_and_check_configuration(
                 &compiler,
                 &target,
                 &options,
@@ -1342,7 +1342,7 @@ pub(crate) fn select_kernels(
                     // A previously compiled kernel can be bound directly without a compiler binding. It still
                     // consumes local shards, so check its actual inputs under every enclosing manual region.
                     Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
-                        if is_kernel_custom_call(call) =>
+                        if call.has_kernel_attribute() =>
                     {
                         for (index, input) in instruction.inputs().iter().enumerate() {
                             if let Type::Array(r#type) = region.atoms()[input.index()].r#type().as_ref()
@@ -2270,7 +2270,7 @@ mod tests {
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding, cpu_binding, definition,
         mapping_assertion_definition,
     };
-    use crate::kernels::{CustomCallOperationKernelExtension, KERNEL_SCHEMA_ATTRIBUTE, configuration_digest};
+    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, configuration_digest};
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::operations::composites::tests::SquareLoweringRule;
     use crate::tests::{
