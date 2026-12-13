@@ -2,9 +2,9 @@
   <picture>
     <source
       media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-experiments-wordmark-dark.svg">
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-experiments-wordmark-dark.svg">
     <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-experiments-wordmark.svg"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-experiments-wordmark.svg"
       alt="ryft-experiments" width="643">
   </picture>
 </h1>

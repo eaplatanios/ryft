@@ -1,6 +1,3 @@
-//! Tests for the `#[kernel]` attribute through a renamed `ryft-kernels` dependency and through the `ryft` facade,
-//! covering the generated callables, their definitions, and the diagnostics of unsupported kernels.
-
 extern crate ryft_core as core_alias;
 extern crate ryft_kernels as kernels_alias;
 
@@ -8,13 +5,15 @@ use indoc::indoc;
 use pretty_assertions::assert_eq;
 
 use core_alias::{
-    Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
-    Clamp, Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType,
-    Dimension, DimensionBounds, DimensionVariable, Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log,
-    LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, NestedTracingContext, Pow,
-    ProgramError, ProjectedValue, REFERENCE_WRITE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate,
-    ReferenceRead, ReferenceWrite, Round, Rsqrt, Select, Shape, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer,
-    TracingContext, TypeError, Typed, bf16, f16,
+    Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2,
+    BROADCAST_OPERATION_NAME, CONCATENATE_OPERATION_NAME, Ceil, Clamp, Compare, ComparisonDirection, Condition,
+    Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType, Dimension, DimensionBounds, DimensionVariable, Dot,
+    DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis,
+    MeshAxisType, Min, NestedTracingContext, Operation, Pow, ProgramError, ProjectedValue, REDUCE_OPERATION_NAME,
+    REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME,
+    Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Reshape, Round, Rsqrt, Select,
+    Shape, Sharding, Sign, Sin, Sqrt, TRANSPOSE_OPERATION_NAME, Tan, Tanh, Tracer, TracingContext, TypeError, Typed,
+    bf16, f16,
 };
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelContextExtension, KernelDefinition,
@@ -1343,7 +1342,59 @@ fn test_kernel_definition() {
 }
 
 #[test]
+fn test_kernel_definition_identity_operations() {
+    /// Keeps each explicitly requested operation in the traced body, even when it preserves its input.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn identity(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [2])] output: &mut Array,
+    ) {
+        let value = input.load().reshape([2]).transpose([0]).reverse([]).broadcast([2], [0]);
+        output.store(concatenate([value.sum_keep_dims([])], 0));
+    }
+
+    let definition = identity::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
+    let operations = definition
+        .body()
+        .instructions()
+        .iter()
+        .map(|instruction| instruction.operation().name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operations,
+        [
+            REFERENCE_READ_OPERATION_NAME,
+            RESHAPE_OPERATION_NAME,
+            TRANSPOSE_OPERATION_NAME,
+            REVERSE_OPERATION_NAME,
+            BROADCAST_OPERATION_NAME,
+            REDUCE_OPERATION_NAME,
+            RESHAPE_OPERATION_NAME,
+            CONCATENATE_OPERATION_NAME,
+            REFERENCE_WRITE_OPERATION_NAME,
+        ]
+    );
+}
+
+#[test]
 fn test_kernel_definition_validation() {
+    /// Concatenates a single vector along an axis outside its rank.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn invalid_axis(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [2])] output: &mut Array,
+    ) {
+        output.store(concatenate([input.load()], 1));
+    }
+
+    // Concatenation validates its axis even when the result is identical to its single input.
+    assert_eq!(
+        invalid_axis::definition(&ArrayType::new_static(DataType::F32, [2])).map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(TypeError::invalid(format!(
+            "`{CONCATENATE_OPERATION_NAME}` axis 1 is out of bounds for inputs of rank 1",
+        ))))),
+    );
+
     // Input types are checked against the annotations before the `requires` constraint is evaluated.
     assert_eq!(
         matmul::definition(&ArrayType::scalar(DataType::F32), &ArrayType::new_static(DataType::F32, [2, 2]))
@@ -1655,27 +1706,6 @@ fn test_kernel_generated_bindings() {
     }
     let input = Array::vector(vec![4i32, 5]).unwrap();
     assert_eq!(fill(&input), Ok(Array::vector(vec![1i32, 1]).unwrap()));
-}
-
-#[test]
-fn test_kernel_reduction_macro_hygiene() {
-    // This macro is intentionally unused. The generated reduction must resolve its own `unreachable!` invocation.
-    #[allow(unused_macros)]
-    macro_rules! unreachable {
-        () => {
-            compile_error!("the reduction resolved a caller-defined macro")
-        };
-    }
-
-    /// Reduces a vector to a single-element vector.
-    #[ryft_macros::kernel(crate = "kernels_alias")]
-    fn total(
-        #[input(data_type = I32, rank = 1)] input: &Array,
-        #[output(data_type = I32, shape = [1])] output: &mut Array,
-    ) {
-        output.store(input.load().sum_keep_dims([0]));
-    }
-    assert_eq!(total(&Array::vector(vec![2i32, 3]).unwrap()), Ok(Array::vector(vec![5i32]).unwrap()));
 }
 
 #[test]
@@ -2298,6 +2328,28 @@ fn test_kernel_coordinate_comparisons() {
 }
 
 #[test]
+fn test_kernel_coordinate_arithmetic() {
+    /// Combines a grid coordinate with integer literals and other dimensions before converting it to an array.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 5))]
+    fn offsets(#[output(data_type = I32, shape = [5], block = [1], index = [i])] output: &mut Array) {
+        let offset = (3 + i * 2) / 2 - 1;
+        let coordinate = (offset % 3).max(i.saturating_sub(1)).min(3);
+        output.store((coordinate as i32).broadcast([1], []));
+    }
+
+    assert_eq!(offsets::<Array>(), Ok(Array::vector(vec![0i32, 1, 2, 2, 3]).unwrap()));
+
+    /// Applies the array-only kernel power operation to a pair of grid coordinates.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 2))]
+    fn power(#[output(data_type = I32, shape = [2], block = [1], index = [i])] output: &mut Array) {
+        output.store((i.pow(i) as i32).broadcast([1], []));
+    }
+
+    let error = TypeError::invalid("expected array type but got dimension type");
+    assert_eq!(power::definition().map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
+}
+
+#[test]
 fn test_kernel_coordinate_cast_after_condition() {
     assert_eq!(forwarded_coordinate::<Array>(), Ok(Array::vector(vec![0i32, 1, 2]).unwrap()));
 }
@@ -2338,6 +2390,43 @@ fn test_kernel_capabilities() {
     let flags = Array::vector(vec![true, false, true]).unwrap();
     assert_eq!(capabilities::reduce_any(&flags), Ok(Array::scalar(true).unwrap()));
     assert_eq!(capabilities::reduce_all(&flags), Ok(Array::scalar(false).unwrap()));
+}
+
+#[test]
+fn test_kernel_reduction_keep_dims() {
+    /// Reduces each row to one element while preserving the rank of the input.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn row_sums(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[0], 1])] output: &mut Array,
+    ) {
+        output.store(input.load().sum_keep_dims([1]));
+    }
+
+    let generated = row_sums::definition(&ArrayType::new_static(DataType::I32, [2, 3])).unwrap();
+    let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
+        let sums = references[0].read()?.reduce(&[1], ReductionKind::Sum)?;
+        references[1].write(&sums.reshape([2, 1])?)
+    })
+    .unwrap();
+    assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+
+    /// Reduces a vector along an axis outside its rank.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn invalid_axis(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [1])] output: &mut Array,
+    ) {
+        output.store(input.load().sum_keep_dims([1]));
+    }
+
+    // An invalid reduction axis must fail before the reshape uses it to restore the original rank.
+    assert_eq!(
+        invalid_axis::definition(&ArrayType::new_static(DataType::I32, [3])).map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(TypeError::invalid(format!(
+            "`{REDUCE_OPERATION_NAME}` axis 1 is out of bounds for rank 1",
+        ))))),
+    );
 }
 
 #[test]

@@ -124,6 +124,7 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - In published READMEs, use absolute links for destinations outside the page. Link to another package's README
   at `https://crates.io/crates/<package>#<heading>` and to packaged source at
   `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo archive, including
-  the trailing slash on directory URLs. For repository-only files, link to a verified public GitHub revision.
-  Use `blob` for files and `tree` for directories. Keep local section links as `#heading`. Prefer Markdown reference
-  links for long or repeated URLs. Check the rendered links, especially when a package shares the root README.
+  the trailing slash on directory URLs. For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`.
+  For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree`
+  for directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
+  Check the rendered links, especially when a package shares the root README.

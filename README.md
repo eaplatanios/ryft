@@ -2,192 +2,420 @@
   <picture>
     <source
       media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-dark.svg">
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-dark.svg">
     <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft.svg"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft.svg"
       alt="Ryft" width="288">
   </picture>
 </h1>
 
-<p align="center">
-  A Rust framework for tracing, automatic differentiation, and just-in-time compilation
-</p>
+Ryft is a Rust framework for numerical computing and machine learning inspired by
+[JAX](https://docs.jax.dev/en/latest/index.html). Write a function once and use it to compute a result, take
+derivatives, or process a batch of inputs. Ryft can trace the operations in that function into a program and
+compile it just in time for a CPU or accelerator.
 
-> [!WARNING]
-> `ryft` is currently a work in progress and is evolving very actively. APIs and crate boundaries may change.
+## Crates
 
-`ryft` is a Rust library for building machine learning systems that is inspired by
-[JAX](https://docs.jax.dev/en/latest/index.html). It aims to bring type-safe support for tracing, automatic
-differentiation, and just-in-time compilation for leveraging hardware accelerators to Rust. The top-level `ryft`
-crate is an umbrella crate that re-exports functionality from a few different crates through a single entry point:
+The Ryft ecosystem consists of several crates that provide different functionalities. Some of the most important crates
+are organized here into categories based on their primary purpose.
 
-- **`ryft-core`:** Intended home for core tracing, automatic differentiation, and Just-In-Time (JIT) compilation. This
-  crate is still in an early stage and should not be dependent upon. It is expected to start shaping up in the coming
-  months. Today, the most complete and usable part of `ryft-core` is the
-  [`Parameterized`](https://docs.rs/ryft-core/latest/ryft_core/parameters/trait.Parameterized.html) API.
-- **`ryft-macros`:** Procedural macros used by `ryft` and `ryft-core` (e.g., parameter-related derivation macros).
-- **`ryft-kernels`:** Portable kernel authoring, verification, and interpretation over `ryft-core` programs, plus the
-  `KernelCompiler` contract that native kernel compilers implement. The compiler adapters live in the backend crates.
-- **`ryft-checkpoints`:** Checkpoint saving, restoring, and importing for `ryft-core` parameter structures, including
-  safetensors files, release manifests, and codecs for packed low precision weights.
-- **`ryft-models`:** Model definitions over the backend-independent array capabilities of `ryft-core`, together with
-  importers of released checkpoints, tokenizers, and conversation renderers.
-- **`ryft-optimizers`:** Composable gradient-based optimizers over `ryft-core` parameter structures (e.g., AdamW).
-- **`ryft-experiments`:** End-to-end experiments that combine the models and optimizers with the XLA backend. This
-  crate is not re-exported by `ryft`.
-- **Backends:**
-  - **`ryft-xla`:** XLA backend for `ryft`.
-- **Runtimes:**
-  - **`ryft-cuda`:** Provides support for CUDA artifact loading, typed kernel launching, and module caching.
-- **Bindings:**
-  - **`ryft-mlir`:** High-level, ownership-aware Rust bindings for MLIR and MLIR dialects used by XLA tooling.
-  - **`ryft-pjrt`:** High-level, ownership-aware Rust bindings for PJRT plugins, clients, buffers, and programs.
-  - **`ryft-xla-sys`:** Low-level `-sys` bindings for XLA/MLIR/PJRT APIs, plus native artifact/toolchain wiring.
+### Programs and Transformations
 
-## Feature Flags
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg">
+  </picture> `ryft`](#feature-flags) re-exports the core APIs and macros, with XLA enabled by default.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg">
+  </picture> `ryft-core`][ryft-core] provides CPU arrays, tracing, automatic differentiation, and batching.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg">
+  </picture> `ryft-macros`][ryft-macros] generates Rust code for parameter traversal, operation dispatch, and kernels.
 
-The `ryft` crate enables the `xla` feature by default which brings in the `ryft-mlir`, `ryft-pjrt`, and `ryft-xla-sys`
-dependencies. Accelerator-specific features (e.g., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`)
-are forwarded through the crate stack (`ryft` -> `ryft-xla` -> `ryft-pjrt` -> `ryft-xla-sys`). For feature semantics,
-platform/runtime requirements, and artifact-loading behavior, refer to:
+### Compilation and Execution
 
-- **[`crates/ryft-xla-sys/README.md`](crates/ryft-xla-sys/README.md):** Reference for XLA dependencies
-  and for instructions on how to configure for obtaining pre-built binaries for supported platforms.
-- **[`crates/ryft-pjrt/README.md`](crates/ryft-pjrt/README.md):** Reference for our PJRT bindings.
-- **[`crates/ryft-mlir/README.md`](crates/ryft-mlir/README.md):** Reference for our MLIR bindings.
-- **[`crates/ryft-cuda/README.md`](crates/ryft-cuda/README.md):** Reference for CUDA loading, typed kernel launching,
-  and module caching.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg">
+  </picture> `ryft-xla`][ryft-xla] compiles traced programs with XLA and manages arrays on CPUs and accelerators.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg">
+  </picture> `ryft-mlir`][ryft-mlir] lets you build and transform MLIR programs in dialects such as StableHLO.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg">
+  </picture> `ryft-pjrt`][ryft-pjrt] uses device plugins to compile programs, manage buffers, and run executables.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg">
+  </picture> `ryft-xla-sys`][ryft-xla-sys] provides the native libraries and C API bindings for MLIR and PJRT.
 
-## **Example:** Low-Level StableHLO Matrix Multiplication
+### Custom Kernels
 
-The following example uses the low-level MLIR and PJRT APIs provided by `ryft::mlir` and `ryft::pjrt` to build a toy
-StableHLO matrix multiplication module programmatically, compile it, and execute it on the CPU plugin. Note that this
-is quite low-level and verbose. `ryft::core` will make compiling and executing programs like this a lot more
-ergonomic, similar to what JAX accomplishes in Python. Updates on that crate should be coming in the next few weeks
-or months.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg">
+  </picture> `ryft-kernels`][ryft-kernels]
+  verifies portable kernels and provides a reference interpreter and a compiler interface.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg">
+  </picture> `ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg">
+  </picture> `ryft-mosaic`][ryft-mosaic] provides an experimental compiler adapter for Mosaic GPU.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg">
+  </picture> `ryft-triton`][ryft-triton] compiles Ryft kernels for NVIDIA and AMD GPUs through Triton.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg">
+  </picture> `ryft-rocm`][ryft-rocm] loads AMD GPU kernels and launches them through HIP.
 
-> [!NOTE]
-> If you want to run on CUDA 13 instead, enable `ryft`'s `cuda-13` feature and replace `load_cpu_plugin()`
-> with `load_cuda_13_plugin()` in the example code below.
+### Models and Training
+
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg">
+  </picture> `ryft-models`][ryft-models] provides neural networks, tokenizers, and importers for pretrained weights.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg">
+  </picture> `ryft-optimizers`][ryft-optimizers]
+  computes parameter updates from gradients and tracks optimizer state.
+- [<picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints-dark.svg">
+    <img alt="" width="20" height="20" align="absmiddle"
+      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg">
+  </picture> `ryft-checkpoints`][ryft-checkpoints] saves and restores model parameters and training state.
+
+## Example
+
+Let's train a neural network to compute exclusive OR (XOR). Given two numbers, each either −1 or +1, the network should
+predict +1 when their signs differ and −1 when they match. There are only four possible inputs, so we can check every
+prediction.
+
+Add `ryft` with `default-features = false` and `ryft-optimizers` to your Cargo project. This uses Ryft's built-in CPU
+arrays and skips building XLA. Put the following in `src/main.rs` and run `cargo run`.
 
 ```rust
-use std::sync::Arc;
+use ryft::{
+    Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized, ProgramError, ReductionKind,
+    differentiate_at,
+};
+use ryft_optimizers::{Adam, Optimizer, UpdateArguments, apply_updates};
 
-use ryft::mlir::*;
-use ryft::pjrt::protos::{CompilationOptions, ExecutableCompilationOptions, Precision};
-use ryft::pjrt::*;
+#[derive(Clone, Parameterized)]
+struct Linear<P: Parameter> {
+    weights: P,
+    bias: P,
+}
+
+#[derive(Clone, Parameterized)]
+struct Mlp<P: Parameter> {
+    hidden: Linear<P>,
+    output: Linear<P>,
+}
+
+impl<A: ArrayOperations> Linear<A> {
+    fn forward(&self, inputs: &A) -> Result<A, ProgramError> {
+        Ok(inputs.dot(&self.weights, &DotDimensionNumbers::matmul())? + self.bias.clone())
+    }
+}
+
+impl<A: ArrayOperations> Mlp<A> {
+    fn forward(&self, inputs: &A) -> Result<A, ProgramError> {
+        self.output.forward(&self.hidden.forward(inputs)?.tanh()?)
+    }
+}
+
+/// Mean squared error of the model predictions.
+fn loss<A: ArrayOperations>(model: &Mlp<A>, inputs: &A, targets: &A) -> Result<A, ProgramError> {
+    let errors = model.forward(inputs)? - targets.clone();
+    (errors.clone() * errors).reduce(&[0, 1], ReductionKind::Mean)
+}
+
+/// An initial model, and the four examples of the XOR problem with their targets.
+fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
+    let inputs = Array::matrix(4, 2, vec![-1.0f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0])?;
+    let targets = Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?;
+    let model = Mlp {
+        hidden: Linear {
+            weights: Array::matrix(2, 4, vec![0.5f32, -0.4, 0.3, 0.2, -0.3, 0.6, 0.2, -0.5])?,
+            bias: Array::vector(vec![0.0f32; 4])?,
+        },
+        output: Linear {
+            weights: Array::matrix(4, 1, vec![0.4f32, -0.5, 0.3, 0.2])?,
+            bias: Array::vector(vec![0.0f32])?,
+        },
+    };
+    Ok((model, inputs, targets))
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // First, let us construct the StableHLO module that represents this program.
-    let context = Context::new();
-    let location = context.unknown_location();
-    let module = context.module(location);
-    let f32_type = context.float32_type();
-  
-    // Types of the left-hand side, right-hand side, and result tensors in our matrix multiplication.
-    let lhs_type = context.tensor_type(f32_type, &[Size::Static(2), Size::Static(3)], None, location)?;
-    let rhs_type = context.tensor_type(f32_type, &[Size::Static(3), Size::Static(2)], None, location)?;
-    let result_type = context.tensor_type(f32_type, &[Size::Static(2), Size::Static(2)], None, location)?;
+    let (mut model, inputs, targets) = xor_problem()?;
 
-    // Body of the StableHLO module.
-    module.body().append_operation({
-        let mut block = context.block(&[(lhs_type, location), (rhs_type, location)]);
-        let lhs = block.argument(0)?;
-        let rhs = block.argument(1)?;
-        let matmul = block.append_operation(dialects::stable_hlo::dot_general(
-            lhs,
-            rhs,
-            context.stable_hlo_dot_dimensions(&[], &[], &[1], &[0])?,
-            None,
-            None,
-            result_type,
-            location,
-        )?);
-        block.append_operation(dialects::func::r#return(&[matmul.result(0)?], location)?);
-        dialects::func::func(
-            "main",
-            dialects::func::FuncAttributes {
-                arguments: vec![lhs_type.into(), rhs_type.into()],
-                results: vec![result_type.into()],
-                ..Default::default()
-            },
-            block.into(),
-            location,
-        )?
-    });
-    assert!(module.verify());
-    let program = Program::Mlir { bytecode: module.as_operation().bytecode() };
+    let optimizer = Adam::new(0.05);
+    let mut state = optimizer.initialize(&model)?;
+    for step in 0..200 {
+        let (loss, gradients) = differentiate_at(model.clone())
+            .with_captures((inputs.clone(), targets.clone()))
+            .value_and_gradient(|model, (inputs, targets)| loss(&model, &inputs, &targets))?;
+        let (updates, next_state) = optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
+        model = apply_updates(model, updates)?;
+        state = next_state;
+        if step % 50 == 0 {
+            println!("step {step:>3}: loss = {:.4}", loss.elements::<f32>()?[0]);
+        }
+    }
 
-    // Now that we have the StableHLO program, let us use PJRT to compile it and execute it.
-    let plugin = load_cpu_plugin()?;
-    let client = plugin.client(ClientOptions::default())?;
-    let executable = client.compile(
-        &program,
-        &CompilationOptions {
-            executable_build_options: Some(ExecutableCompilationOptions {
-                device_ordinal: -1,
-                replica_count: 1,
-                partition_count: 1,
-                ..Default::default()
-            }),
-            matrix_unit_operand_precision: Precision::Default as i32,
-            ..Default::default()
-        },
-    )?;
-    let device = executable.addressable_devices()?[0].clone();
-
-    // The left-hand side tensor is set to [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].
-    // The right-hand side tensor is set to [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]].
-    let lhs = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let rhs = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0];
-    let lhs_bytes = lhs.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>();
-    let rhs_bytes = rhs.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>();
-    let lhs_buffer = client.buffer(lhs_bytes.as_slice(), BufferType::F32, &[2, 3], None, device.clone(), None)?;
-    let rhs_buffer = client.buffer(rhs_bytes.as_slice(), BufferType::F32, &[3, 2], None, device, None)?;
-    let inputs = [
-        ExecutionInput { buffer: Arc::new(lhs_buffer), donatable: false },
-        ExecutionInput { buffer: Arc::new(rhs_buffer), donatable: false },
-    ];
-    let inputs = vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }];
-
-    // The expected output of this matrix multiplication is [[58.0, 64.0], [139.0, 154.0]].
-    let mut outputs = executable.execute(inputs, 0, None, None, None, None)?.remove(0);
-    outputs.done.r#await()?;
-    let output = outputs
-        .outputs
-        .remove(0)
-        .copy_to_host(None)?
-        .r#await()?
-        .chunks_exact(4)
-        .map(|chunk| {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(chunk);
-            f32::from_ne_bytes(bytes)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(output, vec![58.0, 64.0, 139.0, 154.0]);
+    let predictions = model.forward(&inputs)?.elements::<f32>()?;
+    println!("predictions = {predictions:.3?}");
+    assert_eq!(predictions.len(), 4);
+    for (prediction, target) in predictions.iter().zip([-1.0f32, 1.0, 1.0, -1.0]) {
+        assert!((prediction - target).abs() < 0.01);
+    }
 
     Ok(())
 }
 ```
 
-> [!NOTE]
-> This is quite low-level and verbose. `ryft::core` will make compiling and executing programs like this a lot more
-> ergonomic, similar to what JAX accomplishes in Python. Updates on that crate should be coming in the next few weeks
-> or months.
+`#[derive(Parameterized)]` tells Ryft how to find the weights and biases inside the two layers. `value_and_gradient`
+returns the loss and another `Mlp` with a gradient in place of each parameter. For example, `gradients.hidden.weights`
+holds the derivative of the loss with respect to each entry of `model.hidden.weights`.
+
+A typical run prints the following values:
+
+```text
+step   0: loss = 1.3196
+step  50: loss = 0.0767
+step 100: loss = 0.0001
+step 150: loss = 0.0000
+predictions = [-1.000, 1.000, 1.000, -1.000]
+```
+
+Each loss measures the model **before** that step's update. Step 0 shows how the initial weights perform, and `0.0000`
+is rounded to four decimal places. The final check uses the model **after** 200 updates and requires all four
+predictions to be within `0.01` of their targets.
+
+## How a Training Step Works
+
+### From Two Inputs to One Prediction
+
+Plot the four inputs as the corners of a square and label each corner with its target:
+
+```text
+    Second input
+         ▲
++1       │     +1             −1
+         │
+         │
+−1       │     −1             +1
+         └────────────────────────► First input
+               −1             +1
+```
+
+The two positive examples sit diagonally opposite each other. No straight line separates them from both negative
+examples. Two linear layers with biases still give a straight decision boundary. The `tanh` between the layers lets the
+network bend that boundary. Try removing `.tanh()?` from `Mlp::forward`. With these starting weights, the predictions
+approach zero and the final check fails.
+
+| Expression                    | Calculation                                                  | Shape    |
+|-------------------------------|--------------------------------------------------------------|----------|
+| `inputs`                      | One row for each pair of signs                               | `[4, 2]` |
+| `hidden.forward`, then `tanh` | Multiply by `[2, 4]` weights, add a `[4]` bias, apply `tanh` | `[4, 4]` |
+| `output.forward`              | Multiply by `[4, 1]` weights and add a `[1]` bias            | `[4, 1]` |
+| `loss`                        | Square the four errors and average over both axes            | `[]`     |
+
+For the first row, `[-1, -1]`, the first hidden unit computes `tanh(−0.5 + 0.3 + 0) = tanh(−0.2)`. The output layer
+combines all four hidden values into the first prediction, about `−0.0606`. Its target is `−1`, so this row contributes
+`(−0.0606 + 1)² ≈ 0.882` to the sum of squared errors. Averaging all four squared errors gives the initial loss of
+`1.3196`.
+
+Each bias has one entry per output feature. Ryft adds it to every row, so changing the batch size changes the number
+of predictions while the weights and biases keep their shapes.
+
+### From a Loss to Four Gradients
+
+The bound [`A: ArrayOperations`][core-array-operations] lets the same Rust code work with arrays and with _tracers_.
+At the end of training, `model.forward(&inputs)` computes predictions on arrays. During differentiation, Ryft calls
+`loss` with tracers that record how each operation depends on the parameters.
+[Reverse mode differentiation][core-differentiation] works backward from the scalar
+loss to compute derivatives for all 17 numbers in the four parameter arrays.
+
+`differentiate_at(model.clone())` selects the model for differentiation. `with_captures` supplies the inputs and targets
+as additional arguments. They can change from batch to batch, and Ryft skips computing their gradients. The calls take
+ownership of their arguments, so the loop passes clones to keep the originals for the next step. Cloning a
+[built-in array][core-array] shares its storage.
+
+### From Gradients to the Next Model
+
+```text
+Model + inputs + targets  ──► `value_and_gradient`  ──► Loss for logging
+                                        │ Gradients
+                                        ▼
+Model + Adam state        ──► `optimizer.update`    ──► Next Adam state
+                                        │ Updates
+                                        ▼
+Model                     ──► `apply_updates`       ──► Next model
+```
+
+[Adam][optimizers-adam] keeps running averages of the gradients and their squares. Initialize that state once. Each call
+to `optimizer.update` returns a change for each parameter and the state to pass into the next step. Reinitializing Adam
+inside the loop would discard the history of earlier gradients.
+
+For example, the first hidden weight starts at `0.5`. Its gradient at step 0 is about `0.2016`. On the first step,
+Adam's bias correction gives the gradient and its square as the two averages. Adam divides the first by the square root
+of the second plus a small constant, giving almost `1`. With a learning rate of `0.05`, the update is about `−0.05`.
+`apply_updates` adds that change to the weight, so the next forward pass uses `0.45`.
+
+## Running the Same Model with XLA
+
+Enable the default `xla` feature of `ryft` by removing `default-features = false`. On the first build,
+[`ryft-xla-sys`][xla-sys-example] may download native libraries. The CPU runtime is included.
+
+Add `use ryft::xla::{PlacementOptions, Session};` to the imports. Replace the first line inside `main` with the
+following code, leaving Adam's initialization immediately after it:
+
+```rust
+let (model, inputs, targets) = xor_problem()?;
+
+let session = Session::new()?;
+let (mut model, inputs, targets) = session.place((model, inputs, targets), PlacementOptions::default())?;
+```
+
+Replace both occurrences of `.elements::<f32>()?` with `.copy_to_host()?.elements::<f32>()?`.
+
+`Session::new()` tries enabled accelerators and falls back to the CPU. `session.place` moves the model and training data
+to the selected device together. Adam initializes its state from the placed model. Only the logged losses and final
+predictions need to come back to the host. Each read can wait for device work to finish.
+
+This version runs operations eagerly. To compile a function as a unit and reuse the executable across calls, see the
+[just-in-time compilation example][xla-example].
+
+## Feature Flags
+
+The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros` and `ryft::kernels`. It also re-exports the core
+APIs and macros at the crate root, which is why the example can import `Array` and `Parameterized` directly from `ryft`.
+
+- **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
+  [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
+  for device access and execution.
+- **`cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding
+  device plugins. Check the [platform requirements][xla-sys-dependencies] and
+  [device selection rules][xla-accelerators].
+- **`cutile`** enables XLA and exposes the cuTile kernel compiler and its XLA integration through `ryft::cuda`.
+  Select a CUDA plugin separately to run the resulting kernels through XLA.
+
+## Extending Ryft
+
+The training loop uses `ryft-optimizers` as a separate dependency. You can use the same approach to add checkpointing,
+pretrained models or a kernel compiler to a project:
+
+- **Define a Model:** [`ryft-core`][ryft-core] supplies array operations and transformations.
+  [`ryft-macros`][macros-lib] derives the [`Parameterized`][core-parameters] implementation that lets optimizers and
+  [checkpoints][ryft-checkpoints] work with your own structs. [`ryft-models`][ryft-models] uses these interfaces for
+  larger networks.
+- **Add an Optimizer:** Implement [`Optimizer`][optimizers-lib] to choose the updates and state that flow through the
+  loop. The [experiments][experiments] combine models and optimizers with XLA.
+- **Add an Operation:** Start with a [composition of existing operations][core-composites]. To control how an operation
+  translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
+- **Write a Kernel:** [`ryft-kernels`][ryft-kernels] verifies tiled computations and runs them on the host. The
+  [`KernelCompiler`][kernels-compiler] adapters in [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic] and
+  [`ryft-triton`][ryft-triton] compile verified kernels. `ryft-cuda` and [`ryft-rocm`][ryft-rocm] also provide
+  GPU launchers.
+
+## Further Examples
+
+- The [multilayer perceptron][mlp] uses a generic training function and 300 steps of gradient descent. It shows how to
+  run the same computation on arrays and record it as an array program.
+- The [optimizer example][ryft-optimizers] uses AdamW to minimize a quadratic with a known solution.
+- The [cuTile example][cutile-example] compares a kernel's host and GPU results.
+- The [StableHLO matrix multiplication example][stablehlo-matmul] builds a matrix product operation directly in MLIR,
+  compiles it through PJRT and checks the result on the CPU.
 
 ## Why "Ryft"?
 
-The name for this framework started from the idea of **Rust + Lift**: "lifting" computations through tracing so they can
-be transformed for automatic differentiation and just-in-time compilation. That naturally suggested the name **`rift`**.
-Since that name was already taken, I chose **`ryft`** as a close alternative with the same original inspiration.
-The short, catchy spelling also matches a core goal of the project: fast & efficient execution.
+The name comes from **Rust + Lift**. Tracing “lifts” a computation into a program that Ryft can transform for automatic
+differentiation and just-in-time compilation. That suggested **`rift`**. Since the name was already taken, I chose
+**`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
+
+[core-array]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/arrays.rs
+[core-array-operations]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
+[core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
+[core-differentiation]: https://docs.rs/crate/ryft-core/latest/source/src/differentiation/mod.rs
+[core-parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[experiments]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-experiments
+[kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
+[macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
+[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[optimizers-adam]: https://docs.rs/crate/ryft-optimizers/latest/source/src/optimizers/adam.rs
+[optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
+[ryft-checkpoints]: https://crates.io/crates/ryft-checkpoints
+[ryft-core]: https://crates.io/crates/ryft-core
+[ryft-cuda]: https://crates.io/crates/ryft-cuda
+[ryft-experimental]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental
+[ryft-kernels]: https://crates.io/crates/ryft-kernels
+[ryft-macros]: https://crates.io/crates/ryft-macros
+[ryft-macros-tests]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-macros-tests
+[ryft-mlir]: https://crates.io/crates/ryft-mlir
+[ryft-models]: https://crates.io/crates/ryft-models
+[ryft-mosaic]: https://crates.io/crates/ryft-mosaic
+[ryft-optimizers]: https://crates.io/crates/ryft-optimizers
+[ryft-pjrt]: https://crates.io/crates/ryft-pjrt
+[ryft-rocm]: https://crates.io/crates/ryft-rocm
+[ryft-triton]: https://crates.io/crates/ryft-triton
+[ryft-xla]: https://crates.io/crates/ryft-xla
+[ryft-xla-sys]: https://crates.io/crates/ryft-xla-sys
+[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
+[xla-accelerators]: https://crates.io/crates/ryft-xla#running-on-an-accelerator
+[xla-example]: https://crates.io/crates/ryft-xla#example
+[xla-lowering-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/rules.rs
+[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
+[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
 #### License
 
 <sup>
-Licensed under either <a href="LICENSE-APACHE">Apache License, Version 2.0</a> or <a href="LICENSE-MIT">MIT license</a>
-at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

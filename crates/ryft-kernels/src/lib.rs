@@ -1,8 +1,6 @@
 #![doc(
-    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
-        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-kernels.svg",
-    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/\
-        a147b302390761c00361a12ea9e63c90e226791b/assets/logos/ryft-kernels.svg"
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
 )]
 
 //! Portable kernels independent of any backend, which express a computation over blocks of arrays as an ordinary Ryft
