@@ -95,8 +95,8 @@ Concrete artifacts validate entry symbols, exact pointer arguments, target forma
 construction. XLA includes its runtime and device facts and the custom call adapter's ABI in compatibility checks for
 compiler bindings and AOT bundles.
 
-Save the bytes returned by `KernelCompiler::configuration_key` alongside the `KernelAotBundle`. At deployment,
-`Compiler::from_configuration` validates those recorded bytes without querying the linked compiler.
+Save the bytes returned by `KernelCompiler::configuration_key` alongside the serialized `ryft_xla::CompiledKernel`.
+At deployment, `Compiler::from_configuration` validates those recorded bytes without querying the linked compiler.
 Use the restored compiler to reconstruct the same target, options, and schedule binding for `Session::load_kernel`.
 The restored compiler cannot compile new kernels. The deployment still requires the matching PJRT plugin and CUDA
 or HIP runtime. Persisted artifacts contain native executable code. Their digests detect corruption and provide no

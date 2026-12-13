@@ -32,7 +32,7 @@ use ryft_pjrt::{Client, Error as PjrtError, Execution as PjrtExecution, Executio
 
 use crate::execution::validate_input_type;
 use crate::kernels::KernelCallError;
-use crate::kernels::aot::{KernelAotError, LoadedKernel};
+use crate::kernels::compilation::{CompiledKernelError, LoadedKernel};
 use crate::kernels::staging::KernelExecutionFacts;
 use crate::{Array, DistributedRuntime, Error, FromPjrt};
 
@@ -65,7 +65,7 @@ pub enum DistributedKernelError {
     Pjrt(#[from] PjrtError),
 
     #[error(transparent)]
-    Aot(#[from] KernelAotError),
+    CompiledKernel(#[from] CompiledKernelError),
 
     #[error(transparent)]
     Xla(#[from] Error),
@@ -114,7 +114,7 @@ impl PartialEq for DistributedKernelError {
             ) => left_failure == right_failure && left_reporting == right_reporting,
             (Self::Completion { message: left }, Self::Completion { message: right }) => left == right,
             (Self::Pjrt(left), Self::Pjrt(right)) => left == right,
-            (Self::Aot(left), Self::Aot(right)) => left == right,
+            (Self::CompiledKernel(left), Self::CompiledKernel(right)) => left == right,
             (Self::Xla(left), Self::Xla(right)) => left == right,
             (Self::Serialization(left), Self::Serialization(right)) => Arc::ptr_eq(left, right),
             (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
@@ -141,7 +141,7 @@ impl Hash for DistributedKernelError {
             }
             Self::Completion { message } => message.hash(state),
             Self::Pjrt(error) => error.hash(state),
-            Self::Aot(error) => error.hash(state),
+            Self::CompiledKernel(error) => error.hash(state),
             Self::Xla(error) => error.hash(state),
             Self::Serialization(error) => Arc::as_ptr(error).hash(state),
             Self::KernelCall(error) => error.hash(state),
@@ -302,7 +302,7 @@ impl<'o> DistributedKernel<'o> {
     ///
     /// Returns [`DistributedKernelError::Invalid`] if the kernel's device mesh, input shapes or storage, identity size,
     /// byte or chunk budgets, live execution facts, or runtime coordinates violate the transport contract. Also
-    /// propagates [`DistributedKernelError::Aot`], [`DistributedKernelError::KernelCall`], and
+    /// propagates [`DistributedKernelError::CompiledKernel`], [`DistributedKernelError::KernelCall`], and
     /// [`DistributedKernelError::Xla`] from effect, participant, and target checks.
     pub fn new(
         runtime: &DistributedRuntime,
@@ -447,9 +447,9 @@ impl<'o> DistributedKernel<'o> {
     /// [`DistributedKernelError::Participant`] if another participant reported a failure,
     /// [`DistributedKernelError::Reporting`] if reporting a local failure to the key-value store also failed,
     /// [`DistributedKernelError::Pjrt`] if a PJRT device transfer or key-value store operation fails,
-    /// [`DistributedKernelError::Aot`] if invoking the loaded kernel fails, [`DistributedKernelError::Xla`] if
-    /// uploading or synchronizing input buffers fails, or [`DistributedKernelError::Serialization`] if encoding or
-    /// decoding coordination metadata fails.
+    /// [`DistributedKernelError::CompiledKernel`] if invoking the loaded kernel fails, [`DistributedKernelError::Xla`]
+    /// if uploading or synchronizing input buffers fails, or [`DistributedKernelError::Serialization`] if encoding
+    /// or decoding coordination metadata fails.
     pub fn execute_async(
         &mut self,
         inputs: Vec<Array>,
@@ -1047,7 +1047,7 @@ mod tests {
     use ryft_pjrt::load_cpu_plugin;
 
     use crate::distributed::tests::{run_cpu_processes, test_process};
-    use crate::kernels::aot::tests::executable_bundle;
+    use crate::kernels::compilation::tests::executable_bundle;
     use crate::kernels::tests::{binding, cpu_binding};
     use crate::tests::{
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
@@ -1199,7 +1199,7 @@ mod tests {
     fn test_distributed_kernel_error() {
         let reporting_pjrt = PjrtError::unavailable("store down");
         let pjrt_error = PjrtError::invalid_argument("bad pjrt");
-        let aot_error = KernelAotError::Invalid { message: "bad bundle".to_owned() };
+        let compiled_kernel_error = CompiledKernelError::Invalid { message: "bad bundle".to_owned() };
         let xla_error = Error::from(ProgramError::PoisonedValue);
         let json_error = serde_json::from_str::<u32>("invalid").unwrap_err();
         let json_message = json_error.to_string();
@@ -1233,7 +1233,7 @@ mod tests {
                 "distributed kernel completion failed: completion failed".to_owned(),
             ),
             (DistributedKernelError::Pjrt(pjrt_error.clone()), pjrt_error.to_string()),
-            (DistributedKernelError::Aot(aot_error.clone()), aot_error.to_string()),
+            (DistributedKernelError::CompiledKernel(compiled_kernel_error.clone()), compiled_kernel_error.to_string()),
             (DistributedKernelError::Xla(xla_error.clone()), xla_error.to_string()),
             (serialization.clone(), json_message),
             (DistributedKernelError::KernelCall(kernel_call_error.clone()), kernel_call_error.to_string()),

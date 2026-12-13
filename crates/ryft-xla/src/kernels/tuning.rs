@@ -627,7 +627,7 @@ impl Debug for KernelTuner {
 /// budget. Each candidate's [`KernelCompilerBinding::configuration`] is verified against the fingerprinted request
 /// before compilation, and trials submit asynchronously via [`Session`] wrapping the whole invocation
 /// [`ExecutionFence`] in [`Execution`]. [`Self::new`] rejects a kernel that writes no parameter and has no effect
-/// other than the local reference state that [`CompiledKernel`](crate::kernels::CompiledKernel) discharges, because
+/// other than the local reference state that [`KernelCustomCall`](crate::kernels::KernelCustomCall) discharges, because
 /// nothing would then use the custom call, so lowering or XLA removes it, and no trial would run the kernel.
 pub struct SessionKernelTuningRunner {
     /// Fingerprinted tuning request paired with this runner.
@@ -704,7 +704,7 @@ impl SessionKernelTuningRunner {
             });
         }
         let required_effect = validate_kernel_effects(&kernel.effects())?;
-        // `CompiledKernel` discharges the local reference state of a kernel, so a kernel that writes no element of a
+        // `KernelCustomCall` discharges the local reference state of a kernel, so a kernel that writes no element of a
         // parameter and has no other effect becomes a custom call that nothing uses. That includes a kernel without
         // results as well as one whose results are all empty arrays, which XLA computes without the call. Lowering or
         // XLA then removes the call, and the trials would measure an empty program.
@@ -2426,7 +2426,7 @@ mod tests {
                 if message == "session kernel tuning options cannot enable profile-guided optimization",
         ));
 
-        // External effects that `CompiledKernel` does not support (e.g., `OrderedIo` and explicit `OrderedState`)
+        // External effects that `KernelCustomCall` does not support (e.g., `OrderedIo` and explicit `OrderedState`)
         // are rejected eagerly during runner construction.
         for effect in [EffectClass::OrderedIo, EffectClass::OrderedState] {
             let logical = KernelCallOperation::new(

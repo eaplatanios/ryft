@@ -24,8 +24,8 @@ use ryft_kernels::{
 };
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_xla::{
-    Array as XlaArray, CompilationOptions, DistributedKernel, DistributedKernelOptions, DistributedRuntime, FromPjrt,
-    KernelAotBundle, KernelCompilerBinding, KernelExecutionFacts,
+    Array as XlaArray, CompilationOptions, CompiledKernel, DistributedKernel, DistributedKernelOptions,
+    DistributedRuntime, FromPjrt, KernelCompilerBinding, KernelExecutionFacts,
 };
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use sha2::{Digest, Sha256};
@@ -961,7 +961,7 @@ fn execute_aot_case(
     let bytes = bundle.serialize().unwrap();
     drop(bundle);
     drop(producer);
-    let restored = KernelAotBundle::deserialize(&bytes, 1024).unwrap();
+    let restored = CompiledKernel::deserialize(&bytes, 1024).unwrap();
     // SAFETY: This session loads only the bundle the fixture just compiled and serialized. The test never captures
     // graphs.
     let runtime = unsafe { kernel_session(client) }.unwrap();

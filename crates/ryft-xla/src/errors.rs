@@ -14,15 +14,15 @@ use ryft_mlir::Error as MlirError;
 use ryft_pjrt::Error as PjrtError;
 
 use crate::{
-    ArrayError, CompilationError, DistributedKernelError, ExecutionError, ExportError, KernelAotError, KernelCallError,
-    KernelTuningError, LoweringError, RuntimeError, SessionError,
+    ArrayError, CompilationError, CompiledKernelError, DistributedKernelError, ExecutionError, ExportError,
+    KernelCallError, KernelTuningError, LoweringError, RuntimeError, SessionError,
 };
 
 /// Represents errors that can occur in the Ryft XLA backend. This type groups errors such as [`ArrayError`] and
 /// [`LoweringError`] in dedicated variants. Errors from `ryft-core`, PJRT, and MLIR retain their original types.
 /// Batching and differentiation errors first convert through [`ProgramError`], preserving the normalized core error.
-/// Core, array, Ahead-Of-Time (AOT) compilation, and distributed kernel errors are boxed to keep this type compact.
-/// Boxing AOT and distributed kernel errors also allows each of them to carry an XLA error.
+/// Core, array, compiled kernel, and distributed kernel errors are boxed to keep this type compact. Boxing compiled
+/// and distributed kernel errors also allows each of them to carry an XLA error.
 ///
 /// Errors compare and hash by value. Payloads without value equality (e.g., [`Self::Io`] and [`Self::Custom`])
 /// compare and hash by identity, so clones of one error compare equal.
@@ -56,7 +56,7 @@ pub enum Error {
     KernelTuning(#[from] KernelTuningError),
 
     #[error(transparent)]
-    KernelAot(Box<KernelAotError>),
+    CompiledKernel(Box<CompiledKernelError>),
 
     #[error(transparent)]
     DistributedKernel(Box<DistributedKernelError>),
@@ -125,7 +125,7 @@ impl PartialEq for Error {
             (Self::Kernel(left), Self::Kernel(right)) => left == right,
             (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
             (Self::KernelTuning(left), Self::KernelTuning(right)) => left == right,
-            (Self::KernelAot(left), Self::KernelAot(right)) => left == right,
+            (Self::CompiledKernel(left), Self::CompiledKernel(right)) => left == right,
             (Self::DistributedKernel(left), Self::DistributedKernel(right)) => left == right,
             (Self::Execution(left), Self::Execution(right)) => left == right,
             (Self::Export(left), Self::Export(right)) => left == right,
@@ -158,7 +158,7 @@ impl Hash for Error {
             Self::Kernel(error) => error.hash(state),
             Self::KernelCall(error) => error.hash(state),
             Self::KernelTuning(error) => error.hash(state),
-            Self::KernelAot(error) => error.hash(state),
+            Self::CompiledKernel(error) => error.hash(state),
             Self::DistributedKernel(error) => error.hash(state),
             Self::Execution(error) => error.hash(state),
             Self::Export(error) => error.hash(state),
@@ -299,7 +299,7 @@ impl From<Error> for ProgramError {
             Error::Kernel(error) => Self::custom(error),
             error @ (Error::KernelCall(_)
             | Error::KernelTuning(_)
-            | Error::KernelAot(_)
+            | Error::CompiledKernel(_)
             | Error::DistributedKernel(_)) => {
                 // Retain the XLA error and its equality semantics across the program boundary.
                 Self::custom(error)
@@ -379,10 +379,10 @@ mod tests {
         assert_eq!(hash(&tuning), hash(&Error::from(KernelTuningError::Busy)));
         assert_ne!(tuning, Error::from(KernelTuningError::Timeout));
 
-        let invalid_bundle = || Error::from(KernelAotError::Invalid { message: "incompatible device".into() });
-        let aot = invalid_bundle();
-        assert_eq!(aot, invalid_bundle());
-        assert_eq!(hash(&aot), hash(&invalid_bundle()));
+        let invalid_bundle = || Error::from(CompiledKernelError::Invalid { message: "incompatible device".into() });
+        let compiled_kernel = invalid_bundle();
+        assert_eq!(compiled_kernel, invalid_bundle());
+        assert_eq!(hash(&compiled_kernel), hash(&invalid_bundle()));
 
         let participant =
             |process| Error::from(DistributedKernelError::Participant { process, message: "failed".into() });
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(error, ProgramError::from(backend));
 
         for backend in [
-            Error::from(KernelAotError::Invalid { message: "incompatible device".into() }),
+            Error::from(CompiledKernelError::Invalid { message: "incompatible device".into() }),
             Error::from(DistributedKernelError::Cancelled),
         ] {
             let error = ProgramError::from(backend.clone());

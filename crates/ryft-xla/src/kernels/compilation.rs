@@ -3,17 +3,17 @@
 //! Ahead-of-time compilation lets one [`Session`] compile a standalone kernel and another compatible session run it
 //! later without invoking the kernel compiler. [`Session::compile_kernel`] verifies a capture-free [`KernelDefinition`]
 //! and stages it as a program, then lowers and compiles it using the session's compilation cache. The resulting
-//! [`KernelAotBundle`] contains the verified definition, StableHLO, a [`KernelCompilationReport`], compiler and device
+//! [`CompiledKernel`] contains the verified definition, StableHLO, a [`KernelCompilationReport`], compiler and device
 //! compatibility metadata, and the serialized XLA executable. No filesystem path or runtime pointer participates in
 //! bundle identity.
 //!
-//! Pass the bundle directly to [`Session::load_kernel`] or save it with [`KernelAotBundle::serialize`] and restore it
-//! with [`KernelAotBundle::deserialize`]. Deserialization allows offline inspection without a session. Loading checks
+//! Pass the compiled kernel to [`Session::load_kernel`] or save it with [`CompiledKernel::serialize`] and restore it
+//! with [`CompiledKernel::deserialize`]. Deserialization allows offline inspection without a session. Loading checks
 //! the [`KernelCompilerBinding`] and live [`KernelExecutionFacts`] before restoring the executable, then validates the
 //! mesh and stateless signature. Use [`LoadedKernel::execute`] or [`LoadedKernel::execute_async`] to run the kernel.
 //!
 //! Load bundles only from trusted sources. The SHA-256 checksum detects corruption, and a producer can recompute it
-//! for any executable. Errors across this lifecycle are reported as [`KernelAotError`].
+//! for any executable. Errors across this lifecycle are reported as [`CompiledKernelError`].
 //!
 //! # Example
 //!
@@ -22,7 +22,9 @@
 //! ```no_run
 //! # use ryft_core::DeviceMesh;
 //! # use ryft_kernels::KernelDefinition;
-//! # use ryft_xla::{CompilationOptions, KernelAotBundle, KernelAotError, KernelCompilerBinding, LoadedKernel, Session};
+//! # use ryft_xla::{
+//! #     CompilationOptions, CompiledKernel, CompiledKernelError, KernelCompilerBinding, LoadedKernel, Session,
+//! # };
 //!
 //! fn deploy(
 //!     producer: &Session,
@@ -31,12 +33,12 @@
 //!     binding: &KernelCompilerBinding,
 //!     mesh: &DeviceMesh,
 //!     maximum_programs: usize,
-//! ) -> Result<LoadedKernel, KernelAotError> {
+//! ) -> Result<LoadedKernel, CompiledKernelError> {
 //!     let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding.clone());
-//!     let bundle = producer.compile_kernel(definition, options, maximum_programs)?;
-//!     let bytes = bundle.serialize()?;
+//!     let compiled = producer.compile_kernel(definition, options, maximum_programs)?;
+//!     let bytes = compiled.serialize()?;
 //!
-//!     let restored = KernelAotBundle::deserialize(&bytes, maximum_programs)?;
+//!     let restored = CompiledKernel::deserialize(&bytes, maximum_programs)?;
 //!     runtime.load_kernel(&restored, binding, mesh)
 //! }
 //! ```
@@ -67,11 +69,11 @@ use crate::{
     with_input_shardings,
 };
 
-/// Represents errors produced while creating, serializing, or loading a [`KernelAotBundle`] or invoking
-/// a [`LoadedKernel`]. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants in
-/// [`Error::KernelAot`]. Serialization errors compare by identity and are shared by clones of the error.
+/// Represents errors produced while compiling, serializing, deserializing, or loading a [`CompiledKernel`] or
+/// invoking a [`LoadedKernel`]. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants in
+/// [`Error::CompiledKernel`]. Serialization errors compare by identity and are shared by clones of the error.
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum KernelAotError {
+pub enum CompiledKernelError {
     #[error("invalid kernel AOT bundle: {message}")]
     Invalid { message: String },
 
@@ -88,31 +90,31 @@ pub enum KernelAotError {
     Xla(#[from] Error),
 }
 
-impl From<JsonError> for KernelAotError {
+impl From<JsonError> for CompiledKernelError {
     #[inline]
     fn from(error: JsonError) -> Self {
         Self::Serialization(Arc::new(error))
     }
 }
 
-impl From<KernelInitializationError> for KernelAotError {
+impl From<KernelInitializationError> for CompiledKernelError {
     #[inline]
     fn from(error: KernelInitializationError) -> Self {
         Self::Verification(Box::new(error))
     }
 }
 
-impl From<KernelAotError> for Error {
+impl From<CompiledKernelError> for Error {
     #[inline]
-    fn from(error: KernelAotError) -> Self {
+    fn from(error: CompiledKernelError) -> Self {
         match error {
-            KernelAotError::Xla(error) => error,
-            error => Self::KernelAot(Box::new(error)),
+            CompiledKernelError::Xla(error) => error,
+            error => Self::CompiledKernel(Box::new(error)),
         }
     }
 }
 
-impl PartialEq for KernelAotError {
+impl PartialEq for CompiledKernelError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
@@ -125,9 +127,9 @@ impl PartialEq for KernelAotError {
     }
 }
 
-impl Eq for KernelAotError {}
+impl Eq for CompiledKernelError {}
 
-impl Hash for KernelAotError {
+impl Hash for CompiledKernelError {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
@@ -210,14 +212,15 @@ impl KernelCompilationReport {
 }
 
 /// A standalone XLA executable packaged with its verified kernel definition, compilation report, and compatibility
-/// metadata. [`Session::compile_kernel`] creates the bundle and [`Session::load_kernel`] loads its executable for
-/// execution. To stage a selected custom call inside another program, use [`CompiledKernel`](crate::CompiledKernel).
+/// metadata. [`Session::compile_kernel`] creates a compiled kernel and [`Session::load_kernel`] turns it into a
+/// [`LoadedKernel`] that the session can execute. To stage a selected custom call inside another program, use
+/// [`KernelCustomCall`](crate::KernelCustomCall).
 ///
 /// The serialized bundle can contain up to 256 MiB, including the header, the manifest, the portable source, and
 /// the executable. The manifest and source each have a separate limit of 64 MiB of encoded JSON. [`Self::deserialize`]
 /// validates the checksum over all three section lengths and their contents. Only load code from trusted producers.
 #[derive(Clone, Debug)]
-pub struct KernelAotBundle {
+pub struct CompiledKernel {
     /// Decoded canonical source, which callers cannot mutate behind its executable.
     definition: KernelDefinition,
 
@@ -235,7 +238,7 @@ pub struct KernelAotBundle {
     manifest: Manifest,
 }
 
-impl KernelAotBundle {
+impl CompiledKernel {
     /// Bundle schema independent of the core source and XLA executable schemas, each validated by its owner.
     const MAGIC: &[u8; 8] = b"RYFTKA01";
 
@@ -269,14 +272,14 @@ impl KernelAotBundle {
         &self.manifest.report
     }
 
-    /// Serializes this bundle into a versioned, checksummed byte sequence that [`Self::deserialize`] can restore
+    /// Serializes this compiled kernel into a versioned bundle with a checksum. [`Self::deserialize`] can restore it
     /// without any external artifact paths.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelAotError::Invalid`] if any section is empty or exceeds the bundle size limits, or
-    /// [`KernelAotError::Serialization`] if bounded manifest encoding fails.
-    pub fn serialize(&self) -> Result<Vec<u8>, KernelAotError> {
+    /// Returns [`CompiledKernelError::Invalid`] if any section is empty or exceeds the bundle size limits, or
+    /// [`CompiledKernelError::Serialization`] if bounded manifest encoding fails.
+    pub fn serialize(&self) -> Result<Vec<u8>, CompiledKernelError> {
         let (manifest, size) = Self::validate_bundle_sizes(&self.manifest, &self.source, &self.executable)?;
         let sections = [manifest.as_bytes(), self.source.as_slice(), self.executable.as_slice()];
 
@@ -305,38 +308,41 @@ impl KernelAotBundle {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelAotError::Invalid`] if the schema, size, checksum, section boundaries, semantic digest, or
-    /// report configuration digest do not match, [`KernelAotError::Serialization`] if manifest or source JSON decoding
-    /// fails, [`KernelAotError::Verification`] if source verification fails, or [`KernelAotError::KernelCall`] if the
-    /// kernel declares unsupported effects.
-    pub fn deserialize(bytes: &[u8], maximum_programs: usize) -> Result<Self, KernelAotError> {
+    /// Returns [`CompiledKernelError::Invalid`] if the schema, size, checksum, section boundaries, semantic digest, or
+    /// report configuration digest do not match, [`CompiledKernelError::Serialization`] if decoding the manifest or
+    /// source JSON fails, [`CompiledKernelError::Verification`] if source verification fails, or
+    /// [`CompiledKernelError::KernelCall`] if the kernel declares unsupported effects.
+    pub fn deserialize(bytes: &[u8], maximum_programs: usize) -> Result<Self, CompiledKernelError> {
         if bytes.len() < Self::HEADER_BYTES || bytes.len() > Self::MAXIMUM_BYTES || &bytes[..8] != Self::MAGIC {
-            return Err(KernelAotError::Invalid { message: "unsupported schema or bundle size".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "unsupported schema or bundle size".to_owned() });
         }
 
         if bytes[Self::CHECKSUM_OFFSET..Self::HEADER_BYTES] != Self::checksum(bytes) {
-            return Err(KernelAotError::Invalid { message: "bundle checksum mismatch".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "bundle checksum mismatch".to_owned() });
         }
 
         let mut offset = Self::HEADER_BYTES;
         let mut sections = Vec::with_capacity(3);
         for start in [8, 16, 24] {
-            let length = usize::try_from(u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()))
-                .map_err(|_| KernelAotError::Invalid { message: "section length is not addressable".to_owned() })?;
-            let end = offset
-                .checked_add(length)
-                .filter(|end| *end <= bytes.len())
-                .ok_or_else(|| KernelAotError::Invalid { message: "section exceeds the bundle boundary".to_owned() })?;
+            let length =
+                usize::try_from(u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())).map_err(|_| {
+                    CompiledKernelError::Invalid { message: "section length is not addressable".to_owned() }
+                })?;
+            let end = offset.checked_add(length).filter(|end| *end <= bytes.len()).ok_or_else(|| {
+                CompiledKernelError::Invalid { message: "section exceeds the bundle boundary".to_owned() }
+            })?;
             sections.push(&bytes[offset..end]);
             offset = end;
         }
 
         if offset != bytes.len() || sections.iter().any(|section| section.is_empty()) {
-            return Err(KernelAotError::Invalid { message: "empty section or trailing bundle bytes".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "empty section or trailing bundle bytes".to_owned() });
         }
 
         if sections[0].len() > Self::MAXIMUM_JSON_BYTES || sections[1].len() > Self::MAXIMUM_JSON_BYTES {
-            return Err(KernelAotError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() });
+            return Err(CompiledKernelError::Invalid {
+                message: "encoded JSON section exceeds the size limit".to_owned(),
+            });
         }
 
         let manifest: Manifest = serde_json::from_slice(sections[0])?;
@@ -349,19 +355,21 @@ impl KernelAotBundle {
         let semantic_digest = Self::digest(&definition)?;
 
         if manifest.semantic_digest != semantic_digest || manifest.report.semantic_digest != semantic_digest {
-            return Err(KernelAotError::Invalid { message: "source semantic identity mismatch".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "source semantic identity mismatch".to_owned() });
         }
 
         if manifest.report.configuration_digest != hex::encode(Sha256::digest(&manifest.configuration)) {
-            return Err(KernelAotError::Invalid { message: "report configuration identity mismatch".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "report configuration identity mismatch".to_owned() });
         }
 
         Ok(Self { definition, effects, source: sections[1].to_vec(), executable: sections[2].to_vec(), manifest })
     }
 
     /// Computes the canonical source identity independently of its transport encoding and diagnostic provenance.
-    fn digest(definition: &KernelDefinition) -> Result<String, KernelAotError> {
-        let key = definition.semantic_key().map_err(|error| KernelAotError::Invalid { message: error.to_string() })?;
+    fn digest(definition: &KernelDefinition) -> Result<String, CompiledKernelError> {
+        let key = definition
+            .semantic_key()
+            .map_err(|error| CompiledKernelError::Invalid { message: error.to_string() })?;
         Ok(hex::encode(Sha256::digest(key)))
     }
 
@@ -379,27 +387,27 @@ impl KernelAotBundle {
         manifest: &Manifest,
         source: &[u8],
         executable: &[u8],
-    ) -> Result<(String, usize), KernelAotError> {
+    ) -> Result<(String, usize), CompiledKernelError> {
         if source.is_empty() || executable.is_empty() {
-            return Err(KernelAotError::Invalid { message: "empty bundle section".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "empty bundle section".to_owned() });
         }
 
         let oversized =
-            || KernelAotError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() };
+            || CompiledKernelError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() };
         if source.len() > Self::MAXIMUM_JSON_BYTES {
             return Err(oversized());
         }
 
         let manifest = encode_bounded_metadata(manifest, Self::MAXIMUM_JSON_BYTES)?.ok_or_else(oversized)?;
         if manifest.is_empty() {
-            return Err(KernelAotError::Invalid { message: "empty bundle section".to_owned() });
+            return Err(CompiledKernelError::Invalid { message: "empty bundle section".to_owned() });
         }
 
         let size = [manifest.len(), source.len(), executable.len()]
             .into_iter()
             .try_fold(Self::HEADER_BYTES, |size, length| size.checked_add(length))
             .filter(|size| *size <= Self::MAXIMUM_BYTES)
-            .ok_or_else(|| KernelAotError::Invalid { message: "bundle exceeds the size limit".to_owned() })?;
+            .ok_or_else(|| CompiledKernelError::Invalid { message: "bundle exceeds the size limit".to_owned() })?;
 
         Ok((manifest, size))
     }
@@ -407,8 +415,8 @@ impl KernelAotBundle {
 
 impl Session {
     /// Compiles a capture-free portable kernel into a standalone XLA executable and packages it in a
-    /// [`KernelAotBundle`] with the verified source and compilation report. Pass the bundle directly to
-    /// [`Self::load_kernel`] or save it with [`KernelAotBundle::serialize`] for later use in a compatible session.
+    /// [`CompiledKernel`] with the verified source and compilation report. Pass the compiled kernel directly to
+    /// [`Self::load_kernel`] or save it with [`CompiledKernel::serialize`] for later use in a compatible session.
     ///
     /// [`KernelDefinition::verify_with_limit`] requires a static grid and specialized scalar prefetch inputs.
     /// Verification, effect validation, source serialization, and input sharding validation precede compilation.
@@ -419,36 +427,36 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelAotError::Verification`] if source verification fails, [`KernelAotError::KernelCall`] if the
-    /// kernel declares unsupported effects or invalid input shardings, [`KernelAotError::Serialization`] if source or
-    /// manifest encoding fails, [`KernelAotError::Invalid`] if required options, serialization support, or bundle size
-    /// bounds are not met, or [`KernelAotError::Xla`] if staging, lowering, compilation, analysis, or serialization
-    /// fails.
+    /// Returns [`CompiledKernelError::Verification`] if source verification fails, [`CompiledKernelError::KernelCall`]
+    /// if the kernel declares unsupported effects or invalid input shardings, [`CompiledKernelError::Serialization`]
+    /// if encoding the source or manifest fails, [`CompiledKernelError::Invalid`] if required options, serialization
+    /// support, or bundle size bounds are not met, or [`CompiledKernelError::Xla`] if staging, lowering, compilation,
+    /// analysis, or serialization fails.
     pub fn compile_kernel(
         &self,
         definition: &KernelDefinition,
         options: CompilationOptions,
         maximum_programs: usize,
-    ) -> Result<KernelAotBundle, KernelAotError> {
+    ) -> Result<CompiledKernel, CompiledKernelError> {
         let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
 
         validate_kernel_effects(&effects)?;
 
         if options.profile_guided_optimization().is_some() {
-            return Err(KernelAotError::Invalid {
+            return Err(CompiledKernelError::Invalid {
                 message: "ahead-of-time compilation options cannot enable profile-guided optimization".to_owned(),
             });
         }
 
         // The source codec bounds literal storage, but JSON can expand each literal byte into several characters.
-        let source = encode_bounded_metadata(definition, KernelAotBundle::MAXIMUM_JSON_BYTES)?
-            .ok_or_else(|| KernelAotError::Invalid { message: "source exceeds the bundle size limit".to_owned() })?
+        let source = encode_bounded_metadata(definition, CompiledKernel::MAXIMUM_JSON_BYTES)?
+            .ok_or_else(|| CompiledKernelError::Invalid { message: "source exceeds the bundle size limit".to_owned() })?
             .into_bytes();
         let binding = options
             .kernel_compiler_binding()
             .or_else(|| self.compilation_options().kernel_compiler_binding())
-            .ok_or_else(|| KernelAotError::Invalid { message: "a compiler binding is required".to_owned() })?;
+            .ok_or_else(|| CompiledKernelError::Invalid { message: "a compiler binding is required".to_owned() })?;
         let configuration = binding.configuration().to_vec();
 
         let facts = KernelExecutionFacts::from_target(self.target()?, options.mesh())?;
@@ -460,7 +468,7 @@ impl Session {
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| KernelAotError::Invalid { message: error.to_string() })?;
+            .map_err(|error| CompiledKernelError::Invalid { message: error.to_string() })?;
 
         validate_kernel_input_placements(&input_array_types, &options)?;
 
@@ -475,8 +483,10 @@ impl Session {
 
         // The printed module is already a lower bound on the encoded JSON section. An embedded binary image
         // can fit its runtime contract and exceed this limit after MLIR escapes its bytes.
-        if stable_hlo.len() > KernelAotBundle::MAXIMUM_JSON_BYTES {
-            return Err(KernelAotError::Invalid { message: "encoded JSON section exceeds the size limit".to_owned() });
+        if stable_hlo.len() > CompiledKernel::MAXIMUM_JSON_BYTES {
+            return Err(CompiledKernelError::Invalid {
+                message: "encoded JSON section exceeds the size limit".to_owned(),
+            });
         }
 
         let stable_hlo = stable_hlo.to_owned();
@@ -486,7 +496,7 @@ impl Session {
         let compiled = self.compilation_cache().compile(self, &lowered)?;
         let compilation_duration = start.elapsed();
 
-        let executable = self.serialize_program(compiled.as_ref())?.ok_or_else(|| KernelAotError::Invalid {
+        let executable = self.serialize_program(compiled.as_ref())?.ok_or_else(|| CompiledKernelError::Invalid {
             message: "the plugin does not support executable serialization".to_owned(),
         })?;
         let executable_function = ExecutableFunction::<Session, Vec<Type>, Vec<Type>>::new(
@@ -498,7 +508,7 @@ impl Session {
 
         let analysis = self.analyze(&executable_function)?;
 
-        let semantic_digest = KernelAotBundle::digest(definition)?;
+        let semantic_digest = CompiledKernel::digest(definition)?;
         let mut seen_provenance = BTreeSet::new();
         let mut provenance = Vec::new();
         for origin in definition
@@ -526,13 +536,13 @@ impl Session {
 
         let manifest = Manifest { semantic_digest, configuration, execution, stable_hlo, report };
 
-        KernelAotBundle::validate_bundle_sizes(&manifest, &source, &executable)?;
+        CompiledKernel::validate_bundle_sizes(&manifest, &source, &executable)?;
 
-        Ok(KernelAotBundle { definition: definition.clone(), effects, source, executable, manifest })
+        Ok(CompiledKernel { definition: definition.clone(), effects, source, executable, manifest })
     }
 
-    /// Loads the executable stored in `bundle` into this session. The bundle can come directly from
-    /// [`Self::compile_kernel`] or from [`KernelAotBundle::deserialize`]. Only load bundles from trusted producers.
+    /// Loads the executable stored in `kernel` into this session. The compiled kernel can come directly from
+    /// [`Self::compile_kernel`] or from [`CompiledKernel::deserialize`]. Only load bundles from trusted producers.
     ///
     /// This session checks the configuration of `binding` and the live environment before restoring the executable.
     /// It uses `binding` only for identity and never invokes its compiler. XLA validates its build identity, flags,
@@ -541,33 +551,33 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelAotError::Invalid`] if the binding configuration, live execution facts, deserialization
-    /// support, mesh, or stateless executable boundary does not match the bundle, [`KernelAotError::KernelCall`] if
-    /// live execution facts cannot be gathered, [`KernelAotError::Serialization`] if identity encoding fails, or
-    /// [`KernelAotError::Xla`] if session target inspection or executable decoding fails.
+    /// Returns [`CompiledKernelError::Invalid`] if the binding configuration, live execution facts, deserialization
+    /// support, mesh, or stateless executable boundary does not match `kernel`, [`CompiledKernelError::KernelCall`] if
+    /// live execution facts cannot be gathered, [`CompiledKernelError::Serialization`] if identity encoding fails, or
+    /// [`CompiledKernelError::Xla`] if session target inspection or executable decoding fails.
     pub fn load_kernel(
         &self,
-        bundle: &KernelAotBundle,
+        kernel: &CompiledKernel,
         binding: &KernelCompilerBinding,
         mesh: &DeviceMesh,
-    ) -> Result<LoadedKernel, KernelAotError> {
-        if binding.configuration() != bundle.manifest.configuration {
-            return Err(KernelAotError::Invalid { message: "compiler binding configuration mismatch".to_owned() });
+    ) -> Result<LoadedKernel, CompiledKernelError> {
+        if binding.configuration() != kernel.manifest.configuration {
+            return Err(CompiledKernelError::Invalid { message: "compiler binding configuration mismatch".to_owned() });
         }
 
         let facts = KernelExecutionFacts::from_target(self.target()?, mesh)?;
-        if facts.configuration_key()? != bundle.manifest.execution {
-            return Err(KernelAotError::Invalid { message: "live execution compatibility mismatch".to_owned() });
+        if facts.configuration_key()? != kernel.manifest.execution {
+            return Err(CompiledKernelError::Invalid { message: "live execution compatibility mismatch".to_owned() });
         }
 
         // Without a live lowering to bind the executable to, restore its stored invocation and devices and check
         // them against the requested mesh and the kernel definition below.
-        let program = self.load_compiled_program(&bundle.executable)?.ok_or_else(|| KernelAotError::Invalid {
+        let program = self.load_compiled_program(&kernel.executable)?.ok_or_else(|| CompiledKernelError::Invalid {
             message: "the plugin does not support executable deserialization or rejected the stored executable"
                 .to_owned(),
         })?;
 
-        let boundary_mismatch = || KernelAotError::Invalid {
+        let boundary_mismatch = || CompiledKernelError::Invalid {
             message: "loaded executable boundary differs from the kernel bundle".to_owned(),
         };
 
@@ -579,7 +589,7 @@ impl Session {
 
         // Start with the kernel's public signature and check both counts before pairing types by position. Use the
         // declared outputs because the executable may have chosen concrete layouts for automatic layout requests.
-        let operation = bundle.definition.operation();
+        let operation = kernel.definition.operation();
         let mut input_types = operation.parameter_input_types().cloned().collect::<Vec<_>>();
         let mut output_types = operation.parameter_output_types().cloned().collect::<Vec<_>>();
         if input_types.len() != program.input_types().len() || output_types.len() != invocation.output_types().len() {
@@ -625,9 +635,9 @@ impl Session {
         Ok(LoadedKernel {
             session: self.clone(),
             program: Arc::new(program),
-            identity: serde_json::to_vec(&(&bundle.manifest.semantic_digest, &bundle.manifest.configuration))?,
-            execution: bundle.manifest.execution.clone(),
-            effects: bundle.effects,
+            identity: serde_json::to_vec(&(&kernel.manifest.semantic_digest, &kernel.manifest.configuration))?,
+            execution: kernel.manifest.execution.clone(),
+            effects: kernel.effects,
         })
     }
 }
@@ -684,9 +694,9 @@ impl LoadedKernel {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelAotError::Xla`] if input validation, submission, or execution fails.
+    /// Returns [`CompiledKernelError::Xla`] if input validation, submission, or execution fails.
     #[inline]
-    pub fn execute(&self, inputs: Vec<Array>) -> Result<Vec<Array>, KernelAotError> {
+    pub fn execute(&self, inputs: Vec<Array>) -> Result<Vec<Array>, CompiledKernelError> {
         self.execute_async(inputs)?.block_until_ready().map_err(|error| Error::from(error).into())
     }
 
@@ -695,9 +705,9 @@ impl LoadedKernel {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelAotError::Xla`] if input validation or submission fails.
+    /// Returns [`CompiledKernelError::Xla`] if input validation or submission fails.
     #[inline]
-    pub fn execute_async(&self, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, KernelAotError> {
+    pub fn execute_async(&self, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, CompiledKernelError> {
         Ok(self.session.execute_async_using_arrays(&self.program, inputs)?)
     }
 
@@ -710,7 +720,7 @@ impl LoadedKernel {
 
     /// Rejects external effects that cannot be rolled back by discarding functional outputs.
     #[inline]
-    pub(super) fn validate_distributed_effects(&self) -> Result<(), KernelAotError> {
+    pub(super) fn validate_distributed_effects(&self) -> Result<(), CompiledKernelError> {
         validate_kernel_effects(&self.effects)?;
         Ok(())
     }
@@ -920,7 +930,7 @@ pub(super) mod tests {
     /// Builds a valid [`KernelCompilationReport`] for `definition` and `configuration`.
     fn report_for(definition: &KernelDefinition, configuration: &[u8]) -> KernelCompilationReport {
         KernelCompilationReport {
-            semantic_digest: KernelAotBundle::digest(definition).unwrap(),
+            semantic_digest: CompiledKernel::digest(definition).unwrap(),
             configuration_digest: hex::encode(Sha256::digest(configuration)),
             provenance: Vec::new(),
             lowering_duration: Duration::from_millis(1),
@@ -930,11 +940,11 @@ pub(super) mod tests {
     }
 
     /// Packages a verified definition with opaque bytes. Only fixtures that replace the executable can load it.
-    fn bundle(definition: KernelDefinition) -> KernelAotBundle {
+    fn bundle(definition: KernelDefinition) -> CompiledKernel {
         let verified = definition.verify().unwrap();
         let configuration = binding(1).configuration().to_vec();
         let report = report_for(&definition, &configuration);
-        KernelAotBundle {
+        CompiledKernel {
             source: serde_json::to_vec(&definition).unwrap(),
             effects: verified.effects(),
             manifest: Manifest {
@@ -974,7 +984,7 @@ pub(super) mod tests {
         data_type: DataType,
         capture: bool,
         compiler: &KernelCompilerBinding,
-    ) -> KernelAotBundle {
+    ) -> CompiledKernel {
         let r#type = ArrayType::scalar(data_type);
         let captures = if capture {
             vec![Value::Array(
@@ -1010,20 +1020,21 @@ pub(super) mod tests {
         let (session, mesh) = execution_session();
         let binding = binding(1);
         let original = executable_bundle(&session, &mesh, DataType::I32, false, &binding);
-        let decoded = KernelAotBundle::deserialize(&original.serialize().unwrap(), 1).unwrap();
+        let decoded = CompiledKernel::deserialize(&original.serialize().unwrap(), 1).unwrap();
         session.load_kernel(&decoded, &binding, &mesh).unwrap()
     }
 
     #[test]
-    fn test_kernel_aot_error() {
-        let invalid = KernelAotError::Invalid { message: "bad bundle".into() };
-        let other_invalid = KernelAotError::Invalid { message: "other bundle".into() };
-        let serialization = KernelAotError::from(serde_json::from_str::<JsonValue>("{").unwrap_err());
-        let other_serialization = KernelAotError::from(serde_json::from_str::<JsonValue>("{").unwrap_err());
+    fn test_compiled_kernel_error() {
+        let invalid = CompiledKernelError::Invalid { message: "bad bundle".into() };
+        let other_invalid = CompiledKernelError::Invalid { message: "other bundle".into() };
+        let serialization = CompiledKernelError::from(serde_json::from_str::<JsonValue>("{").unwrap_err());
+        let other_serialization = CompiledKernelError::from(serde_json::from_str::<JsonValue>("{").unwrap_err());
         let verification =
-            KernelAotError::from(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 });
-        let kernel_call = KernelAotError::from(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo });
-        let xla = KernelAotError::from(Error::from(ProgramError::PoisonedValue));
+            CompiledKernelError::from(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 });
+        let kernel_call =
+            CompiledKernelError::from(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo });
+        let xla = CompiledKernelError::from(Error::from(ProgramError::PoisonedValue));
 
         assert_eq!(invalid.to_string(), "invalid kernel AOT bundle: bad bundle");
         assert_eq!(serialization.to_string(), serde_json::from_str::<JsonValue>("{").unwrap_err().to_string());
@@ -1066,8 +1077,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_kernel_aot_error_roundtrip() {
-        let core = Error::from(KernelAotError::from(Error::from(ProgramError::PoisonedValue)));
+    fn test_compiled_kernel_error_roundtrip() {
+        let core = Error::from(CompiledKernelError::from(Error::from(ProgramError::PoisonedValue)));
         assert!(matches!(
             core,
             Error::Core(core_error) if matches!(
@@ -1076,23 +1087,24 @@ pub(super) mod tests {
             ),
         ));
 
-        let pjrt =
-            Error::from(KernelAotError::from(Error::from(PjrtError::invalid_argument("invalid AOT runtime input"))));
+        let pjrt = Error::from(CompiledKernelError::from(Error::from(PjrtError::invalid_argument(
+            "invalid AOT runtime input",
+        ))));
         assert!(matches!(
             pjrt,
             Error::Pjrt(PjrtError::InvalidArgument { ref message, .. }) if message == "invalid AOT runtime input",
         ));
 
-        let aot = Error::from(KernelAotError::Invalid { message: "invalid AOT bundle".into() });
-        assert_eq!(aot.to_string(), "invalid kernel AOT bundle: invalid AOT bundle");
-        let roundtrip = Error::from(KernelAotError::from(aot.clone()));
-        let roundtrip = Error::from(KernelAotError::from(roundtrip));
-        assert_eq!(roundtrip, aot);
+        let compiled_kernel = Error::from(CompiledKernelError::Invalid { message: "invalid AOT bundle".into() });
+        assert_eq!(compiled_kernel.to_string(), "invalid kernel AOT bundle: invalid AOT bundle");
+        let roundtrip = Error::from(CompiledKernelError::from(compiled_kernel.clone()));
+        let roundtrip = Error::from(CompiledKernelError::from(roundtrip));
+        assert_eq!(roundtrip, compiled_kernel);
         assert!(matches!(
             roundtrip,
-            Error::KernelAot(error) if matches!(
+            Error::CompiledKernel(error) if matches!(
                 error.as_ref(),
-                KernelAotError::Invalid { message } if message == "invalid AOT bundle",
+                CompiledKernelError::Invalid { message } if message == "invalid AOT bundle",
             ),
         ));
     }
@@ -1133,24 +1145,24 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_kernel_aot_bundle_definition() {
+    fn test_compiled_kernel_definition() {
         let bundle = bundle(definition());
         assert_eq!(bundle.definition().to_source(), definition().to_source());
     }
 
     #[test]
-    fn test_kernel_aot_bundle_stable_hlo() {
+    fn test_compiled_kernel_stable_hlo() {
         assert_eq!(bundle(definition()).stable_hlo(), "module {}");
     }
 
     #[test]
-    fn test_kernel_aot_bundle_report() {
+    fn test_compiled_kernel_report() {
         let bundle = bundle(definition());
         assert_eq!(bundle.report(), &report_for(&definition(), binding(1).configuration()));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_serialize() {
+    fn test_compiled_kernel_serialize() {
         let bundle = bundle(definition());
         let bytes = bundle.serialize().unwrap();
         let manifest = serde_json::to_vec(&bundle.manifest).unwrap();
@@ -1164,57 +1176,57 @@ pub(super) mod tests {
         checksum.update(&bytes[64..]);
         assert_eq!(&bytes[32..64], checksum.finalize().as_slice());
         assert_eq!(section_lengths, vec![manifest.len(), bundle.source.len(), bundle.executable.len()]);
-        assert_eq!(bytes.len(), KernelAotBundle::HEADER_BYTES + section_lengths.iter().sum::<usize>());
-        assert_eq!(&bytes[KernelAotBundle::HEADER_BYTES..][..manifest.len()], manifest.as_slice());
-        let source_start = KernelAotBundle::HEADER_BYTES + manifest.len();
+        assert_eq!(bytes.len(), CompiledKernel::HEADER_BYTES + section_lengths.iter().sum::<usize>());
+        assert_eq!(&bytes[CompiledKernel::HEADER_BYTES..][..manifest.len()], manifest.as_slice());
+        let source_start = CompiledKernel::HEADER_BYTES + manifest.len();
         let executable_start = source_start + bundle.source.len();
         assert_eq!(&bytes[source_start..executable_start], bundle.source.as_slice());
         assert_eq!(&bytes[executable_start..], bundle.executable.as_slice());
     }
 
     #[test]
-    fn test_kernel_aot_bundle_serialize_empty_section() {
+    fn test_compiled_kernel_serialize_empty_section() {
         let mut empty_source = bundle(definition());
         empty_source.source.clear();
         assert!(matches!(
             empty_source.serialize(),
-            Err(KernelAotError::Invalid { message }) if message == "empty bundle section",
+            Err(CompiledKernelError::Invalid { message }) if message == "empty bundle section",
         ));
 
         let mut empty_executable = bundle(definition());
         empty_executable.executable.clear();
         assert!(matches!(
             empty_executable.serialize(),
-            Err(KernelAotError::Invalid { message }) if message == "empty bundle section",
+            Err(CompiledKernelError::Invalid { message }) if message == "empty bundle section",
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_serialize_size_limit() {
+    fn test_compiled_kernel_serialize_size_limit() {
         let mut oversized = bundle(definition());
-        oversized.source.resize(KernelAotBundle::MAXIMUM_JSON_BYTES + 1, 0);
+        oversized.source.resize(CompiledKernel::MAXIMUM_JSON_BYTES + 1, 0);
         assert!(matches!(
             oversized.serialize(),
-            Err(KernelAotError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
+            Err(CompiledKernelError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_serialize_escaped_stable_hlo() {
+    fn test_compiled_kernel_serialize_escaped_stable_hlo() {
         // The printed module fits the section, but each backslash takes two bytes in its JSON representation.
         let mut oversized = bundle(definition());
-        oversized.manifest.stable_hlo = "\\".repeat(KernelAotBundle::MAXIMUM_JSON_BYTES / 2);
+        oversized.manifest.stable_hlo = "\\".repeat(CompiledKernel::MAXIMUM_JSON_BYTES / 2);
         assert!(matches!(
             oversized.serialize(),
-            Err(KernelAotError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
+            Err(CompiledKernelError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize() {
+    fn test_compiled_kernel_deserialize() {
         let original = bundle(definition());
         let bytes = original.serialize().unwrap();
-        let decoded = KernelAotBundle::deserialize(&bytes, 1).unwrap();
+        let decoded = CompiledKernel::deserialize(&bytes, 1).unwrap();
         assert_eq!(decoded.serialize().unwrap(), bytes);
         assert_eq!(decoded.definition().semantic_key().unwrap(), original.definition().semantic_key().unwrap());
         assert_eq!(decoded.source, original.source);
@@ -1224,55 +1236,55 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize_schema_and_checksum() {
+    fn test_compiled_kernel_deserialize_schema_and_checksum() {
         let bytes = bundle(definition()).serialize().unwrap();
         assert!(matches!(
-            KernelAotBundle::deserialize(&bytes[..63], 1),
-            Err(KernelAotError::Invalid { message }) if message == "unsupported schema or bundle size",
+            CompiledKernel::deserialize(&bytes[..63], 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "unsupported schema or bundle size",
         ));
         let mut schema = bytes.clone();
         schema[7] = b'2';
         assert!(matches!(
-            KernelAotBundle::deserialize(&schema, 1),
-            Err(KernelAotError::Invalid { message }) if message == "unsupported schema or bundle size",
+            CompiledKernel::deserialize(&schema, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "unsupported schema or bundle size",
         ));
         let mut corrupted_length = bytes.clone();
         corrupted_length[8] ^= 1;
         assert!(matches!(
-            KernelAotBundle::deserialize(&corrupted_length, 1),
-            Err(KernelAotError::Invalid { message }) if message == "bundle checksum mismatch",
+            CompiledKernel::deserialize(&corrupted_length, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "bundle checksum mismatch",
         ));
         let mut corrupted = bytes;
         *corrupted.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            KernelAotBundle::deserialize(&corrupted, 1),
-            Err(KernelAotError::Invalid { message }) if message == "bundle checksum mismatch",
+            CompiledKernel::deserialize(&corrupted, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "bundle checksum mismatch",
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize_section_boundaries() {
+    fn test_compiled_kernel_deserialize_section_boundaries() {
         let bytes = bundle(definition()).serialize().unwrap();
         let mut truncated = bytes.clone();
         truncated.pop().unwrap();
         refresh_checksum(&mut truncated);
         assert!(matches!(
-            KernelAotBundle::deserialize(&truncated, 1),
-            Err(KernelAotError::Invalid { message }) if message == "section exceeds the bundle boundary",
+            CompiledKernel::deserialize(&truncated, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "section exceeds the bundle boundary",
         ));
         let mut overflow = bytes.clone();
         overflow[8..16].copy_from_slice(&(usize::MAX as u64).to_le_bytes());
         refresh_checksum(&mut overflow);
         assert!(matches!(
-            KernelAotBundle::deserialize(&overflow, 1),
-            Err(KernelAotError::Invalid { message }) if message == "section exceeds the bundle boundary",
+            CompiledKernel::deserialize(&overflow, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "section exceeds the bundle boundary",
         ));
         let mut trailing = bytes.clone();
         trailing.push(0);
         refresh_checksum(&mut trailing);
         assert!(matches!(
-            KernelAotBundle::deserialize(&trailing, 1),
-            Err(KernelAotError::Invalid { message }) if message == "empty section or trailing bundle bytes",
+            CompiledKernel::deserialize(&trailing, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "empty section or trailing bundle bytes",
         ));
 
         // Craft wire bytes with a zero-length executable section to exercise the decoder's empty-section check.
@@ -1281,35 +1293,35 @@ pub(super) mod tests {
         empty_section[24..32].copy_from_slice(&0u64.to_le_bytes());
         refresh_checksum(&mut empty_section);
         assert!(matches!(
-            KernelAotBundle::deserialize(&empty_section, 1),
-            Err(KernelAotError::Invalid { message }) if message == "empty section or trailing bundle bytes",
+            CompiledKernel::deserialize(&empty_section, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "empty section or trailing bundle bytes",
         ));
 
         // Craft wire bytes whose JSON source section exceeds `MAXIMUM_JSON_BYTES` with a valid checksum.
-        let oversized_length = KernelAotBundle::MAXIMUM_JSON_BYTES + 1;
-        let mut oversized_json = Vec::with_capacity(KernelAotBundle::HEADER_BYTES + 2 + oversized_length);
-        oversized_json.extend_from_slice(KernelAotBundle::MAGIC);
+        let oversized_length = CompiledKernel::MAXIMUM_JSON_BYTES + 1;
+        let mut oversized_json = Vec::with_capacity(CompiledKernel::HEADER_BYTES + 2 + oversized_length);
+        oversized_json.extend_from_slice(CompiledKernel::MAGIC);
         oversized_json.extend_from_slice(&1u64.to_le_bytes());
         oversized_json.extend_from_slice(&(oversized_length as u64).to_le_bytes());
         oversized_json.extend_from_slice(&1u64.to_le_bytes());
-        oversized_json.resize(KernelAotBundle::HEADER_BYTES, 0);
+        oversized_json.resize(CompiledKernel::HEADER_BYTES, 0);
         oversized_json.push(b'{');
-        oversized_json.resize(KernelAotBundle::HEADER_BYTES + 1 + oversized_length, b' ');
+        oversized_json.resize(CompiledKernel::HEADER_BYTES + 1 + oversized_length, b' ');
         oversized_json.push(1);
         refresh_checksum(&mut oversized_json);
         assert!(matches!(
-            KernelAotBundle::deserialize(&oversized_json, 1),
-            Err(KernelAotError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
+            CompiledKernel::deserialize(&oversized_json, 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize_invalid_metadata() {
+    fn test_compiled_kernel_deserialize_invalid_metadata() {
         let mut malformed = bundle(definition());
         malformed.source = b"{".to_vec();
         assert!(matches!(
-            KernelAotBundle::deserialize(&malformed.serialize().unwrap(), 1),
-            Err(KernelAotError::Serialization(error)) if error.is_eof(),
+            CompiledKernel::deserialize(&malformed.serialize().unwrap(), 1),
+            Err(CompiledKernelError::Serialization(error)) if error.is_eof(),
         ));
 
         let original = bundle(definition());
@@ -1318,8 +1330,8 @@ pub(super) mod tests {
         manifest["unknown_schema_field"] = serde_json::json!(true);
         replace_manifest(&mut bytes, manifest);
         assert!(matches!(
-            KernelAotBundle::deserialize(&bytes, 1),
-            Err(KernelAotError::Serialization(error)) if error.is_data(),
+            CompiledKernel::deserialize(&bytes, 1),
+            Err(CompiledKernelError::Serialization(error)) if error.is_data(),
         ));
 
         let mut report_unknown_bytes = original.serialize().unwrap();
@@ -1327,23 +1339,23 @@ pub(super) mod tests {
         report_unknown_manifest["report"]["unknown_report_field"] = serde_json::json!(true);
         replace_manifest(&mut report_unknown_bytes, report_unknown_manifest);
         assert!(matches!(
-            KernelAotBundle::deserialize(&report_unknown_bytes, 1),
-            Err(KernelAotError::Serialization(error)) if error.is_data(),
+            CompiledKernel::deserialize(&report_unknown_bytes, 1),
+            Err(CompiledKernelError::Serialization(error)) if error.is_data(),
         ));
 
         let mut mismatch = bundle(definition());
         mismatch.manifest.semantic_digest = "different semantic identity".to_owned();
         assert!(matches!(
-            KernelAotBundle::deserialize(&mismatch.serialize().unwrap(), 1),
-            Err(KernelAotError::Invalid { message }) if message == "source semantic identity mismatch",
+            CompiledKernel::deserialize(&mismatch.serialize().unwrap(), 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "source semantic identity mismatch",
         ));
 
         // A mismatched report digest is rejected even when the outer manifest semantic digest matches the source.
         let mut report_mismatch = bundle(definition());
         report_mismatch.manifest.report.semantic_digest = "different report semantic identity".to_owned();
         assert!(matches!(
-            KernelAotBundle::deserialize(&report_mismatch.serialize().unwrap(), 1),
-            Err(KernelAotError::Invalid { message }) if message == "source semantic identity mismatch",
+            CompiledKernel::deserialize(&report_mismatch.serialize().unwrap(), 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "source semantic identity mismatch",
         ));
 
         // A mismatched report configuration digest is rejected even when the semantic digests match the source.
@@ -1351,32 +1363,32 @@ pub(super) mod tests {
         configuration_mismatch.manifest.report.configuration_digest =
             "different report configuration identity".to_owned();
         assert!(matches!(
-            KernelAotBundle::deserialize(&configuration_mismatch.serialize().unwrap(), 1),
-            Err(KernelAotError::Invalid { message }) if message == "report configuration identity mismatch",
+            CompiledKernel::deserialize(&configuration_mismatch.serialize().unwrap(), 1),
+            Err(CompiledKernelError::Invalid { message }) if message == "report configuration identity mismatch",
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize_verifies_source() {
+    fn test_compiled_kernel_deserialize_verifies_source() {
         let verification_bundle = bundle(mapping_assertion_definition());
         let expected = KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 };
         assert!(matches!(
-            KernelAotBundle::deserialize(&verification_bundle.serialize().unwrap(), 1),
-            Err(KernelAotError::Verification(error)) if *error == expected,
+            CompiledKernel::deserialize(&verification_bundle.serialize().unwrap(), 1),
+            Err(CompiledKernelError::Verification(error)) if *error == expected,
         ));
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize_mapping_assertions() {
+    fn test_compiled_kernel_deserialize_mapping_assertions() {
         // A fallible mapping contributes an ordered assertion even when the body has none.
         let original = bundle(mapping_assertion_definition());
-        let decoded = KernelAotBundle::deserialize(&original.serialize().unwrap(), 2).unwrap();
+        let decoded = CompiledKernel::deserialize(&original.serialize().unwrap(), 2).unwrap();
         assert!(decoded.effects.classes().contains(EffectClass::OrderedAssertion));
         assert_eq!(decoded.effects, original.effects);
     }
 
     #[test]
-    fn test_kernel_aot_bundle_deserialize_rejects_external_effects() {
+    fn test_compiled_kernel_deserialize_rejects_external_effects() {
         // Printing has a portable source encoding, but AOT kernels cannot perform external I/O.
         let mut builder = ProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
         let value = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(1i32).unwrap()));
@@ -1395,8 +1407,8 @@ pub(super) mod tests {
         .unwrap();
         let bytes = bundle(definition).serialize().unwrap();
         assert_eq!(
-            KernelAotBundle::deserialize(&bytes, 1).unwrap_err(),
-            KernelAotError::KernelCall(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
+            CompiledKernel::deserialize(&bytes, 1).unwrap_err(),
+            CompiledKernelError::KernelCall(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
         );
     }
 
@@ -1420,7 +1432,7 @@ pub(super) mod tests {
         assert_eq!(bundle.definition().semantic_key().unwrap(), add_one_definition.semantic_key().unwrap());
         assert_eq!(bundle.source, serde_json::to_vec(&add_one_definition).unwrap());
         let report = bundle.report();
-        assert_eq!(report.semantic_digest(), KernelAotBundle::digest(&add_one_definition).unwrap());
+        assert_eq!(report.semantic_digest(), CompiledKernel::digest(&add_one_definition).unwrap());
         assert_eq!(report.configuration_digest(), hex::encode(Sha256::digest(add_one_binding.configuration())));
         assert_eq!(report.provenance(), &["storage", "add"]);
         assert_eq!(report.analysis().replica_count(), Some(1));
@@ -1428,7 +1440,7 @@ pub(super) mod tests {
         assert!(bundle.stable_hlo().contains(&format!(r#"ryft.kernel.semantic = "{}""#, report.semantic_digest())));
 
         let bytes = bundle.serialize().unwrap();
-        let decoded = KernelAotBundle::deserialize(&bytes, 16).unwrap();
+        let decoded = CompiledKernel::deserialize(&bytes, 16).unwrap();
         assert_eq!(decoded.report(), report);
         assert_eq!(decoded.stable_hlo(), bundle.stable_hlo());
         let loaded = session.load_kernel(&decoded, &add_one_binding, &mesh).unwrap();
@@ -1500,7 +1512,7 @@ pub(super) mod tests {
                 16,
             )
             .unwrap();
-        let zero_input_decoded = KernelAotBundle::deserialize(&zero_input_bundle.serialize().unwrap(), 16).unwrap();
+        let zero_input_decoded = CompiledKernel::deserialize(&zero_input_bundle.serialize().unwrap(), 16).unwrap();
         let zero_input_loaded = session.load_kernel(&zero_input_decoded, &zero_input_binding, &mesh).unwrap();
         assert!(zero_input_loaded.input_types().is_empty());
         assert_eq!(zero_input_loaded.output_types(), std::slice::from_ref(&vector));
@@ -1519,7 +1531,7 @@ pub(super) mod tests {
                 16,
             )
             .unwrap();
-        let named_single_decoded = KernelAotBundle::deserialize(&named_single_bundle.serialize().unwrap(), 16).unwrap();
+        let named_single_decoded = CompiledKernel::deserialize(&named_single_bundle.serialize().unwrap(), 16).unwrap();
         let named_single_loaded =
             session.load_kernel(&named_single_decoded, &zero_input_binding, &named_single_mesh).unwrap();
         let named_single_outputs = named_single_loaded.execute(vec![]).unwrap();
@@ -1560,7 +1572,7 @@ pub(super) mod tests {
                     .with_input_shardings(vec![sharded]),
                 16,
             ),
-            Err(KernelAotError::KernelCall(KernelCallError::Invalid { message }))
+            Err(CompiledKernelError::KernelCall(KernelCallError::Invalid { message }))
                 if message == unbound_kernel_axis_message(0, "x"),
         ));
 
@@ -1573,7 +1585,9 @@ pub(super) mod tests {
         for options in [options.with_input_shardings(vec![split]), retained] {
             assert_eq!(
                 session.compile_kernel(&add_one_definition, options, 16).unwrap_err(),
-                KernelAotError::KernelCall(KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "x") }),
+                CompiledKernelError::KernelCall(KernelCallError::Invalid {
+                    message: unbound_kernel_axis_message(0, "x")
+                }),
             );
         }
 
@@ -1586,7 +1600,7 @@ pub(super) mod tests {
                 16,
             )
             .unwrap();
-        let replicated_decoded = KernelAotBundle::deserialize(&replicated_bundle.serialize().unwrap(), 16).unwrap();
+        let replicated_decoded = CompiledKernel::deserialize(&replicated_bundle.serialize().unwrap(), 16).unwrap();
         let replicated_loaded = session.load_kernel(&replicated_decoded, &add_one_binding, &two_device_mesh).unwrap();
         assert_eq!(replicated_loaded.input_types(), &[vector.clone().with_sharding(replicated.clone()).unwrap()]);
         let replicated_input = Array::from_host_buffer(
@@ -1606,7 +1620,7 @@ pub(super) mod tests {
         let (session, mesh) = execution_session();
         assert!(matches!(
             session.compile_kernel(&definition(), CompilationOptions::new(mesh), 1),
-            Err(KernelAotError::Invalid { message }) if message == "a compiler binding is required",
+            Err(CompiledKernelError::Invalid { message }) if message == "a compiler binding is required",
         ));
     }
 
@@ -1617,7 +1631,7 @@ pub(super) mod tests {
         let expected = KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 };
         assert!(matches!(
             session.compile_kernel(&definition, CompilationOptions::new(mesh), 1),
-            Err(KernelAotError::Verification(error)) if *error == expected,
+            Err(CompiledKernelError::Verification(error)) if *error == expected,
         ));
     }
 
@@ -1629,7 +1643,7 @@ pub(super) mod tests {
             .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::default());
         assert!(matches!(
             session.compile_kernel(&definition(), options, 1),
-            Err(KernelAotError::Invalid { message })
+            Err(CompiledKernelError::Invalid { message })
                 if message == "ahead-of-time compilation options cannot enable profile-guided optimization",
         ));
     }
@@ -1644,7 +1658,7 @@ pub(super) mod tests {
             let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding(1));
             assert!(matches!(
                 session.compile_kernel(&effectful_definition, options, 1),
-                Err(KernelAotError::KernelCall(KernelCallError::UnsupportedEffect { effect: actual }))
+                Err(CompiledKernelError::KernelCall(KernelCallError::UnsupportedEffect { effect: actual }))
                     if actual == effect,
             ));
         }
@@ -1659,7 +1673,7 @@ pub(super) mod tests {
         let expected = format!("kernel source serialization does not support `{CUSTOM_CALL_OPERATION_NAME}`");
         assert!(matches!(
             session.compile_kernel(&definition, options, 1),
-            Err(KernelAotError::Serialization(error)) if error.to_string() == expected,
+            Err(CompiledKernelError::Serialization(error)) if error.to_string() == expected,
         ));
     }
 
@@ -1667,7 +1681,7 @@ pub(super) mod tests {
     fn test_session_load_kernel() {
         let (session, mesh) = execution_session();
         let original = executable_bundle(&session, &mesh, DataType::I32, false, &binding(1));
-        let decoded = KernelAotBundle::deserialize(&original.serialize().unwrap(), 1).unwrap();
+        let decoded = CompiledKernel::deserialize(&original.serialize().unwrap(), 1).unwrap();
         let loaded = session.load_kernel(&decoded, &binding(1), &mesh).unwrap();
         assert_eq!(loaded.mesh(), &mesh);
         assert_eq!(loaded.effects, decoded.effects);
@@ -1683,7 +1697,7 @@ pub(super) mod tests {
         let (session, mesh) = execution_session();
         assert!(matches!(
             session.load_kernel(&bundle(definition()), &binding(2), &mesh),
-            Err(KernelAotError::Invalid { message }) if message == "compiler binding configuration mismatch",
+            Err(CompiledKernelError::Invalid { message }) if message == "compiler binding configuration mismatch",
         ));
     }
 
@@ -1692,7 +1706,7 @@ pub(super) mod tests {
         let (session, mesh) = execution_session();
         assert!(matches!(
             session.load_kernel(&bundle(definition()), &binding(1), &mesh),
-            Err(KernelAotError::Invalid { message }) if message == "live execution compatibility mismatch",
+            Err(CompiledKernelError::Invalid { message }) if message == "live execution compatibility mismatch",
         ));
     }
 
@@ -1711,7 +1725,7 @@ pub(super) mod tests {
         let compiled = executable_bundle(&session, &first_mesh, DataType::I32, false, &binding(1));
         assert!(matches!(
             session.load_kernel(&compiled, &binding(1), &second_mesh),
-            Err(KernelAotError::Invalid { message })
+            Err(CompiledKernelError::Invalid { message })
                 if message == "loaded executable boundary differs from the kernel bundle",
         ));
     }
@@ -1744,7 +1758,9 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(
             session.load_kernel(&bundle, &binding(1), &mesh).unwrap_err(),
-            KernelAotError::Invalid { message: "loaded executable boundary differs from the kernel bundle".to_owned() },
+            CompiledKernelError::Invalid {
+                message: "loaded executable boundary differs from the kernel bundle".to_owned()
+            },
         );
     }
 
@@ -1758,13 +1774,13 @@ pub(super) mod tests {
         let wrong_input = executable_bundle(&session, &mesh, DataType::F32, false, &binding(1));
         assert!(matches!(
             session.load_kernel(&wrong_input, &binding(1), &mesh),
-            Err(KernelAotError::Invalid { message }) if message == expected,
+            Err(CompiledKernelError::Invalid { message }) if message == expected,
         ));
 
         let captured = executable_bundle(&session, &mesh, DataType::I32, true, &binding(1));
         assert!(matches!(
             session.load_kernel(&captured, &binding(1), &mesh),
-            Err(KernelAotError::Invalid { message }) if message == expected,
+            Err(CompiledKernelError::Invalid { message }) if message == expected,
         ));
 
         // Executables carrying ordered or unordered I/O must be rejected even when their array signatures match the
@@ -1803,7 +1819,7 @@ pub(super) mod tests {
                 .unwrap();
             assert!(matches!(
                 print_session.load_kernel(&io_bundle, &binding(1), &mesh),
-                Err(KernelAotError::Invalid { message }) if message == expected,
+                Err(CompiledKernelError::Invalid { message }) if message == expected,
             ));
         }
     }
@@ -1879,7 +1895,7 @@ pub(super) mod tests {
         let loaded = loaded_identity();
         assert_eq!(
             loaded.execute_async(vec![]).map(|_| ()),
-            Err(KernelAotError::Xla(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 }))),
+            Err(CompiledKernelError::Xla(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 }))),
         );
     }
 
@@ -1904,7 +1920,7 @@ pub(super) mod tests {
             loaded.effects = Effects::new(EffectClasses::single(effect), vec![]).unwrap().summary();
             assert!(matches!(
                 loaded.validate_distributed_effects(),
-                Err(KernelAotError::KernelCall(KernelCallError::UnsupportedEffect { effect: actual }))
+                Err(CompiledKernelError::KernelCall(KernelCallError::UnsupportedEffect { effect: actual }))
                     if actual == effect,
             ));
         }

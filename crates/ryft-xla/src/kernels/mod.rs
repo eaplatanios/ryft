@@ -9,9 +9,10 @@
 //! persistence, and PJRT completion fences as other XLA programs.
 //!
 //! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
-//! validate and translate those outputs into custom calls. To retain the verified source alongside the selected
-//! custom call, use [`CompiledKernel::from_compiler`] or [`CompiledKernel::from_output`]. Use [`CompiledKernel::bind`]
-//! to stage that call. Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
+//! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
+//! [`KernelCustomCall::from_output`] retain the verified source alongside the selected [`CustomCallOperation`].
+//! Use [`KernelCustomCall::bind`] to stage that call or [`KernelCustomCall::operation`] to inspect it.
+//! Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
 //! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
 //!
 //! Differentiation requires an explicit [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], or pure
@@ -74,13 +75,13 @@
 //! # Ahead-of-Time Deployment
 //!
 //! [`Session::compile_kernel`](crate::Session::compile_kernel) compiles a standalone program ahead of time so that a
-//! compatible session can run it later without invoking the kernel compiler. The resulting [`KernelAotBundle`] packages
+//! compatible session can run it later without invoking the kernel compiler. The resulting [`CompiledKernel`] packages
 //! the complete serialized XLA executable, including native backend artifacts, with the verified source, StableHLO,
 //! compatibility metadata, and a [`KernelCompilationReport`]. The core source codec rejects unsupported source before
 //! native compilation.
 //!
-//! Pass the bundle directly to [`Session::load_kernel`](crate::Session::load_kernel) or use
-//! [`KernelAotBundle::serialize`] and [`KernelAotBundle::deserialize`] to store it between sessions. Loading checks
+//! Pass the compiled kernel directly to [`Session::load_kernel`](crate::Session::load_kernel) or use
+//! [`CompiledKernel::serialize`] and [`CompiledKernel::deserialize`] to store it between sessions. Loading checks
 //! the compiler binding and live environment and returns a [`LoadedKernel`] for synchronous or asynchronous execution.
 //! If compatibility changes, callers can explicitly recompile the retained definition. Load bundles from trusted
 //! sources because their checksums detect corruption and provide no producer authentication.
@@ -137,12 +138,12 @@ use ryft_pjrt::Error as PjrtError;
 
 use crate::{CompilationOptions, Type};
 
-pub mod aot;
+pub mod compilation;
 pub mod distributed;
 pub mod staging;
 pub mod tuning;
 
-pub use aot::{KernelAotBundle, KernelAotError, KernelCompilationReport, LoadedKernel};
+pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{
     DistributedKernel, DistributedKernelError, DistributedKernelOptions, validate_kernel_participants,
 };
@@ -156,7 +157,7 @@ pub use tuning::{
 };
 
 /// Represents errors produced while compiling a kernel or converting it to an XLA custom call
-/// through [`CompiledKernel`]. Converting to [`Error`](crate::Error) preserves the concrete error in
+/// through [`KernelCustomCall`]. Converting to [`Error`](crate::Error) preserves the concrete error in
 /// [`Error::KernelCall`](crate::Error::KernelCall). Compiler, platform, and JSON sources compare by
 /// identity and are shared by clones of the error.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -266,7 +267,7 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 /// this trait, and an adapter for deferred output also validates its native decoder and compiler input schema.
 /// Registration and target capability checks must precede native loading or execution.
 ///
-/// Both [`CompiledKernel`] and [`KernelCompilerBinding`] check the logical signature, aliases, and effects after the
+/// Both [`KernelCustomCall`] and [`KernelCompilerBinding`] check the logical signature, aliases, and effects after the
 /// adapter returns, then record the semantic and compiler identity. An adapter must preserve the kernel's logical
 /// inputs and outputs. The XLA integration discharges only the reference state that the definition proves local.
 /// An adapter implementing native checked assertions must return precisely [`EffectClass::OrderedAssertion`],
@@ -318,17 +319,17 @@ where
 /// attributes participate in existing compilation and persistence keys based on StableHLO.
 ///
 /// [`Self::bind`] stages the custom call inside a program that XLA still needs to compile. To compile a standalone
-/// executable and retain it in a [`KernelAotBundle`], use [`Session::compile_kernel`](crate::Session::compile_kernel).
+/// executable and retain it in a [`CompiledKernel`], use [`Session::compile_kernel`](crate::Session::compile_kernel).
 #[derive(Clone, Debug)]
-pub struct CompiledKernel<Extension: Operation<Type = Type> = NoKernelExtension> {
+pub struct KernelCustomCall<Extension: Operation<Type = Type> = NoKernelExtension> {
     /// Immutable body and boundary verified before compilation and custom call construction.
     definition: KernelDefinition<Extension>,
 
     /// Canonical array custom call selected for this exact definition and compiler configuration.
-    custom_call: CustomCallOperation,
+    operation: CustomCallOperation,
 }
 
-impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
+impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
     /// Admits and compiles the verified definition with one explicitly selected compiler, then adapts its typed output.
     /// Compiler configuration is recorded even when it does not alter the emitted native bytes.
     ///
@@ -374,22 +375,22 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         adapter: &A,
     ) -> Result<Self, KernelCallError> {
         let adapter_configuration = adapter.configuration_key()?;
-        let custom_call = kernel.build_custom_call(configuration, output, adapter, &adapter_configuration)?;
-        Ok(Self { definition: kernel.definition().clone(), custom_call })
+        let operation = kernel.build_custom_call(configuration, output, adapter, &adapter_configuration)?;
+        Ok(Self { definition: kernel.definition().clone(), operation })
     }
 }
 
-impl<Extension: Operation<Type = Type>> CompiledKernel<Extension> {
+impl<Extension: Operation<Type = Type>> KernelCustomCall<Extension> {
     /// Returns the immutable source retained when the custom call was built.
     #[inline]
     pub fn definition(&self) -> &KernelDefinition<Extension> {
         &self.definition
     }
 
-    /// Returns the selected canonical custom call, including deterministic semantic and compiler configuration keys.
+    /// Returns the selected [`CustomCallOperation`], including deterministic semantic and compiler configuration keys.
     #[inline]
-    pub fn custom_call(&self) -> &CustomCallOperation {
-        &self.custom_call
+    pub fn operation(&self) -> &CustomCallOperation {
+        &self.operation
     }
 
     /// Binds the selected call through ordinary staging or an existing compilation domain after checking the inputs
@@ -406,20 +407,20 @@ impl<Extension: Operation<Type = Type>> CompiledKernel<Extension> {
         C: Context<Type = Type, Operation: From<CustomCallOperation>>,
     {
         let actual = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
-        let custom_call = placed_custom_call(self.definition.operation(), &self.custom_call, &actual)?;
-        context.bind(custom_call, Vec::new(), inputs)
+        let operation = placed_custom_call(self.definition.operation(), &self.operation, &actual)?;
+        context.bind(operation, Vec::new(), inputs)
     }
 
-    /// Consumes this [`CompiledKernel`] and returns its selected canonical [`CustomCallOperation`].
+    /// Consumes this [`KernelCustomCall`] and returns its selected canonical [`CustomCallOperation`].
     #[inline]
-    pub fn into_custom_call(self) -> CustomCallOperation {
-        self.custom_call
+    pub fn into_operation(self) -> CustomCallOperation {
+        self.operation
     }
 
-    /// Consumes this [`CompiledKernel`] and returns its retained [`KernelDefinition`] and [`CustomCallOperation`].
+    /// Consumes this [`KernelCustomCall`] and returns its retained [`KernelDefinition`] and [`CustomCallOperation`].
     #[inline]
     pub fn into_parts(self) -> (KernelDefinition<Extension>, CustomCallOperation) {
-        (self.definition, self.custom_call)
+        (self.definition, self.operation)
     }
 }
 
@@ -1236,10 +1237,11 @@ pub(crate) mod tests {
     }
 
     /// Adapts a deferred copy for tests that consume the selected call or its retained definition.
-    fn compiled_copy() -> CompiledKernel {
+    fn copy_custom_call() -> KernelCustomCall {
         let definition = definition();
         let verified = definition.verify().unwrap();
-        CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter).unwrap()
+        KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+            .unwrap()
     }
 
     #[test]
@@ -1304,49 +1306,49 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_from_compiler() {
+    fn test_kernel_custom_call_from_compiler() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let schedule = KernelSchedule::default();
         let compiler = DeferredCompiler::default();
         let first =
-            CompiledKernel::from_compiler(&verified, &compiler, &true, &1, &schedule, &DeferredAdapter).unwrap();
+            KernelCustomCall::from_compiler(&verified, &compiler, &true, &1, &schedule, &DeferredAdapter).unwrap();
         let second =
-            CompiledKernel::from_compiler(&verified, &compiler, &true, &2, &schedule, &DeferredAdapter).unwrap();
+            KernelCustomCall::from_compiler(&verified, &compiler, &true, &2, &schedule, &DeferredAdapter).unwrap();
         assert_eq!(first.definition().semantic_key().unwrap(), second.definition().semantic_key().unwrap());
-        assert_ne!(first.custom_call(), second.custom_call());
+        assert_ne!(first.operation(), second.operation());
 
         let configuration = compiler.configuration_key(&true, &1, &schedule).unwrap();
         let output = DeferredCopy { schema: 1 };
-        let adapted = CompiledKernel::from_output(&verified, &configuration, &output, &DeferredAdapter).unwrap();
-        assert_eq!(first.custom_call(), adapted.custom_call());
+        let adapted = KernelCustomCall::from_output(&verified, &configuration, &output, &DeferredAdapter).unwrap();
+        assert_eq!(first.operation(), adapted.operation());
         assert_eq!(
             first.definition().body().effects().classes().into_iter().collect::<Vec<_>>(),
             vec![EffectClass::OrderedState],
         );
-        assert!(first.custom_call().effects().classes().is_empty());
+        assert!(first.operation().effects().classes().is_empty());
         assert!(matches!(
-            CompiledKernel::from_compiler(&verified, &compiler, &false, &1, &schedule, &DeferredAdapter),
+            KernelCustomCall::from_compiler(&verified, &compiler, &false, &1, &schedule, &DeferredAdapter),
             Err(KernelCallError::Compiler(error))
                 if error.to_string() == "kernel compiler is unavailable: fixture target unavailable",
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_from_compiler_configuration_change() {
+    fn test_kernel_custom_call_from_compiler_configuration_change() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let compiler = DeferredCompiler { version: Cell::new(1), upgrade: Some(2) };
         let schedule = KernelSchedule::default();
         assert!(matches!(
-            CompiledKernel::from_compiler(&verified, &compiler, &true, &1, &schedule, &DeferredAdapter),
+            KernelCustomCall::from_compiler(&verified, &compiler, &true, &1, &schedule, &DeferredAdapter),
             Err(KernelCallError::Invalid { message })
                 if message == "kernel compiler configuration changed during compilation",
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_from_output() {
+    fn test_kernel_custom_call_from_output() {
         /// Changes only the adapter ABI identity, preserving the emitted payload and logical call.
         struct Adapter(&'static [u8]);
 
@@ -1367,21 +1369,21 @@ pub(crate) mod tests {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let output = DeferredCopy { schema: 1 };
-        let first = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
-        let repeated = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
-        let changed = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bd")).unwrap();
-        let repartitioned = CompiledKernel::from_output(&verified, b"ab", &output, &Adapter(b"c")).unwrap();
-        assert_eq!(first.custom_call(), repeated.custom_call());
-        assert_ne!(first.custom_call(), changed.custom_call());
-        assert_ne!(first.custom_call(), repartitioned.custom_call());
+        let first = KernelCustomCall::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
+        let repeated = KernelCustomCall::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
+        let changed = KernelCustomCall::from_output(&verified, b"a", &output, &Adapter(b"bd")).unwrap();
+        let repartitioned = KernelCustomCall::from_output(&verified, b"ab", &output, &Adapter(b"c")).unwrap();
+        assert_eq!(first.operation(), repeated.operation());
+        assert_ne!(first.operation(), changed.operation());
+        assert_ne!(first.operation(), repartitioned.operation());
 
         // `Arc<A>` forwards `KernelCustomCallAdapter` without a wrapper type.
-        let shared = CompiledKernel::from_output(&verified, b"a", &output, &Arc::new(Adapter(b"bc"))).unwrap();
-        assert_eq!(shared.custom_call(), first.custom_call());
+        let shared = KernelCustomCall::from_output(&verified, b"a", &output, &Arc::new(Adapter(b"bc"))).unwrap();
+        assert_eq!(shared.operation(), first.operation());
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_configuration_change() {
+    fn test_kernel_custom_call_from_output_configuration_change() {
         /// Simulates an adapter switching handler versions as it translates a deferred output.
         struct ChangingAdapter(Cell<u8>);
 
@@ -1404,14 +1406,14 @@ pub(crate) mod tests {
         let verified = definition.verify().unwrap();
         let adapter = ChangingAdapter(Cell::new(1));
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &adapter),
+            KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &adapter),
             Err(KernelCallError::Invalid { message })
                 if message == "kernel custom call adapter configuration changed during compilation",
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_provenance() {
+    fn test_kernel_custom_call_from_output_provenance() {
         let operation = definition().operation().clone();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             references[0].context().invoke_with_provenance_scope(ProvenanceScope::new("copy_output"), || {
@@ -1420,11 +1422,11 @@ pub(crate) mod tests {
         })
         .unwrap();
         let verified = definition.verify().unwrap();
-        let compiled =
-            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
         assert_eq!(
-            compiled.custom_call().to_string(),
+            custom_call.operation().to_string(),
             indoc! {r#"
                 custom_call [
                     target=ryft.test.deferred_copy,
@@ -1440,11 +1442,11 @@ pub(crate) mod tests {
         );
         let unknown = self::definition();
         let unknown = unknown.verify().unwrap();
-        let compiled =
-            CompiledKernel::from_output(&unknown, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+        let custom_call =
+            KernelCustomCall::from_output(&unknown, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
         assert_eq!(
-            compiled.custom_call().to_string(),
+            custom_call.operation().to_string(),
             indoc! {r#"
                 custom_call [
                     target=ryft.test.deferred_copy,
@@ -1460,17 +1462,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_rejects_deferred_schema() {
+    fn test_kernel_custom_call_from_output_rejects_deferred_schema() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 2 }, &DeferredAdapter),
+            KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 2 }, &DeferredAdapter),
             Err(KernelCallError::Invalid { message }) if message == "unsupported deferred copy schema `2`",
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_accepts_reordered_aliases() {
+    fn test_kernel_custom_call_from_output_accepts_reordered_aliases() {
         let scalar = ArrayType::scalar(DataType::I32);
         let parameter = KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter; 2]).unwrap();
@@ -1485,36 +1487,37 @@ pub(crate) mod tests {
             .unwrap()
             .with_input_output_alias(0, 0)
             .unwrap();
-        let compiled = CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(reversed.clone())).unwrap();
-        assert_eq!(compiled.custom_call().input_output_aliases(), reversed.input_output_aliases());
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(reversed.clone())).unwrap();
+        assert_eq!(custom_call.operation().input_output_aliases(), reversed.input_output_aliases());
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_rejects_changed_aliases() {
+    fn test_kernel_custom_call_from_output_rejects_changed_aliases() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let call = CustomCallOperation::new("test.changed", vec![ArrayType::scalar(DataType::I32)]);
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(call)),
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(call)),
             Err(KernelCallError::Invalid { message })
                 if message == "compiler aliases differ from the logical kernel aliases",
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_rejects_added_effects() {
+    fn test_kernel_custom_call_from_output_rejects_added_effects() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let call = DeferredAdapter.custom_call(&verified, &DeferredCopy { schema: 1 }).unwrap();
         let adapter = FixedAdapter(call.with_effect_class(EffectClass::OrderedIo));
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &adapter),
+            KernelCustomCall::from_output(&verified, b"config", &(), &adapter),
             Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_rejects_external_body_effects() {
+    fn test_kernel_custom_call_from_output_rejects_external_body_effects() {
         for effect in [EffectClass::OrderedIo, EffectClass::OrderedState, EffectClass::OrderedAssertion] {
             let logical = definition().operation().clone();
             let mut builder = CoreProgramBuilder::<ArrayIrValue<Array>, PortableKernelOperation>::new();
@@ -1533,14 +1536,14 @@ pub(crate) mod tests {
             let definition = KernelDefinition::new(logical, body).unwrap();
             let verified = definition.verify().unwrap();
             assert!(matches!(
-                CompiledKernel::from_output(&verified, b"config", &DeferredCopy { schema: 1 }, &DeferredAdapter),
+                KernelCustomCall::from_output(&verified, b"config", &DeferredCopy { schema: 1 }, &DeferredAdapter),
                 Err(KernelCallError::UnsupportedEffect { effect: actual }) if actual == effect,
             ));
         }
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_mapping_assertions() {
+    fn test_kernel_custom_call_from_output_mapping_assertions() {
         let definition = mapping_assertion_definition();
         assert_eq!(definition.body().effects().classes(), EffectClasses::single(EffectClass::OrderedState));
         let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
@@ -1552,11 +1555,11 @@ pub(crate) mod tests {
         // An adapter without the assertion would discard an observable failure of the mapping, and an adapter
         // declaring an unrelated effect class reports that unsupported effect.
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"configuration", &output, &DeferredAdapter),
+            KernelCustomCall::from_output(&verified, b"configuration", &output, &DeferredAdapter),
             Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
         ));
         assert!(matches!(
-            CompiledKernel::from_output(
+            KernelCustomCall::from_output(
                 &verified,
                 b"configuration",
                 &(),
@@ -1564,20 +1567,20 @@ pub(crate) mod tests {
             ),
             Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
         ));
-        let compiled = CompiledKernel::from_output(
+        let custom_call = KernelCustomCall::from_output(
             &verified,
             b"configuration",
             &(),
             &FixedAdapter(call.with_effect_class(EffectClass::OrderedAssertion)),
         )
         .unwrap();
-        assert_eq!(compiled.custom_call().effects().classes(), assertion);
+        assert_eq!(custom_call.operation().effects().classes(), assertion);
 
         // The emitted custom call is ordered through the assertion token chain.
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(vector.clone().into());
-        builder.add_instruction(compiled.custom_call().clone(), vec![], vec![input], None).unwrap();
+        builder.add_instruction(custom_call.operation().clone(), vec![], vec![input], None).unwrap();
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
             .unwrap();
@@ -1611,7 +1614,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_qualification_assertion() {
+    fn test_kernel_custom_call_from_output_qualification_assertion() {
         // An in-place copy whose windows visit the elements in reverse order has no affine proof, so qualification
         // enumerates its grid. Beyond the staging budget its call declares an assertion that keeps it until it is
         // verified, which a pure custom call for the verified kernel need not implement.
@@ -1640,8 +1643,8 @@ pub(crate) mod tests {
             let verified = definition.verify_with_limit(programs).unwrap();
             assert!(!verified.effects().classes().contains(EffectClass::OrderedAssertion));
             let adapter = FixtureAdapter::new("ryft.test.aot");
-            let compiled = CompiledKernel::from_output(&verified, b"configuration", &(), &adapter).unwrap();
-            assert!(compiled.custom_call().effects().classes().is_empty());
+            let custom_call = KernelCustomCall::from_output(&verified, b"configuration", &(), &adapter).unwrap();
+            assert!(custom_call.operation().effects().classes().is_empty());
         }
 
         // The assertion of a mapping that may fail at a launch is not discharged by verification.
@@ -1652,7 +1655,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_from_output_rejects_invalid_custom_calls() {
+    fn test_kernel_custom_call_from_output_rejects_invalid_custom_calls() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let scalar = ArrayType::scalar(DataType::I32);
@@ -1660,7 +1663,7 @@ pub(crate) mod tests {
             .with_input_output_alias(0, 0)
             .unwrap();
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(changed_output)),
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(changed_output)),
             Err(KernelCallError::Invalid { message })
                 if message == "compiler output types differ from the logical kernel outputs",
         ));
@@ -1668,7 +1671,7 @@ pub(crate) mod tests {
             let invalid_target =
                 CustomCallOperation::new(target, vec![scalar.clone()]).with_input_output_alias(0, 0).unwrap();
             assert!(matches!(
-                CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(invalid_target)),
+                KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(invalid_target)),
                 Err(KernelCallError::Invalid { message })
                     if message == "custom call target must be non-empty and contain no NUL",
             ));
@@ -1678,7 +1681,7 @@ pub(crate) mod tests {
             .unwrap()
             .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(reserved_attribute)),
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(reserved_attribute)),
             Err(KernelCallError::Invalid { message })
                 if message == "duplicate or reserved custom call attribute `ryft.kernel.schema`",
         ));
@@ -1688,23 +1691,23 @@ pub(crate) mod tests {
             .with_attribute("custom.key", 1i64)
             .with_attribute("custom.key", 2i64);
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(duplicate_attribute)),
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(duplicate_attribute)),
             Err(KernelCallError::Invalid { message })
                 if message == "duplicate or reserved custom call attribute `custom.key`",
         ));
     }
 
     #[test]
-    fn test_compiled_kernel_definition() {
-        let compiled = compiled_copy();
-        assert_eq!(compiled.definition().to_source(), Ok(definition().to_source().unwrap()));
+    fn test_kernel_custom_call_definition() {
+        let custom_call = copy_custom_call();
+        assert_eq!(custom_call.definition().to_source(), Ok(definition().to_source().unwrap()));
     }
 
     #[test]
-    fn test_compiled_kernel_custom_call() {
+    fn test_kernel_custom_call_operation() {
         let definition = definition();
         let verified = definition.verify().unwrap();
-        let compiled = CompiledKernel::from_output(
+        let custom_call = KernelCustomCall::from_output(
             &verified,
             b"fixture configuration",
             &DeferredCopy { schema: 1 },
@@ -1714,7 +1717,7 @@ pub(crate) mod tests {
         let scalar = ArrayType::scalar(DataType::I32);
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(scalar.clone().into());
-        let output = builder.add_instruction(compiled.custom_call().clone(), vec![], vec![input], None).unwrap()[0];
+        let output = builder.add_instruction(custom_call.operation().clone(), vec![], vec![input], None).unwrap()[0];
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
@@ -1747,10 +1750,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_bind() {
-        let compiled = compiled_copy();
+    fn test_kernel_custom_call_bind() {
+        let custom_call = copy_custom_call();
         let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| custom_call.bind(inputs[0].context(), &inputs),
             vec![Type::Array(ArrayType::scalar(DataType::I32))],
         )
         .unwrap();
@@ -1773,8 +1776,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_bind_invalid_signature() {
-        let compiled = compiled_copy();
+    fn test_kernel_custom_call_bind_invalid_signature() {
+        let custom_call = copy_custom_call();
         let scalar = ArrayType::scalar(DataType::I32);
         for input in [
             ArrayType::scalar(DataType::F32),
@@ -1783,7 +1786,9 @@ pub(crate) mod tests {
             scalar.with_layout(Layout::Tiled(TiledLayout::new(vec![], vec![]))),
         ] {
             let error = TracingContext::<Constant, Operation>::trace(
-                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
+                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                    custom_call.bind(inputs[0].context(), &inputs)
+                },
                 vec![Type::Array(input)],
             )
             .unwrap_err();
@@ -1797,8 +1802,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_bind_placed_inputs() {
-        let compiled = compiled_copy();
+    fn test_kernel_custom_call_bind_placed_inputs() {
+        let custom_call = copy_custom_call();
 
         // The output aliases the input. Its declaration must preserve replication and manual variation.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
@@ -1837,33 +1842,35 @@ pub(crate) mod tests {
         ] {
             let placed = Type::Array(ArrayType::scalar(DataType::I32).with_sharding(sharding).unwrap());
             let (output_types, program) = TracingContext::<Constant, Operation>::trace(
-                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
+                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                    custom_call.bind(inputs[0].context(), &inputs)
+                },
                 vec![placed.clone()],
             )
             .unwrap();
             assert_eq!(output_types, vec![placed.clone()]);
             assert_eq!(program.to_string(), expected_program.trim_end());
-            let Operation::CustomCall(custom_call) = program.instructions()[0].operation() else {
+            let Operation::CustomCall(operation) = program.instructions()[0].operation() else {
                 panic!("expected a custom call");
             };
             let Type::Array(placed) = placed else { unreachable!() };
-            assert_eq!(custom_call.output_types(), std::slice::from_ref(&placed));
-            assert_eq!(custom_call.infer_output_types(std::slice::from_ref(&placed), &[]), Ok(vec![placed]));
+            assert_eq!(operation.output_types(), std::slice::from_ref(&placed));
+            assert_eq!(operation.infer_output_types(std::slice::from_ref(&placed), &[]), Ok(vec![placed]));
         }
     }
 
     #[test]
-    fn test_compiled_kernel_into_custom_call() {
-        let compiled = compiled_copy();
-        assert_eq!(&compiled.clone().into_custom_call(), compiled.custom_call());
+    fn test_kernel_custom_call_into_operation() {
+        let custom_call = copy_custom_call();
+        assert_eq!(&custom_call.clone().into_operation(), custom_call.operation());
     }
 
     #[test]
-    fn test_compiled_kernel_into_parts() {
-        let compiled = compiled_copy();
-        let (definition, call) = compiled.clone().into_parts();
-        assert_eq!(definition.to_source(), Ok(compiled.definition().to_source().unwrap()));
-        assert_eq!(&call, compiled.custom_call());
+    fn test_kernel_custom_call_into_parts() {
+        let custom_call = copy_custom_call();
+        let (definition, operation) = custom_call.clone().into_parts();
+        assert_eq!(definition.to_source(), Ok(custom_call.definition().to_source().unwrap()));
+        assert_eq!(&operation, custom_call.operation());
     }
 
     #[test]
@@ -1872,7 +1879,7 @@ pub(crate) mod tests {
         assert!(!raw.has_kernel_attribute());
         assert!(!raw.clone().with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, "digest").has_kernel_attribute());
         assert!(raw.with_attribute(KERNEL_SCHEMA_ATTRIBUTE, "malformed").has_kernel_attribute());
-        assert!(compiled_copy().custom_call().has_kernel_attribute());
+        assert!(copy_custom_call().operation().has_kernel_attribute());
     }
 
     #[test]
@@ -1891,9 +1898,10 @@ pub(crate) mod tests {
         ));
 
         // Compiled calls pass both without and with the matching producer and adapter configuration bytes.
-        let compiled =
-            CompiledKernel::from_output(&verified, b"producer", &DeferredCopy { schema: 1 }, &DeferredAdapter).unwrap();
-        let call = compiled.custom_call();
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"producer", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+                .unwrap();
+        let call = custom_call.operation();
         assert_eq!(call.validate_kernel_identity(&verified, None), Ok(()));
         assert_eq!(call.validate_kernel_identity(&verified, Some((b"producer", &adapter_key))), Ok(()));
 

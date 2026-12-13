@@ -10,7 +10,7 @@
 //! [`lowering_sha256`](crate::kernels::cutile::lowering_sha256), and lowers the [`VerifiedKernel`] again to verify that
 //! the emitted Tile IR bytecode matches the recorded source digest. Before loading the native executable,
 //! [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler and adapter configuration against the
-//! [`KernelAotBundle`](ryft_xla::KernelAotBundle). Neither route requires the compiler to run.
+//! [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
 use ryft_kernels::VerifiedKernel;
@@ -125,7 +125,7 @@ mod tests {
         ParameterWindow,
     };
     use ryft_pjrt::Version;
-    use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
+    use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
 
     use crate::kernels::cutile::tests::{fixture_output, fixture_output_for};
 
@@ -175,11 +175,11 @@ mod tests {
         assert!(decoded.row_major_layouts());
         assert!(!decoded.assertions());
         assert_eq!(&artifact, output.artifact());
-        let compiled =
-            XlaCompiledKernel::from_output(&verified, output.configuration_key(), &output, &CuTileCustomCallAdapter)
+        let custom_call =
+            KernelCustomCall::from_output(&verified, output.configuration_key(), &output, &CuTileCustomCallAdapter)
                 .unwrap();
         assert_eq!(
-            CudaKernelCustomCallAdapter::from_custom_call(&verified, compiled.custom_call()).unwrap().0,
+            CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             decoded,
         );
 

@@ -559,7 +559,7 @@ mod tests {
         MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
-    use ryft_xla::{CompiledKernel, Platform, RuntimeExtensions};
+    use ryft_xla::{KernelCustomCall, Platform, RuntimeExtensions};
 
     use super::*;
 
@@ -667,9 +667,9 @@ mod tests {
         assert_eq!(decoded.custom_call(&verified, &restored).unwrap().to_string(), operation.to_string());
 
         // Compiler-annotated calls pass when their identity matches `verified` and fail when mismatched or incomplete.
-        let compiled = CompiledKernel::from_output(&verified, b"configuration", &artifact, &adapter).unwrap();
+        let custom_call = KernelCustomCall::from_output(&verified, b"configuration", &artifact, &adapter).unwrap();
         assert_eq!(
-            RocmKernelCustomCallAdapter::from_custom_call(&verified, compiled.custom_call()).unwrap().0,
+            RocmKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             adapter
         );
         let incomplete = operation.clone().with_attribute("ryft.kernel.schema", 1i64);
@@ -681,7 +681,7 @@ mod tests {
         let other = definition();
         let other_verified = other.verify().unwrap();
         assert!(matches!(
-            RocmKernelCustomCallAdapter::from_custom_call(&other_verified, compiled.custom_call()),
+            RocmKernelCustomCallAdapter::from_custom_call(&other_verified, custom_call.operation()),
             Err(KernelCallError::Invalid { message })
                 if message == "kernel semantic digest differs from the verified definition",
         ));

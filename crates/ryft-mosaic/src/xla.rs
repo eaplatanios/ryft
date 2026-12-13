@@ -168,7 +168,7 @@ mod tests {
         Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
         NoKernelExtension,
     };
-    use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
+    use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
 
     use crate::kernels::gpu::{Compiler, Options, TmemOperation};
 
@@ -297,11 +297,11 @@ mod tests {
             .unwrap();
         assert_eq!(output.parameter_slots(), &[2]);
         assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I64), ArrayType::scalar(DataType::I64)]);
-        let compiled =
-            XlaCompiledKernel::from_output(&verified, b"assertion fixture", &output, &MosaicGpuCustomCallAdapter)
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"assertion fixture", &output, &MosaicGpuCustomCallAdapter)
                 .unwrap();
-        assert_eq!(compiled.custom_call().effect_class(), Some(EffectClass::OrderedAssertion));
-        assert!(compiled.custom_call().has_side_effect());
+        assert_eq!(custom_call.operation().effect_class(), Some(EffectClass::OrderedAssertion));
+        assert!(custom_call.operation().has_side_effect());
     }
 
     #[test]

@@ -1244,7 +1244,7 @@ mod tests {
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, VERSION as PJRT_VERSION, Value as PjrtValue};
     use ryft_xla::{
-        Array, CompilationOptions, CompiledKernel, Constant, FromPjrt, LoweringOptions, Operation as XlaOperation,
+        Array, CompilationOptions, Constant, FromPjrt, KernelCustomCall, LoweringOptions, Operation as XlaOperation,
         Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Value,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -1593,9 +1593,9 @@ mod tests {
         )
         .unwrap();
         for output in [artifact(parameter_types.clone()), test_artifact(parameter_types.clone()), fatbin] {
-            let compiled = CompiledKernel::from_output(&verified, b"static scalars", &output, &adapter).unwrap();
+            let custom_call = KernelCustomCall::from_output(&verified, b"static scalars", &output, &adapter).unwrap();
             let (decoded, decoded_artifact) =
-                CudaKernelCustomCallAdapter::from_custom_call(&verified, compiled.custom_call()).unwrap();
+                CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap();
             assert_eq!(decoded, adapter);
             assert_eq!(decoded_artifact.format(), output.format());
             assert_eq!(decoded_artifact.bytes(), output.bytes());
@@ -1642,10 +1642,11 @@ mod tests {
         let verified = definition.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
-        let compiled = CompiledKernel::from_output(&verified, b"ready configuration", &artifact, &adapter).unwrap();
-        assert!(compiled.custom_call().runtime_requirements().unwrap().is_empty());
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"ready configuration", &artifact, &adapter).unwrap();
+        assert!(custom_call.operation().runtime_requirements().unwrap().is_empty());
         let (decoded_adapter, decoded) =
-            CudaKernelCustomCallAdapter::from_custom_call(&verified, compiled.custom_call()).unwrap();
+            CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap();
         assert_eq!(decoded_adapter, adapter);
         assert_eq!(
             adapter.argument_bindings(&verified).unwrap(),
@@ -1657,8 +1658,8 @@ mod tests {
         assert_eq!(decoded.target_architecture(), artifact.target_architecture());
         assert_eq!(decoded.symbol(), artifact.symbol());
         let roundtrip =
-            CompiledKernel::from_output(&verified, b"ready configuration", &decoded, &decoded_adapter).unwrap();
-        assert_eq!(roundtrip.custom_call().to_string(), compiled.custom_call().to_string());
+            KernelCustomCall::from_output(&verified, b"ready configuration", &decoded, &decoded_adapter).unwrap();
+        assert_eq!(roundtrip.operation().to_string(), custom_call.operation().to_string());
     }
 
     #[test]
@@ -1676,8 +1677,8 @@ mod tests {
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
         let raw = adapter.custom_call(&verified, &artifact).unwrap();
         assert_eq!(CudaKernelCustomCallAdapter::from_custom_call(&other, &raw).unwrap().0, adapter);
-        let compiled = CompiledKernel::from_output(&verified, b"fixture", &artifact, &adapter).unwrap();
-        let call = compiled.custom_call();
+        let custom_call = KernelCustomCall::from_output(&verified, b"fixture", &artifact, &adapter).unwrap();
+        let call = custom_call.operation();
         let adapter_key = KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&adapter).unwrap();
         assert_eq!(call.validate_kernel_identity(&verified, Some((b"fixture", &adapter_key))), Ok(()));
         assert_eq!(
@@ -1764,8 +1765,8 @@ mod tests {
             let definition: KernelDefinition =
                 KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
             let verified = definition.verify().unwrap();
-            let compiled = CompiledKernel::from_output(&verified, b"layout", &artifact, &adapter).unwrap();
-            let operation = compiled.custom_call();
+            let custom_call = KernelCustomCall::from_output(&verified, b"layout", &artifact, &adapter).unwrap();
+            let operation = custom_call.operation();
             assert_eq!(operation.input_layouts(), &[layout.clone(), layout.clone()]);
             assert_eq!(CudaKernelCustomCallAdapter::from_custom_call(&verified, operation).unwrap().0, adapter);
             let wrong_count = operation.clone().with_input_layouts([None]);
@@ -2107,9 +2108,9 @@ mod tests {
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]).with_assertions(true);
         assert!(adapter.assertions());
-        let compiled = CompiledKernel::from_output(&verified, b"checked index", &artifact, &adapter).unwrap();
-        assert_eq!(compiled.custom_call().effect_class(), Some(EffectClass::OrderedAssertion));
-        let (decoded, _) = CudaKernelCustomCallAdapter::from_custom_call(&verified, compiled.custom_call()).unwrap();
+        let custom_call = KernelCustomCall::from_output(&verified, b"checked index", &artifact, &adapter).unwrap();
+        assert_eq!(custom_call.operation().effect_class(), Some(EffectClass::OrderedAssertion));
+        let (decoded, _) = CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap();
         assert_eq!(decoded, adapter);
         let without_assertions = adapter.with_assertions(false);
         assert!(!without_assertions.assertions());
@@ -2118,7 +2119,7 @@ mod tests {
             Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
         ));
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"checked index", &artifact, &without_assertions),
+            KernelCustomCall::from_output(&verified, b"checked index", &artifact, &without_assertions),
             Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
         ));
     }
@@ -2238,14 +2239,14 @@ mod tests {
         let verified = definition.verify().unwrap();
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
-        let compiled = CompiledKernel::from_output(&verified, b"identity", &artifact, &adapter).unwrap();
-        let (metadata, image, digest) = printed_payload(compiled.custom_call());
+        let custom_call = KernelCustomCall::from_output(&verified, b"identity", &artifact, &adapter).unwrap();
+        let (metadata, image, digest) = printed_payload(custom_call.operation());
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
         let configuration = "d276552297414cef07f1cc685586ab4690507f284b332663578d272e79639302";
         let scalar = ArrayType::scalar(DataType::I32);
         let mut builder = ProgramBuilder::<Constant, XlaOperation>::new();
         let input = builder.add_input(scalar.into());
-        let output = builder.add_instruction(compiled.custom_call().clone(), vec![], vec![input], None).unwrap()[0];
+        let output = builder.add_instruction(custom_call.operation().clone(), vec![], vec![input], None).unwrap()[0];
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
