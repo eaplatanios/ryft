@@ -109,8 +109,12 @@ code comments. Preserve the documented contract, technical rationale, and links 
 
 ## README Files
 
-- Choose a crate README's opening example by looking at how real callers use its defining abstractions. Give the
-  reader a concrete task that exercises them. Follow the same values through the design, explaining what the crate
+- Give readers a sense of the crate's scope before the first example. When a crate offers several distinct tools,
+  briefly show what each takes and produces. Link each tool to a section with a self-contained example and an
+  explanation of how it works. Group tools that solve one task together, as the
+  [macros README](../crates/ryft-macros/README.md) does with the two parameter derives.
+- Choose an example by looking at how real callers use the crate's defining abstractions. Give the reader a
+  concrete task that exercises them. Follow the same values through the design, explaining what the crate
   creates, what it owns, and where responsibility passes to another layer. Show a small change whose outcome the
   reader can predict from that explanation. Keep supporting tasks such as inspection or setup in proportion to their
   role. Use the [kernel README](../crates/ryft-kernels/README.md) as a model for this progression.

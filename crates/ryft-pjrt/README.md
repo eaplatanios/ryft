@@ -9,83 +9,37 @@
   </picture>
 </h1>
 
-<p align="center">
-  Rust bindings for PJRT
-</p>
+`ryft-pjrt` lets you compile a program for a device, supply its inputs, and run it from Rust.
+[PJRT](https://openxla.org/xla/pjrt) gives each platform a common interface through a _plugin_. The plugin provides
+a client that manages devices, buffers, and compiled programs. You decide when to submit work and when to wait for it.
 
-This crate provides high-level Rust bindings for [PJRT](https://openxla.org/xla/pjrt), the runtime interface used by
-XLA backends (e.g., CPU, GPU, TPU, etc.). It wraps the PJRT C API exposed by `ryft-xla-sys` with ownership-aware Rust
-types for PJRT plugins, clients, devices, memory spaces, buffers, program compilation and execution, distributed
-runtime coordination, and various PJRT extensions (e.g., layouts, shardings, FFI, profiler, etc.). `ryft-pjrt` is the
-primary crate to use when writing Rust code against PJRT in this repository. It is built on top of `ryft-xla-sys`,
-which contains the low-level bindings and native artifact building and/or downloading.
+## Example
 
-Note that this crate forwards the following feature flags directly to `ryft-xla-sys`: `cuda-12`, `cuda-13`, `rocm-10`,
-`tpu`, `neuron`, `metal`, and `mps`. For information on what those flags represent and guidance on how to use them,
-refer to [`crates/ryft-xla-sys/README.md`](../ryft-xla-sys/README.md).
+The [MLIR example][mlir-example] builds a function that squares three samples at a time. Here we'll compile it for the
+CPU and check that `[-2, 0, 3]` produces `[4, 0, 9]`. The program below includes the whole function, so you can run it
+independently.
 
-## Introduction
-
-The following is an example for how you can load the built-in CPU PJRT plugin, create a PJRT client for it, and then
-log information about all devices that are _addressable_ by that client:
+The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::pjrt`. The first build may download the
+[native library][xla-sys-example], which includes the CPU plugin.
 
 ```rust
-use ryft_pjrt::{load_cpu_plugin, ClientOptions};
+use ryft::pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
+use ryft::pjrt::{BufferType, ClientOptions, Error, ExecutionDeviceInputs, ExecutionInput, Program, load_cpu_plugin};
 
-fn main() {
+fn main() -> Result<(), Error> {
     let plugin = load_cpu_plugin()?;
+    plugin.initialize()?;
     let client = plugin.client(ClientOptions::default())?;
-    println!("Platform Name: {}", client.platform_name()?);
-    println!("Platform version: {}", client.platform_version()?);
-    println!("PJRT API Version: {}", client.version());
-    println!("Devices:");
-    for device in client.addressable_devices()? {
-        println!("  - Device {} ({})", device.id()?, device.kind()?);
-    }
-}
-```
 
-At a high-level, a typical workflow for working with `ryft-pjrt` looks as follows:
-
-1. **Load a Plugin:** Load the built-in CPU plugin using `load_cpu_plugin()` or, depending on the feature
-   flags you have enabled, accelerator-specific plugins using `load_cuda_12_plugin()`, `load_cuda_13_plugin()`,
-   `load_rocm_10_plugin()`, `load_tpu_plugin()`, `load_neuron_plugin()`, `load_metal_plugin()`, and `load_mps_plugin()`.
-   You can also load a third-party plugin by using `load_plugin(path)` and providing a path to the relevant shared
-   library.
-2. **Create a Client:** Create a single-host client using `plugin.client(options)` and a multi-host client using
-   `plugin.client_with_key_value_store(options, store)`. In order to use the latter properly, you will also need
-   to leverage `plugin.distributed_runtime_service(..)`, `plugin.distributed_runtime_client(..)`,
-   `DistributedKeyValueStore::new(..)`, and `client.update_global_process_information(..)`.
-3. **Manage Buffers:** Create buffers using multiple APIs like `client.buffer(..)`, `client.borrowed_buffer(..)`,
-   `client.borrowed_mut_buffer(..)`, etc. There are also multiple APIs for managing data transfers between memory
-   spaces, between devices, and between hosts.
-4. **Compile & Execute Programs:** Use `client.compile(..)` to compile [StableHLO](https://openxla.org/stablehlo) and
-   HLO programs that you can then execute with `executable.execute(..)`. You can also use the
-   [`ryft-mlir`](../ryft-mlir) crate for safe Rust wrappers for building [MLIR](https://mlir.llvm.org/) programs
-   (including support for the StableHLO dialect). Note that execution in PJRT is asynchronous.
-
-The following is an example that shows how you can compile and execute a simple StableHLO program:
-
-```rust
-use std::sync::Arc;
-
-use ryft_pjrt::protos::*;
-use ryft_pjrt::*;
-
-fn main() {
-    let plugin = load_cpu_plugin()?;
-    let client = plugin.client(ClientOptions::default())?;
-    let program = Program::Mlir {
-        bytecode: br#"
-            module {
-              func.func @main(%arg0: tensor<2x1xi32>, %arg1: tensor<2x1xi32>) -> tensor<2x1xi32> {
-                %0 = stablehlo.add %arg0, %arg1 : tensor<2x1xi32>
-                return %0 : tensor<2x1xi32>
-              }
-            }
-        "#
-            .to_vec(),
-    };
+    let module = r#"
+        module {
+          func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+            %0 = stablehlo.multiply %arg0, %arg0 : tensor<3xf32>
+            return %0 : tensor<3xf32>
+          }
+        }
+    "#;
+    let program = Program::Mlir { bytecode: module.as_bytes().to_vec() };
     let options = CompilationOptions {
         executable_build_options: Some(ExecutableCompilationOptions {
             device_ordinal: -1,
@@ -93,85 +47,135 @@ fn main() {
             partition_count: 1,
             ..Default::default()
         }),
-        matrix_unit_operand_precision: Precision::Default as i32,
         ..Default::default()
     };
     let executable = client.compile(&program, &options)?;
     let device = executable.addressable_devices()?[0].clone();
 
-    let lhs = [7i32.to_ne_bytes(), (-1i32).to_ne_bytes()].concat();
-    let rhs = [35i32.to_ne_bytes(), (-41i32).to_ne_bytes()].concat();
-    let lhs_buffer = client.buffer(&lhs, BufferType::I32, &[2, 1], None, device.clone(), None)?;
-    let rhs_buffer = client.buffer(&rhs, BufferType::I32, &[2, 1], None, device, None)?;
-    let inputs = ExecutionDeviceInputs {
-        inputs: &[
-            ExecutionInput { buffer: Arc::new(lhs_buffer), donatable: false },
-            ExecutionInput { buffer: Arc::new(rhs_buffer), donatable: false },
-        ],
-        ..Default::default()
-    };
+    let bytes = [-2.0f32, 0.0, 3.0].map(f32::to_ne_bytes).concat();
+    let buffer = client.buffer(bytes.as_slice(), BufferType::F32, [3], None, device, None)?;
+    let inputs = [ExecutionInput::from(buffer)];
+    let device_inputs = vec![ExecutionDeviceInputs::from(&inputs[..])];
+    let execution = executable.execute(device_inputs, Vec::new(), 0, None, None, None, None, &[])?;
+    let outputs = execution.block_until_ready()?;
 
-    let mut outputs = executable.execute(vec![inputs], 0, None, None, None, None)?;
-    let mut outputs = outputs.remove(0);
-    outputs.done.r#await()?;
+    let squares = &outputs[0].outputs[0];
+    assert_eq!(squares.dimensions()?, &[3]);
+    assert_eq!(squares.element_type()?, BufferType::F32);
+    let copy = squares.copy_to_host(None)?;
+    assert_eq!(copy.r#await()?, [4.0f32, 0.0, 9.0].map(f32::to_ne_bytes).concat());
 
-    let result = outputs.outputs.remove(0).copy_to_host(None)?.r#await()?;
-    println!("{result:?}");
+    Ok(())
 }
 ```
 
-## Roadmap / TODOs
+`client.compile` turns the program into a _loaded executable_ that you can run repeatedly. `executable.execute` submits
+one recording and returns an `Execution`. The two waits answer different questions. Did the whole execution succeed?
+Have the bytes of its result reached the host?
 
-- [ ] Do we need to add `#[inline]` for small public functions?
-- [ ] There are a few places where we cast `&[u64]` to `&[i64]` (e.g., when passing dimension arrays to the C API).
-  These are not safe and we should be using a safe conversion from `u64` to `i64` ideally. However, in many cases that
-  requires allocating a new array/vector. Can we instead just make a pass to check that the cast is safe for those cases
-  and return an `Error` if it is not? There may also be more such unsafe conversions.
-- [ ] Can we detect if CUDA, ROCm, etc., is available on the current platform and auto-enable the corresponding
-  features by default, if any of these frameworks are available?
-- [ ] Cache extension lookups on first access so `Api::*_extension` methods avoid repeated linked-list traversal.
-  The importance of this TODO item depends heavily on how extensively we need to rely on repeated invocations of
-  PJRT extension functions, since each of those calls will require a traversal of that linked list.
-- [ ] Make the `compute_capability` attribute first class for PJRT GPU plugins and update `triton.rs` to use it.
-- Support all known PJRT extensions:
-    - CPU Plugin:
-        - [x] FFI
-        - [x] Layouts
-        - [x] Memory Descriptions
-        - [x] Shardings
-    - GPU Plugin:
-        - [x] Cross-Host Transfers
-        - [x] GPU Custom Call
-        - [ ] Custom Partitioner
-        - [x] FFI
-        - [x] Layouts
-        - [x] Memory Descriptions
-        - [x] Profiler
-        - [x] Shardings
-        - [x] Stream
-        - [x] Triton
-    - TPU Plugin:
-        - [x] FFI
-        - [x] Layouts
-        - [x] Memory Descriptions
-        - [x] Shardings
-        - [ ] Callbacks
-        - [ ] TPU Topology
-        - [ ] TPU Executable
-        - [ ] Megascale
-        - [ ] Collectives
-        - [ ] Multi-Slice
-    - Extensions that do not appear to be implemented for any PJRT plugins provided by Google:
-        - [x] Executable Metadata
-        - [x] Host Allocator
-        - [ ] Phase Compile
-        - [x] ABI Version
+## How a Program Runs
+
+### Compiling for a Device
+
+[`load_cpu_plugin`][plugins] selects the CPU implementation. Calling `initialize()?` explicitly lets you handle
+initialization errors. Otherwise, the plugin initializes on first use and panics if that fails. The [client][clients]
+that the plugin creates handles both compilation and memory allocation.
+
+The CPU plugin accepts MLIR text in the `bytecode` field of [`Program::Mlir`][programs]. If you build a module with
+`ryft::mlir`, you can pass `module.as_operation()?.bytecode()` directly. Each plugin determines which program formats
+and dialects it accepts.
+
+One replica and one partition put the entire computation on one device. `device_ordinal: -1` leaves the choice to
+the compiler. We ask the executable which devices it can use so that we can put the input in the right place. An
+_addressable_ device is one this process can issue commands to. A client in a distributed job may know about other
+devices, too.
+
+### Matching Inputs to the Executable
+
+The program declares one argument of type `tensor<3xf32>`. [`client.buffer`][buffers] describes the same vector to the
+runtime with `BufferType::F32`, shape `[3]`, and twelve bytes in native byte order. The two `None` arguments select
+dense layouts for the host and the device. Passing `device` selects its default [memory][memories]. A shape of `[1, 3]`
+would require the same twelve bytes but describe a matrix, so it would no longer match the function's argument.
+
+`ExecutionInput::from(buffer)` keeps the buffer in a shared handle and leaves donation disabled. Donation lets the
+runtime reuse input storage for an output when the caller gives up the input. `ExecutionDeviceInputs` groups all the
+inputs for one device. The result has the same two levels of indexing. `outputs[0].outputs[0]` is the first result on
+the first device, a buffer holding all three squares.
+
+### When Is the Work Complete?
+
+| What you need            | What to use                      | What you get on success                       |
+|--------------------------|----------------------------------|-----------------------------------------------|
+| Inputs for more work     | `execution.into_parts()`         | Pending outputs and the execution fence.      |
+| Readiness of one buffer  | `buffer.ready()?`                | An event for that buffer.                     |
+| Completion of the launch | `execution.block_until_ready()?` | Outputs after all devices and effects finish. |
+| A copy in host memory    | `copy.r#await()?`                | The bytes of the result.                      |
+
+You can feed pending outputs to another executable. PJRT orders the dependent work on the device. The
+[execution fence][programs] reports errors from the entire launch, including work that produces no output buffer.
+The example waits for the launch before starting the copy so that each step can report its own error.
+
+`copy_to_host(None)` preserves the buffer's layout and returns an [event][events] for a transfer that has already
+started. Use `copy.r#await()?` to block the calling thread or `copy.await?` in an asynchronous function. If you drop
+the event, Ryft keeps the destination alive while PJRT can still write to it.
+
+Try replacing `stablehlo.multiply` with `stablehlo.add` and expecting `[-4, 0, 6]`. The program changes, so you need to
+compile it again. To square a new recording of the same type, reuse `executable` with new input data.
+
+### Reusing Host Memory
+
+With the `&[u8]` slice in the example, PJRT finishes reading the source before `client.buffer` returns. You can reuse
+that storage immediately even if the device buffer is still pending. Always supply enough storage for the shape, type,
+and byte strides you specify.
+
+Pass an `Arc<[u8]>` to let Ryft keep the source alive until the transfer finishes. With `borrowed_buffer` or
+`borrowed_mut_buffer`, a CPU buffer can share the original allocation for its lifetime. For the return trip,
+`copy_to_host_buffer` lets you supply a reusable destination.
+
+## Using Another Plugin
+
+Enable the plugin's [Cargo feature on `ryft`][ryft-manifest] and change the loader in both the import and the call.
+For example, enable `cuda-13` and replace `load_cpu_plugin` with `load_cuda_13_plugin`. Ryft forwards `cuda-12`,
+`cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` to [`ryft-xla-sys`][xla-sys-dependencies], which locates the
+plugin at build time. Use `ryft::pjrt::load_plugin` with the path of a trusted shared library for another PJRT
+implementation.
+
+[Extensions][extensions] depend on the loaded plugin. For example, check `client.layouts_extension()` to find out
+whether the plugin exposes memory layouts. A missing extension returns `Error::Unimplemented`. For calls through the
+base API, [`Error::MissingFunction`][errors] means the plugin had no entry point for the call. The plugin can also
+accept the call and report `Error::Unimplemented`.
+
+## Further Examples
+
+- [StableHLO matrix multiplication][stablehlo-matmul] compiles a module with `client.compile`, passes two buffers to the
+  executable, waits for completion, and checks the output.
+- The [buffer tests][buffers] show how to supply a host destination and how to share a host allocation with a CPU
+  buffer.
+- The [distributed runtime examples][distributed] show how processes coordinate through a service and a key-value store.
+  [`client_with_key_value_store`][plugins] connects a PJRT client to that store.
+
+[buffers]: https://docs.rs/crate/ryft-pjrt/latest/source/src/buffers.rs
+[clients]: https://docs.rs/crate/ryft-pjrt/latest/source/src/clients.rs
+[distributed]: https://docs.rs/crate/ryft-pjrt/latest/source/src/distributed.rs
+[errors]: https://docs.rs/crate/ryft-pjrt/latest/source/src/errors.rs
+[events]: https://docs.rs/crate/ryft-pjrt/latest/source/src/events.rs
+[extensions]: https://docs.rs/crate/ryft-pjrt/latest/source/src/extensions/
+[memories]: https://docs.rs/crate/ryft-pjrt/latest/source/src/memories.rs
+[mlir-example]: https://crates.io/crates/ryft-mlir#example
+[plugins]: https://docs.rs/crate/ryft-pjrt/latest/source/src/plugins.rs
+[programs]: https://docs.rs/crate/ryft-pjrt/latest/source/src/programs.rs
+[ryft]: https://crates.io/crates/ryft
+[ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
+[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
+[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
+[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

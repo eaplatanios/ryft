@@ -32,8 +32,9 @@ moves to the host.
 
 ### Give each fact one home
 
-- **README.** Teach one useful task and the crate's central idea. A reader on GitHub or crates.io can complete
-  the example without opening the book. Link to the next example and the defining API.
+- **README.** Teach the crate's central idea through a useful task. For a collection of independent tools, teach
+  one task per tool or related group. A reader on GitHub or crates.io can complete each example without opening
+  the book. Link to the next example and the defining API.
 - **Guide.** Teach a task across modules or crates. Compare alternatives, explain a failure and show how to
   recover. Cross-link the relevant API contract and one next task.
 - **Rustdoc.** Own signatures, defaults, errors, invariants, feature conditions, ownership and safety. Use module
@@ -113,6 +114,12 @@ explanation and Further Examples, or link to its authoritative home. Preserve ex
 Keep navigation lists, feature inventories and crate maps off the path to the first program. For a command-line
 tool, show a complete command with an observable outcome.
 
+When readers need to choose among distinct tools, open with a short comparison that links to each example.
+Use a heading for each tool or related group in place of a single `## Example` section. State shared dependencies
+once, then give each group a self-contained example followed by an explanation of how it works. In the
+[macros README](crates/ryft-macros/README.md), the parameter derives work together on one layer. The two
+operation macros answer different questions, so each gets its own example within Operations.
+
 ### A worked README outline for `ryft-optimizers`
 
 Open with “An optimizer turns gradients into changes to a model's parameters. Ryft returns those changes
@@ -154,7 +161,7 @@ start with either one.
 |---|---|---|
 | [`ryft`](README.md) | Train the [XOR model](#3-the-first-training-example) with built-in arrays and Adam. Check all four signs and values. | Trace shapes, gradients and one update. Link to the XLA variant, the larger MLP and the extension map. |
 | [`ryft-core`](crates/ryft-core/README.md) | Evaluate, trace, differentiate and batch one sum of squares. Check the replay on a new vector and the gradient against `2x`. | Explain how capability bounds let arrays and tracers use the same function. Compare reducing a matrix directly with mapping over its rows. |
-| [`ryft-macros`](crates/ryft-macros/README.md) | Derive `Parameterized` on a two-field layer via `ryft` and inspect its leaf paths. | Show which traversal the derive supplies and how the same structure holds gradients. Link to [operation and kernel macros](crates/ryft-macros/src/lib.rs). |
+| [`ryft-macros`](crates/ryft-macros/README.md) | Introduce the [seven macros](crates/ryft-macros/src/lib.rs) by input and purpose. Group examples under Parameters, Operations, Kernels, Documentation and Sources. | Explain how Ryft preserves the layer's structure in its gradients, forwards operations and projects capabilities. Check both kernel entry points, the rendered diagram and which edits change the digest. |
 | [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/cutile_kernel.rs) and [paged attention](crates/ryft/examples/paged_decode.rs). |
 | [`ryft-xla`](crates/ryft-xla/README.md) | Place three recordings on the CPU and run `energy` through one dispatcher. Change the data, then the shape. Check energies, hits and misses. | Follow the array and the [compiled function](crates/ryft-xla/src/compilation/mod.rs) to the same device. Explain placement, lowering, specialization, session caching and readback. |
 | [`ryft-optimizers`](crates/ryft-optimizers/README.md) | Minimize the existing quadratic with AdamW and check how close both parameters get to three. | Follow gradient, update, parameters and optimizer state through one step. Link to [schedules](crates/ryft-optimizers/src/schedules.rs) and the training loop. |

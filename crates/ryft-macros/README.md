@@ -9,93 +9,304 @@
   </picture>
 </h1>
 
-<p align="center">
-  Procedural macros for the Ryft library
-</p>
+`ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
+parameters, extend the operations Ryft supports, and write portable kernels. Two more macros render diagrams in rustdoc
+and track changes to compiler sources.
 
-This crate currently provides three derive macros that are aimed at improving ergonomics for the `ryft` library:
+| Macro                                     | Input             | What it does                                       |
+|-------------------------------------------|-------------------|----------------------------------------------------|
+| [`#[derive(Parameter)]`](#parameters)     | A struct or enum  | Treats each value as one leaf.                     |
+| [`#[derive(Parameterized)]`](#parameters) | A struct or enum  | Lets Ryft visit and replace its parameters.        |
+| [`#[derive(Operation)]`](#operations)     | An operation enum | Forwards calls to the active variant's operation.  |
+| [`#[capability]`](#capabilities)          | A trait           | Checks the trait and can delegate to member types. |
+| [`#[kernel]`](#kernels)                   | A Rust function   | Builds a callable kernel and a kernel definition.  |
+| [`#[mermaid]`](#documentation)            | A documented item | Renders Mermaid diagrams in rustdoc.               |
+| [`sources_sha256!`](#sources)             | Files and strings | Computes a SHA-256 digest at compile time.         |
 
-- **`#[derive(Operation)]`:** Generates the base operation, interpretation, and partial-evaluation dispatchers
-  for an operation enum. Optional payload-delegating identity (`PartialEq`, `Eq`, and `Hash`), reference discharge,
-  batching, differentiation, and transposition dispatchers can be generated with `#[ryft(dispatch(...))]`.
+The only dependency is `ryft`. Run `cargo add ryft --no-default-features` in a Cargo project to try these examples
+without XLA. Each program stands on its own. Put it in `src/main.rs` and run `cargo run`. The
+[documentation example](#documentation) uses `src/lib.rs` and `cargo doc` instead.
 
-- **`#[derive(Parameter)]`:** Implements the marker trait `Parameter` for the annotated type. This is mainly
-  a convenience macro for leaf parameter types. It can be applied to Rust containers supported by derive macros
-  (e.g., structs and enums).
+## Parameters
 
-- **`#[derive(Parameterized)]`:** Generates `Parameterized<P>` implementations for user-defined structs and enums:
-    - Exactly one generic type parameter must be bounded by `Parameter` (as `Parameter` or `ryft::Parameter`).
-    - The parameter type cannot have additional bounds beyond `Parameter`.
-    - Unions are not supported.
-    - Parameter fields must be owned: references and pointers to the parameter type are rejected.
-    - The only supported container attribute is `#[ryft(crate = "...")]`, used to override the `ryft` crate path.
-    - `#[ryft(...)]` is only valid at the container level and not on fields or variants, for example.
-
-  The derive macro composes with `Parameterized` implementations from `ryft-core`, including:
-
-    - `P: Parameter` (leaf parameters),
-    - `PhantomData<P>`,
-    - tuples where all elements are `Parameterized` (arity 1 through 12),
-    - arrays `[V; N]` where `V: Parameterized<P>`, and
-    - `Vec<V>` where `V: Parameterized<P>`.
-
-  For tuple handling, mixed tuples (e.g., `(P, usize)`) are supported when nested inside a derived struct/enum field.
-  However, standalone mixed tuples inside generic containers (e.g., `Vec<(P, usize)>`) are currently not supported.
-
-## Examples
-
-### `Operation`
-
-`Operation` can be derived for an enum whose variants each wrap one concrete operation payload. The generated enum
-delegates the operation interface to the active payload and provides conversions from each payload type:
+A layer computes `y = wx + b`. Suppose you store each coefficient as an integer and a scale factor. How do you convert
+the two coefficients to arrays, differentiate the layer, and tell which gradient belongs to which coefficient?
 
 ```rust
-use ryft::*;
+use ryft::{Array, Parameter, Parameterized, ProgramError, differentiate_at};
+
+#[derive(Parameter)]
+struct Quantized {
+    value: i8,
+    scale: f32,
+}
+
+#[derive(Clone, Parameterized)]
+struct Layer<P: Parameter> {
+    weight: P,
+    bias: P,
+}
+
+fn main() -> Result<(), ProgramError> {
+    let weight = Quantized { value: 8, scale: 0.25 };
+    let bias = Quantized { value: 2, scale: 0.5 };
+    let stored = Layer { weight, bias };
+
+    // Each (value, scale) pair is one leaf.
+    let paths = stored.parameter_paths().map(|path| path.to_string()).collect::<Vec<_>>();
+    assert_eq!(paths, ["$.weight", "$.bias"]);
+
+    // Convert each coefficient to a scalar array. w = 8 × 0.25 = 2 and b = 2 × 0.5 = 1.
+    let layer = stored.try_map_parameters(|p| Array::scalar(f32::from(p.value) * p.scale))?;
+    let x = Array::scalar(3.0f32)?;
+
+    // Differentiate y = wx + b with respect to the layer, holding x fixed.
+    let (y, gradients) = differentiate_at(layer)
+        .with_captures(x)
+        .value_and_gradient(|layer, x| Ok(layer.weight * x + layer.bias))?;
+
+    // y = 2 × 3 + 1 = 7, ∂y/∂w = x = 3, and ∂y/∂b = 1.
+    assert_eq!(y.elements::<f32>()?, vec![7.0]);
+    assert_eq!(gradients.weight.elements::<f32>()?, vec![3.0]);
+    assert_eq!(gradients.bias.elements::<f32>()?, vec![1.0]);
+    Ok(())
+}
+```
+
+### From Stored Coefficients to Gradients
+
+[`#[derive(Parameter)]`][parameter] marks `Quantized` as a single _leaf_. Ryft passes the whole pair to the conversion
+function, so it can multiply the integer by its scale. An `Array` is also a single leaf, regardless of how many elements
+it contains.
+
+[`#[derive(Parameterized)]`][parameterized] describes the _structure_ around the leaves. The generated
+[`Parameterized<P>`][parameters] implementation visits `weight` and `bias` in declaration order. It can also rebuild
+a `Layer` with a new leaf type. That lets `try_map_parameters` turn a `Layer<Quantized>` into a `Layer<Array>`.
+
+`differentiate_at(layer)` uses the same structure to substitute tracers for the arrays and to put each derivative back
+in its field. The input `x` stays fixed because `with_captures(x)` supplies it separately.
+
+| Path       | Stored coefficient | Value in `layer` | Derivative  | Value in `gradients` |
+|------------|--------------------|------------------|-------------|----------------------|
+| `$.weight` | `8 × 0.25`         | `w = 2`          | `∂y/∂w = x` | `3`                  |
+| `$.bias`   | `2 × 0.5`          | `b = 1`          | `∂y/∂b = 1` | `1`                  |
+
+Change `x` to `4` and the output becomes `9`. The weight gradient becomes `4`, while the bias gradient stays at `1`.
+
+### Nested Parameters
+
+In a model with a `layers: Vec<Layer<P>>` field, the path to the first weight is `$.layers[0].weight`. The `$` denotes
+the whole model. Use `named_parameters()` to visit paths and values together. `parameter_structure()` keeps metadata
+such as a layer name and replaces each leaf with a placeholder. For an enum it preserves the active variant.
+
+The derive requires exactly one type parameter with the `Parameter` bound. The container must own its parameters,
+and the structure with placeholders must implement `Clone`. If you rename the `ryft` dependency to `my_ryft`, put
+`#[ryft(crate = "my_ryft")]` on the struct or enum to change the path used by the generated code.
+
+The [parameter documentation][parameters] covers supported containers and their bounds. For example, a field of type
+`(P, usize)` can mix a parameter with metadata. Inside `Vec<(P, usize)>`, the tuple itself would need to implement
+`Parameterized<P>`. A derived struct with a named field for each part works in that case.
+
+## Operations
+
+An operation describes an instruction in a program. A capability describes what you can ask a value to do.
+Ryft uses different macros for these two parts of its API.
+
+### Operation Families
+
+A program can create a zero from an array type or a constant from a stored value. Wrap both instructions in an enum
+so you can store them in one sequence and ask each for its name.
+
+```rust
+use ryft::{Array, ArrayType, ConstantOperation, Operation, ProgramError, Typed, Value, ZeroOperation};
 
 #[derive(Clone, Debug, Operation)]
-enum BackendOperation<V: Value<Type = DataType>> {
-    Zero(ZeroOperation<DataType>),
+#[ryft(dispatch(partial_evaluation, batching))]
+enum BackendOperation<V: Value<Type = ArrayType>> {
+    Zero(ZeroOperation<ArrayType>),
     Constant(ConstantOperation<V>),
 }
-```
 
-Optional dispatchers can be generated with
-`#[ryft(dispatch(identity, access(R), discharge, partial_evaluation, batching, differentiation, transposition))]`, as
-described above. Heterogeneous operation families whose stored constants belong to a member universe declare their
-operation and constant types explicitly, together with their member universes:
+fn main() -> Result<(), ProgramError> {
+    let value = Array::scalar(3.0f32)?;
+    let zero = ZeroOperation::new(value.r#type().into_owned());
+    let constant = ConstantOperation::new(value);
 
-```rust,ignore
-#[derive(Clone, Debug, Operation)]
-#[ryft(
-    type(ArrayIrType),
-    constant(ArrayIrValue<A>),
-    members(ArrayType, structural(DimensionType)),
-    dispatch(identity, batching, differentiation, transposition),
-)]
-enum HeterogeneousOperation<A: Value<Type = ArrayType>> {
-    #[ryft(projected(ArrayType))]
-    Array(ArrayOperation<A>),
-
-    #[ryft(projected(DimensionType, structural))]
-    Dimension(DimensionOperation<DimensionValue>),
+    let operations = [BackendOperation::from(zero), BackendOperation::from(constant)];
+    assert_eq!(operations.map(|op| op.name()), ["zero", "constant"]);
+    Ok(())
 }
 ```
 
-### `Parameter` and `Parameterized`
+[`#[derive(Operation)]`][operation] generates a `From` conversion for each payload and forwards `name()` to the
+operation inside the active variant. Both instructions produce a scalar of type `f32` here. `ZeroOperation` needs
+only the `ArrayType` to construct it, while `ConstantOperation` keeps the value `3`.
+
+The derive also generates dispatch for interpretation. The `dispatch` attribute adds partial evaluation and batching.
+Each operation supplies its own rules for these transformations.
+
+### Capabilities
+
+An `ArrayIrValue` can hold an array, a dimension, or a reference. Implement `double` once for arrays and let
+Ryft use it when an `ArrayIrValue` holds an array.
 
 ```rust
-use ryft::*;
+use ryft::{Array, ArrayIrType, ArrayIrValue, ArrayType, Capability, ProgramError, capability};
 
-#[derive(Parameter, Clone, Copy)]
-struct Weight(f32);
+#[capability(projection(ArrayIrType => ArrayType))]
+trait Double<T = <Self as Capability>::Universe>: Capability + Sized {
+    fn double(&self) -> Result<Self, ProgramError>;
+}
 
-#[derive(Parameterized, Clone)]
-struct Layer<P: Parameter> {
-    weights: Vec<P>,
-    bias: P,
-    metadata: (usize, usize),
+impl Double<ArrayType> for Array {
+    fn double(&self) -> Result<Self, ProgramError> {
+        Ok(self.clone() + self.clone())
+    }
+}
+
+fn main() -> Result<(), ProgramError> {
+    let value = ArrayIrValue::Array(Array::scalar(3.0f32)?);
+    assert_eq!(value.double()?, ArrayIrValue::Array(Array::scalar(6.0f32)?));
+    Ok(())
 }
 ```
+
+[`#[capability]`][capability] checks the trait declaration. The type parameter `T` defaults to the kind of value the
+trait operates on, which Ryft calls its _universe_. This lets Rust distinguish the implementation for `ArrayType` from
+the one for `ArrayIrType`.
+
+`projection(ArrayIrType => ArrayType)` generates the second implementation. It extracts the array, calls your `double`
+implementation, and wraps the result back in `ArrayIrValue::Array`. If the value holds a dimension, the projection fails
+and `double()` returns an error.
+
+## Kernels
+
+Write a kernel that squares a vector of signal samples. You can check its definition before running it on any data.
+
+```rust
+use ryft::{Array, Typed, kernel};
+
+#[kernel]
+fn square_samples(
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]])] squares: &mut Array,
+) {
+    let values = samples.load();
+    squares.store(values * values);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = Array::vector(vec![-2.0f32, 1.0, 3.0])?;
+
+    // Build and verify the kernel using only the input type.
+    let definition = square_samples::definition(&samples.r#type())?;
+    definition.verify()?;
+
+    // Run it on the actual samples.
+    let squares = square_samples(&samples)?;
+    assert_eq!(squares.elements::<f32>()?, vec![4.0, 1.0, 9.0]);
+    Ok(())
+}
+```
+
+### How the Kernel Call and Definition Work
+
+[`#[kernel]`][kernel] reads the input and output annotations and generates two entry points with the same name.
+
+- `square_samples::definition` uses the input type to determine the output shape and trace the body into a Ryft program.
+  Here one program reads and writes the entire vector. You can verify the definition and pass it to a kernel compiler
+  adapter without supplying the samples.
+- `square_samples(&samples)` builds the definition from its argument's type and runs it with the reference interpreter
+  for concrete arrays. The caller supplies only the input. The `#[output]` parameter becomes the return value on
+  success.
+
+Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
+changes the input type and the output shape.
+
+## Documentation
+
+Show how a signal's energy is computed on the rustdoc page for `energy`. Put this example in `src/lib.rs`, run
+`cargo doc --no-deps --open`, and open the function's page.
+
+```rust
+/// Returns the energy of a signal.
+///
+/// ```mermaid
+/// flowchart LR
+///     Samples --> Square[Square each sample] --> Sum[Sum the squares] --> Energy
+/// ```
+#[cfg_attr(doc, ryft::mermaid)]
+pub fn energy(samples: &[f32]) -> f32 {
+    samples.iter().map(|x| x * x).sum()
+}
+```
+
+### From a Doc Comment to a Diagram
+
+`cfg_attr(doc, ...)` applies [`#[mermaid]`][mermaid] only when building documentation. The macro turns each `mermaid`
+block in the item's doc comments into HTML and preserves the surrounding prose and other code blocks. The browser
+renders the flow from samples through squaring and summation to energy. The page first tries to load the Mermaid bundle
+that the macro copies into the local rustdoc output directory. If that fails, it tries a CDN. Removing the attribute
+leaves the diagram source visible as a code block.
+
+## Sources
+
+A kernel compiler can use a digest of its source code and the version of its intermediate representation as part
+of a cache key. This example hashes `src/main.rs` itself so you can see which edits change the key.
+
+```rust
+use ryft::sources_sha256;
+
+const REVISION: &str = sources_sha256!(include_str!("main.rs"), "ir-v1");
+
+fn main() {
+    assert_eq!(REVISION.len(), 64);
+    println!("{REVISION}");
+}
+
+#[cfg(test)]
+mod tests {
+    // Edits here leave REVISION unchanged.
+}
+```
+
+### What Changes the Digest
+
+[`sources_sha256!`][sources] resolves `include_str!` paths relative to the calling file and registers each file with the
+Rust compiler. At compile time it produces a string of 64 lowercase hexadecimal digits. The program can use the digest
+without reading the files at runtime.
+
+Run the program twice, changing only the comment inside `mod tests` between runs. The digest stays the same.
+Change `"ir-v1"` to `"ir-v2"` and it changes.
+
+The macro hashes each input in order, including its length so that file boundaries matter. It normalizes CRLF line
+endings to LF and stops at the first recognized test module in each input. Keep all production code above that module.
+Comments and whitespace in the production code count toward the digest.
+
+## Further Examples
+
+- The [multilayer perceptron][mlp] nests layers in a vector and uses an optional bias.
+- The [array operation families][families] show how `ArrayIrOperation` combines array and dimension operations.
+  [`Dot`][dot] uses a capability projection for matrix multiplication.
+- The [kernel example][kernels] divides `square_samples` into tiles and compiles it with a GPU compiler adapter.
+- The [Triton adapter][triton] hashes three source files to identify the lowering used for a compiled kernel.
+- The [macro reference][index] documents all seven macros and their supported attributes and inputs.
+
+[capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
+[dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
+[families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
+[index]: https://docs.rs/ryft-macros/latest/ryft_macros/
+[kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
+[kernels]: https://crates.io/crates/ryft-kernels#example
+[mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
+[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[operation]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Operation.html
+[parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
+[parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
+[parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
+[ryft]: https://crates.io/crates/ryft
+[sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
+[triton]: https://docs.rs/crate/ryft-triton/latest/source/src/kernels/mod.rs
 
 #### License
 
