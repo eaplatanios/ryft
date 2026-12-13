@@ -12,7 +12,9 @@
 //! [`Session::builder`] allows configuring everything in detail. Clone a session wherever another handle is
 //! needed. Clones share its resources, while creating another session gives an independent cache and effect
 //! scope, even on the same client. Refer to [`RuntimeExtensions`] for how sessions configure providers and
-//! initialize the runtime extensions required by compiled programs.
+//! initialize the runtime extensions required by compiled programs. An extension can register data for an
+//! invocation with [`ExecutionResources::add_ffi_user_data`]. Its FFI handler can retrieve the data with
+//! [`FfiCallFrameExtension::session_runtime_data`].
 //!
 //! [`CompilationOptions`] supplies the execution [`DeviceMesh`], sharding overrides, donation flags, and backend
 //! compilation policies for a staged function. The session's default [`SessionCompilationOptions`] supply the
@@ -154,10 +156,10 @@ pub mod targets;
 
 pub use platforms::Platform;
 pub use runtimes::{
-    CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
-    ORDERED_IO_RUNTIME_IDENTIFIER, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions,
-    RuntimeProvider, RuntimeRequirement, encode_bounded_metadata, normalize_runtime_requirements,
-    ordered_io_runtime_provider,
+    CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, FfiCallFrameExtension,
+    MAX_RUNTIME_REQUIREMENTS_BYTES, ORDERED_IO_RUNTIME_IDENTIFIER, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError,
+    RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement, encode_bounded_metadata,
+    normalize_runtime_requirements, ordered_io_runtime_provider,
 };
 pub use targets::{Target, TargetDevice};
 

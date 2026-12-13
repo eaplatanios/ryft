@@ -116,7 +116,6 @@
 //! receivers can check their size, and the service retains records for the lifetime of the runtime launch.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -133,7 +132,6 @@ use ryft_kernels::{
     VerifiedKernel,
 };
 use ryft_pjrt::Error as PjrtError;
-use ryft_pjrt::extensions::ffi::{FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionContext, FfiTypeId};
 
 use crate::{CompilationOptions, Type};
 
@@ -702,53 +700,6 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Looks up the invocation context and its session-owned runtime data for a platform kernel handler. The pointer
-/// is borrowed from the submitting runtime through the invocation's completion. A consumer may interpret it only
-/// as the type its provider registered with `type_id`.
-///
-/// # Errors
-///
-/// Returns [`FfiError::InvalidArgument`] if a direct invocation does not supply the runtime required by `owner`.
-pub fn kernel_runtime_data<'o>(
-    frame: &FfiCallFrame<'o>,
-    type_id: FfiTypeId,
-    owner: &str,
-) -> Result<(FfiExecutionContext<'o>, *mut c_void), FfiError> {
-    let missing = || FfiError::invalid_argument(format!("missing session {owner} runtime"));
-    let context = frame.context().map_err(|_| missing())?;
-    let data = context.user_data(type_id).map_err(|_| missing())?.data;
-    if data.is_null() {
-        return Err(missing());
-    }
-    Ok((context, data))
-}
-
-/// Checks the element type and dimensions of a live FFI buffer against a compiler's static buffer signature.
-///
-/// # Errors
-///
-/// Returns [`FfiError::InvalidArgument`] naming `owner` when the element type or any dimension differs.
-pub fn validate_kernel_buffer(
-    buffer: &FfiBuffer<'_>,
-    element_type: FfiBufferType,
-    dimensions: &[usize],
-    owner: &str,
-) -> Result<(), FfiError> {
-    if buffer.element_type() != element_type
-        || buffer.rank() != dimensions.len()
-        || buffer
-            .dimensions()
-            .iter()
-            .zip(dimensions)
-            .any(|(&actual, &expected)| usize::try_from(actual) != Ok(expected))
-    {
-        return Err(FfiError::invalid_argument(format!(
-            "{owner} buffer differs from its declared element type or shape",
-        )));
-    }
-    Ok(())
-}
-
 /// Returns the custom call for `operation` adapted to the placement of `input_types`.
 ///
 /// The output of a read-write parameter is the storage of its input, and a custom call requires an aliased output to
@@ -944,11 +895,10 @@ pub(crate) mod tests {
     use std::convert::Infallible;
     use std::error::Error as StandardError;
     use std::io;
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, CustomCallBatching, CustomCallUnrolling, DataType,
         DimensionBounds, DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, Layout, MeshAxis,
@@ -960,14 +910,8 @@ pub(crate) mod tests {
         KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelOperation as PortableKernelOperation,
         KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
     };
-    use ryft_pjrt::extensions::ffi::{
-        FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
-    };
-    use ryft_pjrt::{ExecutionDeviceInputs, Program as PjrtProgram};
-    use ryft_xla_sys::bindings::XLA_FFI_GetApi;
 
-    use crate::sessions::runtimes::execution_context_options;
-    use crate::tests::{cpu_client, ffi_buffer, hash_of, test_compilation_options};
+    use crate::tests::hash_of;
     use crate::{Constant, Error, LoweringOptions, Operation, ProgramLoweringExtension};
 
     use super::*;
@@ -2071,145 +2015,6 @@ pub(crate) mod tests {
                 Err(KernelCallError::Invalid { message: "fixture kernel requires static device array buffers".into() }),
             );
         }
-    }
-
-    #[test]
-    fn test_kernel_runtime_data() {
-        // SAFETY: The empty frame contains only integers and pointers and has no execution context.
-        let mut frame: XLA_FFI_CallFrame = unsafe { std::mem::zeroed() };
-        frame.struct_size = size_of::<XLA_FFI_CallFrame>();
-        // SAFETY: The linked CPU runtime owns this static API table.
-        frame.api = unsafe { XLA_FFI_GetApi().cast() };
-        // SAFETY: The frame and API remain live for the lookup.
-        let frame = unsafe { FfiCallFrame::from_c_api(&mut frame) }.unwrap();
-        assert!(matches!(
-            kernel_runtime_data(&frame, FfiTypeId::UNKNOWN, "test"),
-            Err(FfiError::InvalidArgument { message, .. }) if message == "missing session test runtime",
-        ));
-
-        // Execute a real CPU custom call carrying FFI user data to verify both the success path and null-pointer
-        // rejection.
-        const TARGET: &str = "ryft.tests.kernel_runtime_data";
-        const RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::new(0x5259_4654_0000_0099);
-        static OBSERVED: AtomicUsize = AtomicUsize::new(0);
-        static REGISTRATION: OnceLock<()> = OnceLock::new();
-
-        /// Reads the runtime value while the submitting test still owns the execution context.
-        unsafe extern "C" fn runtime_data_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
-            // SAFETY: XLA owns `call_frame` for the duration of this handler invocation.
-            unsafe {
-                FfiHandler::dispatch(call_frame, FfiTypeId::UNKNOWN, |frame| {
-                    if frame.stage() != FfiExecutionStage::Execution {
-                        return Ok(());
-                    }
-                    let (_context, pointer) = kernel_runtime_data(frame, RUNTIME_TYPE_ID, "test")?;
-                    // SAFETY: The test registers a pointer to a live `usize` value on the stack.
-                    let value = *(pointer as *const usize);
-                    OBSERVED.store(value, Ordering::SeqCst);
-                    Ok(())
-                })
-            }
-        }
-
-        let client = cpu_client(1);
-        REGISTRATION.get_or_init(|| {
-            client
-                .register_ffi_handler(
-                    TARGET,
-                    client.platform_name().unwrap(),
-                    FfiHandler::from(runtime_data_handler as XLA_FFI_Handler),
-                    FfiHandlerTraits::NONE,
-                )
-                .unwrap();
-        });
-        let mlir = formatdoc! {"
-            module {{
-              func.func @main() {{
-                stablehlo.custom_call @{TARGET}() {{api_version = 4 : i32, has_side_effect = true}} : () -> ()
-                return
-              }}
-            }}
-        "};
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: mlir.into_bytes() }, &test_compilation_options(client, None))
-            .unwrap();
-
-        // Valid non-null user data succeeds and exposes the registered pointer.
-        let mut payload = 12345usize;
-        let context = client.execution_context().unwrap();
-        // SAFETY: `payload` stays alive until `execution` completes below.
-        unsafe {
-            context
-                .add_ffi_user_data(FfiUserData::new(RUNTIME_TYPE_ID, (&mut payload as *mut usize).cast()))
-                .unwrap();
-        }
-        let custom_options = execution_context_options();
-        let execution = executable
-            .execute(
-                vec![ExecutionDeviceInputs::default()],
-                vec![],
-                0,
-                Some(context),
-                None,
-                None,
-                None,
-                &custom_options,
-            )
-            .unwrap();
-        execution.block_until_ready().unwrap();
-        assert_eq!(OBSERVED.load(Ordering::SeqCst), 12345);
-
-        // A registered null user data pointer is rejected with the missing-runtime diagnostic.
-        let null_context = client.execution_context().unwrap();
-        // SAFETY: Registering a null pointer exercises the null check in `kernel_runtime_data` without dereferencing.
-        unsafe {
-            null_context.add_ffi_user_data(FfiUserData::new(RUNTIME_TYPE_ID, std::ptr::null_mut())).unwrap();
-        }
-        let error = executable
-            .execute(
-                vec![ExecutionDeviceInputs::default()],
-                vec![],
-                0,
-                Some(null_context),
-                None,
-                None,
-                None,
-                &custom_options,
-            )
-            .and_then(|execution| execution.block_until_ready())
-            .map(|_| ())
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            PjrtError::InvalidArgument { message, .. } if message.contains("missing session test runtime"),
-        ));
-    }
-
-    #[test]
-    fn test_validate_kernel_buffer() {
-        let descriptor = ffi_buffer(FfiBufferType::I32, &[0; 24], &[2, 3]);
-        // SAFETY: The descriptor borrows static data and dimensions for the duration of the test.
-        let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }.unwrap();
-        assert_eq!(validate_kernel_buffer(&buffer, FfiBufferType::I32, &[2, 3], "test"), Ok(()));
-        for (element_type, shape) in
-            [(FfiBufferType::F32, &[2, 3][..]), (FfiBufferType::I32, &[3, 2]), (FfiBufferType::I32, &[2])]
-        {
-            assert!(matches!(
-                validate_kernel_buffer(&buffer, element_type, shape, "test"),
-                Err(FfiError::InvalidArgument { message, .. })
-                    if message == "test buffer differs from its declared element type or shape",
-            ));
-        }
-
-        // Negative dimensions cannot satisfy any static `usize` extent.
-        let negative_descriptor = ffi_buffer(FfiBufferType::I32, &[], &[-1, 3]);
-        // SAFETY: Only the static dimension metadata is inspected. No data is read.
-        let negative_buffer = unsafe { FfiBuffer::from_c_api(&negative_descriptor) }.unwrap();
-        assert!(matches!(
-            validate_kernel_buffer(&negative_buffer, FfiBufferType::I32, &[usize::MAX, 3], "test"),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "test buffer differs from its declared element type or shape",
-        ));
     }
 
     #[test]

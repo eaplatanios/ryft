@@ -62,9 +62,9 @@ pub use kernels::{
     DistributedKernelOptions, KernelAotBundle, KernelAotError, KernelCallError, KernelCallOperationExtension,
     KernelCompilationReport, KernelCompilerBinding, KernelCustomCallAdapter, KernelDeviceFacts, KernelExecutionFacts,
     KernelExtension, KernelOperation, KernelTarget, KernelTuner, KernelTuningBudget, KernelTuningError,
-    KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, SessionKernelTuningRunner,
-    kernel_runtime_data, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules,
-    stage_kernel_with_vjp, validate_kernel_buffer, validate_kernel_participants,
+    KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, SessionKernelTuningRunner, stage_kernel,
+    stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
+    validate_kernel_participants,
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, BoundaryInputDimension, BoundaryMapping, BoundaryOutputDimension, CompositeReplacement,
@@ -82,11 +82,11 @@ pub use operations::{
 };
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{
-    CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
-    ORDERED_IO_RUNTIME_IDENTIFIER, Platform, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension,
-    RuntimeExtensions, RuntimeProvider, RuntimeRequirement, Session, SessionBuilder, SessionError, Target,
-    TargetDevice, ThroughSession, Tracer, encode_bounded_metadata, normalize_runtime_requirements,
-    ordered_io_runtime_provider,
+    CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, FfiCallFrameExtension,
+    MAX_RUNTIME_REQUIREMENTS_BYTES, ORDERED_IO_RUNTIME_IDENTIFIER, Platform, RUNTIME_REQUIREMENTS_ATTRIBUTE,
+    RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement, Session, SessionBuilder,
+    SessionError, Target, TargetDevice, ThroughSession, Tracer, encode_bounded_metadata,
+    normalize_runtime_requirements, ordered_io_runtime_provider,
 };
 pub use tracing::{ArrayTracer, TracedProgram, trace, trace_with_context};
 pub use types::ArrayTypeExtension;
