@@ -313,7 +313,7 @@ impl KernelAotBundle {
 
         let analysis = session.analyze(&executable_function)?;
 
-        let semantic_digest = Self::semantic_digest(definition)?;
+        let semantic_digest = Self::digest(definition)?;
         let mut seen_provenance = BTreeSet::new();
         let mut provenance = Vec::new();
         for origin in definition
@@ -395,7 +395,7 @@ impl KernelAotBundle {
 
         validate_kernel_effects(&effects)?;
 
-        let semantic_digest = Self::semantic_digest(&definition)?;
+        let semantic_digest = Self::digest(&definition)?;
 
         if manifest.semantic_digest != semantic_digest || manifest.report.semantic_digest != semantic_digest {
             return Err(Self::invalid("source semantic identity mismatch"));
@@ -520,6 +520,11 @@ impl KernelAotBundle {
         })
     }
 
+    /// Computes the canonical source identity independently of its transport encoding and diagnostic provenance.
+    fn digest(definition: &KernelDefinition) -> Result<String, KernelAotError> {
+        Ok(hex::encode(Sha256::digest(definition.semantic_key().map_err(|error| Self::invalid(error.to_string()))?)))
+    }
+
     /// Computes the checksum of a bundle whose complete header is present. The magic has its own schema check.
     fn checksum(bytes: &[u8]) -> [u8; 32] {
         let mut hash = Sha256::new();
@@ -538,19 +543,23 @@ impl KernelAotBundle {
         if source.is_empty() || executable.is_empty() {
             return Err(Self::invalid("empty bundle section"));
         }
+
         let oversized = || Self::invalid("encoded JSON section exceeds the size limit");
         if source.len() > Self::MAXIMUM_JSON_BYTES {
             return Err(oversized());
         }
+
         let manifest = encode_bounded_metadata(manifest, Self::MAXIMUM_JSON_BYTES)?.ok_or_else(oversized)?;
         if manifest.is_empty() {
             return Err(Self::invalid("empty bundle section"));
         }
+
         let size = [manifest.len(), source.len(), executable.len()]
             .into_iter()
             .try_fold(Self::HEADER_BYTES, |size, length| size.checked_add(length))
             .filter(|size| *size <= Self::MAXIMUM_BYTES)
             .ok_or_else(|| Self::invalid("bundle exceeds the size limit"))?;
+
         Ok((manifest, size))
     }
 
@@ -607,11 +616,6 @@ impl KernelAotBundle {
                 Some(_) => Err(boundary_mismatch()),
             })
             .collect()
-    }
-
-    /// Computes the canonical source identity independently of its transport encoding and diagnostic provenance.
-    fn semantic_digest(definition: &KernelDefinition) -> Result<String, KernelAotError> {
-        Ok(hex::encode(Sha256::digest(definition.semantic_key().map_err(|error| Self::invalid(error.to_string()))?)))
     }
 
     /// Constructs an exact diagnostic owned by the bundle.
@@ -902,7 +906,7 @@ pub(super) mod tests {
     /// Builds a valid [`KernelCompilationReport`] for `definition` and `configuration`.
     fn report_for(definition: &KernelDefinition, configuration: &[u8]) -> KernelCompilationReport {
         KernelCompilationReport {
-            semantic_digest: KernelAotBundle::semantic_digest(definition).unwrap(),
+            semantic_digest: KernelAotBundle::digest(definition).unwrap(),
             configuration_digest: hex::encode(Sha256::digest(configuration)),
             provenance: Vec::new(),
             lowering_duration: Duration::from_millis(1),
@@ -1136,7 +1140,7 @@ pub(super) mod tests {
         assert_eq!(bundle.definition().semantic_key().unwrap(), add_one_definition.semantic_key().unwrap());
         assert_eq!(bundle.source, serde_json::to_vec(&add_one_definition).unwrap());
         let report = bundle.report();
-        assert_eq!(report.semantic_digest(), KernelAotBundle::semantic_digest(&add_one_definition).unwrap());
+        assert_eq!(report.semantic_digest(), KernelAotBundle::digest(&add_one_definition).unwrap());
         assert_eq!(report.configuration_digest(), hex::encode(Sha256::digest(add_one_binding.configuration())));
         assert_eq!(report.provenance(), &["storage", "add"]);
         assert_eq!(report.analysis().replica_count(), Some(1));
