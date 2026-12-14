@@ -1,0 +1,215 @@
+error: duplicate ryft attribute `rank`
+ --> tests/kernels/error_metadata.rs:5:40
+  |
+5 |     #[input(data_type = F32, rank = 1, rank = 2)] input: &Array,
+  |                                        ^^^^
+
+error: kernel data types must be `DataType` variants or declared element type parameters
+  --> tests/kernels/error_metadata.rs:12:25
+   |
+12 |     #[input(data_type = DataType::F32, rank = 1)] input: &Array,
+   |                         ^^^^^^^^^^^^^
+
+error: unsupported shape metadata expression
+  --> tests/kernels/error_metadata.rs:18:49
+   |
+18 | fn host_shape(#[output(data_type = F32, shape = host_callback())] output: &mut Array) {}
+   |                                                 ^^^^^^^^^^^^^^^
+
+error: shape axis `1` is out of bounds for kernel input `input` with rank `1`
+  --> tests/kernels/error_metadata.rs:23:54
+   |
+23 |     #[output(data_type = F32, shape = [input.shape()[1]])] output: &mut Array,
+   |                                                      ^
+
+error: unsupported kernel boundary policy (expected `masked` or `in_bounds`)
+  --> tests/kernels/error_metadata.rs:28:75
+   |
+28 | fn boundary(#[output(data_type = F32, shape = [4], tile = [2], boundary = clamped)] output: &mut Array) {}
+   |                                                                           ^^^^^^^
+
+error: kernel windows take either `index` or `start` metadata
+  --> tests/kernels/error_metadata.rs:32:74
+   |
+32 |     #[input(data_type = F32, rank = 1, block = [2], index = [i], start = [i])] input: &Array,
+   |                                                                          ^^^
+
+error: `index`, `start`, and `boundary` metadata require `block` metadata
+  --> tests/kernels/error_metadata.rs:39:48
+   |
+39 |     #[input(data_type = F32, rank = 1, index = [i])] input: &Array,
+   |                                                ^^^
+
+error: `index`, `start`, and `boundary` metadata require `block` metadata
+  --> tests/kernels/error_metadata.rs:46:5
+   |
+46 |     #[input(data_type = F32, rank = 1, boundary = masked)] input: &Array,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: kernel `index` metadata requires one expression per `block` extent
+  --> tests/kernels/error_metadata.rs:53:64
+   |
+53 |     #[input(data_type = F32, rank = 2, block = [2, 2], index = [i])] input: &Array,
+   |                                                                ^^^
+
+error: kernel `extension` requires an operation family type path
+  --> tests/kernels/error_metadata.rs:75:46
+   |
+75 | #[kernel(crate = "ryft_kernels", extension = "Operation")]
+   |                                              ^^^^^^^^^^^
+
+error: duplicate ryft attribute `extension`
+  --> tests/kernels/error_metadata.rs:80:53
+   |
+80 | #[kernel(crate = "ryft_kernels", extension = First, extension = Second)]
+   |                                                     ^^^^^^^^^
+
+error: kernel data types must be `DataType` variants or declared element type parameters
+  --> tests/kernels/error_metadata.rs:86:44
+   |
+86 | fn undeclared_element(#[output(data_type = T, shape = [])] output: &mut Array) {}
+   |                                            ^
+
+error: symbolic grid extents cannot shadow kernel parameters, grid axes, or generic parameters
+  --> tests/kernels/error_metadata.rs:88:52
+   |
+88 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(state)))]
+   |                                                    ^^^^^
+
+error: symbolic grid extents cannot shadow kernel parameters, grid axes, or generic parameters
+  --> tests/kernels/error_metadata.rs:91:52
+   |
+91 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(r#j), j = 1))]
+   |                                                    ^^^
+
+error: symbolic grid extents cannot shadow kernel parameters, grid axes, or generic parameters
+  --> tests/kernels/error_metadata.rs:94:52
+   |
+94 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(WIDTH)))]
+   |                                                    ^^^^^
+
+error: symbolic grid extents cannot use generated kernel names
+  --> tests/kernels/error_metadata.rs:97:52
+   |
+97 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(__kernel_context)))]
+   |                                                    ^^^^^^^^^^^^^^^^
+
+error: kernel `symbolic` requires one dimension variable name
+   --> tests/kernels/error_metadata.rs:100:43
+    |
+100 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(rows + 1)))]
+    |                                           ^^^^^^^^^^^^^^^^^^
+
+error: symbolic grid extent cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:104:54
+    |
+104 | fn symbolic_shape(#[output(data_type = I32, shape = [rows])] output: &mut Array) {}
+    |                                                      ^^^^
+
+error: symbolic grid extent cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:108:31
+    |
+108 |     state.store(scalar::<i32>(rows));
+    |                               ^^^^
+
+error: kernel data types must be `DataType` variants or declared element type parameters
+   --> tests/kernels/error_metadata.rs:112:61
+    |
+112 | fn size_as_element<const WIDTH: usize>(#[output(data_type = WIDTH, shape = [WIDTH])] output: &mut Array) {}
+    |                                                             ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_metadata.rs:115:56
+    |
+115 | fn invalid_rank_suffix(#[inout(data_type = I32, rank = 1typo)] state: &mut Array) {}
+    |                                                        ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_metadata.rs:120:54
+    |
+120 |     #[output(data_type = I32, shape = [input.shape()[0typo]])] output: &mut Array,
+    |                                                      ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:133:32
+    |
+133 |     output.store(zeros::<f32>([WIDTH]));
+    |                                ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:139:34
+    |
+139 |     let tiles = state.tiles([1 + WIDTH.min(2)]).pad(0);
+    |                                  ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:145:51
+    |
+145 |     let scratch = scratch_aligned::<i32>([1], 2 * WIDTH);
+    |                                                   ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:153:45
+    |
+153 |         state.store(state.load().broadcast([r#WIDTH], [0]));
+    |                                             ^^^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:160:45
+    |
+160 |     state.store(state.load().sum_keep_dims([AXIS]));
+    |                                             ^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:166:44
+    |
+166 |     state.store(ones::<i32>([state.shape()[AXIS]]));
+    |                                            ^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:172:29
+    |
+172 |     state.store(iota::<i32>(size + 1));
+    |                             ^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:178:32
+    |
+178 |     output.store(zeros::<i32>([scratch]));
+    |                                ^^^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:187:32
+    |
+187 |     let data = scratch::<i32>([token]);
+    |                                ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:194:39
+    |
+194 |     state.store(state.load().reshape([coordinate]));
+    |                                       ^^^^^^^^^^
+
+error: kernel parameter cannot be used directly as shape metadata, so use `input.shape()[axis]`
+   --> tests/kernels/error_metadata.rs:199:18
+    |
+199 |     ones::<i32>([input])
+    |                  ^^^^^
+
+error[E0425]: cannot find value `j` in this scope
+  --> tests/kernels/error_metadata.rs:60:62
+   |
+60 |     #[input(data_type = F32, rank = 1, block = [2], start = [j * 2])] input: &Array,
+   |                                                              ^ not found in this scope
+
+error[E0425]: cannot find value `MISSING_BOUND` in this scope
+  --> tests/kernels/error_metadata.rs:70:32
+   |
+70 |     let head = input.slice([0..MISSING_BOUND]);
+   |                                ^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find value `MISSING_EXTENT` in this scope
+  --> tests/kernels/error_metadata.rs:71:30
+   |
+71 |     let tiles = input.tiles([MISSING_EXTENT]).pad(0);
+   |                              ^^^^^^^^^^^^^^ not found in this scope

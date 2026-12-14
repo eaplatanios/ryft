@@ -20,6 +20,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `#[capability]` attribute macro, which validates the conventions of capability traits and, for each
   `projection(Family => Member)` argument, implements the capability for values of the `Family` universe by
   projecting them onto their `Member` values.
+- Added `#[kernel]` for tracing kernels over array references. Portable kernels generate a definition and a
+  `name::prepare` helper that returns the definition, arguments in binding order and a function to check and pack custom
+  call results. With `extension = E`, the macro generates only the definition module.
+  - Kernels can specialize on `ArrayElement` types and `usize` constants, select branches with `#[specialize]`, unroll
+    loops with `#[unroll]` and limit runtime `while` loops with `#[bound(limit)]`. A grid declared with `symbolic(name)`
+    accepts bounded dimension variables so callers can specialize it without retracing the body.
+  - Kernel bodies support `scalar::<T>` for static extents, dynamic tile loads and stores, configurable dot products,
+    complex construction and conjugation, and `argmax`. Const parameters can select axes in reductions, permutations,
+    broadcasts, reversals and dot products.
+  - Reference views support composed slices and indices, `window_mask` and `copy_to`, both inline and through named
+    bindings. The macro diagnoses unborrowed references, writes through read-only inputs and attempts to use tokens
+    or grid dimensions as arrays.
+  - Rust helpers can borrow reference views and return one or several arrays. Calls used as statements can return unit
+    or one array inside a `Result`. Helpers written with `#[kernel(inline)]` share the caller's staging context and
+    operation family. Use `#[kernel(inline, extension = E)]` to fix the family and
+    `inline_helpers(scale, extension(product))` on the caller to supply only the helpers' declared generic arguments.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in
   `mermaid` code fences in rustdoc comments, choosing a light or dark diagram theme to match the rustdoc theme. It is
   meant to be applied as `#[cfg_attr(doc, mermaid)]`. It loads a vendored Mermaid bundle that it writes into the
@@ -27,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Avoided a spurious unused assignment warning for a kernel `for` loop whose state is needed only between iterations.
+- Fixed static metadata referring to a hidden constant when a local binding has the same name.
+- Fixed inactive static branches and empty unrolls adding captures to surrounding staged conditions and loops.
+- Fixed staged conditions and loops capturing unrelated bindings, including copy tokens that had already been consumed.
+  Assignments now update the corresponding locals through nested regions.
+- Fixed invalid integer suffixes being accepted in ranks, shape axes, dimension arithmetic and comparisons.
 - Fixed `#[derive(Parameterized)]` for types containing optional parameter fields alongside other parameterized fields.
 
 ## [0.0.2] - 2026-03-02

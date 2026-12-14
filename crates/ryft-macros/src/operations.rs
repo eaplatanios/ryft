@@ -11,7 +11,9 @@ use crate::helpers::hygiene::const_block;
 use crate::helpers::idents::IdentHelpers;
 use crate::helpers::receivers::replace_self_type;
 use crate::helpers::symbols::Symbol;
-use crate::helpers::tokens::TokensHelpers;
+use crate::helpers::tokens::{
+    TokensHelpers, any_leaf_token, contains_identifier_or_lifetime, contains_unqualified_identifier,
+};
 
 const RYFT_ATTRIBUTE: Symbol = Symbol::new("ryft");
 const CRATE_ATTRIBUTE: Symbol = Symbol::new("crate");
@@ -22,12 +24,19 @@ const DISPATCH_ATTRIBUTE: Symbol = Symbol::new("dispatch");
 const PROJECTED_ATTRIBUTE: Symbol = Symbol::new("projected");
 const MIXED_ATTRIBUTE: Symbol = Symbol::new("mixed");
 const COLLECTIVE_ATTRIBUTE: Symbol = Symbol::new("collective");
+const COMPOSITE_ATTRIBUTE: Symbol = Symbol::new("composite");
 const LOCKSTEP_ATTRIBUTE: Symbol = Symbol::new("lockstep");
+const FAMILY_ATTRIBUTE: Symbol = Symbol::new("family");
+const BATCHING_IN_PARENT_ATTRIBUTE: Symbol = Symbol::new("batching_in_parent");
+const BATCHING_ERROR_ATTRIBUTE: Symbol = Symbol::new("batching_error");
+const SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE: Symbol = Symbol::new("split_on_residual_demand");
 const SKIP_FROM_ATTRIBUTE: Symbol = Symbol::new("skip_from");
 const STRUCTURAL_ROLE: Symbol = Symbol::new("structural");
 
 const IDENTITY_DISPATCHER: Symbol = Symbol::new("identity");
+const ACCESS_DISPATCHER: Symbol = Symbol::new("access");
 const DISCHARGE_DISPATCHER: Symbol = Symbol::new("discharge");
+const PARTIAL_EVALUATION_DISPATCHER: Symbol = Symbol::new("partial_evaluation");
 const BATCHING_DISPATCHER: Symbol = Symbol::new("batching");
 const DIFFERENTIATION_DISPATCHER: Symbol = Symbol::new("differentiation");
 const TRANSPOSITION_DISPATCHER: Symbol = Symbol::new("transposition");
@@ -146,14 +155,6 @@ impl OperationCodeGenerator {
     ///     }
     ///
     ///     #[automatically_derived]
-    ///     impl<V: Value<Type = T>, __Context> ryft::PartiallyEvaluatableOperation<__Context> for CustomOperation<V>
-    ///     where
-    ///         ...
-    ///     {
-    ///         ...
-    ///     }
-    ///
-    ///     #[automatically_derived]
     ///     impl<V: Value<Type = T>> ryft::OperationPayloadProjection for CustomOperation<V> {
     ///         ...
     ///     }
@@ -209,27 +210,36 @@ impl OperationCodeGenerator {
     /// Generates all implementations for this [`OperationCodeGenerator`], including the dispatchers that are selected
     /// through `#[ryft(dispatch(...))]`, wrapped in a single `const` block. The implementations are generated in the
     /// order in which `ryft` places the implementations of an operation: the formatting and identity implementations,
-    /// followed by `Operation`, `ReferenceDischargeableOperation`, `InterpretableOperation`,
-    /// `PartiallyEvaluatableOperation`, `BatchableOperation`, `DifferentiableOperation`, `TransposableOperation`,
-    /// `OperationProjection`, `OperationPayloadProjection`, `CollectiveOperation`, `OperationProvider`, and finally
-    /// the payload conversions. Refer to [`OperationCodeGenerator::generate_operation_impl`] for an example of the
-    /// generated code.
+    /// followed by `Operation`, `ReferenceAccessOperation`, `ReferenceDischargeableOperation`,
+    /// `InterpretableOperation`, `PartiallyEvaluatableOperation`, `BatchableOperation`, `MemberBatchableOperation`,
+    /// `DifferentiableOperation`, `TransposableOperation`, `OperationProjection`, `OperationPayloadProjection`,
+    /// `CollectiveOperation`, `OperationProvider`, and finally the payload conversions. Refer to
+    /// [`OperationCodeGenerator::generate_operation_impl`] for an example of the generated code.
     fn generate(&self) -> TokenStream {
         let ryft = &self.ryft_crate;
         let self_type = &self.self_type;
         let (impl_generics, _, where_clause) = self.operation_generics.split_for_impl();
         let identity = self.dispatchers.identity.then(|| self.generate_identity_impls());
         let operation = self.generate_operation_dispatcher();
+        let access = self.generate_access_dispatcher();
         let discharge = self.dispatchers.discharge.then(|| self.generate_reference_discharge_dispatcher());
         let interpretation = self.generate_interpretation_dispatcher();
-        let partial_evaluation = self.generate_partial_evaluation_dispatcher();
-        let batching = self.dispatchers.batching.then(|| self.generate_batching_dispatcher());
+        let partial_evaluation =
+            self.dispatchers.partial_evaluation.then(|| self.generate_partial_evaluation_dispatcher());
+        let batching =
+            self.dispatchers.batching.then(|| self.generate_batching_dispatcher(BatchingDispatcher::Standalone));
+        let batching_in_parent = self
+            .variants
+            .iter()
+            .any(|variant| variant.batching_in_parent)
+            .then(|| self.generate_batching_dispatcher(BatchingDispatcher::InParent));
         let differentiation = self.dispatchers.differentiation.then(|| self.generate_differentiation_dispatcher());
         let transposition = self.dispatchers.transposition.then(|| self.generate_transposition_dispatcher());
         let operation_projections =
             self.variants.iter().filter_map(|variant| self.generate_operation_projection_impl(variant));
         let payload_projection = self.generate_payload_projection_impl();
         let collective = self.generate_collective_impl();
+        let named_composite = self.generate_named_composite_impl();
         let lockstep = self.generate_lockstep_impl();
         let guard_provider = self.generate_guard_provider_impl();
         let conversions = self
@@ -249,6 +259,8 @@ impl OperationCodeGenerator {
 
             #operation
 
+            #access
+
             #discharge
 
             #interpretation
@@ -256,6 +268,8 @@ impl OperationCodeGenerator {
             #partial_evaluation
 
             #batching
+
+            #batching_in_parent
 
             #differentiation
 
@@ -266,6 +280,8 @@ impl OperationCodeGenerator {
             #payload_projection
 
             #collective
+
+            #named_composite
 
             #lockstep
 
@@ -430,6 +446,7 @@ impl OperationCodeGenerator {
         let allows_reference_access_through_region_input_arms =
             forwarding_arms("allows_reference_access_through_region_input", quote!(region_index, mode));
         let defers_reference_discharge_arms = forwarding_arms("defers_reference_discharge", quote!());
+        let requires_fresh_storage_arms = forwarding_arms("requires_fresh_storage", quote!());
         let effects_arms = forwarding_arms("effects", quote!());
         let type_identity_renaming_arms = self.variants.iter().map(|variant| {
             let renaming =
@@ -567,6 +584,11 @@ impl OperationCodeGenerator {
                 }
 
                 #[inline]
+                fn requires_fresh_storage(&self) -> bool {
+                    match self { #(#requires_fresh_storage_arms)* }
+                }
+
+                #[inline]
                 fn effects(&self) -> ::std::borrow::Cow<'_, #ryft::Effects> {
                     match self { #(#effects_arms)* }
                 }
@@ -589,6 +611,142 @@ impl OperationCodeGenerator {
                 }
             }
         }
+    }
+
+    /// Generates the `ReferenceAccessOperation` dispatcher selected through `access(R)`, whose functions forward to the
+    /// payload of every variant and whose transform type is `R`, or returns [`None`] when the enum does not select it.
+    /// Every variant must be family-native (which [`OperationParser::extract_code_generator`] checks), because a member
+    /// payload accesses references of its member universe rather than of the enum.
+    ///
+    /// Forwarding requires every payload to implement the trait over the operation type `T` of the enum with `R` as
+    /// its transform. The transform requirement is stated as `ReferenceTransformIdentity<R>` on the transform of the
+    /// payload, through which the generated code also converts descriptors and paths, and not as the equality
+    /// `Transform = R`. That equality is a cyclic predicate when `R` is the transform of that same payload, and tokens
+    /// cannot tell whether it is (e.g., `R` may be an alias for it, or the `Transform` of an unrelated trait).
+    ///
+    /// These requirements become bounds when they can depend on the instantiation of the enum. Otherwise they are
+    /// checked where the generated code calls the payload, and bounding them would only add trait obligations. The
+    /// documentation of the `Operation` derive states which types depend on the instantiation and which declarations
+    /// this token-level rule does not cover. When `R` or `T` depends on the instantiation, `R` is also bounded by
+    /// `ReferenceTransform<Type = T>`, which the trait requires of it and which the parameters of the enum need not
+    /// declare, so that the enum stays an ordinary operation for the instantiations that do not satisfy it.
+    ///
+    /// A payload that names the enum (e.g., `Node(Box<NodeOperation<Self>>)`, where `Self` has already been replaced
+    /// by the enum) is the exception and is never bounded. Such a payload accesses references through the
+    /// implementation that is being generated, so a bound on it would require that implementation in order to select
+    /// it, which is a cyclic obligation (i.e., E0275). The generated code calls such a payload under the other bounds
+    /// instead, so its implementation may only require what they provide.
+    fn generate_access_dispatcher(&self) -> Option<TokenStream> {
+        let ryft = &self.ryft_crate;
+        let operation_type = &self.operation_type;
+        let self_type = &self.self_type;
+        let transform = self.dispatchers.access.as_ref()?;
+        let parameters = self
+            .generics
+            .params
+            .iter()
+            .filter_map(|parameter| match parameter {
+                syn::GenericParam::Type(parameter) => Some(&parameter.ident),
+                syn::GenericParam::Const(parameter) => Some(&parameter.ident),
+                syn::GenericParam::Lifetime(_) => None,
+            })
+            .collect::<Vec<_>>();
+        // `Self` is kept as written in the attributes of the enum, where it stands for the enum with its parameters,
+        // and a macro invocation may expand to any of them.
+        let has_parameters = !self.generics.params.is_empty();
+        let is_generic = |r#type: &syn::Type| {
+            contains_identifier_or_lifetime(r#type.to_token_stream(), &parameters)
+                || has_parameters
+                    && any_leaf_token(r#type.to_token_stream(), &|token| match token {
+                        proc_macro2::TokenTree::Ident(ident) => ident == "Self",
+                        proc_macro2::TokenTree::Punct(punct) => punct.as_char() == '!',
+                        _ => false,
+                    })
+        };
+        let is_recursive = |r#type: &syn::Type| contains_unqualified_identifier(r#type.to_token_stream(), &self.ident);
+        let has_generic_signature = is_generic(transform) || is_generic(operation_type);
+        let identity = |variant: &OperationVariant| {
+            let payload_type = &variant.payload_type;
+            quote! {
+                <<#payload_type as #ryft::ReferenceAccessOperation>::Transform
+                    as #ryft::ReferenceTransformIdentity<#transform>>
+            }
+        };
+        let mut generics = self.generics.clone();
+        if has_generic_signature {
+            generics.make_where_clause().predicates.push(syn::parse_quote! {
+                #transform: #ryft::ReferenceTransform<Type = #operation_type>
+            });
+        }
+        let mut payload_type_names = HashSet::new();
+        for variant in &self.variants {
+            let payload_type = &variant.payload_type;
+            if (has_generic_signature || is_generic(payload_type))
+                && !is_recursive(payload_type)
+                && payload_type_names.insert(payload_type.to_compact_string())
+            {
+                let predicates = &mut generics.make_where_clause().predicates;
+                predicates.push(syn::parse_quote_spanned! { variant.span =>
+                    #payload_type: #ryft::ReferenceAccessOperation<Type = #operation_type>
+                });
+                predicates.push(syn::parse_quote_spanned! { variant.span =>
+                    <#payload_type as #ryft::ReferenceAccessOperation>::Transform:
+                        #ryft::ReferenceTransformIdentity<#transform>
+                });
+            }
+        }
+        let call = |variant: &OperationVariant, function: &str, arguments: TokenStream| {
+            let payload_type = &variant.payload_type;
+            let receiver = variant.receiver();
+            let function = format_ident!("{function}");
+            quote!(<#payload_type as #ryft::ReferenceAccessOperation>::#function(#receiver #arguments))
+        };
+        let base_input_count_arms =
+            self.variants.iter().map(|variant| variant.arm(call(variant, "base_input_count", quote!())));
+        let descriptor_arms = self.variants.iter().map(|variant| {
+            let descriptor = call(variant, "reference_access_descriptor", quote!(, input_index));
+            let identity = identity(variant);
+            variant.arm(quote!(#descriptor.map(#identity::into_descriptor)))
+        });
+        let transform_replacement_arms = self.variants.iter().map(|variant| {
+            let identity = identity(variant);
+            let replacement = call(
+                variant,
+                "with_reference_access_transforms",
+                quote!(, input_index, #identity::from_transforms(transforms)),
+            );
+            let operation = variant.construct(quote!(#replacement?));
+            variant.arm(quote!(::std::result::Result::Ok(#operation)))
+        });
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
+        Some(quote! {
+            #[automatically_derived]
+            impl #impl_generics #ryft::ReferenceAccessOperation for #self_type #where_clause {
+                type Transform = #transform;
+
+                #[inline]
+                fn base_input_count(&self) -> usize {
+                    match self { #(#base_input_count_arms)* }
+                }
+
+                #[inline]
+                fn reference_access_descriptor(
+                    &self,
+                    input_index: usize,
+                ) -> ::std::option::Option<#ryft::ReferenceAccessDescriptor<'_, #transform>> {
+                    match self { #(#descriptor_arms)* }
+                }
+
+                #[inline]
+                fn with_reference_access_transforms(
+                    &self,
+                    input_index: usize,
+                    transforms: ::std::vec::Vec<#transform>,
+                ) -> ::std::result::Result<Self, #ryft::ProgramError> {
+                    match self { #(#transform_replacement_arms)* }
+                }
+            }
+        })
     }
 
     /// Generates the `ReferenceDischargeableOperation` dispatcher. The reference discharge policy stays generic for
@@ -786,11 +944,16 @@ impl OperationCodeGenerator {
         }
     }
 
-    /// Generates the `PartiallyEvaluatableOperation` dispatcher, which is generic over the partial evaluation context.
-    /// Family-native variants delegate to the partial evaluation rules of their payloads. Bare generic extension and
-    /// member variants instead use the canonical fold-or-residualize path of the complete enum, because a member
-    /// payload's own partial evaluation rule belongs to its native context and cannot consume the partial values
-    /// of the enclosing family without a separate parent-boundary contract.
+    /// Generates the `#[ryft(dispatch(partial_evaluation))]` implementation, which is a `PartiallyEvaluatableOperation`
+    /// dispatcher that is generic over the partial evaluation context. Family-native variants delegate to the partial
+    /// evaluation rules of their payloads. Bare generic extension, family, and member variants instead use the
+    /// canonical fold-or-residualize path of the complete enum, because the partial evaluation rule of a member or
+    /// family payload belongs to programs over its own family and cannot consume the partial values of the enclosing
+    /// family without a separate parent-boundary contract. That path still keeps an application whose payload requires
+    /// fresh storage residual under a context that does not allow copies to fold, because the enum forwards
+    /// `Operation::requires_fresh_storage` to its payloads. Projected members, nested families, and bare generic
+    /// extensions may override this path with a rule that receives the complete application in the enclosing universe.
+    /// A nested family with such a rule may also supply a rule for splitting on residual demand.
     fn generate_partial_evaluation_dispatcher(&self) -> TokenStream {
         let ryft = &self.ryft_crate;
         let operation_type = &self.operation_type;
@@ -798,23 +961,40 @@ impl OperationCodeGenerator {
         let self_type = &self.program_self_type;
         let value_type: syn::Type =
             syn::parse_quote!(#ryft::PartialEvaluationValue<<__Context as #ryft::Domain>::Value>);
+
         let delegates = |variant: &OperationVariant| {
-            !variant.is_generic_extension && matches!(variant.class, OperationVariantClass::FamilyNative)
+            !variant.is_generic_extension
+                && !variant.is_family
+                && matches!(variant.class, OperationVariantClass::FamilyNative)
         };
+
         let mut generics = self.program_generics.clone();
         generics.params.push(syn::parse_quote!(__Context));
         let where_clause = generics.make_where_clause();
         where_clause.predicates.push(syn::parse_quote! {
             __Context: #ryft::Context<Type = #operation_type, Constant = #constant_type, Operation = #self_type>
         });
+
         where_clause
             .predicates
             .extend(self.variants.iter().filter(|variant| delegates(variant)).map(|variant| -> syn::WherePredicate {
             let payload_type = &variant.program_payload_type;
             syn::parse_quote_spanned!(variant.span => #payload_type: #ryft::PartiallyEvaluatableOperation<__Context>)
         }));
+
         let arms = self.variants.iter().map(|variant| {
-            if delegates(variant) {
+            if let Some(rule) = &variant.partial_evaluation {
+                let receiver = variant.receiver();
+
+                // Projected member rules take ownership of the enclosing operation. A nested family can delegate
+                // to a payload rule without ever materializing the enclosing operation, so pass it by reference.
+                let enclosing = if matches!(variant.class, OperationVariantClass::ProjectedMember { .. }) {
+                    quote!(self.clone())
+                } else {
+                    quote!(self)
+                };
+                variant.arm(quote! { #rule(#receiver, #enclosing, context, driver, inputs) })
+            } else if delegates(variant) {
                 let payload_type = &variant.program_payload_type;
                 let receiver = variant.receiver();
                 variant.arm(quote! {
@@ -825,17 +1005,20 @@ impl OperationCodeGenerator {
                 variant.wildcard_arm(quote!(context.fold_or_residualize(
                     self.clone(),
                     driver.region_programs(),
-                    inputs
+                    inputs,
+                    ::std::option::Option::None,
                 )))
             }
         });
 
-        // Splits on residual demand follow the same delegation as partial evaluation, and every other variant keeps
-        // its applications whole. The bound of the trait function is repeated here, so that the dispatcher states it
-        // on the function rather than on the implementation (which would make the enum's partial evaluation depend on
-        // itself).
+        // Only native payloads and nested families with an explicit split rule can split on residual demand. Keep
+        // the recursive bound on the function, because placing it on the implementation would make the enum's partial
+        // evaluation depend on itself.
         let split_arms = self.variants.iter().map(|variant| {
-            if delegates(variant) {
+            if let Some(rule) = &variant.split_on_residual_demand {
+                let receiver = variant.receiver();
+                variant.arm(quote! { #rule(#receiver, context, driver, inputs, demanded_outputs) })
+            } else if delegates(variant) {
                 let payload_type = &variant.program_payload_type;
                 let receiver = variant.receiver();
                 variant.arm(quote! {
@@ -846,7 +1029,9 @@ impl OperationCodeGenerator {
                 variant.wildcard_arm(quote!(::std::result::Result::Ok(::std::option::Option::None)))
             }
         });
+
         let (impl_generics, _, where_clause) = generics.split_for_impl();
+
         quote! {
             #[automatically_derived]
             impl #impl_generics #ryft::PartiallyEvaluatableOperation<__Context> for #self_type #where_clause {
@@ -889,16 +1074,15 @@ impl OperationCodeGenerator {
         }
     }
 
-    /// Generates the `BatchableOperation` dispatcher. Enums whose constant type is inferred stay generic over their
-    /// batching policy, which lets array families support every array batching mode that their payload rules support,
-    /// while enums with an explicit constant type use the canonical batching policy that `BatchableType` selects for
-    /// their primary operation type. Family-native variants delegate to the batching rules of their payloads, and mixed
-    /// member variants delegate to the parent-universe rules of their payloads. Computational projected member variants
-    /// are batched through `BatchingContext::batch_projected_operation`, which applies the member batching rule of the
-    /// payload under the projected batching policy. Structural projected member variants are instead bound once in the
-    /// parent context through `BatchingContext::batch_replicated_projected_operation`, which requires the batching
-    /// policy to implement `ReplicatedBatchingPolicyProjection` for their member type.
-    fn generate_batching_dispatcher(&self) -> TokenStream {
+    /// Generates the standalone or embedded batching dispatcher. Enums whose constant type is inferred stay generic
+    /// over their batching policy. Enums with an explicit constant type use the canonical batching policy selected by
+    /// `BatchableType` for their primary operation type. Mixed variants and nested families with a fallback delegate
+    /// to `MemberBatchableOperation`. Other native variants use the payload's own rule unless explicitly rejected.
+    /// Computational projected members use `BatchingContext::batch_projected_operation` to apply the payload's rule
+    /// under the projected batching policy. Structural projected members bind once in the parent context through
+    /// `BatchingContext::batch_replicated_projected_operation`, which requires the batching policy to implement
+    /// `ReplicatedBatchingPolicyProjection` for their member type.
+    fn generate_batching_dispatcher(&self, dispatcher: BatchingDispatcher) -> TokenStream {
         let ryft = &self.ryft_crate;
         let operation_type = &self.operation_type;
         let constant_type = &self.constant_type;
@@ -910,35 +1094,104 @@ impl OperationCodeGenerator {
         let mut generics = self.dispatcher_generics.clone();
         generics.params.push(syn::parse_quote!(__ParentContext));
         let where_clause = generics.make_where_clause();
-        where_clause.predicates.push(syn::parse_quote! {
-            __ParentContext: #ryft::Context<
-                Type = #operation_type,
-                Constant = #constant_type,
-                Operation = #self_type,
-            >
-        });
+        let outputs = quote!(::std::vec::Vec<#batch_type>);
+
+        let (contract, method, outputs) = match dispatcher {
+            BatchingDispatcher::Standalone => {
+                where_clause.predicates.push(syn::parse_quote! {
+                    __ParentContext: #ryft::Context<
+                        Type = #operation_type,
+                        Constant = #constant_type,
+                        Operation = #self_type,
+                    >
+                });
+                (quote!(BatchableOperation), quote!(batch), outputs)
+            }
+            BatchingDispatcher::InParent => {
+                // The driver supplies regions of the enclosing family. Only types and constants are shared.
+                where_clause.predicates.push(syn::parse_quote! {
+                    __ParentContext: #ryft::Context<Type = #operation_type, Constant = #constant_type>
+                });
+                (quote!(MemberBatchableOperation), quote!(batch_in_parent), quote!(::std::option::Option<#outputs>))
+            }
+        };
+
         where_clause
             .predicates
             .push(syn::parse_quote!(#self_type: #ryft::Operation<Type = #operation_type>));
+
         if has_explicit_constant_type {
             where_clause
                 .predicates
                 .push(syn::parse_quote!(#operation_type: #ryft::BatchableType<Policy = #policy>));
         }
+
         where_clause.predicates.push(syn::parse_quote!(#policy: #ryft::BatchingPolicy<__ParentContext>));
 
+        // Generate each arm together with its predicates. In particular, a declined variant must not require
+        // the enclosing family to support the payload's standalone batching rule.
+        let mut arms = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let payload_type = &variant.program_payload_type;
-            match &variant.class {
-                OperationVariantClass::FamilyNative => {
+            let receiver = variant.receiver();
+            if dispatcher == BatchingDispatcher::InParent && !variant.batching_in_parent {
+                arms.push(variant.wildcard_arm(quote!(::std::result::Result::Ok(::std::option::Option::None))));
+                continue;
+            }
+            if dispatcher == BatchingDispatcher::Standalone
+                && !variant.is_family
+                && let Some(error) = &variant.batching_error
+            {
+                arms.push(variant.wildcard_arm(quote!(::std::result::Result::Err(#error(self)))));
+                continue;
+            }
+
+            let nested_member = variant.is_family && variant.batching_error.is_some();
+            let rule = match &variant.class {
+                OperationVariantClass::FamilyNative if !nested_member => {
                     where_clause.predicates.push(syn::parse_quote_spanned! { variant.span =>
                         #payload_type: #ryft::BatchableOperation<__ParentContext, #policy>
-                    })
+                    });
+                    quote! {
+                        <#payload_type as #ryft::BatchableOperation<__ParentContext, #policy>>::
+                            batch(#receiver, context, driver, inputs)
+                    }
                 }
-                OperationVariantClass::MixedMember { .. } => {
+                OperationVariantClass::FamilyNative | OperationVariantClass::MixedMember { .. } => {
+                    // Mixed operations can have a different native type. A nested family shares the enclosing type.
+                    if nested_member {
+                        where_clause.predicates.push(syn::parse_quote_spanned! { variant.span =>
+                            #payload_type: #ryft::Operation<Type = #operation_type>
+                        });
+                    }
                     where_clause.predicates.push(syn::parse_quote_spanned! { variant.span =>
                         #payload_type: #ryft::MemberBatchableOperation<__ParentContext, #policy>
-                    })
+                    });
+
+                    let member = quote! {
+                        <#payload_type as #ryft::MemberBatchableOperation<__ParentContext, #policy>>::
+                            batch_in_parent(#receiver, context, driver, inputs)
+                    };
+
+                    // A member already returns optional outputs. Only the outermost dispatcher resolves a decline.
+                    if dispatcher == BatchingDispatcher::InParent {
+                        arms.push(variant.arm(member));
+                        continue;
+                    }
+
+                    let error = match &variant.batching_error {
+                        Some(error) => quote!(#error(self)),
+                        None => quote! {
+                            #ryft::BatchingError::UnsupportedOperation {
+                                message: ::std::format!(
+                                    "batching `{}` is not supported",
+                                    <Self as #ryft::Operation>::name(self),
+                                ),
+                            }
+                        },
+                    };
+
+                    quote!(#member?.ok_or_else(|| #error))
                 }
                 OperationVariantClass::ProjectedMember { member_type, structural } => {
                     let projection_predicates: [syn::WherePredicate; 4] = [
@@ -967,11 +1220,14 @@ impl OperationCodeGenerator {
                             >
                         },
                     ];
+
                     where_clause.predicates.extend(projection_predicates);
+
                     if *structural {
                         where_clause.predicates.push(syn::parse_quote! {
                             #policy: #ryft::ReplicatedBatchingPolicyProjection<__ParentContext, #member_type>
                         });
+                        quote!(context.batch_replicated_projected_operation::<#member_type>(#receiver, inputs))
                     } else {
                         where_clause.predicates.push(syn::parse_quote! {
                             #policy: #ryft::BatchingPolicyProjection<__ParentContext, #member_type>
@@ -991,48 +1247,34 @@ impl OperationCodeGenerator {
                                 <#policy as #ryft::BatchingPolicyProjection<__ParentContext, #member_type>>::Projected,
                             >
                         });
+                        quote!(context.batch_projected_operation(#receiver, inputs))
                     }
                 }
-            }
+            };
+
+            arms.push(variant.arm(match dispatcher {
+                BatchingDispatcher::Standalone => rule,
+                BatchingDispatcher::InParent => quote!(#rule.map(::std::option::Option::Some)),
+            }));
         }
 
         // Recursive higher-order rules seed their accumulators through the `Zero` capability of the parent context.
         // All other value requirements are carried by the per-payload batching predicates.
         where_clause.predicates.push(syn::parse_quote!(__ParentContext: #ryft::Zero<#parent_value_type>));
-        let arms = self.variants.iter().map(|variant| {
-            let payload_type = &variant.program_payload_type;
-            let receiver = variant.receiver();
-            variant.arm(match &variant.class {
-                OperationVariantClass::FamilyNative => quote! {
-                    <#payload_type as #ryft::BatchableOperation<__ParentContext, #policy>>::
-                        batch(#receiver, context, driver, inputs)
-                },
-                OperationVariantClass::MixedMember { .. } => quote! {
-                    <#payload_type as #ryft::MemberBatchableOperation<__ParentContext, #policy>>::
-                        batch_in_parent(#receiver, context, driver, inputs)
-                },
-                OperationVariantClass::ProjectedMember { structural: false, .. } => {
-                    quote!(context.batch_projected_operation(#receiver, inputs))
-                }
-                OperationVariantClass::ProjectedMember { member_type, structural: true } => {
-                    quote! {
-                        context.batch_replicated_projected_operation::<#member_type>(#receiver, inputs)
-                    }
-                }
-            })
-        });
         generics.params.push(syn::parse_quote!(__BatchingPolicy));
+
         let (impl_generics, _, where_clause) = generics.split_for_impl();
+
         quote! {
             #[automatically_derived]
-            impl #impl_generics #ryft::BatchableOperation<__ParentContext, #policy> for #self_type #where_clause {
+            impl #impl_generics #ryft::#contract<__ParentContext, #policy> for #self_type #where_clause {
                 #[inline]
-                fn batch<__D: #ryft::BatchingDriver<__ParentContext, #policy>>(
+                fn #method<__D: #ryft::BatchingDriver<__ParentContext, #policy>>(
                     &self,
                     context: &#ryft::BatchingContext<__ParentContext, #policy>,
                     driver: &__D,
                     inputs: &[#batch_type],
-                ) -> ::std::result::Result<::std::vec::Vec<#batch_type>, #ryft::BatchingError> {
+                ) -> ::std::result::Result<#outputs, #ryft::BatchingError> {
                     match self { #(#arms)* }
                 }
             }
@@ -1222,13 +1464,16 @@ impl OperationCodeGenerator {
         let operation_type = &self.operation_type;
         let self_type = &self.self_type;
         let mut generics = self.operation_generics.clone();
+
         let value_type: syn::Type = if self.has_separate_runtime_value_type {
             generics.params.push(syn::parse_quote!(__TranspositionValue));
             syn::parse_quote!(__TranspositionValue)
         } else {
             self.constant_type.clone()
         };
+
         let where_clause = generics.make_where_clause();
+
         if self.has_separate_runtime_value_type {
             where_clause.predicates.push(syn::parse_quote!(#value_type: #ryft::Value<Type = #operation_type>));
             where_clause
@@ -1238,6 +1483,7 @@ impl OperationCodeGenerator {
         where_clause
             .predicates
             .push(syn::parse_quote!(#self_type: #ryft::Operation<Type = #operation_type>));
+
         for variant in &self.variants {
             let payload_type = &variant.payload_type;
             match &variant.class {
@@ -1289,6 +1535,7 @@ impl OperationCodeGenerator {
                 }
             }
         }
+
         let arms = self.variants.iter().map(|variant| {
             let payload_type = &variant.payload_type;
             let receiver = variant.receiver();
@@ -1309,10 +1556,13 @@ impl OperationCodeGenerator {
                 }),
             }
         });
+
         let tracer_type: syn::Type = syn::parse_quote! {
             #ryft::Tracer<#ryft::TracingContext<#value_type, #self_type>>
         };
+
         let (impl_generics, _, where_clause) = generics.split_for_impl();
+
         quote! {
             #[automatically_derived]
             impl #impl_generics #ryft::TransposableOperation<#value_type, #self_type> for #self_type #where_clause {
@@ -1348,25 +1598,25 @@ impl OperationCodeGenerator {
         })
     }
 
-    /// Generates the `OperationPayloadProjection` implementation. Projected member variants delegate to their
-    /// member families in both directions, lifting constructed member operations through the `From<Member>`
-    /// conversion of the enum. Every other variant projects into its payload when the payload type is `'static`
-    /// for every instantiation of the generic parameters of the enum (refer to [`is_unconditionally_static`]), and
-    /// such family-native variants are also constructed from their payloads, before any projected member is tried.
-    /// Mixed member variants are never constructed, and generic extension variants are neither projected nor
-    /// constructed.
+    /// Generates the `OperationPayloadProjection` implementation. Projected member and family variants delegate
+    /// to their payload families in both directions, lifting constructed operations through the `From<Payload>`
+    /// conversion of the enum. Every other variant projects into its payload when [`is_static_payload_candidate`]
+    /// accepts its type. Such family-native variants are also constructed from their payloads before any delegating
+    /// variant is tried.
+    /// Delegating variants are tried in declaration order. Mixed member variants are never constructed, and generic
+    /// extension variants are neither projected nor constructed.
     fn generate_payload_projection_impl(&self) -> TokenStream {
         let ryft = &self.ryft_crate;
         let self_type = &self.self_type;
         let mut generics = self.generics.clone();
         let mut projection_arms = Vec::new();
         let mut native_steps = Vec::new();
-        let mut member_steps = Vec::new();
+        let mut delegating_steps = Vec::new();
         for variant in self.variants.iter().filter(|variant| !variant.is_generic_extension) {
             let variant_ident = &variant.ident;
             let payload_type = &variant.payload_type;
             let receiver = variant.receiver();
-            if variant.class.projected_member_type().is_some() {
+            if variant.class.projected_member_type().is_some() || variant.is_family {
                 generics
                     .make_where_clause()
                     .predicates
@@ -1376,7 +1626,7 @@ impl OperationCodeGenerator {
                         <#payload_type as #ryft::OperationPayloadProjection>::project_payload(#receiver, payload)
                     }
                 });
-                member_steps.push(quote! {
+                delegating_steps.push(quote! {
                     let payload = match <#payload_type as #ryft::OperationPayloadProjection>::from_payload(payload) {
                         ::std::result::Result::Ok(operation) => {
                             return ::std::result::Result::Ok(<Self as ::std::convert::From<#payload_type>>::from(
@@ -1386,7 +1636,7 @@ impl OperationCodeGenerator {
                         ::std::result::Result::Err(payload) => payload,
                     };
                 });
-            } else if is_unconditionally_static(payload_type, &self.generics) {
+            } else if is_static_payload_candidate(payload_type, &self.generics) {
                 projection_arms.push(quote! {
                     Self::#variant_ident(operation) if payload == ::std::any::TypeId::of::<#payload_type>() => {
                         ::std::option::Option::Some(#receiver as &dyn ::std::any::Any)
@@ -1426,7 +1676,7 @@ impl OperationCodeGenerator {
                     payload: #ryft::ErasedOperation,
                 ) -> ::std::result::Result<Self, #ryft::ErasedOperation> {
                     #(#native_steps)*
-                    #(#member_steps)*
+                    #(#delegating_steps)*
                     ::std::result::Result::Err(payload)
                 }
             }
@@ -1488,6 +1738,43 @@ impl OperationCodeGenerator {
         })
     }
 
+    /// Generates the `NamedCompositeOperation` implementation, which delegates to the payloads of the variants that
+    /// declare `#[ryft(composite)]` or `#[ryft(family)]` and reports no composite key for every other variant. The
+    /// payload of such a variant either implements `NamedCompositeOperation` itself (i.e., it is a composite call) or
+    /// is a family that does, and it is bounded accordingly. Unlike the `CollectiveOperation` implementation, this one
+    /// is generated for every family, so that code that is generic over operation families can always ask, and a
+    /// nested family is delegated to without a marker, so that a family that wraps another one cannot forget to.
+    fn generate_named_composite_impl(&self) -> TokenStream {
+        let ryft = &self.ryft_crate;
+        let self_type = &self.self_type;
+        let mut generics = self.generics.clone();
+        let mut arms = Vec::new();
+        for variant in self.variants.iter().filter(|variant| variant.is_composite || variant.is_family) {
+            let payload_type = &variant.payload_type;
+            let receiver = variant.receiver();
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote_spanned!(variant.span => #payload_type: #ryft::NamedCompositeOperation));
+            arms.push(variant.arm(quote!(<#payload_type as #ryft::NamedCompositeOperation>::composite_key(#receiver))));
+        }
+
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
+        quote! {
+            #[automatically_derived]
+            impl #impl_generics #ryft::NamedCompositeOperation for #self_type #where_clause {
+                #[allow(unreachable_patterns)]
+                #[inline]
+                fn composite_key(&self) -> ::std::option::Option<&#ryft::CompositeKey> {
+                    match self {
+                        #(#arms)*
+                        _ => ::std::option::Option::None,
+                    }
+                }
+            }
+        }
+    }
+
     /// Generates the `LockstepOperation` implementation, which delegates to the payloads of the variants that declare
     /// `#[ryft(lockstep)]` and reports no lockstep rule for every other variant, or returns [`None`] when no variant
     /// declares it. The implementation is generic over the root operation family of the emulated program, and the
@@ -1545,19 +1832,20 @@ impl OperationCodeGenerator {
         })
     }
 
-    /// Generates the `OperationProvider` implementation that rejects every `GuardOperation` request of the primary
-    /// operation type with `GuardOperation::unsupported_error`, or returns [`None`] when a variant stores a native
-    /// guard (refer to [`OperationVariant::is_native_guard`]). Every `Context` requires its operation family to
-    /// provide guard requests, and so a family that stores no guard needs this provider to be usable as the family
-    /// of a context at all. A family that stores a native guard instead converts it through the generated
-    /// `From<GuardOperation<T>>` implementation, which the blanket supporting provider of `ryft-core`
-    /// turns into an accepting provider.
+    /// Generates the `OperationProvider` implementation for `GuardOperation` requests of the primary operation type,
+    /// or returns [`None`] when a variant stores a native guard (refer to [`OperationVariant::is_native_guard`]).
+    /// Every `Context` requires its operation family to provide guard requests. A family with no native guard variant
+    /// delegates to the first `#[ryft(family)]` variant when one exists, wrapping the provided payload into that
+    /// variant, and otherwise rejects every request with `GuardOperation::unsupported_error` so that a family without
+    /// guards remains usable as the family of a context. A family that stores a native guard instead converts it
+    /// through the generated `From<GuardOperation<T>>` implementation, which the blanket supporting provider of
+    /// `ryft-core` turns into an accepting provider.
     ///
-    /// The two implementations never overlap. The blanket implementation requires `Enum: From<GuardOperation<T>>`,
-    /// which only the deriving crate can implement for its own enum, and so the compiler proves that it does not
-    /// hold whenever no such conversion exists. A family that stores no native guard but handwrites that conversion
-    /// therefore fails to compile with a conflicting implementations error (E0119), instead of silently rejecting
-    /// guards that it could represent.
+    /// Neither generated implementation overlaps with that blanket implementation, which requires
+    /// `Enum: From<GuardOperation<T>>`. Only the deriving crate can implement that conversion for its own enum, and so
+    /// the compiler proves that it does not hold whenever no such conversion exists. A family that stores no native
+    /// guard but handwrites that conversion therefore fails to compile with a conflicting implementations error (i.e.,
+    /// E0119), instead of silently rejecting or bypassing guards that it could represent.
     fn generate_guard_provider_impl(&self) -> Option<TokenStream> {
         if self.variants.iter().any(OperationVariant::is_native_guard) {
             return None;
@@ -1565,7 +1853,31 @@ impl OperationCodeGenerator {
         let ryft = &self.ryft_crate;
         let operation_type = &self.operation_type;
         let self_type = &self.self_type;
-        let (impl_generics, _, where_clause) = self.operation_generics.split_for_impl();
+        let mut generics = self.operation_generics.clone();
+        let (input_types_ident, body) = if let Some(variant) = self.variants.iter().find(|variant| variant.is_family) {
+            let payload_type = &variant.payload_type;
+            generics.make_where_clause().predicates.push(syn::parse_quote_spanned! { variant.span =>
+                #payload_type: #ryft::OperationProvider<
+                    #operation_type,
+                    #ryft::GuardOperation<#operation_type>,
+                    Operation = #payload_type,
+                >
+            });
+
+            let provided = quote! {
+                <#payload_type as #ryft::OperationProvider<
+                    #operation_type,
+                    #ryft::GuardOperation<#operation_type>,
+                >>::provide(request, input_types)?
+            };
+
+            let operation = variant.construct(provided);
+
+            (quote!(input_types), quote!(::std::result::Result::Ok(#operation)))
+        } else {
+            (quote!(_input_types), quote!(::std::result::Result::Err(request.unsupported_error())))
+        };
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
         Some(quote! {
             #[automatically_derived]
             impl #impl_generics #ryft::OperationProvider<#operation_type, #ryft::GuardOperation<#operation_type>>
@@ -1577,9 +1889,9 @@ impl OperationCodeGenerator {
                 #[inline]
                 fn provide(
                     request: #ryft::GuardOperation<#operation_type>,
-                    _input_types: &[&#operation_type],
+                    #input_types_ident: &[&#operation_type],
                 ) -> ::std::result::Result<Self, #ryft::ProgramError> {
-                    ::std::result::Result::Err(request.unsupported_error())
+                    #body
                 }
             }
         })
@@ -1911,8 +2223,10 @@ impl OperationParser {
     }
 
     /// Extracts the [`Dispatchers`] selected by a `#[ryft(dispatch(...))]` attribute into
-    /// [`OperationParser::dispatchers`]. Dispatchers may be listed in any order, but by convention `identity`
-    /// is listed first.
+    /// [`OperationParser::dispatchers`]. Dispatchers may be listed in any order, but by convention they are listed
+    /// in the order in which `ryft` places their implementations (i.e., `identity`, `access(R)`, `discharge`,
+    /// `partial_evaluation`, `batching`, `differentiation`, and `transposition`). The `access(R)` dispatcher
+    /// is the only one that takes an argument, which is its reference transform type.
     fn extract_dispatch_attribute(&mut self, meta: &syn::meta::ParseNestedMeta) -> syn::Result<()> {
         if self.dispatchers.is_some() {
             return Err(meta.error("duplicate ryft attribute `dispatch(...)`"));
@@ -1926,15 +2240,35 @@ impl OperationParser {
         let mut dispatchers = Dispatchers::default();
         meta.parse_nested_meta(|meta| {
             let selected = match &meta.path {
+                path if path == &ACCESS_DISPATCHER => {
+                    if dispatchers.access.is_some() {
+                        return Err(meta.error("duplicate ryft dispatcher `access`"));
+                    }
+                    let error = || meta.error("the `access(...)` dispatcher must declare exactly one transform type");
+                    if !meta.input.peek(syn::token::Paren) {
+                        return Err(error());
+                    }
+                    let content;
+                    syn::parenthesized!(content in meta.input);
+                    return match content.parse::<syn::Type>() {
+                        Ok(transform) if content.is_empty() => {
+                            dispatchers.access = Some(transform);
+                            Ok(())
+                        }
+                        _ => Err(error()),
+                    };
+                }
                 path if path == &IDENTITY_DISPATCHER => &mut dispatchers.identity,
                 path if path == &DISCHARGE_DISPATCHER => &mut dispatchers.discharge,
+                path if path == &PARTIAL_EVALUATION_DISPATCHER => &mut dispatchers.partial_evaluation,
                 path if path == &BATCHING_DISPATCHER => &mut dispatchers.batching,
                 path if path == &DIFFERENTIATION_DISPATCHER => &mut dispatchers.differentiation,
                 path if path == &TRANSPOSITION_DISPATCHER => &mut dispatchers.transposition,
                 _ => {
                     return Err(meta.error(format_args!(
-                        "invalid `#[ryft(dispatch(...))]` dispatcher `{}`; only `identity`, `discharge`, `batching`, \
-                         `differentiation`, and `transposition` are supported here",
+                        "invalid `#[ryft(dispatch(...))]` dispatcher `{}`; only `identity`, `access(...)`, \
+                         `discharge`, `partial_evaluation`, `batching`, `differentiation`, and `transposition` are \
+                         supported here",
                         meta.path.to_compact_string(),
                     )));
                 }
@@ -1968,7 +2302,6 @@ impl OperationParser {
     ///   - `generics`: [`syn::Generics`] of the enum, which are used to detect bare generic extension payloads.
     ///   - `variant`: [`syn::Variant`] from which to extract an [`OperationVariant`].
     fn extract_variant(&mut self, generics: &syn::Generics, variant: &syn::Variant) -> Option<OperationVariant> {
-        let (class, generate_from, is_collective, is_lockstep) = self.extract_variant_attributes(variant);
         let field = match &variant.fields {
             syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0],
             _ => {
@@ -2009,72 +2342,105 @@ impl OperationParser {
             (field.ty.clone(), false)
         };
 
-        Some(OperationVariant {
+        let mut operation = OperationVariant {
             ident: variant.ident.clone(),
             span: field.ty.span(),
-            class,
+            class: OperationVariantClass::FamilyNative,
             program_payload_type: payload_type.clone(),
             payload_type,
             is_boxed,
             is_generic_extension,
-            generate_from,
-            is_collective,
-            is_lockstep,
-        })
-    }
+            generate_from: true,
+            is_collective: false,
+            is_composite: false,
+            is_lockstep: false,
+            is_family: false,
+            partial_evaluation: None,
+            split_on_residual_demand: None,
+            batching_in_parent: false,
+            batching_error: None,
+        };
 
-    /// Extracts the [`OperationVariantClass`], the conversion policy, and the collective and lockstep markers declared
-    /// for the provided [`syn::Variant`] through its `#[ryft(...)]` attributes. Variants without a class marker are
-    /// family-native. The conversion policy is `false` when the variant declares `#[ryft(skip_from)]`, which suppresses
-    /// only its generated `From<Payload>` implementation so that a handwritten normalizing conversion can be used
-    /// instead. Its borrowed `TryFrom` projection is still generated. The collective marker is `true` when the variant
-    /// declares `#[ryft(collective)]`, which makes the generated `CollectiveOperation` implementation delegate to its
-    /// payload, and the lockstep marker is `true` when it declares `#[ryft(lockstep)]`, which does the same for the
-    /// generated `LockstepOperation` implementation.
-    fn extract_variant_attributes(&mut self, variant: &syn::Variant) -> (OperationVariantClass, bool, bool, bool) {
-        let mut class = None::<OperationVariantClass>;
-        let mut generate_from = true;
-        let mut is_collective = false;
-        let mut is_lockstep = false;
         variant.attrs.iter().filter(|attr| attr.path() == &RYFT_ATTRIBUTE).for_each(|attr| {
             attr.parse_nested_meta(|meta| match &meta.path {
-                path if path == &SKIP_FROM_ATTRIBUTE && !generate_from => {
+                path if path == &SKIP_FROM_ATTRIBUTE && !operation.generate_from => {
                     Err(meta.error("duplicate ryft operation variant attribute `skip_from`"))
                 }
                 path if path == &SKIP_FROM_ATTRIBUTE => {
-                    generate_from = false;
+                    operation.generate_from = false;
                     Ok(())
                 }
-                path if path == &COLLECTIVE_ATTRIBUTE && is_collective => {
+                path if path == &COLLECTIVE_ATTRIBUTE && operation.is_collective => {
                     Err(meta.error("duplicate ryft operation variant attribute `collective`"))
                 }
                 path if path == &COLLECTIVE_ATTRIBUTE => {
-                    is_collective = true;
+                    operation.is_collective = true;
                     Ok(())
                 }
-                path if path == &LOCKSTEP_ATTRIBUTE && is_lockstep => {
+                path if path == &COMPOSITE_ATTRIBUTE && operation.is_composite => {
+                    Err(meta.error("duplicate ryft operation variant attribute `composite`"))
+                }
+                path if path == &COMPOSITE_ATTRIBUTE => {
+                    operation.is_composite = true;
+                    Ok(())
+                }
+                path if path == &LOCKSTEP_ATTRIBUTE && operation.is_lockstep => {
                     Err(meta.error("duplicate ryft operation variant attribute `lockstep`"))
                 }
                 path if path == &LOCKSTEP_ATTRIBUTE => {
-                    is_lockstep = true;
+                    operation.is_lockstep = true;
+                    Ok(())
+                }
+                path if path == &FAMILY_ATTRIBUTE && operation.is_family => {
+                    Err(meta.error("duplicate ryft operation variant attribute `family`"))
+                }
+                path if path == &FAMILY_ATTRIBUTE => {
+                    operation.is_family = true;
+                    Ok(())
+                }
+                path if path == &BATCHING_IN_PARENT_ATTRIBUTE && operation.batching_in_parent => {
+                    Err(meta.error("duplicate ryft operation variant attribute `batching_in_parent`"))
+                }
+                path if path == &BATCHING_IN_PARENT_ATTRIBUTE => {
+                    operation.batching_in_parent = true;
+                    Ok(())
+                }
+                path if path == &PARTIAL_EVALUATION_DISPATCHER
+                    || path == &SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE
+                    || path == &BATCHING_ERROR_ATTRIBUTE =>
+                {
+                    let rule = if path == &PARTIAL_EVALUATION_DISPATCHER {
+                        &mut operation.partial_evaluation
+                    } else if path == &SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE {
+                        &mut operation.split_on_residual_demand
+                    } else {
+                        &mut operation.batching_error
+                    };
+                    if rule.is_some() {
+                        return Err(meta.error(format_args!(
+                            "duplicate ryft operation variant attribute `{}`",
+                            path.to_compact_string(),
+                        )));
+                    }
+                    *rule = Some(meta.value()?.parse::<syn::Path>()?);
                     Ok(())
                 }
                 path if path == &PROJECTED_ATTRIBUTE || path == &MIXED_ATTRIBUTE => {
                     let candidate = OperationVariantClass::parse(&meta, &self.members)?;
-                    match &class {
-                        Some(existing) if std::mem::discriminant(existing) == std::mem::discriminant(&candidate) => {
+                    match &operation.class {
+                        OperationVariantClass::FamilyNative => {
+                            operation.class = candidate;
+                            Ok(())
+                        }
+                        existing if std::mem::discriminant(existing) == std::mem::discriminant(&candidate) => {
                             Err(meta
                                 .error(format_args!("duplicate ryft operation variant class `{}`", candidate.name())))
                         }
-                        Some(existing) => Err(meta.error(format_args!(
+                        existing => Err(meta.error(format_args!(
                             "contradictory ryft operation variant classes `{}` and `{}`",
                             existing.name(),
                             candidate.name(),
                         ))),
-                        None => {
-                            class = Some(candidate);
-                            Ok(())
-                        }
                     }
                 }
                 path if path == &STRUCTURAL_ROLE => Err(meta.error(
@@ -2082,14 +2448,70 @@ impl OperationParser {
                      role form",
                 )),
                 _ => Err(meta.error(format_args!(
-                    "invalid operation variant `#[ryft(...)]` attribute `{}`; only `projected`, `mixed`, \
-                     `collective`, `lockstep`, and `skip_from` are supported here",
+                    "invalid operation variant `#[ryft(...)]` attribute `{}`; only `projected`, `mixed`, `family`, \
+                     `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, \
+                     `batching_in_parent`, `batching_error`, and `skip_from` are supported here",
                     meta.path.to_compact_string(),
                 ))),
             })
             .unwrap_or_else(|error| self.errors.push(error));
         });
-        (class.unwrap_or(OperationVariantClass::FamilyNative), generate_from, is_collective, is_lockstep)
+
+        // Validate combinations after parsing all attributes so their order does not matter. A bare generic
+        // extension can select a partial evaluation rule even though it cannot declare itself a nested family.
+        if operation.is_family {
+            if !matches!(operation.class, OperationVariantClass::FamilyNative) {
+                self.add_error(
+                    &variant.ident,
+                    format_args!(
+                        "contradictory ryft operation variant attributes `family` and `{}`",
+                        operation.class.name(),
+                    ),
+                );
+            }
+
+            if operation.is_generic_extension {
+                self.add_error(
+                    &variant.ident,
+                    "the `family` operation variant attribute requires a concrete payload family, but this variant \
+                     holds a bare generic payload",
+                );
+            }
+        }
+
+        let supports_rule = match operation.class {
+            OperationVariantClass::FamilyNative => operation.is_family || operation.is_generic_extension,
+            OperationVariantClass::ProjectedMember { .. } => true,
+            OperationVariantClass::MixedMember { .. } => false,
+        };
+
+        if operation.partial_evaluation.is_some() && !supports_rule {
+            self.add_error(
+                &variant.ident,
+                "`partial_evaluation` requires a projected member, a nested family, or a bare generic extension \
+                 variant",
+            );
+        }
+
+        if operation.split_on_residual_demand.is_some()
+            && (!operation.is_family || operation.partial_evaluation.is_none())
+        {
+            self.add_error(
+                &variant.ident,
+                "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
+            );
+        }
+
+        if operation.batching_error.is_some() {
+            if !self.dispatchers.as_ref().is_some_and(|d| d.batching) {
+                self.add_error(&variant.ident, "`batching_error` requires `dispatch(batching)`");
+            }
+            if !matches!(operation.class, OperationVariantClass::FamilyNative) {
+                self.add_error(&variant.ident, "`batching_error` requires a family-native variant");
+            }
+        }
+
+        Some(operation)
     }
 
     /// Checks that the provided [`OperationVariant`]s can be told apart by the generated payload conversions and
@@ -2148,6 +2570,21 @@ impl OperationParser {
         let mut variants = self.extract_variants(input);
         if self.errors.is_empty() {
             self.check_for_conflicting_variants(&variants);
+        }
+        if self.dispatchers.as_ref().is_some_and(|dispatchers| dispatchers.access.is_some()) {
+            let member_variants =
+                variants.iter().filter(|variant| !matches!(variant.class, OperationVariantClass::FamilyNative));
+            for variant in member_variants {
+                self.add_error(
+                    &variant.ident,
+                    format_args!(
+                        "the `access(...)` dispatcher requires family-native variants, but variant `{}` declares \
+                         the `{}` class",
+                        variant.ident,
+                        variant.class.name(),
+                    ),
+                );
+            }
         }
 
         let ryft = &self.ryft_crate;
@@ -2264,7 +2701,7 @@ impl OperationParser {
             ryft_crate: self.ryft_crate.clone(),
             operation_type,
             members,
-            dispatchers: self.dispatchers.unwrap_or_default(),
+            dispatchers: self.dispatchers.clone().unwrap_or_default(),
             ident,
             generics,
             operation_generics,
@@ -2318,14 +2755,21 @@ impl syn::parse::Parse for OperationMember {
 
 /// Optional implementations that `#[derive(Operation)]` generates when they are selected through
 /// `#[ryft(dispatch(...))]`.
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Default)]
 struct Dispatchers {
     /// Boolean flag indicating whether to generate payload-delegating [`PartialEq`], [`Eq`], and [`Hash`]
     /// implementations.
     identity: bool,
 
+    /// Reference transform type `R` of the `ReferenceAccessOperation` dispatcher selected through `access(R)`, or
+    /// [`None`] when the enum implements `ReferenceAccessOperation` by hand (or not at all).
+    access: Option<syn::Type>,
+
     /// Boolean flag indicating whether to generate the `ReferenceDischargeableOperation` dispatcher.
     discharge: bool,
+
+    /// Boolean flag indicating whether to generate the `PartiallyEvaluatableOperation` dispatcher.
+    partial_evaluation: bool,
 
     /// Boolean flag indicating whether to generate the `BatchableOperation` dispatcher.
     batching: bool,
@@ -2335,6 +2779,16 @@ struct Dispatchers {
 
     /// Boolean flag indicating whether to generate the `TransposableOperation` dispatcher.
     transposition: bool,
+}
+
+/// Determines which operation family owns the parent context of a generated batching rule.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BatchingDispatcher {
+    /// The derived enum owns the context and all attached regions.
+    Standalone,
+
+    /// The enclosing family owns the context and only explicitly selected variants delegate to their payloads.
+    InParent,
 }
 
 /// Parsed [`syn::Variant`] of an operation enum, together with the payload information that determines the generated
@@ -2372,9 +2826,34 @@ struct OperationVariant {
     /// this [`OperationVariant`], which is the case when the variant declares `#[ryft(collective)]`.
     is_collective: bool,
 
+    /// Boolean flag indicating whether the generated `NamedCompositeOperation` implementation delegates to the payload
+    /// of this [`OperationVariant`], which is the case when the variant declares `#[ryft(composite)]`. A variant that
+    /// declares `#[ryft(family)]` delegates as well, without this marker.
+    is_composite: bool,
+
     /// Boolean flag indicating whether the generated `LockstepOperation` implementation delegates to the payload of
     /// this [`OperationVariant`], which is the case when the variant declares `#[ryft(lockstep)]`.
     is_lockstep: bool,
+
+    /// Boolean flag indicating whether the payload of this [`OperationVariant`] is itself an operation family of the
+    /// primary operation type (e.g., an embedded `ArrayIrOperation`), which is the case when the variant declares
+    /// `#[ryft(family)]`. Such a variant is family-native, except that the generated `OperationPayloadProjection`
+    /// implementation delegates to the payload family in both directions and the generated partial evaluation
+    /// dispatcher defaults to folding or residualizing the complete enum, because the partial evaluation rule
+    /// of the payload family belongs to programs over that family.
+    is_family: bool,
+
+    /// Rule for evaluating a projected member, a nested family, or a generic extension in the enclosing family.
+    partial_evaluation: Option<syn::Path>,
+
+    /// Rule for splitting a nested family on residual demand in the enclosing family.
+    split_on_residual_demand: Option<syn::Path>,
+
+    /// Whether the payload can batch in the context of an enclosing operation family.
+    batching_in_parent: bool,
+
+    /// Constructs an error for a rejected variant or for an operation declined by a nested family.
+    batching_error: Option<syn::Path>,
 }
 
 impl OperationVariant {
@@ -2620,26 +3099,18 @@ fn value_parameters(generics: &syn::Generics) -> Vec<(&syn::Ident, syn::Type)> {
         .collect()
 }
 
-/// Returns `true` if the provided [`syn::Type`] is `'static` for every instantiation of the provided [`syn::Generics`],
-/// which holds when it mentions none of their type parameters and no lifetime. Such types can be named in `'static`
-/// contexts, like `TypeId::of` and `downcast`, without any bounds on the generic parameters. This check is syntactic
-/// and therefore conservative. That is, every identifier that matches a type parameter counts as a mention, and so
-/// does every lifetime (including `'static`). Const parameters do not count, because they cannot make a type
-/// non-`'static`, even though types that mention them may differ across instantiations.
-fn is_unconditionally_static(ty: &syn::Type, generics: &syn::Generics) -> bool {
-    /// Returns `true` if the provided tokens, including the tokens nested inside delimited groups, contain any of the
-    /// provided parameter identifiers or any lifetime (which is recognized by its leading `'` punctuation).
-    fn mentions(tokens: TokenStream, parameters: &[&syn::Ident]) -> bool {
-        tokens.into_iter().any(|token| match token {
-            proc_macro2::TokenTree::Group(group) => mentions(group.stream(), parameters),
-            proc_macro2::TokenTree::Ident(ident) => parameters.contains(&&ident),
-            proc_macro2::TokenTree::Punct(punct) => punct.as_char() == '\'',
-            proc_macro2::TokenTree::Literal(_) => false,
-        })
-    }
-
+/// Returns whether `payload_type` is a candidate for direct projection using `TypeId::of` and `downcast` without
+/// adding bounds to `generics`. This syntactic check excludes any identifier that is spelled like a type parameter
+/// and every lifetime (including `'static`). Const parameters can change the type across instantiations without
+/// affecting its lifetime and are allowed by this check. Spellings are compared as written, so neither the last
+/// segment of `backend::Op` nor a constant `Op` is taken for a parameter that is declared as `r#Op`.
+fn is_static_payload_candidate(payload_type: &syn::Type, generics: &syn::Generics) -> bool {
     let parameters = generics.type_params().map(|parameter| &parameter.ident).collect::<Vec<_>>();
-    !mentions(ty.to_token_stream(), &parameters)
+    !any_leaf_token(payload_type.to_token_stream(), &|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => parameters.contains(&ident),
+        proc_macro2::TokenTree::Punct(punct) => punct.as_char() == '\'',
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -2848,12 +3319,22 @@ mod tests {
     #[test]
     fn test_operation_parser_extract_dispatch_attribute() {
         let parser = extract_attributes(quote! {
-            #[ryft(dispatch(identity, discharge, batching, differentiation, transposition))]
+            #[ryft(dispatch(
+                identity,
+                access(ArrayReferenceTransform),
+                discharge,
+                partial_evaluation,
+                batching,
+                differentiation,
+                transposition,
+            ))]
             enum Operation<V: Value<Type = DataType>> {}
         });
         let dispatchers = parser.dispatchers.unwrap();
         assert!(dispatchers.identity);
+        assert_eq!(dispatchers.access.unwrap().to_compact_string(), "ArrayReferenceTransform");
         assert!(dispatchers.discharge);
+        assert!(dispatchers.partial_evaluation);
         assert!(dispatchers.batching);
         assert!(dispatchers.differentiation);
         assert!(dispatchers.transposition);
@@ -2864,7 +3345,9 @@ mod tests {
         });
         let dispatchers = parser.dispatchers.unwrap();
         assert!(dispatchers.identity);
+        assert!(dispatchers.access.is_none());
         assert!(!dispatchers.discharge);
+        assert!(!dispatchers.partial_evaluation);
         assert!(!dispatchers.batching);
         assert!(!dispatchers.differentiation);
         assert!(dispatchers.transposition);
@@ -2873,11 +3356,29 @@ mod tests {
         for (attribute, error) in [
             (quote!(#[ryft(dispatch())]), "`#[ryft(dispatch(...))]` must select at least one dispatcher"),
             (
-                quote!(#[ryft(dispatch(lowering))]),
-                "invalid `#[ryft(dispatch(...))]` dispatcher `lowering`; only `identity`, `discharge`, `batching`, \
-                 `differentiation`, and `transposition` are supported here",
+                quote!(#[ryft(dispatch(batching_in_parent))]),
+                "invalid `#[ryft(dispatch(...))]` dispatcher `batching_in_parent`; only `identity`, `access(...)`, \
+                 `discharge`, `partial_evaluation`, `batching`, `differentiation`, and `transposition` are supported \
+                 here",
+            ),
+            (quote!(#[ryft(dispatch(access))]), "the `access(...)` dispatcher must declare exactly one transform type"),
+            (
+                quote!(#[ryft(dispatch(access()))]),
+                "the `access(...)` dispatcher must declare exactly one transform type",
+            ),
+            (
+                quote!(#[ryft(dispatch(access(ArrayReferenceTransform, DataType)))]),
+                "the `access(...)` dispatcher must declare exactly one transform type",
+            ),
+            (
+                quote!(#[ryft(dispatch(access(ArrayReferenceTransform), access(ArrayReferenceTransform)))]),
+                "duplicate ryft dispatcher `access`",
             ),
             (quote!(#[ryft(dispatch(batching, batching))]), "duplicate ryft dispatcher `batching`"),
+            (
+                quote!(#[ryft(dispatch(partial_evaluation, partial_evaluation))]),
+                "duplicate ryft dispatcher `partial_evaluation`",
+            ),
             (quote!(#[ryft(dispatch(batching), dispatch(transposition))]), "duplicate ryft attribute `dispatch(...)`"),
         ] {
             let parser = extract_attributes(quote! {
@@ -2928,6 +3429,10 @@ mod tests {
                 Named { operation: ZeroOperation<DataType> },
                 Pair(ZeroOperation<DataType>, ZeroOperation<DataType>),
                 Field(#[ryft(projected(ArrayType))] ZeroOperation<DataType>),
+                #[ryft(family)]
+                Portable(ArrayIrOperation<V>),
+                #[ryft(family)]
+                FamilyExtension(Extension),
             }
         };
         let syn::Data::Enum(data) = &input.data else { unreachable!() };
@@ -2946,6 +3451,7 @@ mod tests {
         assert!(!zero.is_generic_extension);
         assert!(zero.generate_from);
         assert!(!zero.is_collective);
+        assert!(!zero.is_family);
         let array = variants[1].as_ref().unwrap();
         assert!(matches!(array.class, OperationVariantClass::ProjectedMember { structural: false, .. }));
         assert_eq!(array.payload_type.to_compact_string(), "ArrayOperation<V>");
@@ -2957,7 +3463,13 @@ mod tests {
         assert!(!extension.is_boxed);
         assert!(extension.is_generic_extension);
 
-        // Test using variants that are not tuple variants with exactly one payload field.
+        // Test extracting a family payload.
+        let portable = variants[7].as_ref().unwrap();
+        assert!(matches!(portable.class, OperationVariantClass::FamilyNative));
+        assert!(portable.is_family);
+
+        // Test using variants that are not tuple variants with exactly one payload field, and declaring a bare generic
+        // payload as a family.
         assert!(variants[3..6].iter().all(Option::is_none));
         assert!(variants[6].is_some());
         assert_eq!(
@@ -2968,39 +3480,111 @@ mod tests {
                 "operation enum variants must be tuple variants with exactly one payload field",
                 "operation field attributes are not supported; put operation member-class attributes on the \
                  enclosing variant",
+                "the `family` operation variant attribute requires a concrete payload family, but this variant \
+                 holds a bare generic payload",
             ],
         );
     }
 
     #[test]
-    fn test_operation_parser_extract_variant_attributes() {
+    fn test_operation_parser_extract_variant_with_attributes() {
         let mut parser = OperationParser::new();
-        let variant: syn::Variant = syn::parse_quote!(Zero(ZeroOperation<DataType>));
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::FamilyNative, true, false, false),
-        ));
-        let variant: syn::Variant = syn::parse_quote! {
+        let generics: syn::Generics = syn::parse_quote!(<Extension>);
+        let zero = parser.extract_variant(&generics, &syn::parse_quote!(Zero(ZeroOperation<DataType>))).unwrap();
+        assert!(matches!(zero.class, OperationVariantClass::FamilyNative));
+        assert!(zero.generate_from);
+        assert!(!zero.is_collective && !zero.is_composite && !zero.is_lockstep && !zero.is_family);
+        assert_eq!(zero.partial_evaluation, None);
+        assert_eq!(zero.split_on_residual_demand, None);
+
+        let variant = syn::parse_quote! {
             #[ryft(skip_from)]
             #[ryft(mixed(ArrayType, structural), collective)]
             Zero(ZeroOperation<ArrayType>)
         };
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::MixedMember { structural: true, .. }, false, true, false),
-        ));
-        let variant: syn::Variant = syn::parse_quote!(#[ryft(lockstep)] While(WhileOperation<ArrayIrType>));
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::FamilyNative, true, false, true),
-        ));
+        let mixed = parser.extract_variant(&generics, &variant).unwrap();
+        assert!(matches!(mixed.class, OperationVariantClass::MixedMember { structural: true, .. }));
+        assert!(!mixed.generate_from);
+        assert!(mixed.is_collective);
+
+        let variant = syn::parse_quote!(#[ryft(lockstep)] While(WhileOperation<ArrayIrType>));
+        assert!(parser.extract_variant(&generics, &variant).unwrap().is_lockstep);
+        let variant = syn::parse_quote!(#[ryft(composite)] Composite(CompositeOperation<V, Self>));
+        assert!(parser.extract_variant(&generics, &variant).unwrap().is_composite);
+
+        let variant = syn::parse_quote! {
+            #[ryft(projected(ArrayType), partial_evaluation = Rules::partially_evaluate)]
+            Array(ArrayOperation<A>)
+        };
+        let member = parser.extract_variant(&generics, &variant).unwrap();
+        assert_eq!(member.partial_evaluation, Some(syn::parse_quote!(Rules::partially_evaluate)));
+        assert_eq!(member.split_on_residual_demand, None);
+
+        // The attributes can be declared in either order and across separate lists.
+        let variant = syn::parse_quote! {
+            #[ryft(split_on_residual_demand = Rules::split, collective)]
+            #[ryft(partial_evaluation = Rules::partially_evaluate, family)]
+            Portable(ArrayIrOperation<Array>)
+        };
+        let portable = parser.extract_variant(&generics, &variant).unwrap();
+        assert!(portable.is_family && portable.is_collective);
+        assert_eq!(portable.partial_evaluation, Some(syn::parse_quote!(Rules::partially_evaluate)));
+        assert_eq!(portable.split_on_residual_demand, Some(syn::parse_quote!(Rules::split)));
+
+        let variant = syn::parse_quote!(
+            #[ryft(partial_evaluation = residualize)]
+            Extension(Extension)
+        );
+        let extension = parser.extract_variant(&generics, &variant).unwrap();
+        assert!(extension.is_generic_extension);
+        assert_eq!(extension.partial_evaluation, Some(syn::parse_quote!(residualize)));
         assert_eq!(errors(&parser), Vec::<String>::new());
 
         // Test using invalid variant attributes.
         for (attribute, error) in [
+            (quote!(#[ryft(batching_error = reject)]), "`batching_error` requires `dispatch(batching)`"),
             (quote!(#[ryft(skip_from, skip_from)]), "duplicate ryft operation variant attribute `skip_from`"),
             (quote!(#[ryft(collective, collective)]), "duplicate ryft operation variant attribute `collective`"),
+            (quote!(#[ryft(composite, composite)]), "duplicate ryft operation variant attribute `composite`"),
             (quote!(#[ryft(lockstep, lockstep)]), "duplicate ryft operation variant attribute `lockstep`"),
+            (quote!(#[ryft(family, family)]), "duplicate ryft operation variant attribute `family`"),
+            (
+                quote!(#[ryft(partial_evaluation = rule)]),
+                "`partial_evaluation` requires a projected member, a nested family, or a bare generic extension \
+                 variant",
+            ),
+            (
+                quote!(#[ryft(mixed(ArrayType), partial_evaluation = rule)]),
+                "`partial_evaluation` requires a projected member, a nested family, or a bare generic extension \
+                 variant",
+            ),
+            (
+                quote!(#[ryft(family, split_on_residual_demand = split)]),
+                "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
+            ),
+            (
+                quote!(#[ryft(projected(ArrayType), partial_evaluation = rule, split_on_residual_demand = split)]),
+                "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
+            ),
+            (
+                quote! {
+                    #[ryft(family, partial_evaluation = rule)]
+                    #[ryft(split_on_residual_demand = first, split_on_residual_demand = second)]
+                },
+                "duplicate ryft operation variant attribute `split_on_residual_demand`",
+            ),
+            (
+                quote!(#[ryft(projected(ArrayType), partial_evaluation = first, partial_evaluation = second)]),
+                "duplicate ryft operation variant attribute `partial_evaluation`",
+            ),
+            (
+                quote!(#[ryft(family, projected(ArrayType))]),
+                "contradictory ryft operation variant attributes `family` and `projected`",
+            ),
+            (
+                quote!(#[ryft(mixed(ArrayType))] #[ryft(family)]),
+                "contradictory ryft operation variant attributes `family` and `mixed`",
+            ),
             (
                 quote!(#[ryft(projected(ArrayType), projected(ArrayType))]),
                 "duplicate ryft operation variant class `projected`",
@@ -3015,12 +3599,42 @@ mod tests {
             ),
             (
                 quote!(#[ryft(transpose = custom)]),
-                "invalid operation variant `#[ryft(...)]` attribute `transpose`; only `projected`, `mixed`, \
-                 `collective`, `lockstep`, and `skip_from` are supported here",
+                "invalid operation variant `#[ryft(...)]` attribute `transpose`; only `projected`, `mixed`, `family`, \
+                 `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, \
+                 `batching_in_parent`, `batching_error`, and `skip_from` are supported here",
             ),
         ] {
             let mut parser = OperationParser::new();
-            parser.extract_variant_attributes(&syn::parse_quote!(#attribute Zero(ZeroOperation<DataType>)));
+            parser
+                .extract_variant(&generics, &syn::parse_quote!(#attribute Zero(ZeroOperation<DataType>)))
+                .unwrap();
+            assert_eq!(errors(&parser), vec![error]);
+        }
+    }
+
+    #[test]
+    fn test_operation_parser_extract_variant_batching() {
+        for (attribute, error) in [
+            (
+                quote!(#[ryft(batching_in_parent, batching_in_parent)]),
+                "duplicate ryft operation variant attribute `batching_in_parent`",
+            ),
+            (
+                quote!(#[ryft(batching_error = first, batching_error = second)]),
+                "duplicate ryft operation variant attribute `batching_error`",
+            ),
+            (
+                quote!(#[ryft(mixed(ArrayType), batching_error = reject)]),
+                "`batching_error` requires a family-native variant",
+            ),
+        ] {
+            let mut parser = extract_attributes(quote! {
+                #[ryft(dispatch(batching))]
+                enum Operation<V: Value<Type = ArrayIrType>> {}
+            });
+            parser
+                .extract_variant(&syn::Generics::default(), &syn::parse_quote!(#attribute Add(AddOperation)))
+                .unwrap();
             assert_eq!(errors(&parser), vec![error]);
         }
     }
@@ -3158,6 +3772,31 @@ mod tests {
                         ::std::convert::TryFrom<&'__member_type ArrayIrType, Error = ryft::TypeError>,
             }),
         );
+
+        // Test rejecting member variants in an enum that selects the `access(...)` dispatcher.
+        let input = syn::parse2(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                Add(AddOperation<ArrayIrType>),
+                #[ryft(projected(ArrayType))]
+                Array(ArrayOperation<A>),
+                #[ryft(mixed(ArrayType))]
+                Gather(GatherOperation),
+            }
+        })
+        .unwrap();
+        let mut parser = OperationParser::new();
+        parser.extract_attributes(&input);
+        parser.extract_code_generator(&input);
+        assert_eq!(
+            errors(&parser),
+            vec![
+                "the `access(...)` dispatcher requires family-native variants, but variant `Array` declares the \
+                 `projected` class",
+                "the `access(...)` dispatcher requires family-native variants, but variant `Gather` declares the \
+                 `mixed` class",
+            ],
+        );
     }
 
     #[test]
@@ -3189,8 +3828,8 @@ mod tests {
                 "Display",
                 "Operation",
                 "InterpretableOperation",
-                "PartiallyEvaluatableOperation",
                 "OperationPayloadProjection",
+                "NamedCompositeOperation",
                 "OperationProvider",
                 "From",
                 "TryFrom",
@@ -3199,7 +3838,7 @@ mod tests {
 
         let operation = code_generator(quote! {
             #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>))]
-            #[ryft(dispatch(transposition, differentiation, batching, discharge, identity))]
+            #[ryft(dispatch(transposition, differentiation, batching, partial_evaluation, discharge, identity))]
             enum Operation<A: Value<Type = ArrayType>> {
                 #[ryft(projected(ArrayType))]
                 Array(ArrayOperation<A>),
@@ -3221,6 +3860,30 @@ mod tests {
                 "TransposableOperation",
                 "OperationProjection",
                 "OperationPayloadProjection",
+                "NamedCompositeOperation",
+                "OperationProvider",
+                "From",
+                "TryFrom",
+            ],
+        );
+
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                #[ryft(batching_in_parent)]
+                Add(AddOperation<ArrayIrType>),
+            }
+        });
+        assert_eq!(
+            implemented_traits(operation.generate()),
+            vec![
+                "Display",
+                "Operation",
+                "ReferenceAccessOperation",
+                "InterpretableOperation",
+                "MemberBatchableOperation",
+                "OperationPayloadProjection",
+                "NamedCompositeOperation",
                 "OperationProvider",
                 "From",
                 "TryFrom",
@@ -3328,7 +3991,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(rendering(&generated.generics.where_clause), rendering(&operation.operation_generics.where_clause));
-        assert_eq!(generated.items.len(), 20);
+        assert_eq!(generated.items.len(), 21);
 
         // Functions that do not see the instruction boundary forward to the payload of every variant directly.
         assert_eq!(
@@ -3340,6 +4003,25 @@ mod tests {
                         Self::Add(operation) => { <AddOperation<ArrayIrType> as ryft::Operation>::name(operation) },
                         Self::Array(operation) => { <ArrayOperation<A> as ryft::Operation>::name(&**operation) },
                         Self::Gather(operation) => { <GatherOperation as ryft::Operation>::name(operation) },
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            function("requires_fresh_storage"),
+            rendering(&quote! {
+                #[inline]
+                fn requires_fresh_storage(&self) -> bool {
+                    match self {
+                        Self::Add(operation) => {
+                            <AddOperation<ArrayIrType> as ryft::Operation>::requires_fresh_storage(operation)
+                        },
+                        Self::Array(operation) => {
+                            <ArrayOperation<A> as ryft::Operation>::requires_fresh_storage(&**operation)
+                        },
+                        Self::Gather(operation) => {
+                            <GatherOperation as ryft::Operation>::requires_fresh_storage(operation)
+                        },
                     }
                 }
             }),
@@ -3487,6 +4169,307 @@ mod tests {
                 }
             }),
         );
+    }
+
+    #[test]
+    fn test_operation_code_generator_generate_access_dispatcher() {
+        // Every variant forwards to its payload, and only the payloads that mention a generic parameter are bounded,
+        // once each.
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
+            enum Operation<A: Value<Type = ArrayType>, Extension: ryft::Operation<Type = ArrayIrType>> {
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
+                Read(Box<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>),
+                First(Extension),
+                Second(Extension),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_access_dispatcher().unwrap()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl<A: Value<Type = ArrayType>, Extension: ryft::Operation<Type = ArrayIrType>>
+                    ryft::ReferenceAccessOperation for Operation<A, Extension>
+                where
+                    ArrayIrOperation<A>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+                    Extension: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <Extension as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+                {
+                    type Transform = ArrayReferenceTransform;
+
+                    #[inline]
+                    fn base_input_count(&self) -> usize {
+                        match self {
+                            Self::Portable(operation) => {
+                                <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::base_input_count(operation)
+                            },
+                            Self::Read(operation) => {
+                                <ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                    ryft::ReferenceAccessOperation>::base_input_count(&**operation)
+                            },
+                            Self::First(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::base_input_count(operation)
+                            },
+                            Self::Second(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::base_input_count(operation)
+                            },
+                        }
+                    }
+
+                    #[inline]
+                    fn reference_access_descriptor(
+                        &self,
+                        input_index: usize,
+                    ) -> ::std::option::Option<ryft::ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                        match self {
+                            Self::Portable(operation) => {
+                                <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                            Self::Read(operation) => {
+                                <ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                    ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    &**operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                        ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                            Self::First(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                            Self::Second(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                        }
+                    }
+
+                    #[inline]
+                    fn with_reference_access_transforms(
+                        &self,
+                        input_index: usize,
+                        transforms: ::std::vec::Vec<ArrayReferenceTransform>,
+                    ) -> ::std::result::Result<Self, ryft::ProgramError> {
+                        match self {
+                            Self::Portable(operation) => {
+                                ::std::result::Result::Ok(Self::Portable(
+                                    <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::
+                                        with_reference_access_transforms(
+                                        operation,
+                                        input_index,
+                                        <<ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                ))
+                            },
+                            Self::Read(operation) => {
+                                ::std::result::Result::Ok(Self::Read(::std::boxed::Box::new(
+                                    <ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                        ryft::ReferenceAccessOperation>::with_reference_access_transforms(
+                                        &**operation,
+                                        input_index,
+                                        <<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                            ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                )))
+                            },
+                            Self::First(operation) => {
+                                ::std::result::Result::Ok(Self::First(
+                                    <Extension as ryft::ReferenceAccessOperation>::with_reference_access_transforms(
+                                        operation,
+                                        input_index,
+                                        <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                ))
+                            },
+                            Self::Second(operation) => {
+                                ::std::result::Result::Ok(Self::Second(
+                                    <Extension as ryft::ReferenceAccessOperation>::with_reference_access_transforms(
+                                        operation,
+                                        input_index,
+                                        <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                ))
+                            },
+                        }
+                    }
+                }
+            }),
+        );
+
+        // A payload that mentions a const parameter is bounded, because its implementation may cover only some
+        // instantiations of the enum.
+        let where_clause = |input: TokenStream| {
+            let dispatcher = code_generator(input).generate_access_dispatcher().unwrap();
+            rendering(&syn::parse2::<syn::ItemImpl>(dispatcher).unwrap().generics.where_clause)
+        };
+        assert_eq!(
+            where_clause(quote! {
+                #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(ArrayReferenceTransform)))]
+                enum Operation<const N: usize> {
+                    Layout(LayoutOperation<N>),
+                    Fixed(FixedOperation),
+                }
+            }),
+            rendering(&quote! {
+                where
+                    LayoutOperation<N>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <LayoutOperation<N> as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+            }),
+        );
+
+        // Every payload is bounded when the transform mentions a generic parameter, because the transform of a payload
+        // that mentions none must still agree with it, and so is the transform itself, which the enum need not bound.
+        // The bounds are the same however the transform is written, including when it is the transform of a payload
+        // or mentions the parameters only through `Self`.
+        for transform in [
+            quote!(R),
+            quote!(P::Transform),
+            quote!(<P as Access>::Transform),
+            quote!(<P as Policy>::Transform),
+            quote!(TransformOf<P>),
+            quote!(<Self as Policy>::Selected),
+            quote!(family_transform!()),
+        ] {
+            assert_eq!(
+                where_clause(quote! {
+                    #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(#transform)))]
+                    enum Operation<R: Clone, P: ryft::Operation<Type = ArrayIrType>> {
+                        Fixed(FixedOperation),
+                        Payload(P),
+                        Read(ReadOperation<R>),
+                    }
+                }),
+                rendering(&quote! {
+                    where
+                        #transform: ryft::ReferenceTransform<Type = ArrayIrType>,
+                        FixedOperation: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <FixedOperation as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<#transform>,
+                        P: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <P as ryft::ReferenceAccessOperation>::Transform: ryft::ReferenceTransformIdentity<#transform>,
+                        ReadOperation<R>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <ReadOperation<R> as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<#transform>,
+                }),
+            );
+        }
+
+        // Every payload and the transform are also bounded when the operation type mentions a generic parameter,
+        // because a transform and payloads that mention none need not use that type for every instantiation.
+        assert_eq!(
+            where_clause(quote! {
+                #[ryft(type(T), constant(ArrayIrValue), dispatch(access(ArrayReferenceTransform)))]
+                enum Operation<T: ryft::Type> {
+                    Fixed(FixedOperation),
+                }
+            }),
+            rendering(&quote! {
+                where
+                    ArrayReferenceTransform: ryft::ReferenceTransform<Type = T>,
+                    FixedOperation: ryft::ReferenceAccessOperation<Type = T>,
+                    <FixedOperation as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+            }),
+        );
+
+        // `Self` and a macro invocation depend on no instantiation when the enum has no parameters, so nothing is
+        // bounded.
+        for transform in [quote!(<Self as Policy>::Selected), quote!(family_transform!())] {
+            assert_eq!(
+                where_clause(quote! {
+                    #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(#transform)))]
+                    enum Operation {
+                        Fixed(FixedOperation),
+                    }
+                }),
+                "",
+            );
+        }
+
+        // A payload that contains the enum is never bounded, whether it names the enum or `Self`, because it accesses
+        // references through the implementation that is being generated.
+        for node in [quote!(Box<NodeOperation<Self>>), quote!(NodeOperation<Operation<P>, P>)] {
+            assert_eq!(
+                where_clause(quote! {
+                    #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(P::Transform)))]
+                    enum Operation<P: ryft::Operation<Type = ArrayIrType>> {
+                        Node(#node),
+                        Fixed(FixedOperation),
+                        Payload(P),
+                    }
+                }),
+                rendering(&quote! {
+                    where
+                        P::Transform: ryft::ReferenceTransform<Type = ArrayIrType>,
+                        FixedOperation: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <FixedOperation as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<P::Transform>,
+                        P: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <P as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<P::Transform>,
+                }),
+            );
+        }
+
+        // A payload of another type that shares the identifier of the enum is bounded like every other payload.
+        assert_eq!(
+            where_clause(quote! {
+                #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(ArrayReferenceTransform)))]
+                enum Operation<P: ryft::Operation<Type = ArrayIrType>> {
+                    Wrapped(other::Operation<P>),
+                }
+            }),
+            rendering(&quote! {
+                where
+                    other::Operation<P>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <other::Operation<P> as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+            }),
+        );
+
+        // Enums that do not select the `access(...)` dispatcher generate no implementation.
+        let operation = code_generator(quote! {
+            enum Operation<V: Value<Type = DataType>> {
+                Constant(ConstantOperation<V>),
+            }
+        });
+        assert!(operation.generate_access_dispatcher().is_none());
     }
 
     #[test]
@@ -3657,13 +4640,21 @@ mod tests {
 
     #[test]
     fn test_operation_code_generator_generate_partial_evaluation_dispatcher() {
+        // Only the native variant requires a payload rule. A custom rule receives the enclosing operation and
+        // a split rule receives the requested outputs, including when the nested family is boxed.
         let operation = code_generator(quote! {
-            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>))]
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(partial_evaluation))]
             enum Operation<A: Value<Type = ArrayType>, Extension> {
                 Add(AddOperation<ArrayIrType>),
-                #[ryft(projected(ArrayType))]
+                #[ryft(projected(ArrayType), partial_evaluation = ArrayOperation::partially_evaluate_member)]
                 Array(ArrayOperation<A>),
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
+                #[ryft(family, partial_evaluation = Rules::evaluate, split_on_residual_demand = Rules::split)]
+                Custom(Box<CustomFamily>),
                 Extension(Extension),
+                #[ryft(partial_evaluation = residualize)]
+                Residual(Extension),
             }
         });
         assert_eq!(
@@ -3675,6 +4666,8 @@ mod tests {
                 where
                     AddOperation<ArrayIrType>: ryft::Operation<Type = ArrayIrType>,
                     ArrayOperation<A>: ryft::Operation<Type = ArrayType>,
+                    ArrayIrOperation<A>: ryft::Operation<Type = ArrayIrType>,
+                    CustomFamily: ryft::Operation<Type = ArrayIrType>,
                     Extension: ryft::Operation<Type = ArrayIrType>,
                     ArrayType: ryft::Type<Identity = <ArrayIrType as ryft::Type>::Identity>,
                     ArrayIrType: ::std::convert::From<ArrayType>,
@@ -3702,11 +4695,32 @@ mod tests {
                                 <AddOperation<ArrayIrType> as ryft::PartiallyEvaluatableOperation<__Context>>::
                                     partially_evaluate(operation, context, driver, inputs)
                             },
-                            Self::Array(..) => {
-                                context.fold_or_residualize(self.clone(), driver.region_programs(), inputs)
+                            Self::Array(operation) => {
+                                ArrayOperation::partially_evaluate_member(
+                                    operation, self.clone(), context, driver, inputs
+                                )
+                            },
+                            Self::Portable(..) => {
+                                context.fold_or_residualize(
+                                    self.clone(),
+                                    driver.region_programs(),
+                                    inputs,
+                                    ::std::option::Option::None,
+                                )
+                            },
+                            Self::Custom(operation) => {
+                                Rules::evaluate(&**operation, self, context, driver, inputs)
                             },
                             Self::Extension(..) => {
-                                context.fold_or_residualize(self.clone(), driver.region_programs(), inputs)
+                                context.fold_or_residualize(
+                                    self.clone(),
+                                    driver.region_programs(),
+                                    inputs,
+                                    ::std::option::Option::None,
+                                )
+                            },
+                            Self::Residual(operation) => {
+                                residualize(operation, self, context, driver, inputs)
                             },
                         }
                     }
@@ -3741,7 +4755,16 @@ mod tests {
                             Self::Array(..) => {
                                 ::std::result::Result::Ok(::std::option::Option::None)
                             },
+                            Self::Portable(..) => {
+                                ::std::result::Result::Ok(::std::option::Option::None)
+                            },
+                            Self::Custom(operation) => {
+                                Rules::split(&**operation, context, driver, inputs, demanded_outputs)
+                            },
                             Self::Extension(..) => {
+                                ::std::result::Result::Ok(::std::option::Option::None)
+                            },
+                            Self::Residual(..) => {
                                 ::std::result::Result::Ok(::std::option::Option::None)
                             },
                         }
@@ -3769,7 +4792,7 @@ mod tests {
             }
         });
         assert_eq!(
-            rendering(&operation.generate_batching_dispatcher()),
+            rendering(&operation.generate_batching_dispatcher(BatchingDispatcher::Standalone)),
             rendering(&quote! {
                 #[automatically_derived]
                 impl<A: Value<Type = ArrayType>, __ParentContext, __BatchingPolicy>
@@ -3844,7 +4867,13 @@ mod tests {
                                 <GatherOperation as ryft::MemberBatchableOperation<
                                     __ParentContext,
                                     __BatchingPolicy,
-                                >>::batch_in_parent(operation, context, driver, inputs)
+                                >>::batch_in_parent(operation, context, driver, inputs)?
+                                    .ok_or_else(|| ryft::BatchingError::UnsupportedOperation {
+                                        message: ::std::format!(
+                                            "batching `{}` is not supported",
+                                            <Self as ryft::Operation>::name(self),
+                                        ),
+                                    })
                             },
                         }
                     }
@@ -3860,7 +4889,7 @@ mod tests {
             }
         });
         assert_eq!(
-            rendering(&operation.generate_batching_dispatcher()),
+            rendering(&operation.generate_batching_dispatcher(BatchingDispatcher::Standalone)),
             rendering(&quote! {
                 #[automatically_derived]
                 impl<V: Value<Type = ArrayType>, __ParentContext, __BatchingPolicy>
@@ -3892,6 +4921,62 @@ mod tests {
                         }
                     }
                 }
+            }),
+        );
+    }
+
+    #[test]
+    fn test_operation_code_generator_generate_batching_dispatcher_in_parent() {
+        // Neither a directly rejected extension nor a variant declined in the enclosing family needs a payload
+        // batching rule. An ordinary nested family still batches through its standalone rule.
+        let operation = code_generator(quote! {
+            #[ryft(dispatch(batching))]
+            enum Operation<V: Value<Type = ArrayType>, Extension> {
+                #[ryft(batching_in_parent)]
+                Constant(ConstantOperation<V>),
+                #[ryft(family)]
+                Ordinary(OrdinaryFamily<V>),
+                #[ryft(family, batching_error = Self::unsupported)]
+                Nested(Box<NestedFamily<V>>),
+                #[ryft(batching_error = Self::reject)]
+                Extension(Extension),
+            }
+        });
+        let standalone: syn::ItemImpl =
+            syn::parse2(operation.generate_batching_dispatcher(BatchingDispatcher::Standalone)).unwrap();
+        let predicates = &standalone.generics.where_clause.as_ref().unwrap().predicates;
+        assert_eq!(
+            rendering(predicates),
+            rendering(&quote! {
+                __ParentContext: ryft::Context<Type = ArrayType, Constant = V, Operation = Operation<V, Extension>>,
+                Operation<V, Extension>: ryft::Operation<Type = ArrayType>,
+                __BatchingPolicy: ryft::BatchingPolicy<__ParentContext>,
+                ConstantOperation<V>: ryft::BatchableOperation<__ParentContext, __BatchingPolicy>,
+                OrdinaryFamily<V>: ryft::BatchableOperation<__ParentContext, __BatchingPolicy>,
+                NestedFamily<V>: ryft::Operation<Type = ArrayType>,
+                NestedFamily<V>: ryft::MemberBatchableOperation<__ParentContext, __BatchingPolicy>,
+                __ParentContext: ryft::Zero<<__ParentContext as ryft::Domain>::Value>,
+            }),
+        );
+        assert!(rendering(&standalone).contains(&rendering(&quote! {
+            Self::Nested(operation) => {
+                <NestedFamily<V> as ryft::MemberBatchableOperation<__ParentContext, __BatchingPolicy>>::
+                    batch_in_parent(&**operation, context, driver, inputs)?.ok_or_else(|| Self::unsupported(self))
+            },
+            Self::Extension(..) => { ::std::result::Result::Err(Self::reject(self)) },
+        })));
+
+        let nested: syn::ItemImpl =
+            syn::parse2(operation.generate_batching_dispatcher(BatchingDispatcher::InParent)).unwrap();
+        let predicates = &nested.generics.where_clause.as_ref().unwrap().predicates;
+        assert_eq!(
+            rendering(predicates),
+            rendering(&quote! {
+                __ParentContext: ryft::Context<Type = ArrayType, Constant = V>,
+                Operation<V, Extension>: ryft::Operation<Type = ArrayType>,
+                __BatchingPolicy: ryft::BatchingPolicy<__ParentContext>,
+                ConstantOperation<V>: ryft::BatchableOperation<__ParentContext, __BatchingPolicy>,
+                __ParentContext: ryft::Zero<<__ParentContext as ryft::Domain>::Value>,
             }),
         );
     }
@@ -3986,6 +5071,7 @@ mod tests {
                 .replace(">::jvp(", ">::jvp_for_transpose(")
                 .replace(">::jvp_in_parent(", ">::jvp_for_transpose_in_parent("),
         );
+        assert_eq!(generated.items.len(), 2);
     }
 
     #[test]
@@ -4233,13 +5319,16 @@ mod tests {
     #[test]
     fn test_operation_code_generator_generate_payload_projection_impl() {
         // Mixed payloads project like native ones but are never constructed, native payloads are constructed before the
-        // projected member even though the member is declared first, and the generic-dependent payload and the generic
-        // extension neither project nor are constructed.
+        // projected member and the family even though these are declared first, the projected member and the family
+        // delegate in declaration order, and the generic-dependent payload and the generic extension neither project
+        // nor are constructed.
         let operation = code_generator(quote! {
             #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>))]
             enum Operation<A: Value<Type = ArrayType>, Extension> {
                 #[ryft(projected(ArrayType))]
                 Array(ArrayOperation<A>),
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
                 #[ryft(mixed(ArrayType))]
                 Gather(GatherOperation),
                 Dot(DotOperation),
@@ -4255,6 +5344,7 @@ mod tests {
                 impl<A: Value<Type = ArrayType>, Extension> ryft::OperationPayloadProjection for Operation<A, Extension>
                 where
                     ArrayOperation<A>: ryft::OperationPayloadProjection,
+                    ArrayIrOperation<A>: ryft::OperationPayloadProjection,
                 {
                     #[allow(unreachable_patterns)]
                     #[inline]
@@ -4265,6 +5355,10 @@ mod tests {
                         match self {
                             Self::Array(operation) => {
                                 <ArrayOperation<A> as ryft::OperationPayloadProjection>::
+                                    project_payload(operation, payload)
+                            }
+                            Self::Portable(operation) => {
+                                <ArrayIrOperation<A> as ryft::OperationPayloadProjection>::
                                     project_payload(operation, payload)
                             }
                             Self::Gather(operation) if payload == ::std::any::TypeId::of::<GatherOperation>() => {
@@ -4308,7 +5402,84 @@ mod tests {
                             }
                             ::std::result::Result::Err(payload) => payload,
                         };
+                        let payload = match <ArrayIrOperation<A> as ryft::OperationPayloadProjection>::
+                            from_payload(payload)
+                        {
+                            ::std::result::Result::Ok(operation) => {
+                                return ::std::result::Result::Ok(
+                                    <Self as ::std::convert::From<ArrayIrOperation<A>>>::from(operation),
+                                );
+                            }
+                            ::std::result::Result::Err(payload) => payload,
+                        };
                         ::std::result::Result::Err(payload)
+                    }
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn test_operation_code_generator_generate_named_composite_impl() {
+        // Marked variants and nested families delegate to their payloads, stored directly or boxed, while every other
+        // variant reports no key.
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                #[ryft(projected(ArrayType))]
+                Array(ArrayOperation<A>),
+                #[ryft(composite)]
+                Composite(Box<CompositeOperation<ArrayIrValue<A>, Self>>),
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
+                Dot(DotOperation),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_named_composite_impl()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl<A: Value<Type = ArrayType>> ryft::NamedCompositeOperation for Operation<A>
+                where
+                    CompositeOperation<ArrayIrValue<A>, Operation<A>>: ryft::NamedCompositeOperation,
+                    ArrayIrOperation<A>: ryft::NamedCompositeOperation,
+                {
+                    #[allow(unreachable_patterns)]
+                    #[inline]
+                    fn composite_key(&self) -> ::std::option::Option<&ryft::CompositeKey> {
+                        match self {
+                            Self::Composite(operation) => {
+                                <CompositeOperation<ArrayIrValue<A>, Operation<A>> as ryft::NamedCompositeOperation>
+                                    ::composite_key(&**operation)
+                            },
+                            Self::Portable(operation) => {
+                                <ArrayIrOperation<A> as ryft::NamedCompositeOperation>::composite_key(operation)
+                            },
+                            _ => ::std::option::Option::None,
+                        }
+                    }
+                }
+            }),
+        );
+
+        // A family without such variants still implements the trait, so that every family can be asked.
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayType), constant(A))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                Dot(DotOperation),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_named_composite_impl()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl<A: Value<Type = ArrayType>> ryft::NamedCompositeOperation for Operation<A> {
+                    #[allow(unreachable_patterns)]
+                    #[inline]
+                    fn composite_key(&self) -> ::std::option::Option<&ryft::CompositeKey> {
+                        match self {
+                            _ => ::std::option::Option::None,
+                        }
                     }
                 }
             }),
@@ -4512,8 +5683,89 @@ mod tests {
             }),
         );
 
+        // A family without a native guard variant that embeds a nested `#[ryft(family)]` delegates guard requests to
+        // that family, wrapping the provided payload directly or in a `Box`.
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
+                Wait(WaitOperation),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_guard_provider_impl().unwrap()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl<A: Value<Type = ArrayType>>
+                    ryft::OperationProvider<ArrayIrType, ryft::GuardOperation<ArrayIrType>> for Operation<A>
+                where
+                    ArrayIrOperation<A>: ryft::Operation<Type = ArrayIrType>,
+                    WaitOperation: ryft::Operation<Type = ArrayIrType>,
+                    ArrayIrOperation<A>: ryft::OperationProvider<
+                        ArrayIrType,
+                        ryft::GuardOperation<ArrayIrType>,
+                        Operation = ArrayIrOperation<A>,
+                    >,
+                {
+                    type Operation = Self;
+
+                    #[inline]
+                    fn provide(
+                        request: ryft::GuardOperation<ArrayIrType>,
+                        input_types: &[&ArrayIrType],
+                    ) -> ::std::result::Result<Self, ryft::ProgramError> {
+                        ::std::result::Result::Ok(Self::Portable(
+                            <ArrayIrOperation<A> as ryft::OperationProvider<
+                                ArrayIrType,
+                                ryft::GuardOperation<ArrayIrType>,
+                            >>::provide(request, input_types)?,
+                        ))
+                    }
+                }
+            }),
+        );
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue))]
+            enum Operation {
+                #[ryft(family)]
+                Portable(Box<ArrayIrOperation>),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_guard_provider_impl().unwrap()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl ryft::OperationProvider<ArrayIrType, ryft::GuardOperation<ArrayIrType>> for Operation
+                where
+                    ArrayIrOperation: ryft::Operation<Type = ArrayIrType>,
+                    ArrayIrOperation: ryft::OperationProvider<
+                        ArrayIrType,
+                        ryft::GuardOperation<ArrayIrType>,
+                        Operation = ArrayIrOperation,
+                    >,
+                {
+                    type Operation = Self;
+
+                    #[inline]
+                    fn provide(
+                        request: ryft::GuardOperation<ArrayIrType>,
+                        input_types: &[&ArrayIrType],
+                    ) -> ::std::result::Result<Self, ryft::ProgramError> {
+                        ::std::result::Result::Ok(Self::Portable(::std::boxed::Box::new(
+                            <ArrayIrOperation as ryft::OperationProvider<
+                                ArrayIrType,
+                                ryft::GuardOperation<ArrayIrType>,
+                            >>::provide(request, input_types)?,
+                        )))
+                    }
+                }
+            }),
+        );
+
         // A family with a native guard variant, stored directly or boxed, provides guards through the blanket
-        // supporting provider over its generated `From` conversion, and so it must not get a rejecting provider.
+        // supporting provider over its generated `From` conversion, and so it must not get a generated provider even
+        // when it also embeds a nested `#[ryft(family)]`.
         let operation = code_generator(quote! {
             enum Operation<V: Value<Type = ArrayType>> {
                 Guard(ryft::GuardOperation<ArrayType>),
@@ -4522,6 +5774,8 @@ mod tests {
         assert!(operation.generate_guard_provider_impl().is_none());
         let operation = code_generator(quote! {
             enum Operation<V: Value<Type = ArrayType>> {
+                #[ryft(family)]
+                Portable(ArrayOperation<V>),
                 Guard(Box<GuardOperation<ArrayType>>),
             }
         });
@@ -4861,14 +6115,21 @@ mod tests {
     }
 
     #[test]
-    fn test_is_unconditionally_static() {
+    fn test_is_static_payload_candidate() {
         let generics: syn::Generics = syn::parse_quote!(<'a, V: Value, const N: usize>);
-        assert!(is_unconditionally_static(&syn::parse_quote!(DotOperation), &generics));
-        assert!(is_unconditionally_static(&syn::parse_quote!(TagOperation<ArrayType>), &generics));
-        assert!(is_unconditionally_static(&syn::parse_quote!(FixedOperation<N>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(ScanOperation<V>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(Box<[(u8, fn(V))]>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(BorrowedOperation<'a>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(&'static str), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(DotOperation), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(TagOperation<ArrayType>), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(FixedOperation<N>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(ScanOperation<V>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(Box<[(u8, fn(V))]>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(BorrowedOperation<'a>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(&'static str), &generics));
+
+        // Spellings are compared as written, so only the raw spelling mentions a parameter that is declared raw.
+        let generics: syn::Generics = syn::parse_quote!(<r#V: Value>);
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(ScanOperation<r#V>), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(backend::V), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(LayoutOperation<{ V }>), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!([u8; V]), &generics));
     }
 }

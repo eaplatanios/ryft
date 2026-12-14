@@ -1,28 +1,34 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indoc::indoc;
 use pretty_assertions::assert_eq;
 use ryft::{
     AddOperation, Array, ArrayBatch, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue,
-    ArrayOperation, ArrayReferenceDischarge, ArrayType, AxisIndexOperation, BatchAxis, BatchableOperation,
-    BatchingContext, CollectiveAxes, CollectiveOperation, ConstantOperation, Context, CotangentAccumulator, DataType,
+    ArrayOperation, ArrayReferenceDischarge, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType,
+    AttachedRegions, AxisIndexOperation, BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError,
+    CallOperation, CollectiveAxes, CollectiveOperation, ConstantOperation, Context, CotangentAccumulator, DataType,
     DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual,
     DifferentiationError, DifferentiationPolicy, Dimension, DimensionAddOperation, DimensionBounds, DimensionOperation,
-    DimensionType, DimensionValue, DimensionVariable, Domain, EagerContext, EffectClass, EffectClasses, Effects,
-    EmptyRegionDriver, ErasedOperation, GuardOperation, InputRegionProvenance, InterpretableOperation,
-    InterpretationDriver, MaybeZero, MemberDifferentiableOperation, MemberOperation, MemberTransposableOperation,
-    NegOperation, Operation, OperationBoundaryPruning, OperationFoldOutput, OperationPayloadProjection,
-    OperationProjection, OperationProvider, OutputRegionProvenance, ParallelPermuteOperation, ParallelVaryOperation,
-    PartialEvaluationInput, PartialEvaluationOutput, PartialValue, Placeholder, ProgramBuilder, ProgramError,
-    ReferenceAccessMode, ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation,
-    ReferenceFreezeOperation, ReferenceType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule,
-    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRole, RegionSlot, Shape, StagingContext,
-    TagOperation, Tracer, TracingContext, TransposableOperation, TranspositionContext, TranspositionDriver, TypeError,
-    TypeIdentityRenaming, Typed, Value, ZeroOperation, check_count,
+    DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, Domain, EagerContext, EffectClass,
+    EffectClasses, Effects, EmptyRegionDriver, ErasedOperation, GuardOperation, InputRegionProvenance,
+    InterpretableOperation, InterpretationDriver, MaybeZero, MemberBatchableOperation, MemberDifferentiableOperation,
+    MemberInterpretableOperation, MemberOperation, MemberTransposableOperation, NegOperation, Operation,
+    OperationBoundaryPruning, OperationFoldOutput, OperationPayloadProjection, OperationProjection, OperationProvider,
+    OutputRegionProvenance, ParallelPermuteOperation, ParallelVaryOperation, PartialEvaluationContext,
+    PartialEvaluationDriver, PartialEvaluationInput, PartialEvaluationOutput, PartialEvaluationValue, PartialValue,
+    PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, RecursiveBatchingDriver,
+    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceAccessOperation as Access,
+    ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceFreezeOperation,
+    ReferenceTransform, ReferenceType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule,
+    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRole, RegionSlot, ResidualDemandSplit, Shape,
+    StagingContext, TagOperation, Tracer, TracingContext, TransposableOperation, TranspositionContext,
+    TranspositionDriver, Type, TypeError, TypeIdentityRenaming, Typed, Value, ZeroOperation, check_count,
 };
 
 /// Payload that overrides every optional [`Operation`] method with a distinctive answer, so that generated forwarding
@@ -135,6 +141,10 @@ impl<const ID: u8> Operation for ProbeOperation<ID> {
         true
     }
 
+    fn requires_fresh_storage(&self) -> bool {
+        true
+    }
+
     fn effects(&self) -> Cow<'_, Effects> {
         Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedIo)))
     }
@@ -209,12 +219,27 @@ enum ProbeFamily {
 
 /// Homogeneous array family whose operation and constant types are inferred from its single value parameter.
 #[derive(Clone, Debug, Operation)]
-#[ryft(dispatch(identity))]
+#[ryft(dispatch(identity, partial_evaluation))]
 enum ArrayFamily<V: Value<Type = ArrayType>> {
     Zero(ZeroOperation<ArrayType>),
     Add(AddOperation<ArrayType>),
     Tag(TagOperation<ArrayType>),
     Constant(ConstantOperation<V>),
+}
+
+/// Payloads whose names coincide with generic parameters of the families that hold them.
+mod backend {
+    /// Payload named like the parameter of [`QualifiedPayloadFamily`](super::QualifiedPayloadFamily).
+    pub type V = super::AddOperation<super::ArrayType>;
+}
+
+/// Homogeneous array family whose parameter is declared with a raw identifier and that holds a payload whose qualified
+/// name ends in the plain spelling of that parameter. That payload does not depend on the parameter.
+#[derive(Clone, Debug, Operation)]
+#[ryft(dispatch(identity, partial_evaluation))]
+enum QualifiedPayloadFamily<r#V: Value<Type = ArrayType>> {
+    Add(backend::V),
+    Constant(ConstantOperation<r#V>),
 }
 
 /// Homogeneous array family that selects the transform dispatchers. Its tag payload forwards every transform to its
@@ -239,12 +264,304 @@ impl<V: Value<Type = ArrayType>> OperationProvider<ArrayType, AddOperation<Array
 /// Heterogeneous family whose member variants are both projected classes, built from production member families.
 #[derive(Clone, Debug, Operation)]
 #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), members(ArrayType, structural(DimensionType)))]
+#[ryft(dispatch(partial_evaluation))]
 enum ArrayIrFamily<A: Value<Type = ArrayType>> {
     #[ryft(projected(ArrayType), collective)]
     Array(ArrayOperation<A>),
 
     #[ryft(projected(DimensionType, structural))]
     Dimension(DimensionOperation<DimensionValue>),
+}
+
+/// Array IR family that embeds the complete production array IR family as a nested family, next to a native payload
+/// that the nested family also holds.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(partial_evaluation))]
+enum NestedFamily {
+    #[ryft(family, collective, lockstep)]
+    Portable(ArrayIrOperation<Array>),
+
+    DimensionSize(DimensionSizeOperation),
+}
+
+/// Payload whose reference access contract is generic over its transform `R` and exists only when `ID` is `1`, so that
+/// the bounds of the generated `access(...)` dispatcher are observable. It accesses its only input through the
+/// transforms that it stores.
+#[derive(Clone, Debug)]
+struct AccessProbeOperation<R, const ID: u8> {
+    /// Transforms applied by the access at input `0`.
+    transforms: Vec<R>,
+}
+
+impl<R: 'static + Clone + Debug, const ID: u8> Operation for AccessProbeOperation<R, ID> {
+    type Type = ArrayIrType;
+
+    fn name(&self) -> &'static str {
+        "access_probe"
+    }
+
+    fn infer_output_types(
+        &self,
+        input_types: &[ArrayIrType],
+        _region_interfaces: &[RegionInterface<ArrayIrType>],
+    ) -> Result<Vec<ArrayIrType>, TypeError> {
+        Ok(input_types.to_vec())
+    }
+}
+
+impl<R: ReferenceTransform<Type = ArrayIrType>> ReferenceAccessOperation for AccessProbeOperation<R, 1> {
+    type Transform = R;
+
+    fn base_input_count(&self) -> usize {
+        1
+    }
+
+    fn reference_access_descriptor(&self, input_index: usize) -> Option<ReferenceAccessDescriptor<'_, R>> {
+        (input_index == 0).then(|| ReferenceAccessDescriptor::new(&self.transforms, 1..1))
+    }
+
+    fn with_reference_access_transforms(&self, _input_index: usize, transforms: Vec<R>) -> Result<Self, ProgramError> {
+        Ok(Self { transforms })
+    }
+}
+
+/// Family whose only payload mentions a const parameter and accesses references for a single value of it.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(ArrayReferenceTransform)))]
+enum ConstAccessFamily<const ID: u8> {
+    Probe(AccessProbeOperation<ArrayReferenceTransform, ID>),
+}
+
+/// Family that is generic over its reference transform while its nested family fixes its own. The transform is not
+/// bounded here, so the family is an ordinary operation for every `R` and accesses references when `R` is a transform.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(R)))]
+enum TransformAccessFamily<R: 'static + Clone + Debug> {
+    #[ryft(family)]
+    Portable(ArrayIrOperation<Array>),
+
+    Probe(AccessProbeOperation<R, 1>),
+}
+
+/// Family whose reference transform is the transform of its generic extension payload.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(P::Transform)))]
+enum ExtensionAccessFamily<P: Operation<Type = ArrayIrType>> {
+    #[ryft(family)]
+    Portable(ArrayIrOperation<Array>),
+
+    Extension(P),
+}
+
+/// Family that names the transform of its generic extension payload through the trait under another name.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(<P as Access>::Transform)))]
+enum AliasedAccessFamily<P: Operation<Type = ArrayIrType>> {
+    Extension(P),
+}
+
+/// Reference transform of the operation `P`.
+type AccessTransform<P> = <P as ReferenceAccessOperation>::Transform;
+
+/// Family that names the transform of its generic extension payload through a type alias, which no token of the
+/// declaration relates to that payload.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(AccessTransform<P>)))]
+enum TypeAliasAccessFamily<P: Operation<Type = ArrayIrType>> {
+    #[ryft(family)]
+    Portable(ArrayIrOperation<Array>),
+
+    Extension(P),
+}
+
+/// Policy that selects a reference transform independently of [`ReferenceAccessOperation`], although its associated
+/// type has the same name.
+trait AccessPolicy {
+    /// Transform selected by this policy.
+    type Transform;
+}
+
+impl AccessPolicy for AccessProbeOperation<ArrayReferenceTransform, 1> {
+    type Transform = ArrayReferenceTransform;
+}
+
+/// Family whose reference transform is selected by a policy of its generic extension payload, and therefore need not
+/// be the transform of that payload.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(<P as AccessPolicy>::Transform)))]
+enum PolicyAccessFamily<P: Operation<Type = ArrayIrType> + AccessPolicy> {
+    #[ryft(family)]
+    Portable(ArrayIrOperation<Array>),
+
+    Extension(P),
+}
+
+/// Family whose reference transform is selected by a policy of the family itself, which depends on the parameters of
+/// the family although the declaration of the transform names none of them.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(<Self as AccessPolicy>::Transform)))]
+enum SelfAccessFamily<R: 'static + Clone + Debug> {
+    #[ryft(family)]
+    Portable(ArrayIrOperation<Array>),
+
+    Probe(AccessProbeOperation<R, 1>),
+}
+
+impl<R: 'static + Clone + Debug> AccessPolicy for SelfAccessFamily<R> {
+    type Transform = R;
+}
+
+/// Expands to the transform parameter of [`MacroAccessFamily`], which the tokens of its invocation do not name.
+macro_rules! family_transform {
+    () => {
+        R
+    };
+}
+
+/// Family that names its reference transform through a macro, which depends on the parameters of the family although
+/// the declaration of the transform names none of them.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(family_transform!())))]
+enum MacroAccessFamily<R: 'static + Clone + Debug> {
+    #[ryft(family)]
+    Portable(ArrayIrOperation<Array>),
+
+    Probe(AccessProbeOperation<R, 1>),
+}
+
+/// Payload that holds an operation of its own family, to which it forwards its reference accesses. Its type rule does
+/// not depend on that operation, as the type rules of the payloads that hold programs over their family do not.
+#[derive(Clone, Debug)]
+struct AccessNodeOperation<O> {
+    /// Operation that this payload forwards to.
+    child: O,
+}
+
+impl<O: Clone> Operation for AccessNodeOperation<O> {
+    type Type = ArrayIrType;
+
+    fn name(&self) -> &'static str {
+        "access_node"
+    }
+
+    fn infer_output_types(
+        &self,
+        input_types: &[ArrayIrType],
+        _region_interfaces: &[RegionInterface<ArrayIrType>],
+    ) -> Result<Vec<ArrayIrType>, TypeError> {
+        Ok(input_types.to_vec())
+    }
+}
+
+impl<O: ReferenceAccessOperation<Type = ArrayIrType>> ReferenceAccessOperation for AccessNodeOperation<O> {
+    type Transform = O::Transform;
+
+    fn base_input_count(&self) -> usize {
+        self.child.base_input_count()
+    }
+
+    fn reference_access_descriptor(&self, input_index: usize) -> Option<ReferenceAccessDescriptor<'_, O::Transform>> {
+        self.child.reference_access_descriptor(input_index)
+    }
+
+    fn with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        transforms: Vec<O::Transform>,
+    ) -> Result<Self, ProgramError> {
+        Ok(Self { child: self.child.with_reference_access_transforms(input_index, transforms)? })
+    }
+}
+
+/// Family with a payload that contains the family itself, which accesses references through the dispatcher of the
+/// family and is therefore not bounded by it.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(P::Transform)))]
+enum RecursiveAccessFamily<P: Operation<Type = ArrayIrType>> {
+    Node(Box<AccessNodeOperation<Self>>),
+
+    Extension(P),
+}
+
+/// Module with a payload type that shares the identifier of the family that holds it.
+mod namesake {
+    pub(super) type NamesakeAccessFamily<O> = super::AccessNodeOperation<O>;
+}
+
+/// Family with a payload of another type that shares its identifier. The payload does not contain the family, so it
+/// is bounded like every other generic payload.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(ArrayReferenceTransform)))]
+enum NamesakeAccessFamily<P: Operation<Type = ArrayIrType>> {
+    Wrapped(namesake::NamesakeAccessFamily<P>),
+}
+
+/// Family whose declaration spells its parameter and its own name as raw identifiers in some places, which name the
+/// same items as the plain spellings, and that has a variant whose name must stay raw.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(access(r#P::Transform)))]
+enum RawAccessFamily<P: Operation<Type = ArrayIrType>> {
+    Node(Box<AccessNodeOperation<r#RawAccessFamily<P>>>),
+
+    r#gen(P),
+}
+
+/// Payload that is an operation of every type universe `T` and accesses references only in the array universe.
+#[derive(Clone, Debug)]
+struct TypedAccessProbeOperation<T> {
+    /// Transforms applied by the access at input `0`.
+    transforms: Vec<ArrayReferenceTransform>,
+
+    /// Type universe of this operation.
+    r#type: PhantomData<T>,
+}
+
+impl<T: Type> Operation for TypedAccessProbeOperation<T> {
+    type Type = T;
+
+    fn name(&self) -> &'static str {
+        "typed_access_probe"
+    }
+
+    fn infer_output_types(
+        &self,
+        input_types: &[T],
+        _region_interfaces: &[RegionInterface<T>],
+    ) -> Result<Vec<T>, TypeError> {
+        Ok(input_types.to_vec())
+    }
+}
+
+impl ReferenceAccessOperation for TypedAccessProbeOperation<ArrayIrType> {
+    type Transform = ArrayReferenceTransform;
+
+    fn base_input_count(&self) -> usize {
+        1
+    }
+
+    fn reference_access_descriptor(
+        &self,
+        input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+        (input_index == 0).then(|| ReferenceAccessDescriptor::new(&self.transforms, 1..1))
+    }
+
+    fn with_reference_access_transforms(
+        &self,
+        _input_index: usize,
+        transforms: Vec<ArrayReferenceTransform>,
+    ) -> Result<Self, ProgramError> {
+        Ok(Self { transforms, r#type: PhantomData })
+    }
+}
+
+/// Family that is generic over its type universe while its reference transform is fixed. The transform belongs to one
+/// universe only, so the family is an ordinary operation for every `T` and accesses references in that universe.
+#[derive(Clone, Debug, Operation)]
+#[ryft(type(T), constant(ArrayIrValue<Array>), dispatch(access(ArrayReferenceTransform)))]
+enum TypedAccessFamily<T: Type> {
+    Probe(TypedAccessProbeOperation<T>),
 }
 
 /// Mixed member payload whose parent instruction interleaves its two array data inputs with two first-class dimension
@@ -295,6 +612,30 @@ impl MemberOperation<ArrayIrType> for InterleavedOperation {
         _renaming: &TypeIdentityRenaming<DimensionVariable>,
     ) -> Result<Self, TypeError> {
         Ok(self.clone())
+    }
+}
+
+impl<C: Domain<Type = ArrayIrType>> MemberInterpretableOperation<C> for InterleavedOperation {
+    fn interpret_in_parent<D: InterpretationDriver<C>>(
+        &self,
+        _context: &C,
+        _driver: &D,
+        inputs: &[C::Value],
+    ) -> Result<Vec<C::Value>, ProgramError> {
+        check_count!("input", inputs, 4, ProgramError);
+        Ok(vec![inputs[0].clone()])
+    }
+}
+
+/// Declines batching so that the enclosing dispatcher's handling of a missing mixed rule is observable.
+impl<C: Context<Type = ArrayIrType>> MemberBatchableOperation<C, ArrayIrBatchingPolicy> for InterleavedOperation {
+    fn batch_in_parent<D: BatchingDriver<C, ArrayIrBatchingPolicy>>(
+        &self,
+        _context: &BatchingContext<C, ArrayIrBatchingPolicy>,
+        _driver: &D,
+        _inputs: &[ArrayIrBatch<C::Value>],
+    ) -> Result<Option<Vec<ArrayIrBatch<C::Value>>>, BatchingError> {
+        Ok(None)
     }
 }
 
@@ -591,6 +932,7 @@ fn test_operation() {
         assert!(operation.allows_reference_access_through_region_input(0, ReferenceAccessMode::Read));
         assert!(!operation.allows_reference_access_through_region_input(0, ReferenceAccessMode::Write));
         assert!(operation.defers_reference_discharge());
+        assert!(operation.requires_fresh_storage());
         assert_eq!(operation.effects().into_owned(), Effects::explicit(EffectClasses::single(EffectClass::OrderedIo)));
         assert_eq!(operation.to_string(), format!("probe [id={id}, indentation=0]"));
         let pruning = operation
@@ -802,6 +1144,125 @@ fn test_operation_crate_path() {
 }
 
 #[test]
+fn test_operation_reference_access() {
+    type Probe = AccessProbeOperation<ArrayReferenceTransform, 1>;
+
+    let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) }];
+    let probe = Probe { transforms: Vec::new() };
+    let freeze = ArrayIrOperation::<Array>::from(ReferenceFreezeOperation::new());
+
+    // The dispatcher of a family whose payload mentions a const parameter exists for exactly the values of that
+    // parameter for which the payload accesses references.
+    let operation = ConstAccessFamily::<1>::from(probe.clone());
+    assert_eq!(operation.base_input_count(), 1);
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), &[]);
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 1..1);
+    assert!(operation.reference_access_descriptor(1).is_none());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, ConstAccessFamily::Probe(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+
+    // The dispatcher of a family that is generic over its transform exists for the transform of its fixed payloads,
+    // and it bounds the transform itself, so the family stays an ordinary operation for a parameter that is not one.
+    let operation = TransformAccessFamily::<u16>::from(AccessProbeOperation::<u16, 1> { transforms: Vec::new() });
+    assert_eq!(operation.name(), "access_probe");
+    let operation = TransformAccessFamily::<ArrayReferenceTransform>::from(probe.clone());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, TransformAccessFamily::Probe(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = TransformAccessFamily::<ArrayReferenceTransform>::Portable(freeze.clone());
+    assert_eq!(operation.base_input_count(), 1);
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), &[]);
+
+    // A family may declare the transform of its extension payload as its own, however it names the trait or the
+    // transform.
+    let operation = AliasedAccessFamily::<Probe>::Extension(probe.clone());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = TypeAliasAccessFamily::<Probe>::Extension(probe.clone());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, TypeAliasAccessFamily::Extension(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = TypeAliasAccessFamily::<Probe>::Portable(freeze.clone());
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), &[]);
+
+    // A transform that another trait of the extension payload selects must agree with the transform of that payload.
+    let operation = PolicyAccessFamily::<Probe>::Extension(probe.clone());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, PolicyAccessFamily::Extension(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = PolicyAccessFamily::<Probe>::Portable(freeze.clone());
+    assert_eq!(operation.base_input_count(), 1);
+
+    // A transform that depends on the parameters of the family through `Self` is bounded like one that names them, so
+    // the family stays an ordinary operation for a parameter that is not a transform.
+    let operation = SelfAccessFamily::<u16>::from(AccessProbeOperation::<u16, 1> { transforms: Vec::new() });
+    assert_eq!(operation.name(), "access_probe");
+    let operation = SelfAccessFamily::<ArrayReferenceTransform>::from(probe.clone());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, SelfAccessFamily::Probe(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = SelfAccessFamily::<ArrayReferenceTransform>::Portable(freeze.clone());
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), &[]);
+
+    // A transform that a macro expands to is bounded like one that names the parameter that it expands to.
+    let operation = MacroAccessFamily::<u16>::from(AccessProbeOperation::<u16, 1> { transforms: Vec::new() });
+    assert_eq!(operation.name(), "access_probe");
+    let operation = MacroAccessFamily::<ArrayReferenceTransform>::from(probe.clone());
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, MacroAccessFamily::Probe(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+
+    // A payload that contains its family accesses references through the dispatcher of the family, at every depth.
+    let leaf = RecursiveAccessFamily::<Probe>::Extension(probe.clone());
+    let node = RecursiveAccessFamily::Node(Box::new(AccessNodeOperation { child: leaf }));
+    let tree = RecursiveAccessFamily::Node(Box::new(AccessNodeOperation { child: node }));
+    assert_eq!(tree.base_input_count(), 1);
+    assert_eq!(tree.reference_access_descriptor(0).unwrap().transforms(), &[]);
+    let tree = tree.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(tree, RecursiveAccessFamily::Node(_)));
+    assert_eq!(tree.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+
+    // A payload of another type that shares the identifier of its family is bounded, so the dispatcher exists exactly
+    // for the instantiations whose payload accesses references.
+    let operation = NamesakeAccessFamily::Wrapped(AccessNodeOperation { child: probe.clone() });
+    assert_eq!(operation.base_input_count(), 1);
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = NamesakeAccessFamily::Wrapped(AccessNodeOperation { child: AccessNodeOperation { child: 0u8 } });
+    assert_eq!(operation.name(), "access_node");
+
+    // Raw identifiers name the same parameter and the same family as their plain spellings.
+    let leaf = RawAccessFamily::<Probe>::r#gen(probe.clone());
+    let tree = RawAccessFamily::Node(Box::new(AccessNodeOperation { child: leaf }));
+    assert_eq!(tree.base_input_count(), 1);
+    let tree = tree.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert_eq!(tree.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+
+    // The dispatcher of a family that is generic over its type universe exists for the universe of its fixed
+    // transform, and the family stays an ordinary operation for every other universe.
+    let operation =
+        TypedAccessFamily::<ArrayType>::from(TypedAccessProbeOperation { transforms: Vec::new(), r#type: PhantomData });
+    assert_eq!(operation.name(), "typed_access_probe");
+    let operation = TypedAccessFamily::<ArrayIrType>::from(TypedAccessProbeOperation {
+        transforms: Vec::new(),
+        r#type: PhantomData,
+    });
+    assert_eq!(operation.base_input_count(), 1);
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, TypedAccessFamily::Probe(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+
+    let operation = ExtensionAccessFamily::<Probe>::Extension(probe);
+    let operation = operation.with_reference_access_transforms(0, transforms.clone()).unwrap();
+    assert!(matches!(operation, ExtensionAccessFamily::Extension(_)));
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), transforms.as_slice());
+    let operation = ExtensionAccessFamily::<Probe>::Portable(freeze);
+    assert_eq!(operation.base_input_count(), 1);
+    assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), &[]);
+}
+
+#[test]
 fn test_operation_discharge_references() {
     /// Family with a native payload, a projected member, and a bare generic extension, each of which discharges
     /// differently.
@@ -951,6 +1412,110 @@ fn test_operation_partially_evaluate() {
         evaluation.outputs(),
         &[PartialEvaluationOutput::Known(ArrayIrValue::Array(Array::scalar(6f32).unwrap()))]
     );
+
+    // An unannotated nested family also uses the enclosing family's canonical fold-or-residualize path.
+    let mut builder = ProgramBuilder::<ArrayIrValue<Array>, NestedFamily>::new();
+    let a = builder.add_input(ArrayIrType::from(ArrayType::scalar(DataType::F32)));
+    let add = NestedFamily::from(ArrayIrOperation::from(ArrayOperation::from(AddOperation::new())));
+    let doubled = builder.add_instruction(add, Vec::new(), vec![a, a], None).unwrap()[0];
+    let program = builder
+        .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+            vec![doubled],
+            vec![Placeholder],
+            vec![Placeholder],
+        )
+        .unwrap();
+    let evaluation = program
+        .partially_evaluate(&[PartialValue::Known(ArrayIrValue::Array(Array::scalar(3f32).unwrap()))])
+        .unwrap();
+    assert_eq!(
+        evaluation.outputs(),
+        &[PartialEvaluationOutput::Known(ArrayIrValue::Array(Array::scalar(6f32).unwrap()))]
+    );
+    let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, NestedFamily>::new());
+    let input = PartialEvaluationValue::known_input(ArrayIrValue::Array(Array::scalar(3f32).unwrap()));
+    let add = NestedFamily::from(ArrayIrOperation::from(ArrayOperation::from(AddOperation::new())));
+    assert!(
+        add.split_on_residual_demand(&context, &EmptyRegionDriver, &[input.clone(), input], &[true])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn test_operation_partially_evaluate_overrides() {
+    /// The same extension payload can opt into a custom rule or keep the default on a different variant.
+    #[derive(Clone, Debug, Operation)]
+    #[ryft(type(ArrayType), constant(Array), dispatch(partial_evaluation))]
+    enum Family<Extension: Operation<Type = ArrayType>> {
+        #[ryft(family, partial_evaluation = residualize, split_on_residual_demand = split)]
+        Nested(ArrayFamily<Array>),
+        #[ryft(partial_evaluation = residualize)]
+        Deferred(Extension),
+        Ordinary(Extension),
+    }
+
+    /// Keeps the complete application in the residual program even when every input is known.
+    fn residualize<O: Operation, C: Context<Type = O::Type>, D: PartialEvaluationDriver<C>>(
+        payload: &O,
+        operation: &C::Operation,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+    ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
+        assert_eq!(payload.name(), operation.name());
+        context.residualize(operation.clone(), driver.region_programs(), inputs)
+    }
+
+    /// A tag forwards its known input and replays the tag in the enclosing family when demanded.
+    fn split<O, C, D>(
+        payload: &ArrayFamily<Array>,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+        demanded_outputs: &[bool],
+    ) -> Result<Option<ResidualDemandSplit<C::Value>>, ProgramError>
+    where
+        O: Operation<Type = ArrayType>
+            + From<ArrayFamily<Array>>
+            + OperationProvider<ArrayType, GuardOperation<ArrayType>, Operation = O>
+            + PartiallyEvaluatableOperation<TracingContext<Array, O>>,
+        C: Context<Type = ArrayType, Constant = Array, Operation = O>,
+        D: PartialEvaluationDriver<C>,
+    {
+        if !matches!(payload, ArrayFamily::Tag(_)) || demanded_outputs != [true] {
+            return Ok(None);
+        }
+        let replayed = context.residualize(payload.clone(), driver.region_programs(), inputs)?;
+        Ok(Some(ResidualDemandSplit::new(inputs.to_vec(), replayed)?))
+    }
+
+    // The extension has no partial evaluation rule. Only its unannotated variant folds into the parent.
+    let parent = TracingContext::<Array, Family<InterleavedOperation>>::new();
+    let input = PartialEvaluationValue::known_input(parent.input(ArrayType::scalar(DataType::F32)));
+    let context = PartialEvaluationContext::new(parent);
+    let pair = [input.clone(), input.clone()];
+    let ordinary = Family::Ordinary(InterleavedOperation);
+    assert!(ordinary.partially_evaluate(&context, &EmptyRegionDriver, &pair).unwrap()[0].is_known());
+    let deferred = Family::Deferred(InterleavedOperation);
+    assert!(deferred.split_on_residual_demand(&context, &EmptyRegionDriver, &pair, &[true]).unwrap().is_none());
+    let mut outputs = deferred.partially_evaluate(&context, &EmptyRegionDriver, &pair).unwrap();
+    let nested = Family::<InterleavedOperation>::Nested(ArrayFamily::Tag(TagOperation::new("nested")));
+    outputs.extend(nested.partially_evaluate(&context, &EmptyRegionDriver, std::slice::from_ref(&input)).unwrap());
+    let replay = Family::<InterleavedOperation>::Nested(ArrayFamily::Tag(TagOperation::new("replay")));
+    let split = replay.split_on_residual_demand(&context, &EmptyRegionDriver, &[input], &[true]).unwrap().unwrap();
+    assert!(split.known_outputs()[0].is_known());
+    outputs.extend(split.into_parts().1);
+    let evaluation = context.into_evaluation(outputs).unwrap();
+    assert_eq!(
+        evaluation.program().to_string(),
+        indoc! {"
+            lambda %0:f32[] .
+            let %1:f32[] = interleaved %0 %0
+                %2:f32[] = tag [key=nested] %0
+                %3:f32[] = tag [key=replay] %0
+            in (%1, %2, %3)"},
+    );
 }
 
 #[test]
@@ -1002,6 +1567,80 @@ fn test_operation_batch() {
         operation.batch(&context, &EmptyRegionDriver, &inputs),
         Ok(vec![ArrayIrBatch::replicated(ArrayIrValue::Dimension(dimension(7)))]),
     );
+}
+
+#[test]
+fn test_operation_batch_declined_mixed_member() {
+    #[derive(Clone, Debug, Operation)]
+    #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(batching))]
+    enum Family {
+        #[ryft(mixed(ArrayType), batching_in_parent)]
+        Interleaved(InterleavedOperation),
+    }
+
+    // The embedded dispatcher leaves the decision to its parent. The standalone dispatcher must resolve it.
+    let extent = ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap());
+    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::with_policy(
+        EagerContext::<ArrayIrValue<Array>, Family>::new(),
+        extent,
+    );
+    let operation = Family::Interleaved(InterleavedOperation);
+    let array = ArrayIrBatch::replicated(ArrayIrValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()));
+    let dimension = ArrayIrBatch::replicated(context.axis_extent().clone());
+    let inputs = [array.clone(), dimension.clone(), array, dimension];
+    assert_eq!(operation.batch_in_parent(&context, &EmptyRegionDriver, &inputs), Ok(None));
+    assert_eq!(
+        operation.batch(&context, &EmptyRegionDriver, &inputs),
+        Err(BatchingError::UnsupportedOperation { message: "batching `interleaved` is not supported".to_string() }),
+    );
+}
+
+#[test]
+fn test_operation_batch_in_parent() {
+    #[derive(Clone, Debug, Operation)]
+    #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>))]
+    enum Family {
+        #[ryft(batching_in_parent)]
+        Call(CallOperation<ArrayIrType>),
+        Probe(AccessProbeOperation<ArrayReferenceTransform, 1>),
+    }
+
+    // The callee uses an operation that only the enclosing family can represent. It returns no outputs, so the
+    // dispatcher must distinguish its successful call from a payload like `Probe` that has no batching rule.
+    let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+    let zero = ArrayIrOperation::Zero(ZeroOperation::new(ArrayType::scalar(DataType::F32)));
+    builder.add_instruction(zero, vec![], vec![], None).unwrap();
+    let callee = builder.build(vec![], vec![], vec![]).unwrap();
+    let callees = [Arc::new(callee)];
+    let regions = AttachedRegions::Callees(&callees);
+    let driver = RecursiveBatchingDriver::new(&regions);
+    let extent = ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap());
+    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::with_policy(
+        EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new(),
+        extent.clone(),
+    );
+    let call = Family::Call(CallOperation::new(0));
+    assert_eq!(call.batch_in_parent(&context, &driver, &[]), Ok(Some(vec![])));
+    let probe = Family::Probe(AccessProbeOperation { transforms: vec![] });
+    assert_eq!(probe.batch_in_parent(&context, &EmptyRegionDriver, &[]), Ok(None));
+    assert_eq!(
+        call.batch_in_parent(&context, &EmptyRegionDriver, &[]),
+        Err(BatchingError::Program(ProgramError::MalformedProgram("region index 0 is out of range".to_string()))),
+    );
+
+    // A tracing parent stages the call with its original callee attached.
+    let parent = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+    let extent = parent.lift(extent).unwrap();
+    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::with_policy(parent, extent);
+    assert!(call.batch_in_parent(&context, &driver, &[]).unwrap().unwrap().is_empty());
+    let builder = context.parent().builder().borrow();
+    assert_eq!(builder.instructions().len(), 1);
+    let call = &builder.instructions()[0];
+    assert!(matches!(call.operation(), ArrayIrOperation::Call(_)));
+    assert_eq!(call.regions().len(), 1);
+    let callee = builder.region_ref(call.regions()[0]).unwrap();
+    assert_eq!(callee.instructions().len(), 1);
+    assert!(matches!(callee.instructions()[0].operation(), ArrayIrOperation::Zero(_)));
 }
 
 #[test]
@@ -1238,6 +1877,14 @@ fn test_operation_payload_projection() {
             .is_ok()
     );
 
+    // A qualified payload whose last segment is the plain spelling of a raw parameter does not mention that parameter.
+    let add = QualifiedPayloadFamily::<Array>::from(AddOperation::new());
+    assert_eq!(add.projected_payload::<backend::V>(), Some(&AddOperation::new()));
+    assert!(matches!(
+        QualifiedPayloadFamily::<Array>::from_payload(ErasedOperation::new(AddOperation::<ArrayType>::new())),
+        Ok(QualifiedPayloadFamily::Add(_)),
+    ));
+
     // Projected members delegate to their member families in both directions, and a payload that no variant can hold
     // is returned unchanged.
     let operation = Family::Array(ArrayOperation::from(AddOperation::new()));
@@ -1257,6 +1904,20 @@ fn test_operation_payload_projection() {
         MixedFamily::<Array>::from_payload(ErasedOperation::new(InterleavedOperation)),
         Ok(MixedFamily::Array(MixedMemberFamily::Interleaved(_))),
     ));
+
+    // Family variants delegate to their nested families in both directions, and construction tries them after the
+    // native variants, so a native variant takes precedence over a nested family that holds the same payload type.
+    let operation = NestedFamily::from(ArrayIrOperation::from(ArrayOperation::from(AddOperation::new())));
+    assert_eq!(operation.projected_payload::<AddOperation<ArrayType>>(), Some(&AddOperation::new()));
+    assert!(operation.projected_payload::<ArrayIrOperation<Array>>().is_none());
+    assert!(matches!(
+        NestedFamily::from_payload(ErasedOperation::new(AddOperation::<ArrayType>::new())),
+        Ok(NestedFamily::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))),
+    ));
+    let size = DimensionSizeOperation::new(&ArrayType::new_static(DataType::F32, [2]), 0).unwrap();
+    assert!(matches!(NestedFamily::from_payload(ErasedOperation::new(size)), Ok(NestedFamily::DimensionSize(_)),));
+    let payload = ErasedOperation::new(ProbeOperation::<0>::new());
+    assert!(NestedFamily::from_payload(payload).unwrap_err().downcast::<ProbeOperation<0>>().is_ok());
 }
 
 #[test]

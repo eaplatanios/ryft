@@ -13,6 +13,8 @@ license.workspace = true
 [dependencies]
 ryft = { path = "../ryft" }
 ryft-core = { path = "../ryft-core" }
+ryft-kernels = { path = "../ryft-kernels" }
+ryft-macros = { path = "../ryft-macros" }
 trybuild.workspace = true
 
 [dev-dependencies]

@@ -1,0 +1,99 @@
+error: use a single `#[specialize]` on an `if` statement or a `let` initialized by an `if`
+ --> tests/kernels/error_specialization.rs:6:5
+  |
+6 |     #[specialize]
+  |     ^^^^^^^^^^^^^
+
+error: use a single `#[unroll]` on a `for` loop
+  --> tests/kernels/error_specialization.rs:14:5
+   |
+14 |     #[unroll(2)]
+   |     ^^^^^^^^^^^^
+
+error: use a single `#[unroll]` on a `for` loop
+  --> tests/kernels/error_specialization.rs:22:5
+   |
+22 |     #[unroll]
+   |     ^^^^^^^^^
+
+error: `#[specialize]` requires a named local initialized by an `if` expression
+  --> tests/kernels/error_specialization.rs:30:5
+   |
+30 | /     #[specialize]
+31 | |     let x = 1;
+   | |______________^
+
+error: kernel `if` expressions require an `else` branch
+  --> tests/kernels/error_specialization.rs:38:13
+   |
+38 |       let x = if true {
+   |  _____________^
+39 | |         1
+40 | |     };
+   | |_____^
+
+error: kernel `if` expression branches must end with a value
+  --> tests/kernels/error_specialization.rs:47:22
+   |
+47 |       let x = if false {
+   |  ______________________^
+48 | |         1;
+49 | |     } else {
+   | |_____^
+
+error: staged kernel binding cannot be used as static shape metadata
+  --> tests/kernels/error_specialization.rs:59:8
+   |
+59 |     if enabled {
+   |        ^^^^^^^
+
+error: kernel grid coordinate cannot be used as static shape metadata
+  --> tests/kernels/error_specialization.rs:67:17
+   |
+67 |     for j in 0..i + 1 {
+   |                 ^
+
+error: prefetched kernel value cannot be used as static shape metadata
+  --> tests/kernels/error_specialization.rs:75:8
+   |
+75 |     if count > 0 {
+   |        ^^^^^
+
+error: kernel loops require an unlabeled half-open range
+  --> tests/kernels/error_specialization.rs:82:5
+   |
+82 | /     #[unroll]
+83 | |     for i in 0..=2 {
+84 | |         output.store(0);
+85 | |     }
+   | |_____^
+
+error: unrolled kernel indices require `scalar::<T>(index)` as staged values
+  --> tests/kernels/error_specialization.rs:92:22
+   |
+92 |         output.store(i);
+   |                      ^
+
+error: kernel locals cannot shadow an existing binding
+   --> tests/kernels/error_specialization.rs:100:13
+    |
+100 |         let i = 1;
+    |             ^
+
+error: only staged arrays can leave a specialized branch or unrolled iteration
+   --> tests/kernels/error_specialization.rs:110:17
+    |
+110 |         value = scratch::<i32>([]);
+    |                 ^^^^^^^^^^^^^^^^^^
+
+error: only staged arrays can leave a specialized branch or unrolled iteration
+   --> tests/kernels/error_specialization.rs:121:38
+    |
+121 |     let value = if true { 0 } else { input.copy_to(output) };
+    |                                      ^^^^^^^^^^^^^^^^^^^^^
+
+error: only staged arrays can leave a specialized branch or unrolled iteration
+   --> tests/kernels/error_specialization.rs:131:27
+    |
+131 |     let value = if true { input } else { input.load() };
+    |                           ^^^^^

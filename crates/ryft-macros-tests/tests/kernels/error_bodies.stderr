@@ -1,0 +1,303 @@
+error: kernel loops require a bounded half-open range
+ --> tests/kernels/error_bodies.rs:5:5
+  |
+5 | /     loop {
+6 | |         output.store(0.0f32);
+7 | |     }
+  | |_____^
+
+error: kernel body attributes are unsupported
+  --> tests/kernels/error_bodies.rs:12:5
+   |
+12 |     #[cfg(any())]
+   |     ^^^^^^^^^^^^^
+
+error: kernel locals cannot shadow an existing binding
+  --> tests/kernels/error_bodies.rs:21:9
+   |
+21 |     let input = input.load();
+   |         ^^^^^
+
+error: kernel reduction axes require integer literals or const parameters
+  --> tests/kernels/error_bodies.rs:30:36
+   |
+30 |     output.store(input.load().sum([input.shape()[0]]));
+   |                                    ^^^^^^^^^^^^^^^^
+
+error: kernel `scalar` requires one explicit element type
+  --> tests/kernels/error_bodies.rs:35:18
+   |
+35 |     output.store(scalar(3));
+   |                  ^^^^^^^^^
+
+error: kernel grid coordinate cannot be used as static shape metadata
+  --> tests/kernels/error_bodies.rs:40:32
+   |
+40 |     output.store(scalar::<u32>(i));
+   |                                ^
+
+error: staged kernel binding cannot be used as static shape metadata
+  --> tests/kernels/error_bodies.rs:49:36
+   |
+49 |     output.store(scalar::<u32>(2 * value));
+   |                                    ^^^^^
+
+error: shape axis `1` is out of bounds for kernel input `input` with rank `1`
+  --> tests/kernels/error_bodies.rs:57:46
+   |
+57 |     output.store(scalar::<u32>(input.shape()[1]));
+   |                                              ^
+
+error: kernel `argmax` requires an integer literal or a const parameter
+  --> tests/kernels/error_bodies.rs:65:38
+   |
+65 |     output.store(input.load().argmax(input.shape()[0]));
+   |                                      ^^^^^^^^^^^^^^^^
+
+error: kernel `dot` contracting axes require integer literals or const parameters
+  --> tests/kernels/error_bodies.rs:73:70
+   |
+73 |     output.store(input.load().dot(input.load(), contracting = ([1], [axis])));
+   |                                                                      ^^^^
+
+error: unknown kernel `dot` option `batching`
+  --> tests/kernels/error_bodies.rs:81:49
+   |
+81 |     output.store(input.load().dot(input.load(), batching = ([0], [0])));
+   |                                                 ^^^^^^^^
+
+error: duplicate kernel `dot` option `precision`
+  --> tests/kernels/error_bodies.rs:89:67
+   |
+89 |     output.store(input.load().dot(input.load(), precision = HIGH, precision = HIGHEST));
+   |                                                                   ^^^^^^^^^
+
+error: kernel functions require staged values as arguments
+  --> tests/kernels/error_bodies.rs:94:40
+   |
+94 |     output.store(helpers::zeros::<f32>([2]));
+   |                                        ^^^
+
+error: tile coordinates require a tiled output
+  --> tests/kernels/error_bodies.rs:99:19
+   |
+99 |     let [block] = output.tile_index();
+   |                   ^^^^^^^^^^^^^^^^^^^
+
+error: `load` cannot read the padding of the masked window of `input`, so use `load_or(fill)` instead
+   --> tests/kernels/error_bodies.rs:107:24
+    |
+107 |     output.store(input.load());
+    |                        ^^^^
+
+error: use `&` instead of `&&`, because kernel predicates are staged values
+   --> tests/kernels/error_bodies.rs:116:30
+    |
+116 |     output.store(left.load() && right.load());
+    |                              ^^
+
+error: unsupported kernel capability call
+   --> tests/kernels/error_bodies.rs:124:18
+    |
+124 |     output.store(input.load().softplus());
+    |                  ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: kernel capability `load_or` takes 1 argument but received 0
+   --> tests/kernels/error_bodies.rs:132:18
+    |
+132 |     output.store(input.load_or());
+    |                  ^^^^^^^^^^^^^^^
+
+error: tile views only support `load([indices])` and `store([indices], value)`
+   --> tests/kernels/error_bodies.rs:141:18
+    |
+141 |     output.store(tiles.window_mask());
+    |                  ^^^^^^^^^^^^^^^^^^^
+
+error: tile views only support `load([indices])` and `store([indices], value)`
+   --> tests/kernels/error_bodies.rs:150:17
+    |
+150 |     let token = tiles.copy_to(output);
+    |                 ^^^^^^^^^^^^^^^^^^^^^
+
+error: a tile view cannot be a kernel copy destination
+   --> tests/kernels/error_bodies.rs:160:31
+    |
+160 |     let token = input.copy_to(tiles);
+    |                               ^^^^^
+
+error: kernel copy destination `input` is read-only
+   --> tests/kernels/error_bodies.rs:170:45
+    |
+170 |     let token = state.slice([0..1]).copy_to(row.slice([0..1]));
+    |                                             ^^^^^^^^^^^^^^^^^
+
+error: kernel slice ranges must be `start..end` or `..`
+   --> tests/kernels/error_bodies.rs:180:30
+    |
+180 |     output.store(head.slice([0..=1]).load());
+    |                              ^^^^^
+
+error: cannot store through a read-only tile view
+   --> tests/kernels/error_bodies.rs:190:11
+    |
+190 |     tiles.store([0], ones::<i32>([2]));
+    |           ^^^^^
+
+error: tile loads require a view declared with `pad(scalar)`
+   --> tests/kernels/error_bodies.rs:200:24
+    |
+200 |     output.store(tiles.load([0]));
+    |                        ^^^^
+
+error: `load` cannot read the padding of the masked window of `input`, so use `load_or(fill)` instead
+   --> tests/kernels/error_bodies.rs:209:34
+    |
+209 |     output.store(row.slice([..]).load());
+    |                                  ^^^^
+
+error: kernel locals cannot shadow an existing binding
+   --> tests/kernels/error_bodies.rs:220:9
+    |
+220 |     let r#source = second;
+    |         ^^^^^^^^
+
+error: kernel locals cannot shadow an existing binding
+   --> tests/kernels/error_bodies.rs:232:9
+    |
+232 |     let source = second;
+    |         ^^^^^^
+
+error: unknown kernel binding `value`
+   --> tests/kernels/error_bodies.rs:241:18
+    |
+241 |     output.store(value);
+    |                  ^^^^^
+
+error: unknown kernel binding `missing`
+   --> tests/kernels/error_bodies.rs:246:5
+    |
+246 |     missing = 1;
+    |     ^^^^^^^
+
+error: kernel body macros are unsupported
+   --> tests/kernels/error_bodies.rs:251:26
+    |
+251 |     output.store(zeros::<element!(super::Element)>([1]));
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:268:23
+    |
+268 |     output.store((i + 1typo) as i32);
+    |                       ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:273:23
+    |
+273 |     output.store(i == 1typo);
+    |                       ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:278:45
+    |
+278 |     state.store(state.load().sum_keep_dims([0typo]));
+    |                                             ^^^^^
+
+error: invalid kernel integer suffix `typo`
+   --> tests/kernels/error_bodies.rs:283:38
+    |
+283 |     state.store(state.load().argmax(-1typo));
+    |                                      ^^^^^
+
+error: kernel reverse axes require integer literals or const parameters
+   --> tests/kernels/error_bodies.rs:288:39
+    |
+288 |     state.store(state.load().reverse([-1]));
+    |                                       ^^
+
+error: kernel transpose axes require integer literals or const parameters
+   --> tests/kernels/error_bodies.rs:293:47
+    |
+293 |     state.store(state.load().transpose([AXIS, i]));
+    |                                               ^
+
+error: a kernel copy token cannot cross a staged region boundary
+   --> tests/kernels/error_bodies.rs:303:9
+    |
+303 |         token.wait();
+    |         ^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:314:15
+    |
+314 |         input.store(0);
+    |               ^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:325:11
+    |
+325 |     first.store_where(1, true);
+    |           ^^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:335:44
+    |
+335 |     output.store(alias.dynamic_index(0, 0).swap(1));
+    |                                            ^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:344:35
+    |
+344 |     output.store(view.index(0, 0).swap_where(1, true, 0));
+    |                                   ^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:354:27
+    |
+354 |         input.index(0, i).accumulate(1);
+    |                           ^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:367:14
+    |
+367 |     selected.atomic_accumulate(1);
+    |              ^^^^^^^^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:377:21
+    |
+377 |     row.index(0, 0).atomic_accumulate_where(1, true);
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `wait` requires a copy token
+   --> tests/kernels/error_bodies.rs:383:11
+    |
+383 |     state.wait();
+    |           ^^^^
+
+error: a copy token only supports completion with `token.wait()`
+   --> tests/kernels/error_bodies.rs:392:11
+    |
+392 |     token.load();
+    |           ^^^^
+
+error[E0308]: mismatched types
+   --> tests/kernels/error_bodies.rs:259:48
+    |
+254 | macro_rules! fill {
+...
+257 |         #[kernel(crate = "ryft_kernels")]
+    |                          -------------- arguments to this function are incorrect
+258 |         fn invalid_fill(#[output(data_type = I32, shape = [1])] output: &mut Array) {
+259 |             output.store(full::<$element>([1], 1.5));
+    |                                                ^^^ expected `i32`, found floating-point number
+...
+264 | fill!(i32);
+    | ---------- in this macro invocation
+    |
+note: method defined here
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    |     fn full<T: ArrayElement>(&self, shape: impl Into<Vec<usize>>, value: T) -> Result<Self::Value, ProgramError>
+    |        ^^^^

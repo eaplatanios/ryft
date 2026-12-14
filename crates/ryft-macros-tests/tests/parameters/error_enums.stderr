@@ -52,8 +52,3 @@ error[E0282]: type annotations needed
    |  ______^
 11 | |     Variant0(usize),
    | |____________^ cannot infer type of the type parameter `P` declared on the enum `EnumWithUnusedParameterType`
-   |
-help: consider specifying a concrete type for the type parameter `P`
-   |
-10 | enum EnumWithUnusedParameterType::</* Type */><P: Parameter> {
-   |                                 ++++++++++++++
