@@ -15,7 +15,8 @@ To estimate the average power of a signal, you can square each sample and take t
 step. It squares the samples in blocks of two, called _tiles_. With five samples, the last tile is only half full.
 
 The only dependency is [`ryft`][ryft]. Set `default-features = false` in its Cargo dependency entry to run the example
-without XLA or a GPU.
+without XLA or a GPU. The host examples below use the same dependency. Examples that compile kernels name the additional
+adapter or feature they need.
 
 ```rust
 use ryft::{Array, kernel};
@@ -41,15 +42,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The `#[input]` annotation declares a vector of 32-bit floats. The `#[output]` annotation gives `squares` the same length
-as `samples`. Inside the kernel, you write to `squares`. At the call site, you pass only `samples` and get the completed
-array back.
+You write the body of `square_samples` and supply the input array. Ryft's `#[kernel]` macro interprets the annotations
+and operations such as `tile_index`, `tiles`, `load` and `store` inside the body. The `#[input]` annotation declares a
+vector of 32-bit floats. The `#[output]` annotation gives `squares` the same length as `samples`. The macro generates
+the function called in `main`, so you pass only `samples` and get the completed array back.
 
 ### Compiling the Same Kernel
 
 The call to `square_samples(&samples)` runs the reference interpreter. To compile the same kernel with Mosaic GPU, add
 `ryft-mosaic` to your dependencies and insert the following code just before `Ok(())` in `main`. This step uses the
-[native MLIR libraries][xla-sys-example] and works on a host without a GPU:
+[native MLIR libraries][xla-sys-example] and works on a host without a GPU.
 
 ```rust
 use ryft::Typed;
@@ -64,9 +66,10 @@ let compiled = verified.compile(&compiler, &target, &Options::default(), &Kernel
 assert!(!compiled.module().is_empty());
 ```
 
-`square_samples::definition` needs only the input type, a vector of five 32-bit floats. You can change the five values
-without changing the compiled kernel. `verify` checks the definition, then `compile` asks the adapter whether it
-supports the operations and target. The default schedule leaves choices such as buffering to the adapter.
+The macro generates `square_samples::definition` in a module named after your kernel. It needs only the input type,
+a vector of five 32-bit floats. You can change the five values without changing the compiled kernel. You choose the
+compiler, target, options and schedule. Ryft's `verify` checks the definition, then `compile` asks the adapter whether
+it supports the operations and target. The default schedule leaves choices such as buffering to the adapter.
 
 Here, `Target::new(12, 1)?` selects NVIDIA compute capability 12.1. Mosaic GPU produces a binary MLIR module for the
 native compiler. The assertion checks that the module contains data. The GPU hasn't run the kernel yet.
@@ -92,8 +95,9 @@ result.
 
 ### Reusing a Specialization
 
-For repeated calls, trace the definition once and keep its binder alongside the compiled executable. The example below
-uses the interpreter to show the input and result checks. Insert it before `Ok(())` in the first example.
+For repeated calls, the macro generates `square_samples::specialize`. It traces the definition once and returns a
+binder that checks new inputs. Keep both for later calls. This example uses the interpreter. Insert it before
+`Ok(())` in the [first example](#example), independently of the compilation example.
 
 ```rust
 use ryft::Typed;
@@ -105,65 +109,109 @@ let result = finish(definition.interpret(vec![input], 3)?)?;
 assert_eq!(result.elements::<f32>()?, vec![1.0, 4.0, 9.0, 16.0, 25.0]);
 ```
 
+Here `next` is a new array supplied by the application. The binder returns the input and a result checker, `finish`.
+Pass the interpreter's outputs to `finish` to recover the same result type as `square_samples(&next)`. The `3` in
+`interpret` is the verification budget in grid points.
+
 The five values may change. A different shape, layout, memory or sharding needs a different specialization. For several
 arguments, pass them to `bind` in declaration order. It returns the arrays in executable order, with scalar prefetch
 values last. Keep lengths and page tables in those inputs when the capacity stays fixed.
 
-Use a [`KernelCatalog`](src/profiles.rs) when multiple warmed implementations cover the same computation. Publish only
-measured variants for the target and numerical policy. An ordinary implementation can cover a membership change that a
-faster kernel cannot handle. Selection never compiles or retries work. The selected program can own its weights and
-compiled modules. A submitted call keeps that program alive through completion even when the catalog changes.
+### Selecting a Warmed Program
+
+Use a [`KernelCatalog`][profiles] when multiple warmed implementations cover the same computation. Your application
+creates the catalog, describes the workload in a `KernelProfile` and records each implementation's requirements and
+measured latencies in a `KernelVariant`. All three types come from `ryft::kernels`. Check each program against the
+profile's numerical policy before registering it with `catalog.publish(&profile, variant, program)?`. A fallback
+variant can cover changes in request membership that a faster kernel cannot handle.
+
+For each request, supply a `KernelRequest` with the generation and occupancy. The call
+`let selection = catalog.select(&profile, request)?;` chooses a compatible program without compiling or retrying work.
+Pass your input vector and launch callback to `selection.submit`. The callback receives the program and the inputs
+and returns a [`ryft::Execution`][execution] covering the submitted work. Ryft returns a `KernelSubmission` that keeps
+the program, including its weights and compiled modules, alive through completion even when the catalog changes.
 Discarding a result waits for completion and cannot undo writes to shared storage.
 
 Use `KernelProfileTarget::Interpreter` for host interpretation. For a device, supply the ordered device mesh and the
-runtime and compiler configuration keys in `KernelProfileTarget::Device`. With XLA, obtain those keys from
-`KernelExecutionFacts::configuration_key()` and `KernelCompilerBinding::configuration()`.
+runtime and compiler configuration keys in `KernelProfileTarget::Device`. With the `xla` feature, `ryft::xla` provides
+`KernelExecutionFacts` and `KernelCompilerBinding`. Obtain the keys from `facts.configuration_key()?` and
+`binding.configuration()` on the instances for your target.
 
 Choose `KernelNumerics::Exact` for bitwise agreement or `KernelNumerics::Approximate` with a checked
-`ryft_core::Tolerance`. When a kernel writes a cache and returns attention, use `KernelNumerics::PerOutput` to require
+`ryft::Tolerance`. When a kernel writes a cache and returns attention, use `KernelNumerics::PerOutput` to require
 exact cache bits and allow a relative error on attention. A zero absolute tolerance and zero ULP allowance require
-numerical equality at zero. Use `KernelNumerics::Custom` for a versioned application policy. The publisher checks
-the results before publication. The catalog compares the declared contracts for equality.
+numerical equality at zero. Use `KernelNumerics::Custom` for a versioned application policy. The catalog compares
+the declared contracts for equality.
 
 ### Sending Changing Inputs Together
 
-Add `batch(key, value, queries, lengths)` to the [kernel attribute](../ryft-macros/src/lib.rs) to declare
-one transfer for those read-only inputs. Specialize with unplaced, dense logical types for the batched fields.
-Use `binder.batch().packed_type()` as the input type of the enclosing program. Inside that program,
-`let (key, value, queries, lengths) = binder.unpack(&packet)?;` recovers the typed arguments in the declared order.
-At each invocation, upload `binder.pack(&key, &value, &queries, &lengths)?` once. Ordinary kernel calls still take
-the original arguments.
+The next examples switch from `square_samples` to an attention kernel in your application. Suppose you define
+`attend` with four read-only inputs named `key`, `value`, `queries` and `lengths`, in that order. Annotate it with
+[`#[kernel(batch(key, value, queries, lengths))]`][macros-lib]. The macro adds packing and submission functions
+to this kernel's binder. The binder for `square_samples` has no batch.
 
-Use [`KernelInputBatch`](src/inputs.rs) directly for inputs shared across several kernels. The vector contains only the
+The snippets assume your application supplies four host `ryft::Array` values with those names and runs the code
+inside a function that propagates errors with `?`. Use unplaced, dense logical types for the batched fields.
+
+```rust
+use ryft::Typed;
+
+let (definition, binder) = attend::specialize(&key.r#type(), &value.r#type(), &queries.r#type(), &lengths.r#type())?;
+let packet = binder.pack(&key, &value, &queries, &lengths)?;
+```
+
+The generated `pack` method returns a `ryft::Array` of bytes. Your application uploads this single array. Use
+`binder.batch().packed_type()` as the input type of the enclosing program. Inside that program,
+`let (key, value, queries, lengths) = binder.unpack(&packet)?;` recovers the typed arguments in the declared order.
+Pass them to `binder.bind` as usual. Ordinary kernel calls still take the original arguments.
+
+Use [`KernelInputBatch`][inputs] directly for inputs shared across several kernels. The vector contains only the
 concatenated bytes, so both ends must use the same ordered signature. Keep large resident arrays separate. Packing costs
 a host copy and unpacking can add device work. Measure both before adopting it for a workload.
 
 ### Reusing Host Buffers
 
-With a caller-owned allocation, pass the exact destination slice first in
-`binder.pack_into(&mut bytes, &key, &value, &queries, &lengths)?`. Validation finishes before any write. For a transport
-that retains its source, allocate [`KernelInputBuffers`](src/inputs.rs) once per batch signature and pass an owned
-packet to the upload.
+To reuse your own allocation, create `bytes` once and pass it to the generated `pack_into` function on each request.
+The packed type is a vector of `U8`, so its element count is the required byte count. Validation finishes before
+any write.
 
 ```rust
+use ryft::Array;
+
+let mut bytes = vec![0u8; Array::element_count(binder.batch().packed_type())?];
+binder.pack_into(&mut bytes, &key, &value, &queries, &lengths)?;
+```
+
+For a transport that retains its source, allocate [`KernelInputBuffers`][inputs] once per batch signature and pass
+an owned packet to the upload. This alternative uses the same `attend` binder and host arrays.
+
+```rust
+use ryft::kernels::KernelInputBuffers;
+
 let mut buffers = KernelInputBuffers::new(binder.batch(), 2)?;
 let packet = binder.try_pack(&mut buffers, &key, &value, &queries, &lengths)?;
 ```
 
-The result is an `Option<Arc<[u8]>>`. Give the transport a strong reference until it has finished reading. If the result
-is `None`, defer submission until a slot is available. Any remaining strong or weak reference prevents reuse. Keep only
-the pool between invocations. The pool neither waits nor grows when busy.
+Here `packet` is an `Option<std::sync::Arc<[u8]>>`. If you get `Some(bytes)`, give the transport a strong reference
+until it has finished reading. If you get `None`, defer submission until a slot is available. Any remaining strong or
+weak reference prevents reuse. Keep only the pool between invocations. The pool neither waits nor grows when busy.
 
-To submit a dependent readback, call `submission.then(|outputs| enqueue_readback(outputs, destination))`. The callback
-runs immediately on pending output handles. The backend must order the copy after its producer and return a
-[`ryft_core::Execution`](../ryft-core/src/compilation/functions.rs) covering that copy. Include any replacement pages
-in the returned output. Check `is_ready()` for progress or use `r#await()` to drain the chain and receive the completed
+### Reading Results Back
+
+Let `submission` be the `KernelSubmission` returned by [`selection.submit`](#selecting-a-warmed-program). Your
+application supplies a buffer named `destination` and an `enqueue_readback` function. Chain the copy to the kernel with
+`let pending = submission.then(|outputs| enqueue_readback(outputs, destination));`. Ryft passes the pending output
+handles to your function as soon as they are available. Use the backend to order the copy after its producer and
+return a [`ryft::Execution`][execution] covering that copy. Include any replacement pages in the returned output.
+Check `pending.is_ready()?` for progress or use `pending.r#await()?` to drain the chain and receive the completed
 result. Discarding or dropping the chain drains all stages, even after a failure.
 
-If the transport returns the destination by consuming an event, use [`KernelReadback::pending`](src/readback.rs) to
-adapt the event to an execution. After a successful wait, `readback.into_buffer()` returns the original allocation.
-See the [PJRT adapter](../experimental/src/kernels/readback.rs) and the
-[transfer comparison](../experimental/src/kernels/pages.rs) for an example with both directions.
+If the transport returns the destination by consuming an event, [`KernelReadback::pending`][readback] adapts the
+event to an execution. You supply the event and functions to check readiness, wait for completion and convert
+errors. If `enqueue_readback` returns that execution, `let readback = pending.r#await()?;` gives you the completed
+`KernelReadback`. Call `readback.into_buffer()` to recover the original allocation as `Some(buffer)`.
+In a Ryft checkout, see `crates/experimental/src/kernels/readback.rs` for the PJRT adapter and
+`crates/experimental/src/kernels/pages.rs` for the transfer comparison.
 
 ### Overlapping Independent Requests
 
@@ -171,8 +219,22 @@ Use a [`KernelPipeline`][pipeline] when several requests can run independently. 
 With capacity four, at most four requests can be outstanding and uploads share four packet buffers. Pass one stable key
 per chain of dependent steps. The generated binder checks admission before packing the inputs.
 
+The two alternatives below use the [`attend` binder](#sending-changing-inputs-together). Your application supplies
+the following inputs to each example.
+
+- `arrived` is an iterator of your request objects. Each has a `u64` field named `id` and four `ryft::Array` fields
+  named `key`, `value`, `queries` and `lengths`. The pipeline uses `id` to identify the request.
+- `enqueue(id, packet)` is your function for uploading the `std::sync::Arc<[u8]>` packet and launching the program.
+  It returns a `Result` containing a pending submission that covers the kernel and any readback. If it fails after
+  launching work, it must wait for that work before returning an error. These examples use `ryft::ProgramError` for
+  submission and completion errors. Ryft's `KernelSubmission` and `KernelPageSubmission` both implement the
+  [`KernelPending`][pipeline] trait that the pipeline requires.
+
 ```rust
+use ryft::kernels::KernelPipeline;
+
 let mut pipeline = KernelPipeline::new(binder.batch(), 4)?;
+let mut deferred = Vec::new();
 
 for request in arrived {
     let accepted = binder.try_submit(
@@ -189,14 +251,15 @@ for request in arrived {
     }
 }
 
+let mut completed = Vec::new();
 while let Some((id, result)) = pipeline.complete() {
-    publish(id, result?)?;
+    completed.push((id, result?));
 }
 ```
 
-Here `enqueue` transfers the packet and returns a submission covering the kernel and any readback. It runs only if the
-key is free, the queue has room and a packet is writable. Retry deferred work when the limiting resource becomes
-available. An upload callback can retain a packet even after the corresponding request completes.
+Ryft calls `enqueue` only if the key is free, the queue has room and a packet is writable. Retry requests in
+`deferred` when the limiting resource becomes available. An upload callback can retain a packet even after the
+corresponding request completes. The application collects successful outputs in `completed` with their request IDs.
 
 The callback decides how to allocate device inputs. A backend can reserve a group of destinations before the first
 launch and transfer one packet into each. This lets a later upload start while an earlier kernel runs when allocating
@@ -207,11 +270,15 @@ Use `try_complete()` to collect a ready result without waiting. `complete()` als
 then waits for the oldest request if necessary. Both return the key even on failure. To abandon just one request,
 `cancel(&id)` drains it and discards its output. Dropping the pipeline drains all remaining requests.
 
-If submission takes longer than the kernel itself, independent callbacks can run on scoped host workers.
-For example, a pipeline of depth four can share two workers across many arrivals:
+If submission takes longer than the kernel itself, independent callbacks can run on scoped host workers. In this
+alternative, Ryft dispatches calls to your `enqueue` function across two workers. The callback and the submission
+it returns must be `Send`.
 
 ```rust
-std::thread::scope(|scope| {
+use ryft::kernels::KernelPipeline;
+
+let mut deferred = Vec::new();
+let completed = std::thread::scope(|scope| -> Result<_, ryft::ProgramError> {
     let mut pipeline = KernelPipeline::new(binder.batch(), 4)?;
     let workers = pipeline.dispatcher(scope, 2)?;
 
@@ -232,12 +299,13 @@ std::thread::scope(|scope| {
         }
     }
 
+    let mut completed = Vec::new();
     while let Some((id, result)) = pipeline.complete() {
-        publish(id, result?)?;
+        completed.push((id, result?));
     }
 
-    Ok(())
-})
+    Ok(completed)
+})?;
 ```
 
 Packing stays on the caller. The workers can start in any order and become available when they return a pending
@@ -251,23 +319,29 @@ amount of simultaneous GPU work before enabling concurrent dispatch for a given 
 
 ### Publishing Independent Pages
 
-Use [`KernelPagePool`](src/pages.rs) to own state in independently replaceable groups of arrays. For example, one page
-can contain both the keys and the values for a block of tokens. Pass `Read` for the shared prefix and `Replace` for the
-private tail, each with its expected page generation. The pool binds the old arrays in access order ahead of the
-remaining inputs. Other calls can read that prefix and reserve different tails concurrently.
+Use [`KernelPagePool`][pages] to own state in independently replaceable groups of arrays. Create `pool` with
+`KernelPagePool::new(pages)?`, supplying one pair of key and value arrays per block of tokens. For each request, specify
+`KernelPageAccess::Read` for the shared prefix and `KernelPageAccess::Replace` for the private tail, each with its
+expected page generation. Both types come from `ryft::kernels`.
 
-Treat all bound pages as immutable. Have the kernel return a complete new tail in private outputs. After
-`submission.r#await()?`, check the result and call `update.commit(vec![[keys, values]])?` to publish it. Dropping
-the update rejects it. Cancelling the submission drains the backend before releasing the reservations. The program
-generation and each page generation advance independently.
+Pass the catalog selection, page accesses, remaining inputs and your launch callback to `pool.submit`. Ryft prepends
+the old page arrays to the inputs in access order. Let `submission` be the resulting `KernelPageSubmission`. Other
+calls can read the same prefix and reserve different tails concurrently.
+
+Treat all bound pages as immutable. Suppose your callback returns the complete new tail in two private output arrays.
+Then `let ((keys, values), update) = submission.r#await()?;` gives you the new tail and Ryft's `KernelPageUpdate`.
+Check the result before calling `update.commit(vec![[keys, values]])?` to publish it. Dropping the update rejects it.
+Cancelling the submission drains the backend before releasing the reservations. The program generation and each page
+generation advance independently.
 
 ## How a Kernel Works
 
 ### One Program per Tile
 
-The **grid** is the set of positions where Ryft runs the kernel body. Here, `tile = [2]` divides the output into tiles
-of two elements, so an array of length five needs three grid points. At each point, `squares.tile_index()` gives the
-tile index `i`. The call to `tiles.load([i])` loads a tile starting at position `2 * i`.
+The **grid** is the set of positions where Ryft runs the kernel body. In [`square_samples`](#example), the annotation
+`tile = [2]` divides the output into tiles of two elements, so an array of length five needs three grid points.
+At each point, `squares.tile_index()` gives the tile index `i`. The call to `tiles.load([i])` loads a tile starting
+at position `2 * i`.
 
 | Grid point `i` | Loaded tile | `tile * tile` | Values stored |
 |----------------|-------------|---------------|---------------|
@@ -311,10 +385,11 @@ fn main() -> Result<(), ProgramError> {
 }
 ```
 
-`samples.shape()[0]` supplies the length when Ryft builds the definition. `scalar::<T>` turns it into a rank-0 array
-for the division. The two specializations produce identical values but launch three and two programs, respectively.
-The trailing `_` lets Rust infer the type of the supplied array. To inspect the second definition, import `ryft::Typed`
-and call `contributions::definition::<f32, 4>(&samples.r#type())`.
+`samples.shape()[0]` supplies the length when Ryft builds the definition. The kernel macro recognizes `scalar::<T>`
+and turns the length into a rank-0 array for the division. The two specializations produce identical values but
+launch three and two programs, respectively. The trailing `_` lets Rust infer the type of the supplied array.
+To inspect the second definition, import `ryft::Typed` and call
+`contributions::definition::<f32, 4>(&samples.r#type())`.
 
 ### Specializing a Grid
 
@@ -349,15 +424,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The macro generates only `double_prefix::definition`. Pass one dimension variable per distinct symbolic name after the
-array types. The upper bound 5 is exclusive. Calling `specialize_grid(&[4])` on the same definition would double all
+You define the inline helper `double` and supply `count`. The macro reads `symbolic(count)` from the grid annotation
+and generates only `double_prefix::definition` for this kernel. Pass one dimension variable per distinct symbolic
+name after the array types. The upper bound 5 is exclusive. Calling `specialize_grid(&[4])` would double all
 four samples without tracing `double` again. Supply one extent per grid axis, including repeated and fixed axes.
 Specialize the grid and any prefetched scalars before verification. Array shapes and window sizes remain static.
 
 ### Choosing a Schedule
 
 A tile width changes how many programs run and which elements they own. A [`KernelSchedule`][compiler] gives the
-compiler hints about how to execute those programs. Keep a companion `const fn` beside the kernel to reuse the schedule
+compiler hints about how to execute those programs. Here `schedule` is a helper you write to reuse the same hints
 across tile widths. This example compiles one vector addition twice with [Mosaic GPU][mosaic]. It needs `ryft-mosaic`
 and the native MLIR libraries described [above](#compiling-the-same-kernel).
 
@@ -442,7 +518,7 @@ a [`ryft::kernels::KernelDefinition`][calls] you can inspect without running the
            Result Arrays             Device Code or Compiler Input
 ```
 
-The definition separates the work across the grid from the work at each point in two parts:
+The definition describes both the work across the grid and the work at each point.
 
 - **The call** describes the grid and the arrays each program can read or write. A [`BlockMapping`][mappings] selects
   the part of an array that a program can access, called its _window_. In this example, the input window covers all five
@@ -463,26 +539,27 @@ never overlap.
 - **For a device**, call `definition.verify()` to get a `VerifiedKernel`. Its `compile` method uses a
   [`KernelCompiler`][compiler] to check target support and compile the kernel for that device.
 
-Ryft can check many tiled kernels without visiting every grid point. For example, use
-`grid(worker = 4, step = sequential(3))` with `index = [worker + 4 * step]` to assign twelve tiles to four workers.
+Ryft can check many tiled kernels without visiting every grid point. For example, declare
+`grid(worker = 4, step = sequential(3))` in `#[kernel]`. The macro makes the grid coordinates `worker` and `step`
+available to the parameter mappings. Use `index = [worker + 4 * step]` to assign twelve tiles to four workers.
 Worker zero handles tiles 0, 4 and 8. Each step covers four consecutive tiles, so Ryft can prove that the windows cover
 the output without overlap by checking the strides and the final window. A masked boundary allows a partial last tile or
 idle workers at the end.
 
 If verification needs to examine more points than the default budget allows, it returns
-`KernelInitializationError::QualificationLimit`. Use `definition.verify_with_limit(maximum_programs)`
-to choose a different budget.
+`KernelInitializationError::QualificationLimit`. In `definition.verify_with_limit(maximum_programs)`, you supply
+the new budget as a `usize`.
 
 When you trace a function that calls `square_samples`, Ryft records the kernel call in the surrounding program. To run
-it with [`ryft-xla`][xla-kernels], pass a `KernelCompilerBinding` in `CompilationOptions`. The binding specifies the
-compiler, target, options, schedule and verification budget, along with the adapter that turns the compiler output into
-an XLA custom call. The session needs a matching runtime to launch it. Differentiation requires
-[explicit derivative rules or a pure fallback program][rules].
+it with the [`ryft::xla` API][xla-kernels], enable the `xla` feature and pass a `KernelCompilerBinding` in
+`CompilationOptions`. You supply the compiler, target, options, schedule and verification budget, along with the
+adapter that turns the compiler output into an XLA custom call. The session needs a matching runtime to launch it.
+Differentiation requires [explicit derivative rules or a pure fallback program][rules].
 
 ### Customizing a Call
 
 In the [first example](#example), suppose you want to check the kernel using a budget of three programs.
-Add the following lines after the assertion in `main`:
+Add the following lines after the assertion in `main`.
 
 ```rust
 let (definition, input, finish) = square_samples::prepare(&samples)?;
@@ -490,27 +567,31 @@ let checked = finish(definition.interpret(vec![input], 3)?)?;
 assert_eq!(checked, squares);
 ```
 
-Pass arguments to `prepare` in the same order as the ordinary call. It builds the same definition and returns owned
-arguments with their placements. Inputs and `inout` values appear in declaration order, followed by prefetched scalars.
-One array arrives directly, several as a tuple and none as `()`.
+Pass arguments to the generated `prepare` function in the same order as the ordinary call. It builds the same
+definition and returns owned arguments with their placements. Inputs and `inout` values appear in declaration order,
+followed by prefetched scalars. One array arrives directly, several as a tuple and none as `()`.
 
 You can inspect or serialize the definition and call your own function with those arguments. Pass the resulting vector
-of output and `inout` values to `finish` in declaration order. It checks the count and placed types and returns the same
-result type as the ordinary call.
+of output and `inout` values to the `finish` closure returned by `prepare`. It checks the count and placed types in
+declaration order and returns the same result type as the ordinary call.
 
-Import `ryft::kernels::KernelCallContext` to call a definition directly. Use `context.call_kernel(&definition, &inputs)`
-for ordinary values and `context.call_projected_kernel(&definition, &inputs)` for projected arrays. The context must
-support the definition's extension family.
+Import `ryft::kernels::KernelCallContext` to call a definition directly. Use an explicit context such as an XLA
+session or the tracing context passed to your closure by `ryft::xla::trace_with_context`. Pass your inputs in binding
+order to `context.call_kernel(&definition, &inputs)` for ordinary values or
+`context.call_projected_kernel(&definition, &inputs)` for projected arrays. The context must support the definition's
+extension family.
 
 To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. To attach
-derivative rules or a pure fallback to a definition directly, use [`ryft_xla::KernelStagingContext`][xla-staging].
+your own derivative rules or a pure fallback to a definition, use [`ryft::xla::KernelStagingContext`][xla-staging].
 
 ### Choosing a Loop
 
 Use `for i in 0..N` to stage one body with a scalar `I64` index. If a runtime value determines when to stop, use
 a [bounded `while` loop][loop]. For instance, the [paged attention kernel][paged-kernels] processes only the pages
-needed by a group of queries. `length` is the live token count for one split and `page_size` is the number of tokens
-on each page. Both are scalar `U32` arrays.
+needed by a group of queries. The following fragment belongs inside a `#[kernel]` body. Your application supplies
+`table`, a rank-3 page table indexed by row, split and page slot. The kernel computes `length`, the live token count
+for one split, and `page_size`, the number of tokens on each page. Both are scalar `U32` arrays. The macro recognizes
+`#[specialize]` and `#[bound(...)]`. The comment stands in for the page lookup and attention calculation.
 
 ```rust
 #[specialize]
@@ -536,29 +617,33 @@ each reference must still identify the same allocation.
 
 ### Reusing and Extending a Kernel
 
-- Call a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the
-  body. To give a helper access to the selected storage, pass a view by reference, as in
-  `update(&source, &mut destination, value)`. Ryft checks that a mutable borrow cannot overlap another argument.
+- Write a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the
+  body. For example, if you define a helper named `update`, call `update(&source, &mut destination, value)` to give
+  it a readable view, a writable view and a value. Ryft checks that a mutable borrow cannot overlap another argument.
 - An [inline helper][inline] such as `double` above uses kernel syntax. Both kinds of helpers work inside a staged
   condition or loop. Calling a kernel inside another kernel would stage a nested launch, which verification rejects.
   Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to choose which helper calls run while tracing.
   A reference used only in an inactive static branch or an empty unroll adds no state to an enclosing staged loop.
-  To pass just a helper's declared generic arguments, list its path in `#[kernel(inline_helpers(power))]` and call
-  it as `power::<2>(value)`. Other Rust paths keep their ordinary generic arguments.
-- Call `window_mask()` on a view to get its validity mask. You can also copy between views, as in
-  `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));`. Independent work can run before `token.wait();`.
+  If you define an [inline helper named `power`][loop] with a constant exponent, list its path in
+  `#[kernel(inline_helpers(power))]` and call it as `power::<2>(value)`. The macro infers the staging parameters.
+  Other Rust paths keep their ordinary generic arguments.
+- Call `window_mask()` on a view to get its validity mask. Given a readable view `source` and a writable view `buffer`,
+  use `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));` to start a copy. Ryft returns a token so you
+  can do independent work before calling `token.wait();`.
   Wait in the same region that started the copy. Leave the source unchanged and the destination untouched until the
   wait. Verification tracks both through aliases. When batching a copy into private scratch, a static selection of the
   only element on a mapped axis still covers the full source window. Selecting just part of a longer axis can prevent
   the compiler from keeping the copy private to each program.
-- To update an existing array at a runtime position, declare an `inout` parameter. For example, after
-  `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, the call `tiles.store([1], values);`
+- To update a matrix, declare `cache` as an `inout` parameter and supply a row index `index` and four new `values`.
+  After `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, `tiles.store([1], values);`
   writes columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched
   and cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
-- To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. This form
-  generates only `name::definition`. Verify the resulting `KernelDefinition<E>` and compile it with a compatible
-  adapter. For XLA, use `context.call_kernel` with [`KernelCompilerBinding::new_with_extensions`][xla-staging].
+- To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. Replace
+  `E` with the adapter's operation type, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your kernel
+  `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile it
+  with a compatible adapter. For XLA, use `context.call_kernel` with
+  [`KernelCompilerBinding::new_with_extensions`][xla-staging].
   The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
   nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
   of `tmem_matmul` only in the entry region on a supported architecture. Use `with_tmem_accumulator` to sum several
@@ -595,9 +680,11 @@ independent calculation after the launch completes.
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [cutile]: https://crates.io/crates/ryft-cuda#optional-cutile-compiler
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
 [helper]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
 [inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
+[inputs]: https://docs.rs/crate/ryft-kernels/latest/source/src/inputs.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
@@ -608,7 +695,10 @@ independent calculation after the launch completes.
 [mosaic-helpers]: https://crates.io/crates/ryft-mosaic#staging-gpu-operations
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
 [paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
+[profiles]: https://docs.rs/crate/ryft-kernels/latest/source/src/profiles.rs
+[readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
 [rules]: https://crates.io/crates/ryft-xla#kernel-rules
 [ryft]: https://crates.io/crates/ryft
 [ryft-core]: https://crates.io/crates/ryft-core
