@@ -4,6 +4,10 @@
     alt="ryft-triton" width="424">
 </h1>
 
+<p align="center">
+  A Triton Backend for Ryft Kernels on NVIDIA and AMD GPUs
+</p>
+
 Direct Triton compilation of verified Ryft kernels. The adapter constructs typed TTIR through `ryft-mlir` and invokes
 the linked `ryft-xla-sys` C ABI. It has no dependency on Python or JAX Pallas lowering, and it depends on `ryft-xla`
 only through its optional `xla` feature.
@@ -29,7 +33,7 @@ contract. TheRock 10.2 uses HIP 7.17 and the native compiler's embedded ROCm dev
 `53996464fa8d94b182ac4aaa7dc3a109ab524f45`; see `ryft-rocm` for its
 exact ABI contract. A full native build with CUDA configuration disabled has not been qualified.
 
-The portable subset uses static, unsharded, dense row-major BF16, F32, I32 and U32 device parameters. Each logical
+The portable subset uses static, unsharded, dense row-major F16, BF16, F32, I32 and U32 device parameters. Each logical
 parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit one
 through 64 physical parameters. Intermediate values can also use I64 and Boolean elements. The adapter supports
 static parallel and sequential grid axes, conditions and bounded loops, including [runtime predicates][loop].
@@ -45,8 +49,10 @@ operation's element types and precision before generating code.
   physical padding before combining values, even when an exponential has turned padded zeros into ones.
 - `argmax` on a non-empty F32 axis returns the first NaN's I32 index if there is a NaN. Otherwise it returns the
   lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
-- Rank-2 matrix products with matching BF16 or F32 operands accumulate in F32. F32 products use IEEE precision.
-  For BF16 the physical inner dimension and output width must each be at least 16. The [paged decoder][decoder]
+- F16 tiles support masked loads and stores, comparisons, conversions to and from F32, sums and maxima. Reductions
+  widen to F32 and narrow once after reducing all requested axes. To keep an F32 sum, cast the tile to F32 first.
+- Rank-2 matrix products with matching F16, BF16 or F32 operands accumulate in F32. F32 products use IEEE precision.
+  For F16 and BF16 the physical inner dimension and output width must each be at least 16. The [paged decoder][decoder]
   multiplies four query rows at a time. The adapter repeats those rows to make a 16-row tile, computes the product
   and selects the four result rows. The extra rows introduce no additional terms in those sums.
 
@@ -151,6 +157,19 @@ On a qualified CUDA 13 machine with a GPU-enabled native archive, run:
 RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
   --features triton,cuda-13 kernels::triton:: -- --nocapture --test-threads=1
 ```
+
+The F16 tests exercise a masked matrix product and padded reductions, reject a bundle binding for another
+architecture and compare the reloaded executable's output byte for byte. Run each command on its matching GPU.
+
+```sh
+RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
+  --features triton,cuda-13 kernels::precision::test_f16_on_cuda -- --nocapture --test-threads=1
+RYFT_PJRT_RUN_ROCM_KERNELS=1 cargo test -p ryft-experimental --lib \
+  --features triton,rocm-10 kernels::precision::test_f16_on_rocm -- --nocapture --test-threads=1
+```
+
+With both compiler targets in the linked archive, `RYFT_RUN_TRITON_COMPILER_TESTS=1` enables
+`kernels::precision::test_f16_compiler` for NVIDIA compute capability `12.1` and AMD `gfx942` without either device.
 
 `cargo test -p ryft-triton --lib` checks typed lowering, admission, compiler identity, cancellation and malformed
 products without a GPU. Set `RYFT_RUN_TRITON_COMPILER_TESTS=1` with the qualified native archive to include actual

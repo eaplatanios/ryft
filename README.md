@@ -4,15 +4,80 @@
     alt="Ryft" width="288">
 </h1>
 
+<p align="center">
+  A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation
+</p>
+
 Ryft is a Rust framework for numerical computing and machine learning inspired by
-[JAX](https://docs.jax.dev/en/latest/index.html). Write a function once and use it to compute a result, take
-derivatives, or process a batch of inputs. Ryft can trace the operations in that function into a program and
-compile it just in time for a CPU or accelerator.
+[JAX](https://docs.jax.dev/en/latest/). Write a function using array operations. Ryft can run it directly,
+trace it into a reusable program, compute its derivatives, or apply it to a batch of inputs.
+
+**These transformations compose.** Given a loss function for a single input, you can compute a gradient for each
+item in a batch and compile the whole computation for a CPU or accelerator with [XLA](https://openxla.org/xla).
+
+## Example
+
+The energy of a recording is the sum of its squared samples. Here we define `energy` for one recording, use its
+gradient to see how each sample affects the result, and compile a version that processes many recordings in one call.
+
+Run `cargo add ryft` in a Rust project, put the following in `src/main.rs`, and run `cargo run`. The default `xla`
+feature includes CPU support. The first build may [download native libraries][xla-sys-example].
+
+```rust
+use ryft::xla::{CompilationOptions, Error, PlacementOptions, Session, jit};
+use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
+
+/// Computes the energy of one recording.
+fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
+    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+}
+
+fn main() -> Result<(), Error> {
+    let first = [-2.0f32, 0.0, 3.0];
+    let second = [1.0f32, 2.0, 2.0];
+    let samples = Array::vector(first.to_vec())?;
+    assert_eq!(energy(samples.clone())?, Array::scalar(13.0f32)?);
+
+    // Trace once, then replay the program on different samples.
+    let (_, program) = trace(energy, samples.clone())?;
+    let next = Array::vector(second.to_vec())?;
+    assert_eq!(program.interpret(next)?, Array::scalar(9.0f32)?);
+
+    // Differentiate with respect to every sample in the first recording.
+    let gradient = differentiate_at(samples).gradient(energy)?;
+    assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
+
+    // Compile a version that computes one energy per row.
+    let session = Session::new()?;
+    let options = CompilationOptions::new(session.mesh([])?);
+    let rows = BatchAxis::new(0);
+    let energies = jit::<_, ArrayType, ArrayType, _>(
+        |(), recordings| Ok(batch(energy, recordings, rows, rows, None)?),
+        &session,
+        options,
+    );
+
+    let recordings = Array::matrix(2, 3, [first, second].concat())?;
+    let input = session.place(recordings, PlacementOptions::default())?;
+    let output = energies.execute((), input)?;
+    assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![13.0, 9.0]);
+
+    Ok(())
+}
+```
+
+The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. On an array, the multiplication and sum
+run immediately. During [`trace`][core-example], Ryft passes a tracer that records the operations for a given input
+shape and element type. That's why a program traced with the first recording also works on the second.
+
+`batch` applies `energy` to each row of the matrix. Because we call `batch` inside `jit`, Ryft traces the entire
+batched computation on the first call to `execute` and XLA compiles it as one program. A new batch with the same
+shape and element type on the same device can [reuse the compiled code][xla-example].
 
 ## Crates
 
-The Ryft ecosystem consists of several crates that provide different functionalities. Some of the most important crates
-are organized here into categories based on their primary purpose.
+Start with `ryft` for the array operations, transformations, and XLA integration shown above. You can also use the
+individual crates directly or add libraries for [models and training](#models-and-training).
 
 ### Programs and Transformations
 
@@ -71,214 +136,11 @@ are organized here into categories based on their primary purpose.
     alt="" width="20" height="20" align="absmiddle"> `ryft-checkpoints`][ryft-checkpoints]
   saves and restores model parameters and training state.
 
-## Example
-
-Let's train a neural network to compute exclusive OR (XOR). Given two numbers, each either −1 or +1, the network should
-predict +1 when their signs differ and −1 when they match. There are only four possible inputs, so we can check every
-prediction.
-
-Add `ryft` with `default-features = false` and `ryft-optimizers` to your Cargo project. This uses Ryft's built-in CPU
-arrays and skips building XLA. Put the following in `src/main.rs` and run `cargo run`.
-
-```rust
-use ryft::{
-    Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized, ProgramError, ReductionKind,
-    differentiate_at,
-};
-use ryft_optimizers::{Adam, Optimizer, UpdateArguments, apply_updates};
-
-#[derive(Clone, Parameterized)]
-struct Linear<P: Parameter> {
-    weights: P,
-    bias: P,
-}
-
-#[derive(Clone, Parameterized)]
-struct Mlp<P: Parameter> {
-    hidden: Linear<P>,
-    output: Linear<P>,
-}
-
-impl<A: ArrayOperations> Linear<A> {
-    fn forward(&self, inputs: &A) -> Result<A, ProgramError> {
-        Ok(inputs.dot(&self.weights, &DotDimensionNumbers::matmul())? + self.bias.clone())
-    }
-}
-
-impl<A: ArrayOperations> Mlp<A> {
-    fn forward(&self, inputs: &A) -> Result<A, ProgramError> {
-        self.output.forward(&self.hidden.forward(inputs)?.tanh()?)
-    }
-}
-
-/// Mean squared error of the model predictions.
-fn loss<A: ArrayOperations>(model: &Mlp<A>, inputs: &A, targets: &A) -> Result<A, ProgramError> {
-    let errors = model.forward(inputs)? - targets.clone();
-    (errors.clone() * errors).reduce(&[0, 1], ReductionKind::Mean)
-}
-
-/// An initial model, and the four examples of the XOR problem with their targets.
-fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
-    let inputs = Array::matrix(4, 2, vec![-1.0f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0])?;
-    let targets = Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?;
-    let model = Mlp {
-        hidden: Linear {
-            weights: Array::matrix(2, 4, vec![0.5f32, -0.4, 0.3, 0.2, -0.3, 0.6, 0.2, -0.5])?,
-            bias: Array::vector(vec![0.0f32; 4])?,
-        },
-        output: Linear {
-            weights: Array::matrix(4, 1, vec![0.4f32, -0.5, 0.3, 0.2])?,
-            bias: Array::vector(vec![0.0f32])?,
-        },
-    };
-    Ok((model, inputs, targets))
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut model, inputs, targets) = xor_problem()?;
-
-    let optimizer = Adam::new(0.05);
-    let mut state = optimizer.initialize(&model)?;
-    for step in 0..200 {
-        let (loss, gradients) = differentiate_at(model.clone())
-            .with_captures((inputs.clone(), targets.clone()))
-            .value_and_gradient(|model, (inputs, targets)| loss(&model, &inputs, &targets))?;
-        let (updates, next_state) = optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
-        model = apply_updates(model, updates)?;
-        state = next_state;
-        if step % 50 == 0 {
-            println!("step {step:>3}: loss = {:.4}", loss.elements::<f32>()?[0]);
-        }
-    }
-
-    let predictions = model.forward(&inputs)?.elements::<f32>()?;
-    println!("predictions = {predictions:.3?}");
-    assert_eq!(predictions.len(), 4);
-    for (prediction, target) in predictions.iter().zip([-1.0f32, 1.0, 1.0, -1.0]) {
-        assert!((prediction - target).abs() < 0.01);
-    }
-
-    Ok(())
-}
-```
-
-`#[derive(Parameterized)]` tells Ryft how to find the weights and biases inside the two layers. `value_and_gradient`
-returns the loss and another `Mlp` with a gradient in place of each parameter. For example, `gradients.hidden.weights`
-holds the derivative of the loss with respect to each entry of `model.hidden.weights`.
-
-A typical run prints the following values:
-
-```text
-step   0: loss = 1.3196
-step  50: loss = 0.0767
-step 100: loss = 0.0001
-step 150: loss = 0.0000
-predictions = [-1.000, 1.000, 1.000, -1.000]
-```
-
-Each loss measures the model **before** that step's update. Step 0 shows how the initial weights perform, and `0.0000`
-is rounded to four decimal places. The final check uses the model **after** 200 updates and requires all four
-predictions to be within `0.01` of their targets.
-
-## How a Training Step Works
-
-### From Two Inputs to One Prediction
-
-Plot the four inputs as the corners of a square and label each corner with its target:
-
-```text
-    Second input
-         ▲
-+1       │     +1             −1
-         │
-         │
-−1       │     −1             +1
-         └────────────────────────► First input
-               −1             +1
-```
-
-The two positive examples sit diagonally opposite each other. No straight line separates them from both negative
-examples. Two linear layers with biases still give a straight decision boundary. The `tanh` between the layers lets the
-network bend that boundary. Try removing `.tanh()?` from `Mlp::forward`. With these starting weights, the predictions
-approach zero and the final check fails.
-
-| Expression                    | Calculation                                                  | Shape    |
-|-------------------------------|--------------------------------------------------------------|----------|
-| `inputs`                      | One row for each pair of signs                               | `[4, 2]` |
-| `hidden.forward`, then `tanh` | Multiply by `[2, 4]` weights, add a `[4]` bias, apply `tanh` | `[4, 4]` |
-| `output.forward`              | Multiply by `[4, 1]` weights and add a `[1]` bias            | `[4, 1]` |
-| `loss`                        | Square the four errors and average over both axes            | `[]`     |
-
-For the first row, `[-1, -1]`, the first hidden unit computes `tanh(−0.5 + 0.3 + 0) = tanh(−0.2)`. The output layer
-combines all four hidden values into the first prediction, about `−0.0606`. Its target is `−1`, so this row contributes
-`(−0.0606 + 1)² ≈ 0.882` to the sum of squared errors. Averaging all four squared errors gives the initial loss of
-`1.3196`.
-
-Each bias has one entry per output feature. Ryft adds it to every row, so changing the batch size changes the number
-of predictions while the weights and biases keep their shapes.
-
-### From a Loss to Four Gradients
-
-The bound [`A: ArrayOperations`][core-array-operations] lets the same Rust code work with arrays and with _tracers_.
-At the end of training, `model.forward(&inputs)` computes predictions on arrays. During differentiation, Ryft calls
-`loss` with tracers that record how each operation depends on the parameters.
-[Reverse mode differentiation][core-differentiation] works backward from the scalar
-loss to compute derivatives for all 17 numbers in the four parameter arrays.
-
-`differentiate_at(model.clone())` selects the model for differentiation. `with_captures` supplies the inputs and targets
-as additional arguments. They can change from batch to batch, and Ryft skips computing their gradients. The calls take
-ownership of their arguments, so the loop passes clones to keep the originals for the next step. Cloning a
-[built-in array][core-array] shares its storage.
-
-### From Gradients to the Next Model
-
-```text
-Model + inputs + targets  ──► `value_and_gradient`  ──► Loss for logging
-                                        │ Gradients
-                                        ▼
-Model + Adam state        ──► `optimizer.update`    ──► Next Adam state
-                                        │ Updates
-                                        ▼
-Model                     ──► `apply_updates`       ──► Next model
-```
-
-[Adam][optimizers-adam] keeps running averages of the gradients and their squares. Initialize that state once. Each call
-to `optimizer.update` returns a change for each parameter and the state to pass into the next step. Reinitializing Adam
-inside the loop would discard the history of earlier gradients.
-
-For example, the first hidden weight starts at `0.5`. Its gradient at step 0 is about `0.2016`. On the first step,
-Adam's bias correction gives the gradient and its square as the two averages. Adam divides the first by the square root
-of the second plus a small constant, giving almost `1`. With a learning rate of `0.05`, the update is about `−0.05`.
-`apply_updates` adds that change to the weight, so the next forward pass uses `0.45`.
-
-## Running the Same Model with XLA
-
-Enable the default `xla` feature of `ryft` by removing `default-features = false`. On the first build,
-[`ryft-xla-sys`][xla-sys-example] may download native libraries. The CPU runtime is included.
-
-Add `use ryft::xla::{PlacementOptions, Session};` to the imports. Replace the first line inside `main` with the
-following code, leaving Adam's initialization immediately after it:
-
-```rust
-let (model, inputs, targets) = xor_problem()?;
-
-let session = Session::new()?;
-let (mut model, inputs, targets) = session.place((model, inputs, targets), PlacementOptions::default())?;
-```
-
-Replace both occurrences of `.elements::<f32>()?` with `.copy_to_host()?.elements::<f32>()?`.
-
-`Session::new()` tries enabled accelerators and falls back to the CPU. `session.place` moves the model and training data
-to the selected device together. Adam initializes its state from the placed model. Only the logged losses and final
-predictions need to come back to the host. Each read can wait for device work to finish.
-
-This version runs operations eagerly. To compile a function as a unit and reuse the executable across calls, see the
-[just-in-time compilation example][xla-example].
-
 ## Feature Flags
 
-The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros` and `ryft::kernels`. It also re-exports the core
-APIs and macros at the crate root, which is why the example can import `Array` and `Parameterized` directly from `ryft`.
+The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports
+the core APIs and macros at the crate root. If you only need the built-in arrays and transformations, set
+`default-features = false` to skip building XLA. The [core example][core-example] runs `energy` this way.
 
 - **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
   [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
@@ -291,31 +153,23 @@ APIs and macros at the crate root, which is why the example can import `Array` a
 
 ## Extending Ryft
 
-The training loop uses `ryft-optimizers` as a separate dependency. You can use the same approach to add checkpointing,
-pretrained models or a kernel compiler to a project:
-
-- **Define a Model:** [`ryft-core`][ryft-core] supplies array operations and transformations.
-  [`ryft-macros`][macros-lib] derives the [`Parameterized`][core-parameters] implementation that lets optimizers and
-  [checkpoints][ryft-checkpoints] work with your own structs. [`ryft-models`][ryft-models] uses these interfaces for
-  larger networks.
-- **Add an Optimizer:** Implement [`Optimizer`][optimizers-lib] to choose the updates and state that flow through the
-  loop. The [experiments][experiments] combine models and optimizers with XLA.
-- **Add an Operation:** Start with a [composition of existing operations][core-composites]. To control how an operation
-  translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
-- **Write a Kernel:** Start with [`#[kernel]`][kernel-example] to describe how each program reads and writes tiles.
-  Share arithmetic with a [Rust helper][kernel-helpers] or write it in kernel syntax with
-  [`#[kernel(inline)]`][kernel-inline]. Specialize element types, axes and tile sizes while tracing, or
-  [choose a bounded grid][kernel-grid] for an existing definition. Use a [bounded `while` loop][kernel-loop] when an
-  input determines how long to run. [`ryft-kernels`][ryft-kernels] verifies the definition and runs portable kernels on
-  the host. The [`KernelCompiler`][kernels-compiler] adapters in [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic]
-  and [`ryft-triton`][ryft-triton] compile verified kernels. [`ryft-cuda`][ryft-cuda] and [`ryft-rocm`][ryft-rocm] also
-  provide GPU launchers.
+- **Define a model.** Derive [`Parameterized`][macros-parameters] on your Rust structs so Ryft can find their
+  weights and biases. Gradients have the same structure as the model, and [optimizers][ryft-optimizers] and
+  [checkpoints][ryft-checkpoints] can work with those parameters directly.
+- **Add an optimizer.** Implement [`Optimizer`][optimizers-lib] to turn gradients and optimizer state into
+  parameter updates and the next state. The [experiments][experiments] combine models and optimizers with XLA.
+- **Add an operation.** Start with a [composition of existing operations][core-composites]. To control how an
+  operation translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
+- **Write a kernel.** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles.
+  Share arithmetic with a [Rust helper][kernel-helpers] or use [`#[kernel(inline)]`][kernel-inline]. You can
+  [specialize the grid][kernel-grid] or use a [bounded loop][kernel-loop] when an input determines how long to run.
+  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler] adapter.
 
 ## Further Examples
 
 - The [multilayer perceptron][mlp] uses a generic training function and 300 steps of gradient descent. It shows how to
   run the same computation on arrays and record it as an array program.
-- The [optimizer example][ryft-optimizers] uses AdamW to minimize a quadratic with a known solution.
+- The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
 - The [paged attention example][paged-decode] uses a page table to read keys and values. It compares a fixed number
@@ -329,35 +183,28 @@ The name comes from **Rust + Lift**. Tracing “lifts” a computation into a pr
 differentiation and just-in-time compilation. That suggested **`rift`**. Since the name was already taken, I chose
 **`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
 
-[core-array]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/arrays.rs
-[core-array-operations]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
-[core-differentiation]: https://docs.rs/crate/ryft-core/latest/source/src/differentiation/mod.rs
-[core-parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
+[core-example]: https://crates.io/crates/ryft-core#example
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [experiments]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-experiments
-[kernel-adapters]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
 [kernel-example]: https://crates.io/crates/ryft-kernels#example
 [kernel-grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
 [kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [kernel-inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
 [kernel-loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
-[kernel-schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
-[macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
+[macros-parameters]: https://crates.io/crates/ryft-macros#parameters
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
-[optimizers-adam]: https://docs.rs/crate/ryft-optimizers/latest/source/src/optimizers/adam.rs
+[optimizer-example]: https://crates.io/crates/ryft-optimizers#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
 [ryft-checkpoints]: https://crates.io/crates/ryft-checkpoints
 [ryft-core]: https://crates.io/crates/ryft-core
 [ryft-cuda]: https://crates.io/crates/ryft-cuda
-[ryft-experimental]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental
 [ryft-kernels]: https://crates.io/crates/ryft-kernels
 [ryft-macros]: https://crates.io/crates/ryft-macros
-[ryft-macros-tests]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-macros-tests
 [ryft-mlir]: https://crates.io/crates/ryft-mlir
 [ryft-models]: https://crates.io/crates/ryft-models
 [ryft-mosaic]: https://crates.io/crates/ryft-mosaic

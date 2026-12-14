@@ -109,6 +109,7 @@ code comments. Preserve the documented contract, technical rationale, and links 
 
 ## README Files
 
+- Give each README a short subtitle that describes its purpose. Center it below the wordmark when there is one.
 - Give readers a sense of the crate's scope before the first example. When a crate offers several distinct tools,
   briefly show what each takes and produces. Link each tool to a section with a self-contained example and an
   explanation of how it works. Group tools that solve one task together, as the

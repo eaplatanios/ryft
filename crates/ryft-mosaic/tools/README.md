@@ -1,5 +1,7 @@
 # Pinned GPU surface review
 
+_Checking for Changes to Mosaic GPU in JAX and XLA_
+
 `check_surface.py` is a local, read-only upgrade gate. It hashes every tracked file in these explicit scopes:
 
 - JAX `jax/experimental/mosaic/gpu`: authoring semantics and native lowering references.

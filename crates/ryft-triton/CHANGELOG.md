@@ -6,12 +6,16 @@
 
 - Support CUDA 12.9 direct compilation with assembler 12.9.86 and PTX 8.8.
 - Direct typed Triton lowering and native compiler invocation for portable Ryft kernels.
+- Report effective compiler stages, rejected buffering overrides, layout and precision choices, and copies
+  implemented with private snapshots.
 - Insert a workgroup barrier when reading a slice after a whole write to the same write-only window in a straight-line
   parallel grid.
 - Promote whole private F32 scratch windows to local values and support waited copies from read-only inputs.
 - Order a masked swap with a workgroup barrier when its old value goes directly to a separate output window.
 - Lower F32 exponentials and explicit F64 accumulation for sum reductions, masking physical padding before the sum.
 - Support BF16, I32 and U32 device parameters and typed loads and stores alongside F32.
+- Support dense F16 parameters, masked loads and stores, F32 conversions, comparisons, sum and maximum reductions,
+  and F16 matrix products with F32 accumulation.
 - Lower F32 `argmax` with I32 results, selecting the first NaN or first maximum.
 - Support masked, indirect page loads, F32 maximum and reciprocal square root, and BF16 matrix products with F32
   accumulation, including the four-row tiles in the paged attention example.

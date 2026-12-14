@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  CUDA kernel loading and execution
+  CUDA Kernel Execution and cuTile Compilation
 </p>
 
 This crate provides Rust APIs for loading CUDA cubin, fatbin, and PTX artifacts and launching kernels through the CUDA

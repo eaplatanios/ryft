@@ -4,6 +4,10 @@
     alt="ryft-xla" width="338">
 </h1>
 
+<p align="center">
+  Device Arrays and Just-In-Time Compilation with XLA
+</p>
+
 `ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla).
 A session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA
 a whole function to optimize and reuse.
@@ -273,10 +277,17 @@ checks can fail before the compiler has selected an instruction. During compilat
 `KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the
 source to the adapter's concrete `KernelCompilationError` to inspect the request and missing capability.
 
+`KernelCompilerBinding::report` explains which settings the adapter will apply to a portable definition.
+`KernelCompilerBinding::admit` checks the live target and compiler without emitting a custom call. After standalone
+compilation, `compiled.report().adapter()` retains the decisions for inspection after reload. These decisions describe
+compiler choices. Measuring overlap or instruction throughput requires a device trace.
+
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
-`KernelTuningBudget` limits the candidates, warmups, samples and elapsed time. Use `with_seed_inputs` to replace the
-default zeros with representative data. Give that workload its own identity so a cached measurement for different inputs
-cannot win. The [schedule comparison][schedules] shows how to measure execution separately from transfers and readback.
+The runner keeps the first equivalent schedule. Rejected choices, unknown settings and distinct scratch limits retain
+their own checks. `KernelTuningBudget` limits the candidates, warmups, samples and elapsed time. Use `with_seed_inputs`
+to replace the default zeros with representative data. Give that workload its own identity so a cached measurement for
+different inputs cannot win. The [schedule comparison][schedules] shows how to measure execution separately from
+transfers and readback.
 
 ## Further Examples
 

@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  Work-in-progress composable optimizers
+  Composable Gradient-Based Optimizers
 </p>
 
 > [!WARNING]

@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  Modular and customizable checkpointing support for Ryft
+  Checkpointing for Model Parameters and Training State
 </p>
 
 `ryft-checkpoints` saves, loads, and imports the parameter structures of [`ryft-core`][ryft-core]. It follows the v1 API
