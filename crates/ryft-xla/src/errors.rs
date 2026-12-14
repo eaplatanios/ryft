@@ -1,6 +1,13 @@
-//! Crate error type of `ryft-xla`. [`Error`] is the single error type that public `ryft-xla` entry points return. It
-//! groups conditions owned by this crate (e.g., [`LoweringError`] and [`CompilationError`]), keeps foreign `ryft-core`,
-//! PJRT, and MLIR errors in their canonical carriers, and carries errors of typed extensions in [`Error::Custom`].
+//! Errors reported by the Ryft XLA backend.
+//!
+//! [`Error`] groups failures from different stages of a computation, including [`LoweringError`] and
+//! [`CompilationError`]. It preserves the original error types from [`ryft-core`](ryft_core), [`ryft-pjrt`](ryft_pjrt),
+//! and [`ryft-mlir`](ryft_mlir). Extensions can wrap a typed error with [`Error::custom`] and recover it from
+//! [`Error::Custom`] with [`Error::downcast_custom`].
+//!
+//! Some functions return a more specific error directly. For example, [`compile`](crate::compile) returns [`Error`]
+//! on failure, while [`Session::compile_kernel`](crate::Session::compile_kernel) returns [`CompiledKernelError`].
+//! A caller that returns `Result<_, Error>` can propagate either failure with `?`.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;

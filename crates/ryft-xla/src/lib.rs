@@ -3,25 +3,67 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
 )]
 
-//! XLA backend of `ryft`, which stages `ryft-core` programs, lowers them to StableHLO and Shardy MLIR, and compiles
-//! and executes them through PJRT.
+//! Ryft's [XLA] backend for eager execution and compilation of array programs.
 //!
-//! A [`Session`] executes on one PJRT client, which a [`SessionBuilder`] creates for a [`Platform`] or borrows from the
-//! caller. It is a cheap handle to the compilation cache and runtime extensions that it creates for that client, and
-//! it implements [`ryft_core::Domain`] for the XLA backend. Device data lives in [`Array`]s,
-//! and the [`Value`]s of a session (i.e., arrays, first-class [`Dimension`]s, and array [`Reference`]s) carry the
-//! session that they belong to, so eager operations and transforms recover their execution context from their inputs.
+//! [`ryft-core`](ryft_core) defines the [`Program`](ryft_core::Program) representation, the transformations that act
+//! on programs, and the [compilation lifecycle](ryft_core::compilation) shared by backends. This crate supplies the
+//! XLA [`Operation`] family and implements [`ryft_core::Domain`] for [`Session`]. It lowers programs to [MLIR] using
+//! [StableHLO] for array computations and [Shardy] for sharding, then compiles and executes them through [PJRT].
 //!
-//! The entry points of the compilation lifecycle are [`stage`], which stages a function into a program without
-//! compiling it, [`compile`], which compiles one explicit abstract signature of a function, and [`jit`], which returns
-//! a dispatcher that selects and retains specializations of a function for its runtime inputs. [`CompilationOptions`]
-//! configures them, and the [`compilation`] module documents the lifecycle in detail. [`Operation`] is the backend's
-//! operation family, the [`lowering`] module lowers programs of that family to MLIR, and the [`execution`] module
-//! executes compiled programs. The [`export`] module exports staged functions as portable artifacts that other
-//! processes load.
+//! # Sessions and Eager Execution
 //!
-//! The [`kernels`] module integrates compiled kernels into this lifecycle, and [`DistributedRuntime`] sets up
-//! multi-process jobs. Errors of every public entry point are reported as [`Error`].
+//! A session runs on one PJRT [`Client`](ryft_pjrt::Client). [`Session::new`] creates a client for the best
+//! available [`Platform`]. [`Session::builder`] returns a [`SessionBuilder`] that lets you select a platform or
+//! [plugin](SessionBuilder::plugin), or supply an [existing client](SessionBuilder::client) that lives for the rest
+//! of the process.
+//!
+//! Clones of a session share its [`CompilationCache`](ryft_core::CompilationCache) and runtime extensions. By default,
+//! a new session has its own cache, even on the same client. The session initializes each extension the first time a
+//! program needs it, using the providers configured through [`RuntimeExtensions`].
+//!
+//! A [`Value`] holds a device [`Array`], a runtime [`Dimension`], or a mutable array [`Reference`]. All three retain
+//! their session, so eager operations and transforms recover their execution context from their inputs. The session
+//! evaluates dimension arithmetic on the host. For an eager operation that needs device computation, the session
+//! builds a program with a single instruction and uses the same compilation cache as it does for whole functions.
+//!
+//! # Staging, Compilation, and Execution
+//!
+//! Choose a [`compilation`] entry point based on when the input types are known and when you need an executable:
+//!
+//!   - [`stage`] traces a function for explicit input types and returns a [`StagedFunction`]. You can compose it into
+//!     a larger program, transform it, or compile it later with [`Session::compile_staged_function`].
+//!   - [`compile`] builds a [`CompiledFunction`] for one explicit input signature. Obtain its
+//!     [`ExecutableFunction`] with [`CompiledFunction::executable`] and run it with [`ExecutableFunction::execute`].
+//!   - [`jit`] returns a [`CompiledFunctionDispatcher`]. [`CompiledFunctionDispatcher::execute`] selects a
+//!     specialization from the runtime inputs. The first call for a specialization requests compilation. Later calls
+//!     reuse the executable that the dispatcher retains.
+//!
+//! [`CompilationOptions`] specifies the device mesh and sharding overrides for all three entry points. During
+//! [`lowering`], the backend records which logical inputs and outputs occupy slots in the executable. During
+//! [`execution`], the session uses this [`BoundaryMapping`] to pass buffers to PJRT and assemble the output arrays.
+//!
+//! # Kernels, Export, and Distributed Execution
+//!
+//! The [`kernels`] module keeps a kernel call and its body in the staged program so that transformations can act on
+//! them. During lowering, the backend uses the compiler and adapter in the [`KernelCompilerBinding`] to compile the
+//! body and replace the kernel call with a custom call.
+//!
+//! To compile a standalone kernel, use [`Session::compile_kernel`]. It returns a [`CompiledKernel`] on success and
+//! a [`CompiledKernelError`] on failure. The [`errors`] module explains how to propagate such failures through the
+//! backend's common [`Error`] type.
+//!
+//! Use [`Session::export_staged_function`] to produce a portable [`ExportedFunction`] that another process can
+//! [load and compile](Session::load_exported_function) for its own device mesh. The [`export`] module describes
+//! the artifact and its compatibility requirements.
+//!
+//! For a computation that spans processes, each process connects to the same coordination service through
+//! [`DistributedRuntime::initialize`] and supplies its handle to [`SessionBuilder::distributed_runtime`].
+//!
+//! [XLA]: https://openxla.org/xla
+//! [MLIR]: https://mlir.llvm.org/docs/LangRef/
+//! [StableHLO]: https://openxla.org/stablehlo/spec
+//! [Shardy]: https://openxla.org/shardy/sdy_dialect
+//! [PJRT]: https://openxla.org/xla/pjrt
 
 pub mod arrays;
 pub mod compilation;
@@ -90,8 +132,6 @@ pub use sessions::{
 pub use tracing::{ArrayTracer, TracedProgram, trace, trace_with_context};
 pub use types::ArrayTypeExtension;
 pub use values::{ArrayConstant, Constant, Dimension, Reference, Type, Value};
-
-// TODO(eaplatanios): Review this module.
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -575,12 +615,14 @@ pub(crate) mod tests {
                 increment = value as f32;
             }
         }
+
         let mut inputs = call_frame.inputs();
         let Some(Ok(FfiInput::Buffer { buffer: input })) = inputs.next() else {
             return Err(FfiError::invalid_argument(format!(
                 "expected the `{ADD_ONE_CUSTOM_CALL_TARGET}` custom call to have an input buffer"
             )));
         };
+
         let mut extents = None;
         for input in inputs {
             let FfiInput::Buffer { buffer } = input?;
@@ -589,18 +631,21 @@ pub(crate) mod tests {
             if buffer.element_type() == FfiBufferType::Token {
                 continue;
             }
+
             if extents.replace(buffer).is_some() {
                 return Err(FfiError::invalid_argument(format!(
                     "expected the `{ADD_ONE_CUSTOM_CALL_TARGET}` custom call to have at most one extent input"
                 )));
             }
         }
+
         let mut outputs = call_frame.outputs();
         let Some(Ok(FfiOutput::Buffer { buffer: output })) = outputs.next() else {
             return Err(FfiError::invalid_argument(format!(
                 "expected the `{ADD_ONE_CUSTOM_CALL_TARGET}` custom call to have one output buffer"
             )));
         };
+
         if input.element_type() != FfiBufferType::F32
             || output.element_type() != FfiBufferType::F32
             || input.dimensions() != output.dimensions()
@@ -610,6 +655,7 @@ pub(crate) mod tests {
                  matching shapes"
             )));
         }
+
         let count = input.dimensions().iter().map(|&dimension| dimension.max(0) as usize).product::<usize>();
         if let Some(extents) = extents {
             let dimensions = input.dimensions();
@@ -624,6 +670,7 @@ pub(crate) mod tests {
             }
             let extent_count = dimensions[0].max(0) as usize;
             let packed_bound = dimensions[1].max(0) as i32;
+
             // SAFETY: The runtime-owned extent buffer is valid for the duration of this FFI handler.
             let extent_data = unsafe { extents.data() } as *const i32;
             if extent_count > 0 && extent_data.is_null() {
@@ -631,6 +678,7 @@ pub(crate) mod tests {
                     "encountered null extent pointer in the `{ADD_ONE_CUSTOM_CALL_TARGET}` custom call"
                 )));
             }
+
             // SAFETY: The XLA runtime owns the optional extent buffer for the duration of the call and the checks
             // above establish an `i32[extent_count]` allocation.
             for index in 0..extent_count {
@@ -642,6 +690,7 @@ pub(crate) mod tests {
                 }
             }
         }
+
         // SAFETY: Both data pointers are provided by the XLA runtime, are valid for the duration of the handler
         // invocation, and, per the element type and shape equality checks above, are backed by allocations of at
         // least `count` `f32` elements. The elementwise loop is also valid when the output aliases the input because
@@ -658,6 +707,7 @@ pub(crate) mod tests {
                 *destination.add(index) = *source.add(index) + increment;
             }
         }
+
         Ok(())
     }
 }
