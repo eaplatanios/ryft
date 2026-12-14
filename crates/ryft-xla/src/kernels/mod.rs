@@ -1,0 +1,2288 @@
+//! Kernel staging, compilation, and execution in XLA programs.
+//!
+//! # Staging and Compilation
+//!
+//! [`KernelCallContext::call_kernel`](ryft_kernels::KernelCallContext::call_kernel) attaches a kernel call and its
+//! body to the surrounding program for batching, control flow, and rematerialization. For projected arrays, use
+//! [`KernelCallContext::call_projected_kernel`](ryft_kernels::KernelCallContext::call_projected_kernel). Both
+//! functions accept portable kernels and kernels with adapter operations that convert into [`KernelExtension`].
+//!
+//! Tracing records the call without acquiring native runtime resources. During lowering, XLA uses the
+//! [`KernelCompilerBinding`] from the compilation options or session to compile the body and replace the call with
+//! a custom call. The resulting program uses the same executable caching, persistence, and PJRT completion fences
+//! as other XLA programs. A live [`Session`](crate::Session) can also execute the call directly.
+//!
+//! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
+//! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
+//! [`KernelCustomCall::from_output`] retain the verified source alongside the selected [`CustomCallOperation`].
+//! Use [`KernelCustomCall::bind`] to stage that call or [`KernelCustomCall::operation`] to inspect it.
+//! Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
+//! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
+//!
+//! Wrap an ordinary kernel in [`composite`](ryft_core::composite) to give its call a derivative or batching rule on
+//! [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. Plain calls have no implicit
+//! derivative. For rules traced immediately, attach the programs with [`KernelStagingContext::stage_kernel_with_jvp`],
+//! [`KernelStagingContext::stage_kernel_with_vjp`], or [`KernelStagingContext::stage_kernel_with_fallback`].
+//! Use [`KernelStagingContext::stage_kernel_with_rules`] for a registered rule source. Specialize scalar prefetch
+//! values with [`KernelDefinition::specialize_prefetch`] before staging. Partial evaluation keeps the call in the
+//! residual program and rejects a complete set of known prefetch inputs because it cannot implicitly transfer
+//! captured XLA values to the host.
+//!
+//! Per-shard compilation retains the full sharding metadata and requires inputs to be local to the device. Each axis
+//! that an input is sharded over or varies along must be manual and bound by an enclosing shard map with the same
+//! mesh topology. Kernel selection relies on the surrounding program to perform any necessary partitioning and
+//! collectives. Verification rejects unsupported operations in portable kernel bodies, including SPMD collectives,
+//! before native compilation.
+//!
+//! Platform crates also supply the [`RuntimeProvider`](crate::RuntimeProvider) implementations that execute their
+//! custom calls. Register the platform's provider, such as `ryft_cuda::xla::runtime_provider`, with
+//! [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider) when configuring the session.
+//!
+//! ## Example
+//!
+//! Given a portable kernel with at least one array input and a session configured with the corresponding runtime
+//! provider, stage a function, compile it for the selected mesh, and await its outputs.
+//!
+//! ```no_run
+//! # use ryft_core::{DeviceMesh, StagedFunction};
+//! # use ryft_kernels::{KernelCallContext, KernelDefinition};
+//! # use ryft_xla::{CompilationOptions, Error, KernelCompilerBinding, Session, Type, Value};
+//!
+//! fn run_kernel(
+//!     session: &Session,
+//!     mesh: DeviceMesh,
+//!     binding: KernelCompilerBinding,
+//!     definition: &KernelDefinition,
+//!     inputs: Vec<Value>,
+//! ) -> Result<Vec<Value>, Error> {
+//!     let options = CompilationOptions::new(mesh).with_kernel_compiler_binding(binding);
+//!     let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+//!         |_, _, inputs| Ok(inputs[0].context().call_kernel(definition, &inputs)?),
+//!         Vec::new(),
+//!         definition.operation().input_types(),
+//!         options,
+//!     )?;
+//!     let compiled = staged.lower(session)?.compile(session)?;
+//!     compiled.executable().execute_async(session, inputs).r#await()
+//! }
+//! ```
+//!
+//! # Tuning
+//!
+//! [`KernelTuningRequest`] defines a finite, fingerprinted schedule search. Call [`KernelTuner::load`] or
+//! [`KernelTuner::run`] explicitly. [`KernelTuner::for_session`] uses the session compilation cache's auxiliary disk
+//! storage when configured. Share one tuner per device to serialize measurements, and coordinate other processes and
+//! unrelated device workloads separately.
+//!
+//! Samples measure host submission through completion of the whole [`Execution`](ryft_core::Execution), including
+//! dispatch and synchronization. The runner declares any readback included in the measurement. Preparation and warmup
+//! count toward the deadline and lie outside the samples. Cancellation and deadlines are cooperative. The runner stops
+//! submitting work, retains its buffers, and awaits every submitted invocation. Compare schedules under the measured
+//! device and workload conditions.
+//!
+//! # Ahead-of-Time Deployment
+//!
+//! [`Session::compile_kernel`](crate::Session::compile_kernel) compiles a standalone program ahead of time so that a
+//! compatible session can run it later without invoking the kernel compiler. The resulting [`CompiledKernel`] packages
+//! the complete serialized XLA executable, including native backend artifacts, with the verified source, StableHLO,
+//! compatibility metadata, and a [`KernelCompilationReport`]. The core source codec rejects unsupported source before
+//! native compilation.
+//!
+//! Pass the compiled kernel directly to [`Session::load_kernel`](crate::Session::load_kernel) or use
+//! [`CompiledKernel::serialize`] and [`CompiledKernel::deserialize`] to store it between sessions. Loading checks
+//! the compiler binding and live environment and returns a [`LoadedKernel`] for synchronous or asynchronous execution.
+//! If compatibility changes, callers can explicitly recompile the retained definition. Only load compiled kernels from
+//! trusted sources because their checksums detect corruption and provide no producer authentication.
+//!
+//! # Distributed Execution
+//!
+//! Native kernel calls require a fixed device mesh whose devices are all addressable by the submitting process.
+//! XLA uses [`ClientKernelExtension::validate_kernel_participants`] to check the mesh before resharding inputs,
+//! donating buffers, or submitting work, including for restored executables and stateful calls. The PJRT
+//! [`ExecutionFence`](ryft_pjrt::ExecutionFence) joins completion and asynchronous failures across all
+//! participating local devices.
+//!
+//! The [`DistributedRuntime`](crate::DistributedRuntime) owns compilation agreement. Its
+//! [artifact exchange](crate::DistributedRuntime::new_compilation_artifact_exchange) addresses every checksummed
+//! artifact by its exact persistent compilation key within one launch, so processes may compile programs in different
+//! orders. Before receiving an artifact, the follower's [`CompilationCache`](ryft_core::CompilationCache) checks
+//! that the leader announced the same key and process count. Callers using the exchange directly can request this
+//! check with [`validate_compatibility`](ryft_core::CompilationArtifactExchange::validate_compatibility). The keys
+//! include kernel compiler, target, plugin, and topology identities. Native launch still requires a fully addressable
+//! local mesh even when processes agree on the artifact.
+//!
+//! [`DistributedKernel`] provides experimental coordination of local invocations across processes through explicit
+//! host transfers. Each participant uses one local device and executes the same kernel with the same compiler
+//! configuration in the same order. For each input, the participant identifies the process supplying its value.
+//! Transfers use local PJRT downloads and uploads and bounded chunks in the runtime's key-value store, including on
+//! CPU. This route supports functional inputs and outputs and rejects external references and observable I/O.
+//!
+//! [`DistributedKernel::execute_async`] blocks for preflight and host transfers before submission, then returns an
+//! execution handle that retains the runtime and native fence. Awaiting the handle drives the distributed readiness
+//! barrier. Readiness queries report cached terminal results. [`DistributedKernel::execute`] submits and awaits the
+//! same path. Awaiting returns the outputs only after all participants advertise successful native completion, while
+//! taking them from the handle without awaiting does not report the failure of another participant. A network failure
+//! after readiness can still prevent a participant from receiving its outputs.
+//!
+//! Use a trusted runtime service and cooperative participants. The key-value store allocates returned values before
+//! receivers can check their size, and the service retains records for the lifetime of the runtime launch.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use serde_json::Error as JsonError;
+use sha2::{Digest, Sha256};
+
+use ryft_core::{
+    ArrayType, Context, CustomCallAttribute, CustomCallOperation, Device, DeviceMesh, EffectClass, EffectsSummary,
+    LogicalMesh, Memory, MeshAxisType, Operation, ProgramError, Sharding, ShardingDimension, TypeError, Typed,
+};
+use ryft_kernels::{
+    KERNEL_KEY_VERSION, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
+    KernelExtension as PortableKernelExtension, KernelInitializationError, KernelSchedule, NoKernelExtension,
+    VerifiedKernel,
+};
+use ryft_pjrt::{Client, Error as PjrtError};
+
+use crate::{CompilationOptions, FromPjrt, Type};
+
+pub mod compilation;
+pub mod distributed;
+pub mod staging;
+pub mod tuning;
+
+pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
+pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
+pub use staging::{
+    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation,
+    KernelStagingContext, KernelTarget,
+};
+pub use tuning::{
+    KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
+    SessionKernelTuningRunner,
+};
+
+/// Represents errors produced while compiling a kernel, converting it to an XLA custom call through
+/// [`KernelCustomCall`], or validating its participants before execution. Converting to [`Error`](crate::Error)
+/// preserves the concrete error in [`Error::KernelCall`](crate::Error::KernelCall). Compiler, platform, and JSON
+/// sources compare by identity and are shared by clones of the error.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum KernelCallError {
+    #[error(transparent)]
+    Runtime(#[from] PjrtError),
+
+    #[error(transparent)]
+    Platform(Arc<dyn std::error::Error + Send + Sync>),
+
+    #[error(transparent)]
+    Payload(Arc<JsonError>),
+
+    #[error("kernel compilation failed: {0}")]
+    Compiler(#[source] Arc<dyn std::error::Error + Send + Sync>),
+
+    #[error(transparent)]
+    Type(#[from] TypeError),
+
+    #[error("invalid kernel custom call: {0}")]
+    Definition(#[source] Box<KernelError>),
+
+    #[error("invalid kernel custom call: {0}")]
+    Verification(#[source] Box<KernelInitializationError>),
+
+    #[error("invalid kernel custom call: {message}")]
+    Invalid { message: String },
+
+    #[error("kernel custom call does not support external effect `{effect}`")]
+    UnsupportedEffect { effect: EffectClass },
+}
+
+impl From<JsonError> for KernelCallError {
+    fn from(error: JsonError) -> Self {
+        Self::Payload(Arc::new(error))
+    }
+}
+
+impl From<KernelError> for KernelCallError {
+    fn from(error: KernelError) -> Self {
+        Self::Definition(Box::new(error))
+    }
+}
+
+impl From<KernelInitializationError> for KernelCallError {
+    fn from(error: KernelInitializationError) -> Self {
+        Self::Verification(Box::new(error))
+    }
+}
+
+impl PartialEq for KernelCallError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Runtime(left), Self::Runtime(right)) => left == right,
+            (Self::Platform(left), Self::Platform(right)) => std::ptr::addr_eq(Arc::as_ptr(left), Arc::as_ptr(right)),
+            (Self::Payload(left), Self::Payload(right)) => Arc::ptr_eq(left, right),
+            (Self::Compiler(left), Self::Compiler(right)) => std::ptr::addr_eq(Arc::as_ptr(left), Arc::as_ptr(right)),
+            (Self::Type(left), Self::Type(right)) => left == right,
+            (Self::Definition(left), Self::Definition(right)) => left == right,
+            (Self::Verification(left), Self::Verification(right)) => left == right,
+            (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
+            (Self::UnsupportedEffect { effect: left }, Self::UnsupportedEffect { effect: right }) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KernelCallError {}
+
+impl Hash for KernelCallError {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Runtime(error) => error.hash(state),
+            Self::Platform(error) => Arc::as_ptr(error).cast::<()>().hash(state),
+            Self::Payload(error) => Arc::as_ptr(error).hash(state),
+            Self::Compiler(error) => Arc::as_ptr(error).cast::<()>().hash(state),
+            Self::Type(error) => error.hash(state),
+            Self::Definition(error) => error.hash(state),
+            Self::Verification(error) => error.hash(state),
+            Self::Invalid { message } => message.hash(state),
+            Self::UnsupportedEffect { effect } => effect.hash(state),
+        }
+    }
+}
+
+/// Reserved prefix for Ryft kernel custom call attributes.
+const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
+
+/// Custom call attribute recording the schema version of a Ryft kernel call.
+const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
+
+/// Custom call attribute recording the semantic digest of a Ryft kernel.
+const KERNEL_SEMANTIC_ATTRIBUTE: &str = "ryft.kernel.semantic";
+
+/// Custom call attribute recording the digest of the compiler and adapter configurations.
+const KERNEL_CONFIGURATION_ATTRIBUTE: &str = "ryft.kernel.configuration";
+
+/// Custom call attribute recording the serialized provenance of a Ryft kernel.
+const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
+
+/// Validates a kernel compiler's typed output and converts it into an XLA custom call.
+///
+/// Implementations are trusted integration code, so they must validate the output's version, buffer argument map,
+/// required buffers, target requirements, and serialized payload before returning. The XLA integration supplies the
+/// adapter for the compiler's output type, which can stay independent of XLA. Both ready and deferred outputs use
+/// this trait, and an adapter for deferred output also validates its native decoder and compiler input schema.
+/// Registration and target capability checks must precede native loading or execution.
+///
+/// Both [`KernelCustomCall`] and [`KernelCompilerBinding`] check the logical signature, aliases, and effects after the
+/// adapter returns, then record the semantic and compiler identity. An adapter must preserve the kernel's logical
+/// inputs and outputs. The XLA integration discharges only the reference state that the definition proves local.
+/// An adapter implementing native checked assertions must return precisely [`EffectClass::OrderedAssertion`],
+/// preserving their token chain, because the assertions remain observable even when the outputs are unused.
+pub trait KernelCustomCallAdapter<Output, Extension: Operation<Type = Type> = NoKernelExtension> {
+    /// Returns deterministic bytes covering target names, buffer mappings, payload schemas, and plugin ABI facts.
+    /// The key must remain stable while [`Self::custom_call`] translates a compiler output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCallError`] if the adapter cannot determine its configuration.
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError>;
+
+    /// Validates the typed output and builds the complete [`CustomCallOperation`] for the provided [`VerifiedKernel`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCallError`] when the adapter cannot validate or translate `output` for `kernel`.
+    fn custom_call(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        output: &Output,
+    ) -> Result<CustomCallOperation, KernelCallError>;
+}
+
+impl<Output, Extension, A> KernelCustomCallAdapter<Output, Extension> for Arc<A>
+where
+    Extension: Operation<Type = Type>,
+    A: KernelCustomCallAdapter<Output, Extension>,
+{
+    #[inline]
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+        self.as_ref().configuration_key()
+    }
+
+    #[inline]
+    fn custom_call(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        output: &Output,
+    ) -> Result<CustomCallOperation, KernelCallError> {
+        self.as_ref().custom_call(kernel, output)
+    }
+}
+
+/// Verified source definition and the canonical custom call built from its compiler output. Selection is explicit, and
+/// no constructor falls back to another compiler. The retained definition prevents an opaque payload from masquerading
+/// as an unverified kernel. Binding emits the selected custom call only after validating the exact logical inputs. Its
+/// attributes participate in existing compilation and persistence keys based on StableHLO.
+///
+/// [`Self::bind`] stages the custom call inside a program that XLA still needs to compile. To compile a standalone
+/// executable and retain it in a [`CompiledKernel`], use [`Session::compile_kernel`](crate::Session::compile_kernel).
+#[derive(Clone, Debug)]
+pub struct KernelCustomCall<Extension: Operation<Type = Type> = NoKernelExtension> {
+    /// Immutable body and boundary verified before compilation and custom call construction.
+    definition: KernelDefinition<Extension>,
+
+    /// Canonical array custom call selected for this exact definition and compiler configuration.
+    operation: CustomCallOperation,
+}
+
+impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
+    /// Admits and compiles the verified definition with one explicitly selected compiler, then adapts its typed output.
+    /// Compiler configuration is recorded even when it does not alter the emitted native bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::Compiler`] if compilation or configuration key retrieval fails,
+    /// [`KernelCallError::Invalid`] if the compiler configuration changes during compilation, or any
+    /// error returned by [`Self::from_output`].
+    pub fn from_compiler<C, A>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        compiler: &C,
+        target: &C::Target,
+        options: &C::Options,
+        schedule: &KernelSchedule,
+        adapter: &A,
+    ) -> Result<Self, KernelCallError>
+    where
+        C: KernelCompiler<Extension, Error: 'static + Send + Sync>,
+        A: KernelCustomCallAdapter<C::Output, Extension>,
+    {
+        let configuration = compiler
+            .configuration_key(target, options, schedule)
+            .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+        let output = kernel.compile_and_check_configuration(compiler, target, options, schedule, &configuration)?;
+        Self::from_output(kernel, &configuration, &output, adapter)
+    }
+
+    /// Builds a custom call from an available typed output, permitting use with only a runtime when the output format
+    /// supports it. `configuration` must be the complete key emitted by the compiler that produced `output`. Before
+    /// using this constructor on reloaded output, the caller must validate the persisted adapter, schema, and plugin
+    /// compatibility. The resulting custom call identity includes the adapter configuration separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::UnsupportedEffect`] if the kernel or adapter declares unsupported effects or
+    /// disagrees on [`EffectClass::OrderedAssertion`], [`KernelCallError::Invalid`] if the adapter configuration
+    /// changes or the call violates signature, alias, target name, or attribute invariants, [`KernelCallError::Type`]
+    /// if computing the semantic key or inferring output types fails, or any error returned by `adapter`.
+    pub fn from_output<Output, A: KernelCustomCallAdapter<Output, Extension>>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        configuration: &[u8],
+        output: &Output,
+        adapter: &A,
+    ) -> Result<Self, KernelCallError> {
+        let adapter_configuration = adapter.configuration_key()?;
+        let operation = kernel.build_custom_call(configuration, output, adapter, &adapter_configuration)?;
+        Ok(Self { definition: kernel.definition().clone(), operation })
+    }
+}
+
+impl<Extension: Operation<Type = Type>> KernelCustomCall<Extension> {
+    /// Returns the immutable source retained when the custom call was built.
+    #[inline]
+    pub fn definition(&self) -> &KernelDefinition<Extension> {
+        &self.definition
+    }
+
+    /// Returns the selected [`CustomCallOperation`], including deterministic semantic and compiler configuration keys.
+    #[inline]
+    pub fn operation(&self) -> &CustomCallOperation {
+        &self.operation
+    }
+
+    /// Binds the selected call through ordinary staging or an existing compilation domain after checking the inputs
+    /// against the kernel signature. The inputs may be placed, like those of the kernel call that this call replaces,
+    /// and the outputs have the types that the kernel call infers for them. External reference state inputs are absent,
+    /// and all inputs and outputs are ordinary array values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if `inputs` do not match the kernel signature, if adapting the custom call to placed
+    /// inputs fails, or if binding into `context` fails.
+    pub fn bind<C>(&self, context: &C, inputs: &[C::Value]) -> Result<Vec<C::Value>, ProgramError>
+    where
+        C: Context<Type = Type, Operation: From<CustomCallOperation>>,
+    {
+        let actual = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+        let operation = placed_custom_call(self.definition.operation(), &self.operation, &actual)?;
+        context.bind(operation, Vec::new(), inputs)
+    }
+
+    /// Consumes this [`KernelCustomCall`] and returns its selected canonical [`CustomCallOperation`].
+    #[inline]
+    pub fn into_operation(self) -> CustomCallOperation {
+        self.operation
+    }
+
+    /// Consumes this [`KernelCustomCall`] and returns its retained [`KernelDefinition`] and [`CustomCallOperation`].
+    #[inline]
+    pub fn into_parts(self) -> (KernelDefinition<Extension>, CustomCallOperation) {
+        (self.definition, self.operation)
+    }
+}
+
+/// Extends [`CustomCallOperation`] with functions for inspecting and validating Ryft kernel identity annotations.
+pub trait CustomCallOperationKernelExtension {
+    /// Returns whether this custom call carries the `ryft.kernel.schema` attribute. Its presence marks
+    /// the call as a kernel even if the schema value is malformed or other annotations are missing.
+    /// Use [`Self::validate_kernel_identity`] to check the annotations against a verified kernel.
+    fn has_kernel_attribute(&self) -> bool;
+
+    /// Validates the compiler identity annotations of a custom call against its verified source.
+    ///
+    /// A compiled call must carry the current schema and both SHA-256 digests. The semantic digest must identify
+    /// `kernel`. Supply the producer and adapter keys in `expected_configuration` to check the configuration digest.
+    /// For staged calls the producer key includes the execution facts. A raw call may omit all three annotations only
+    /// when `expected_configuration` is [`None`]. Matching digests do not authenticate a native image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::Invalid`] for missing, duplicated, malformed, or mismatched identity annotations and
+    /// [`KernelCallError::Type`] if computing the semantic key fails.
+    fn validate_kernel_identity<Extension: PortableKernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        expected_configuration: Option<(&[u8], &[u8])>,
+    ) -> Result<(), KernelCallError>;
+}
+
+impl CustomCallOperationKernelExtension for CustomCallOperation {
+    #[inline]
+    fn has_kernel_attribute(&self) -> bool {
+        self.attributes().iter().any(|(name, _)| name == KERNEL_SCHEMA_ATTRIBUTE)
+    }
+
+    fn validate_kernel_identity<Extension: PortableKernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        expected_configuration: Option<(&[u8], &[u8])>,
+    ) -> Result<(), KernelCallError> {
+        let attribute = |name| {
+            let mut values = self.attributes().iter().filter(|(key, _)| key == name).map(|(_, value)| value);
+            let value = values.next();
+            if values.next().is_some() {
+                return Err(KernelCallError::Invalid { message: format!("duplicate kernel annotation `{name}`") });
+            }
+            Ok(value)
+        };
+
+        let schema = attribute(KERNEL_SCHEMA_ATTRIBUTE)?;
+        let semantic = attribute(KERNEL_SEMANTIC_ATTRIBUTE)?;
+        let configuration = attribute(KERNEL_CONFIGURATION_ATTRIBUTE)?;
+
+        if schema.is_none() && semantic.is_none() && configuration.is_none() && expected_configuration.is_none() {
+            return Ok(());
+        }
+
+        let (
+            Some(CustomCallAttribute::I64(schema)),
+            Some(CustomCallAttribute::String(semantic)),
+            Some(CustomCallAttribute::String(configuration)),
+        ) = (schema, semantic, configuration)
+        else {
+            return Err(KernelCallError::Invalid {
+                message: "incomplete or mistyped kernel identity annotations".into(),
+            });
+        };
+
+        if *schema != i64::from(KERNEL_KEY_VERSION) {
+            return Err(KernelCallError::Invalid { message: format!("unsupported kernel identity schema `{schema}`") });
+        }
+
+        let is_digest = |value: &str| {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
+
+        if !is_digest(semantic) || !is_digest(configuration) {
+            return Err(KernelCallError::Invalid { message: "invalid SHA-256 kernel identity annotation".into() });
+        }
+
+        if *semantic != hex::encode(Sha256::digest(kernel.definition().semantic_key()?.as_bytes())) {
+            return Err(KernelCallError::Invalid {
+                message: "kernel semantic digest differs from the verified definition".into(),
+            });
+        }
+
+        if expected_configuration
+            .is_some_and(|(producer, adapter)| configuration_digest(producer, adapter) != *configuration)
+        {
+            return Err(KernelCallError::Invalid {
+                message: "kernel configuration digest differs from the expected binding".into(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Extends [`KernelCallOperation`] with buffer validation for XLA custom call adapters.
+pub trait KernelCallOperationExtension {
+    /// Checks that every parameter is a dense row-major device buffer. Adapters whose kernels assume
+    /// fixed row-major strides use this check before binding a custom call. The layout must satisfy
+    /// [`ArrayType::has_contiguous_row_major_layout`], which excludes explicit byte strides.
+    /// `owner` names the integration in diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::Invalid`] if a parameter is outside device memory or its layout is not untiled,
+    /// dense, and row-major.
+    fn validate_dense_row_major_buffers(&self, owner: &str) -> Result<(), KernelCallError>;
+}
+
+impl KernelCallOperationExtension for KernelCallOperation {
+    fn validate_dense_row_major_buffers(&self, owner: &str) -> Result<(), KernelCallError> {
+        // Kernel parameters already have static shapes and physical element types. Checking each parameter once
+        // covers both sides of a read-write alias and excludes scalar prefetch values.
+        for parameter in self.parameters() {
+            let r#type = parameter.r#type();
+            if r#type.memory() != Memory::Device {
+                return Err(KernelCallError::Invalid {
+                    message: format!("{owner} requires static device array buffers"),
+                });
+            }
+
+            if !r#type.has_contiguous_row_major_layout() {
+                return Err(KernelCallError::Invalid {
+                    message: format!("{owner} requires untiled dense row-major array layouts"),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Extends the PJRT [`Client`] with validation of the devices participating in a kernel call.
+pub trait ClientKernelExtension {
+    /// Checks that every device in `mesh` belongs to this client's process and is addressable by this client.
+    /// A native kernel call can span multiple local devices. Calls across processes would require a shared
+    /// protocol for ordering submissions and reporting completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::Invalid`] if any device belongs to another process or is not addressable by this
+    /// client, or [`KernelCallError::Runtime`] if querying the client or its devices fails.
+    fn validate_kernel_participants(&self, mesh: &DeviceMesh) -> Result<(), KernelCallError>;
+}
+
+impl ClientKernelExtension for Client<'_> {
+    fn validate_kernel_participants(&self, mesh: &DeviceMesh) -> Result<(), KernelCallError> {
+        let process = self.process_index()?;
+        if mesh.devices().iter().any(|device| device.process_index() != process) {
+            return Err(KernelCallError::Invalid {
+                message:
+                    "cross-process kernel execution requires a qualified collective ordering and completion contract"
+                        .to_owned(),
+            });
+        }
+
+        let addressable =
+            self.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<HashSet<_>, _>>()?;
+        if mesh.devices().iter().any(|device| !addressable.contains(device)) {
+            return Err(KernelCallError::Invalid {
+                message: "kernel execution requires every mesh device to be addressable by the submitting client"
+                    .to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Compiles a verified kernel and builds the custom call shared by direct and staged XLA compilation.
+trait VerifiedKernelCompilationExtension {
+    /// Kernel extension used by the operations in this verified kernel.
+    type Extension: PortableKernelExtension;
+
+    /// Compiles this kernel, then checks that the compiler's configuration key still matches `expected_configuration`.
+    /// A compiler may discover a different tool version during compilation, in which case the output cannot be
+    /// cached under the original key.
+    fn compile_and_check_configuration<E, C>(
+        &self,
+        compiler: &C,
+        target: &C::Target,
+        options: &C::Options,
+        schedule: &KernelSchedule,
+        expected_configuration: &[u8],
+    ) -> Result<C::Output, KernelCallError>
+    where
+        E: 'static + std::error::Error + Send + Sync,
+        C: KernelCompiler<Self::Extension, Error = E>;
+
+    /// Adapts `output` under the identity captured by the direct caller or by the [`KernelCompilerBinding`].
+    fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Self::Extension>>(
+        &self,
+        configuration: &[u8],
+        output: &Output,
+        adapter: &A,
+        adapter_configuration: &[u8],
+    ) -> Result<CustomCallOperation, KernelCallError>;
+}
+
+impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for VerifiedKernel<'_, Extension> {
+    type Extension = Extension;
+
+    fn compile_and_check_configuration<E, C>(
+        &self,
+        compiler: &C,
+        target: &C::Target,
+        options: &C::Options,
+        schedule: &KernelSchedule,
+        expected_configuration: &[u8],
+    ) -> Result<C::Output, KernelCallError>
+    where
+        E: 'static + std::error::Error + Send + Sync,
+        C: KernelCompiler<Self::Extension, Error = E>,
+    {
+        let output = self
+            .compile(compiler, target, options, schedule)
+            .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+        let current_configuration = compiler
+            .configuration_key(target, options, schedule)
+            .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+        if current_configuration != expected_configuration {
+            return Err(KernelCallError::Invalid {
+                message: "kernel compiler configuration changed during compilation".to_owned(),
+            });
+        }
+        Ok(output)
+    }
+
+    fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Self::Extension>>(
+        &self,
+        configuration: &[u8],
+        output: &Output,
+        adapter: &A,
+        adapter_configuration: &[u8],
+    ) -> Result<CustomCallOperation, KernelCallError> {
+        let required_effect = validate_kernel_effects(&self.effects())?;
+        let mut custom_call = adapter.custom_call(self, output)?;
+
+        // An assertion is observable even when every array output is unused. A trusted adapter must implement
+        // that exact effect with its native handler and preserve the canonical assertion token chain.
+        match (required_effect, custom_call.effect_class()) {
+            (None, None) => {}
+            (Some(required), Some(actual)) if required == actual => {}
+            (Some(required), None) => return Err(KernelCallError::UnsupportedEffect { effect: required }),
+            (_, Some(actual)) => return Err(KernelCallError::UnsupportedEffect { effect: actual }),
+        }
+
+        let logical = self.definition().operation();
+        if custom_call.output_types().iter().ne(logical.parameter_output_types()) {
+            return Err(KernelCallError::Invalid {
+                message: "compiler output types differ from the logical kernel outputs".to_owned(),
+            });
+        }
+
+        let custom_call_aliases = custom_call
+            .input_output_aliases()
+            .iter()
+            .map(|alias| (alias.output_index(), alias.input_index()))
+            .collect::<BTreeSet<_>>();
+
+        if custom_call.input_output_aliases().len() != custom_call_aliases.len()
+            || custom_call_aliases != logical.aliases().into_iter().collect()
+        {
+            return Err(KernelCallError::Invalid {
+                message: "compiler aliases differ from the logical kernel aliases".to_owned(),
+            });
+        }
+
+        if custom_call.target_name().is_empty() || custom_call.target_name().contains('\0') {
+            return Err(KernelCallError::Invalid {
+                message: "custom call target must be non-empty and contain no NUL".to_owned(),
+            });
+        }
+
+        let mut names = BTreeSet::new();
+        for (name, _) in custom_call.attributes() {
+            if name.starts_with(KERNEL_ATTRIBUTE_PREFIX) || !names.insert(name) {
+                return Err(KernelCallError::Invalid {
+                    message: format!("duplicate or reserved custom call attribute `{name}`"),
+                });
+            }
+        }
+
+        if adapter.configuration_key()? != adapter_configuration {
+            return Err(KernelCallError::Invalid {
+                message: "kernel custom call adapter configuration changed during compilation".to_owned(),
+            });
+        }
+
+        custom_call = custom_call
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
+            .with_attribute(
+                KERNEL_SEMANTIC_ATTRIBUTE,
+                hex::encode(Sha256::digest(self.definition().semantic_key()?.as_bytes())),
+            )
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration_digest(configuration, adapter_configuration));
+
+        let provenance = self
+            .definition()
+            .body()
+            .regions()
+            .iter()
+            .flat_map(|region| region.instructions())
+            .filter(|instruction| !instruction.provenance().is_unknown())
+            .map(|instruction| instruction.provenance().to_string())
+            .filter(|origin| !origin.is_empty())
+            .collect::<BTreeSet<_>>();
+        if !provenance.is_empty() {
+            custom_call = custom_call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
+        }
+
+        let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+        custom_call.infer_output_types(&input_types, &[])?;
+
+        Ok(custom_call)
+    }
+}
+
+/// Returns the custom call for `operation` adapted to the placement of `input_types`. The output of a read-write
+/// parameter is the storage of its input, and a custom call requires an aliased output to have exactly the type of the
+/// input that it aliases. A kernel call types that output accordingly, so the returned call declares every aliased
+/// output with the type of its input. Every other output keeps its original declaration, from which a custom call
+/// infers the same type as the kernel call. The returned call is checked by inferring its outputs on `input_types` and
+/// comparing them with those of the kernel call, so a selected call always has the output types of the call that it
+/// replaces.
+///
+/// # Errors
+///
+/// Returns the [`TypeError`] of [`KernelCallOperation::output_types_for`] for inputs that the kernel call rejects, and
+/// a [`TypeError`] when the custom call infers other output types than the kernel call.
+fn placed_custom_call(
+    operation: &KernelCallOperation,
+    custom_call: &CustomCallOperation,
+    input_types: &[Type],
+) -> Result<CustomCallOperation, TypeError> {
+    let logical = operation.output_types_for(input_types)?;
+    let mut output_types = custom_call.output_types().to_vec();
+    for alias in custom_call.input_output_aliases() {
+        if let (Some(output), Some(Type::Array(r#type))) =
+            (output_types.get_mut(alias.output_index()), logical.get(alias.output_index()))
+        {
+            // Keep the physical layout declared by the adapter. Inference below rejects any layout mismatch against
+            // the aliased input type.
+            *output = r#type.clone().with_layout(output.layout().cloned());
+        }
+    }
+
+    let placed = if output_types == custom_call.output_types() {
+        custom_call.clone()
+    } else {
+        let mut placed = CustomCallOperation::new(custom_call.target_name(), output_types)
+            .with_input_layouts(custom_call.input_layouts().iter().cloned())
+            .with_batching(custom_call.batching());
+        for (name, value) in custom_call.attributes() {
+            placed = placed.with_attribute(name.clone(), value.clone());
+        }
+        for alias in custom_call.input_output_aliases() {
+            placed = placed.with_input_output_alias(alias.input_index(), alias.output_index())?;
+        }
+        match custom_call.effect_class() {
+            Some(effect_class) => placed.with_effect_class(effect_class),
+            None => placed,
+        }
+    };
+
+    let array_types = |types: &[Type]| {
+        types
+            .iter()
+            .filter_map(|r#type| match r#type {
+                Type::Array(r#type) => Some(r#type.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    if placed.infer_output_types(&array_types(input_types), &[])? != array_types(&logical) {
+        return Err(TypeError::invalid(
+            "selected kernel custom call does not have the output types of the kernel call that it replaces",
+        ));
+    }
+
+    Ok(placed)
+}
+
+/// Validates that the effects of a verified kernel consist only of its confined local reference state and optional
+/// ordered assertions, returning the single external effect class that a compiled custom call must preserve (if any).
+fn validate_kernel_effects(effects: &EffectsSummary) -> Result<Option<EffectClass>, KernelCallError> {
+    // The immutable verified definition owns every body reference input and forbids reference constants, captures,
+    // consumption, and escaping references. Removing only this local `OrderedState` is semantic reference discharge
+    // at the operation boundary. External effects need a separately supported token ABI. The effects of a verified
+    // kernel include the assertions of mappings that may fail, which the custom call must preserve like assertions
+    // of the body, and exclude the assertion that keeps a call alive until static qualification completes.
+    if effects.has_explicit_ordered_state() {
+        return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
+    }
+
+    let mut required_effect = None;
+    for effect in effects.classes() {
+        match effect {
+            EffectClass::OrderedState => (),
+            EffectClass::OrderedAssertion => required_effect = Some(effect),
+            _ => return Err(KernelCallError::UnsupportedEffect { effect }),
+        }
+    }
+
+    Ok(required_effect)
+}
+
+/// Validates that one kernel input's `sharding` is already local to a single device given `bound_axes`, which maps
+/// each mesh axis name bound by an enclosing manual region to the [`LogicalMesh`] of that region.
+fn validate_kernel_input_sharding(
+    index: usize,
+    sharding: &Sharding,
+    bound_axes: &BTreeMap<String, LogicalMesh>,
+) -> Result<(), KernelCallError> {
+    if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
+        return Err(KernelCallError::Invalid {
+            message: format!("kernel input {index} carries a pending reduction, which a kernel cannot complete"),
+        });
+    }
+
+    let mut axes = sharding.varying_manual_axes().clone();
+    for dimension in sharding.dimensions() {
+        match dimension {
+            ShardingDimension::Replicated => {}
+            ShardingDimension::Sharded(names) => axes.extend(names.iter().cloned()),
+            ShardingDimension::Unconstrained => {
+                return Err(KernelCallError::Invalid {
+                    message: format!(
+                        "kernel input {index} has an unconstrained dimension placement, so it is not known to be \
+                         a local shard",
+                    ),
+                });
+            }
+        }
+    }
+
+    if let Some(axis) = axes.iter().find(|axis| {
+        sharding.mesh().axis_type(axis) != Some(MeshAxisType::Manual)
+            || !bound_axes.get(*axis).is_some_and(|bound_mesh| bound_mesh.has_same_topology(sharding.mesh()))
+    }) {
+        return Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(index, axis) });
+    }
+
+    Ok(())
+}
+
+/// Validates that the inputs to a standalone kernel are local to each device before compilation or tuning.
+/// Standalone kernels have no enclosing `shard_map` to bind manual axes or perform collectives.
+fn validate_kernel_input_placements(inputs: &[ArrayType], options: &CompilationOptions) -> Result<(), KernelCallError> {
+    let bound_axes = BTreeMap::new();
+    for (index, input) in inputs.iter().enumerate() {
+        if let Some(sharding) = input.sharding() {
+            validate_kernel_input_sharding(index, sharding, &bound_axes)?;
+        }
+    }
+
+    // Input types omit splits along auto mesh axes, so also check the original placement requests. As in lowering,
+    // explicit shardings take precedence over the placements recorded during specialization.
+    if let Some(shardings) = options.input_shardings() {
+        for (index, sharding) in shardings.iter().enumerate() {
+            validate_kernel_input_sharding(index, sharding, &bound_axes)?;
+        }
+    } else if let Some(placements) = options.input_placements() {
+        for (index, placement) in placements.iter().enumerate() {
+            if let Some(sharding) = placement {
+                validate_kernel_input_sharding(index, sharding, &bound_axes)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Hashes the two length-delimited components of the compiler configuration recorded on a custom call.
+fn configuration_digest(producer: &[u8], adapter: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    for component in [producer, adapter] {
+        hash.update((component.len() as u64).to_le_bytes());
+        hash.update(component);
+    }
+    hex::encode(hash.finalize())
+}
+
+/// Returns the diagnostic for kernel input `index` that is placed on or varies along the mesh axis `axis`, which no
+/// enclosing manual region binds. One device cannot run a kernel on such an input, because it holds only a part of it.
+fn unbound_kernel_axis_message(index: usize, axis: &str) -> String {
+    format!(
+        "kernel input {index} is placed on or varies along mesh axis `{axis}`, which no enclosing `shard_map` binds, \
+         so one device holds only a part of it; replicate the input along `{axis}` before the call, or apply the \
+         kernel inside a `shard_map` over `{axis}`",
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::error::Error as StandardError;
+    use std::io;
+
+    use indoc::{formatdoc, indoc};
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{
+        Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, CustomCallBatching, CustomCallUnrolling, DataType,
+        DimensionBounds, DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, InstructionId, Layout,
+        MeshAxis, Operation as CoreOperation, Placeholder, ProgramBuilder as CoreProgramBuilder, ProvenanceScope,
+        ReferenceRead, ReferenceWrite, ShardingError, StridedLayout, TiledLayout, Tracer, TracingContext,
+    };
+    use ryft_kernels::{
+        BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
+        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelInstructionLocation,
+        KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess, MappingExpression,
+        ParameterWindow,
+    };
+
+    use crate::tests::{cpu_client, device_mesh_2x2, execution_client, hash_of};
+    use crate::{Constant, Error, LoweringOptions, Operation, ProgramLoweringExtension};
+
+    use super::*;
+
+    /// Typed fixture compiler of any extension family that admits only a caller-selected target and retains exact
+    /// option identity.
+    pub(super) struct FixtureCompiler;
+
+    impl FixtureCompiler {
+        /// Reject the third instruction by position so repeated operation names cannot hide a provenance mismatch.
+        pub(super) const REJECT_INSTRUCTION: u32 = u32::MAX - 1;
+    }
+
+    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for FixtureCompiler {
+        type Target = FixtureTarget;
+        type Options = u32;
+        type Output = ();
+        type Error = io::Error;
+
+        fn configuration_key(
+            &self,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
+            let _ = schedule;
+            let mut key = vec![u8::from(matches!(target, FixtureTarget::Available))];
+            key.extend_from_slice(&options.to_le_bytes());
+            Ok(key)
+        }
+
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_, Extension>,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<io::Error>> {
+            let _ = schedule;
+            if !matches!(target, FixtureTarget::Available) {
+                return Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() });
+            }
+            if *options == Self::REJECT_INSTRUCTION {
+                let body = kernel.definition().body();
+                let id = InstructionId::new(body.entry_region_ref().id(), 2);
+                let instruction = body.instruction(id).unwrap();
+                return Err(KernelCompilationError::Unsupported {
+                    owner: "fixture".to_owned(),
+                    operation: instruction.operation().name(),
+                    requested: "exact arithmetic".to_owned(),
+                    capability: "native arithmetic".to_owned(),
+                    location: Some(Box::new(KernelInstructionLocation::new(id, instruction.provenance().clone()))),
+                    source: Some(Box::new(io::Error::other("fixture instruction rejected"))),
+                });
+            }
+            Ok(())
+        }
+
+        fn compile(
+            &self,
+            kernel: &VerifiedKernel<'_, Extension>,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<io::Error>> {
+            self.admit(kernel, target, options, schedule)?;
+            if *options == u32::MAX {
+                return Err(KernelCompilationError::Compiler(io::Error::other("fixture compiler failed")));
+            }
+            Ok(())
+        }
+    }
+
+    /// Explicit fixture target whose admission checks the actual execution platform first.
+    pub(super) enum FixtureTarget {
+        Available,
+        Unavailable,
+    }
+
+    impl KernelTarget for FixtureTarget {
+        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
+            if facts.platform_name() != "fixture" {
+                return Err(KernelCallError::Invalid { message: "fixture execution platform mismatch".to_owned() });
+            }
+            Ok(())
+        }
+    }
+
+    /// Emits the logical kernel boundary for a test handler whose name also identifies the adapter.
+    pub(super) struct FixtureAdapter(&'static str);
+
+    impl FixtureAdapter {
+        /// Selects the custom call handler named by `target`.
+        pub(super) fn new(target: &'static str) -> Self {
+            Self(target)
+        }
+    }
+
+    impl<Extension: PortableKernelExtension> KernelCustomCallAdapter<(), Extension> for FixtureAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+            Ok(self.0.as_bytes().to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_, Extension>,
+            output: &(),
+        ) -> Result<CustomCallOperation, KernelCallError> {
+            let _ = output;
+            let operation = kernel.definition().operation();
+            let mut call = CustomCallOperation::new(self.0, operation.parameter_output_types().cloned().collect());
+            for (output, input) in operation.aliases() {
+                call = call.with_input_output_alias(input, output)?;
+            }
+            Ok(call)
+        }
+    }
+
+    /// A native CPU handler implements the kernel, so the compiler only supplies a configuration key.
+    struct CpuCompiler;
+
+    impl KernelCompiler for CpuCompiler {
+        type Target = CpuTarget;
+        type Options = Vec<u8>;
+        type Output = ();
+        type Error = Infallible;
+
+        fn configuration_key(
+            &self,
+            target: &CpuTarget,
+            options: &Self::Options,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+            let _ = (target, schedule);
+            Ok(options.clone())
+        }
+
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &CpuTarget,
+            options: &Self::Options,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<Infallible>> {
+            let _ = (kernel, target, options, schedule);
+            Ok(())
+        }
+
+        fn compile(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &CpuTarget,
+            options: &Self::Options,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<Infallible>> {
+            let _ = (kernel, target, options, schedule);
+            Ok(())
+        }
+    }
+
+    /// Admits the execution facts of any CPU client used by the tests.
+    struct CpuTarget;
+
+    impl KernelTarget for CpuTarget {
+        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
+            let _ = facts;
+            Ok(())
+        }
+    }
+
+    /// Binds a registered CPU FFI handler for staging, standalone compilation, or distributed execution.
+    pub(super) fn cpu_binding(
+        compiler_key: &[u8],
+        target: &'static str,
+        maximum_programs: usize,
+    ) -> KernelCompilerBinding {
+        KernelCompilerBinding::new(
+            CpuCompiler,
+            CpuTarget,
+            compiler_key.to_vec(),
+            KernelSchedule::default(),
+            FixtureAdapter::new(target),
+            maximum_programs,
+        )
+        .unwrap()
+    }
+
+    /// Shares an inert compiler identity for option, selection, and persistence tests.
+    pub(crate) fn binding(options: u32) -> KernelCompilerBinding {
+        KernelCompilerBinding::new(
+            FixtureCompiler,
+            FixtureTarget::Available,
+            options,
+            KernelSchedule::default(),
+            FixtureAdapter::new("ryft.test.aot"),
+            1,
+        )
+        .unwrap()
+    }
+
+    /// A scalar identity with a functional read-write alias and no external reference slot.
+    pub(super) fn definition() -> KernelDefinition {
+        let parameter =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        KernelDefinition::trace(operation, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
+    }
+
+    /// An in-place copy over two grid points whose window starts at `1 - coordinate`. The coordinate type admits
+    /// values up to 3, so the mapping requires a runtime assertion, although no point of the grid fails it.
+    pub(super) fn mapping_assertion_definition() -> KernelDefinition {
+        let coordinate = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let mut mapping = CoreProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let input = mapping.add_input(coordinate.clone().into());
+        let one = DimensionValue::constant(1).unwrap();
+        let start = mapping.add_constant(ArrayIrValue::Dimension(one.clone()));
+        let operation = DimensionSubOperation::new(&one.r#type(), &coordinate).unwrap();
+        let start = mapping.add_instruction(operation, vec![], vec![start, input], None).unwrap()[0];
+        let mapping = BlockMapping::new(
+            mapping.build(vec![start], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![1],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let operation = KernelCallOperation::new(
+            Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
+            vec![
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, [2]),
+                    KernelParameterAccess::ReadWrite,
+                    mapping,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(operation, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
+    }
+
+    /// Returns a fixed custom call so that each test case isolates one boundary check.
+    struct FixedAdapter(CustomCallOperation);
+
+    impl KernelCustomCallAdapter<()> for FixedAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+            Ok(b"ryft.test.fixed.schema1".to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            output: &(),
+        ) -> Result<CustomCallOperation, KernelCallError> {
+            let _ = (kernel, output);
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A versioned deferred compiler input owned independently of any XLA representation.
+    struct DeferredCopy {
+        /// Exact decoder schema version.
+        schema: u32,
+    }
+
+    /// XLA decoder integration for the fixture's explicit deferred schema.
+    struct DeferredAdapter;
+
+    impl KernelCustomCallAdapter<DeferredCopy> for DeferredAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+            Ok(b"ryft.test.deferred_copy.schema1".to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            output: &DeferredCopy,
+        ) -> Result<CustomCallOperation, KernelCallError> {
+            if output.schema != 1 {
+                return Err(KernelCallError::Invalid {
+                    message: format!("unsupported deferred copy schema `{}`", output.schema),
+                });
+            }
+            let logical = kernel.definition().operation();
+            if logical.parameters().len() != 1 || logical.parameters()[0].access() != KernelParameterAccess::ReadWrite {
+                return Err(KernelCallError::Invalid {
+                    message: "deferred copy expects one read-write parameter".to_owned(),
+                });
+            }
+            Ok(CustomCallOperation::new("ryft.test.deferred_copy", vec![logical.parameters()[0].r#type().into_owned()])
+                .with_attribute("deferred.schema", i64::from(output.schema))
+                .with_input_output_alias(0, 0)?)
+        }
+    }
+
+    /// Compiler that returns a typed deferred payload, exercising ordinary admission and configuration identity.
+    #[derive(Default)]
+    struct DeferredCompiler {
+        /// The tool version can change while the compiler produces the deferred payload.
+        version: Cell<u32>,
+
+        /// A simulated upgrade to apply during compilation.
+        upgrade: Option<u32>,
+    }
+
+    impl KernelCompiler for DeferredCompiler {
+        type Target = bool;
+        type Options = u32;
+        type Output = DeferredCopy;
+        type Error = Infallible;
+
+        fn configuration_key(
+            &self,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+            let _ = (target, schedule);
+            Ok([self.version.get().to_le_bytes(), options.to_le_bytes()].concat())
+        }
+
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<Infallible>> {
+            let _ = (kernel, options, schedule);
+            if *target {
+                Ok(())
+            } else {
+                Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() })
+            }
+        }
+
+        fn compile(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<DeferredCopy, KernelCompilationError<Infallible>> {
+            self.admit(kernel, target, options, schedule)?;
+            if let Some(version) = self.upgrade {
+                self.version.set(version);
+            }
+            Ok(DeferredCopy { schema: 1 })
+        }
+    }
+
+    /// Adapts a deferred copy for tests that consume the selected call or its retained definition.
+    fn copy_custom_call() -> KernelCustomCall {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_kernel_call_error() {
+        let runtime = KernelCallError::from(PjrtError::invalid_argument("runtime error"));
+        assert_eq!(runtime.to_string(), "runtime error");
+        assert_eq!(runtime, KernelCallError::from(PjrtError::invalid_argument("runtime error")));
+        assert_eq!(hash_of(&runtime), hash_of(&KernelCallError::from(PjrtError::invalid_argument("runtime error"))));
+
+        let platform = KernelCallError::Platform(Arc::new(io::Error::other("platform error")));
+        assert_eq!(platform.to_string(), "platform error");
+        assert_eq!(platform, platform.clone());
+        assert_eq!(hash_of(&platform), hash_of(&platform.clone()));
+        assert_ne!(platform, KernelCallError::Platform(Arc::new(io::Error::other("platform error"))));
+
+        let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        assert_eq!(payload, payload.clone());
+        assert_eq!(hash_of(&payload), hash_of(&payload.clone()));
+        assert_ne!(payload, KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err()));
+
+        let compiler = KernelCallError::Compiler(Arc::new(io::Error::other("compiler failed")));
+        assert_eq!(compiler.to_string(), "kernel compilation failed: compiler failed");
+        assert_eq!(compiler.source().unwrap().to_string(), "compiler failed");
+        assert_eq!(compiler, compiler.clone());
+        assert_eq!(hash_of(&compiler), hash_of(&compiler.clone()));
+        assert_ne!(compiler, KernelCallError::Compiler(Arc::new(io::Error::other("compiler failed"))));
+
+        let r#type = KernelCallError::from(TypeError::invalid("bad type"));
+        assert_eq!(r#type.to_string(), "bad type");
+        assert_eq!(r#type, KernelCallError::from(TypeError::invalid("bad type")));
+
+        let definition = KernelCallError::from(KernelError::Type(TypeError::invalid("bad kernel")));
+        assert_eq!(definition.to_string(), "invalid kernel custom call: bad kernel");
+        assert_eq!(definition, KernelCallError::from(KernelError::Type(TypeError::invalid("bad kernel"))));
+
+        let verification =
+            KernelCallError::from(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 });
+        assert_eq!(
+            verification.to_string(),
+            "invalid kernel custom call: kernel qualification requires 2 programs, exceeding the limit 1",
+        );
+
+        let invalid = KernelCallError::Invalid { message: "bad call".into() };
+        assert_eq!(invalid.to_string(), "invalid kernel custom call: bad call");
+
+        let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
+        assert_eq!(unsupported.to_string(), "kernel custom call does not support external effect `ordered_io`");
+
+        let map = HashMap::from([(invalid.clone(), 1usize), (unsupported.clone(), 2usize)]);
+        assert_eq!(map.get(&invalid), Some(&1));
+        assert_eq!(map.get(&unsupported), Some(&2));
+        assert_eq!(map.get(&runtime), None);
+    }
+
+    #[test]
+    fn test_error_from_kernel_call_error() {
+        let compiler = KernelCallError::Compiler(Arc::new(io::Error::other("compiler failed")));
+        let error = Error::from(compiler.clone());
+        assert_eq!(error.to_string(), "kernel compilation failed: compiler failed");
+        assert_eq!(error, Error::KernelCall(compiler));
+        assert_eq!(error.source().unwrap().to_string(), "compiler failed");
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_compiler() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let schedule = KernelSchedule::default();
+        let compiler = DeferredCompiler::default();
+        let first =
+            KernelCustomCall::from_compiler(&verified, &compiler, &true, &1, &schedule, &DeferredAdapter).unwrap();
+        let second =
+            KernelCustomCall::from_compiler(&verified, &compiler, &true, &2, &schedule, &DeferredAdapter).unwrap();
+        assert_eq!(first.definition().semantic_key().unwrap(), second.definition().semantic_key().unwrap());
+        assert_ne!(first.operation(), second.operation());
+
+        let configuration = compiler.configuration_key(&true, &1, &schedule).unwrap();
+        let output = DeferredCopy { schema: 1 };
+        let adapted = KernelCustomCall::from_output(&verified, &configuration, &output, &DeferredAdapter).unwrap();
+        assert_eq!(first.operation(), adapted.operation());
+        assert_eq!(
+            first.definition().body().effects().classes().into_iter().collect::<Vec<_>>(),
+            vec![EffectClass::OrderedState],
+        );
+        assert!(first.operation().effects().classes().is_empty());
+        assert!(matches!(
+            KernelCustomCall::from_compiler(&verified, &compiler, &false, &1, &schedule, &DeferredAdapter),
+            Err(KernelCallError::Compiler(error))
+                if error.to_string() == "kernel compiler is unavailable: fixture target unavailable",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_compiler_configuration_change() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let compiler = DeferredCompiler { version: Cell::new(1), upgrade: Some(2) };
+        let schedule = KernelSchedule::default();
+        assert!(matches!(
+            KernelCustomCall::from_compiler(&verified, &compiler, &true, &1, &schedule, &DeferredAdapter),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel compiler configuration changed during compilation",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output() {
+        /// Changes only the adapter ABI identity, preserving the emitted payload and logical call.
+        struct Adapter(&'static [u8]);
+
+        impl KernelCustomCallAdapter<DeferredCopy> for Adapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+                Ok(self.0.to_vec())
+            }
+
+            fn custom_call(
+                &self,
+                kernel: &VerifiedKernel<'_>,
+                output: &DeferredCopy,
+            ) -> Result<CustomCallOperation, KernelCallError> {
+                DeferredAdapter.custom_call(kernel, output)
+            }
+        }
+
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let output = DeferredCopy { schema: 1 };
+        let first = KernelCustomCall::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
+        let repeated = KernelCustomCall::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
+        let changed = KernelCustomCall::from_output(&verified, b"a", &output, &Adapter(b"bd")).unwrap();
+        let repartitioned = KernelCustomCall::from_output(&verified, b"ab", &output, &Adapter(b"c")).unwrap();
+        assert_eq!(first.operation(), repeated.operation());
+        assert_ne!(first.operation(), changed.operation());
+        assert_ne!(first.operation(), repartitioned.operation());
+
+        // `Arc<A>` forwards `KernelCustomCallAdapter` without a wrapper type.
+        let shared = KernelCustomCall::from_output(&verified, b"a", &output, &Arc::new(Adapter(b"bc"))).unwrap();
+        assert_eq!(shared.operation(), first.operation());
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_configuration_change() {
+        /// Simulates an adapter switching handler versions as it translates a deferred output.
+        struct ChangingAdapter(Cell<u8>);
+
+        impl KernelCustomCallAdapter<DeferredCopy> for ChangingAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+                Ok(vec![self.0.get()])
+            }
+
+            fn custom_call(
+                &self,
+                kernel: &VerifiedKernel<'_>,
+                output: &DeferredCopy,
+            ) -> Result<CustomCallOperation, KernelCallError> {
+                self.0.set(2);
+                DeferredAdapter.custom_call(kernel, output)
+            }
+        }
+
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let adapter = ChangingAdapter(Cell::new(1));
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &adapter),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel custom call adapter configuration changed during compilation",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_provenance() {
+        let operation = definition().operation().clone();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            references[0].context().invoke_with_provenance_scope(ProvenanceScope::new("copy_output"), || {
+                references[0].write(&references[0].read()?)
+            })
+        })
+        .unwrap();
+        let verified = definition.verify().unwrap();
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+                .unwrap();
+        assert_eq!(
+            custom_call.operation().to_string(),
+            indoc! {r#"
+                custom_call [
+                    target=ryft.test.deferred_copy,
+                    deferred.schema=1,
+                    ryft.kernel.schema=1,
+                    ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
+                    ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
+                    ryft.kernel.provenance="[\"copy_output\"]",
+                    input_output_alias=0->0,
+                ]
+            "#}
+            .trim_end(),
+        );
+        let unknown = self::definition();
+        let unknown = unknown.verify().unwrap();
+        let custom_call =
+            KernelCustomCall::from_output(&unknown, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+                .unwrap();
+        assert_eq!(
+            custom_call.operation().to_string(),
+            indoc! {r#"
+                custom_call [
+                    target=ryft.test.deferred_copy,
+                    deferred.schema=1,
+                    ryft.kernel.schema=1,
+                    ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
+                    ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
+                    input_output_alias=0->0,
+                ]
+            "#}
+            .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_rejects_deferred_schema() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"configuration", &DeferredCopy { schema: 2 }, &DeferredAdapter),
+            Err(KernelCallError::Invalid { message }) if message == "unsupported deferred copy schema `2`",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_accepts_reordered_aliases() {
+        let scalar = ArrayType::scalar(DataType::I32);
+        let parameter = KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter; 2]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            references[1].write(&references[1].read()?)
+        })
+        .unwrap();
+        let verified = definition.verify().unwrap();
+        let reversed = CustomCallOperation::new("test.reversed", vec![scalar; 2])
+            .with_input_output_alias(1, 1)
+            .unwrap()
+            .with_input_output_alias(0, 0)
+            .unwrap();
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(reversed.clone())).unwrap();
+        assert_eq!(custom_call.operation().input_output_aliases(), reversed.input_output_aliases());
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_rejects_changed_aliases() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let call = CustomCallOperation::new("test.changed", vec![ArrayType::scalar(DataType::I32)]);
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(call)),
+            Err(KernelCallError::Invalid { message })
+                if message == "compiler aliases differ from the logical kernel aliases",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_rejects_added_effects() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let call = DeferredAdapter.custom_call(&verified, &DeferredCopy { schema: 1 }).unwrap();
+        let adapter = FixedAdapter(call.with_effect_class(EffectClass::OrderedIo));
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"config", &(), &adapter),
+            Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_rejects_external_body_effects() {
+        for effect in [EffectClass::OrderedIo, EffectClass::OrderedState, EffectClass::OrderedAssertion] {
+            let logical = definition().operation().clone();
+            let mut builder = CoreProgramBuilder::<ArrayIrValue<Array>, PortableKernelOperation>::new();
+            builder.add_input(logical.parameters()[0].body_type());
+            builder
+                .add_instruction(
+                    ArrayOperation::<Array>::CustomCall(
+                        CustomCallOperation::new("test.external", vec![]).with_effect_class(effect),
+                    ),
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .unwrap();
+            let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
+            let definition = KernelDefinition::new(logical, body).unwrap();
+            let verified = definition.verify().unwrap();
+            assert!(matches!(
+                KernelCustomCall::from_output(&verified, b"config", &DeferredCopy { schema: 1 }, &DeferredAdapter),
+                Err(KernelCallError::UnsupportedEffect { effect: actual }) if actual == effect,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_mapping_assertions() {
+        let definition = mapping_assertion_definition();
+        assert_eq!(definition.body().effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+        let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
+        assert_eq!(definition.effects().classes(), assertion.union(EffectClasses::single(EffectClass::OrderedState)));
+        let verified = definition.verify().unwrap();
+        let output = DeferredCopy { schema: 1 };
+        let call = DeferredAdapter.custom_call(&verified, &output).unwrap();
+
+        // An adapter without the assertion would discard an observable failure of the mapping, and an adapter
+        // declaring an unrelated effect class reports that unsupported effect.
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"configuration", &output, &DeferredAdapter),
+            Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
+        ));
+        assert!(matches!(
+            KernelCustomCall::from_output(
+                &verified,
+                b"configuration",
+                &(),
+                &FixedAdapter(call.clone().with_effect_class(EffectClass::OrderedIo)),
+            ),
+            Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo }),
+        ));
+        let custom_call = KernelCustomCall::from_output(
+            &verified,
+            b"configuration",
+            &(),
+            &FixedAdapter(call.with_effect_class(EffectClass::OrderedAssertion)),
+        )
+        .unwrap();
+        assert_eq!(custom_call.operation().effects().classes(), assertion);
+
+        // The emitted custom call is ordered through the assertion token chain.
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(vector.clone().into());
+        builder.add_instruction(custom_call.operation().clone(), vec![], vec![input], None).unwrap();
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(program.clone().into_simplified().unwrap().to_string(), program.to_string());
+        let lowered = program
+            .to_mlir(
+                "main",
+                &LoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&vec![vector.clone()])
+                    .with_output_types(&vec![vector])
+                    .without_boundary_shardings(),
+            )
+            .unwrap();
+        let (module, boundary_mapping, _requirements) = lowered.into_parts();
+        assert!(boundary_mapping.requires_assertion_handler());
+        let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
+        let configuration = configuration_digest(b"configuration", b"ryft.test.fixed.schema1");
+        assert_eq!(
+            module,
+            formatdoc! {r#"
+                module {{
+                  func.func @main(%arg0: tensor<2xi32>) -> tensor<2xi32> {{
+                    %0 = stablehlo.after_all  : !stablehlo.token
+                    %1:2 = stablehlo.custom_call @ryft.test.deferred_copy(%arg0, %0) {{api_version = 4 : i32, backend_config = {{deferred.schema = 1 : i64, ryft.kernel.configuration = "{configuration}", ryft.kernel.schema = 1 : i64, ryft.kernel.semantic = "{semantic}"}}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>]}} : (tensor<2xi32>, !stablehlo.token) -> (tensor<2xi32>, !stablehlo.token)
+                    return %arg0 : tensor<2xi32>
+                  }}
+                }}
+            "#},
+        );
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_qualification_assertion() {
+        // An in-place copy whose windows visit the elements in reverse order has no affine proof, so qualification
+        // enumerates its grid. Beyond the staging budget its call declares an assertion that keeps it until it is
+        // verified, which a pure custom call for the verified kernel need not implement.
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
+        for programs in [maximum, maximum + 1] {
+            let call = KernelCallOperation::from_windows(
+                Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::U8, vec![programs]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![1],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![MappingExpression::Constant(programs - 1) - MappingExpression::GridCoordinate(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                references[0].write(&references[0].read()?)?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(definition.effects().classes().contains(EffectClass::OrderedAssertion), programs > maximum);
+            let verified = definition.verify_with_limit(programs).unwrap();
+            assert!(!verified.effects().classes().contains(EffectClass::OrderedAssertion));
+            let adapter = FixtureAdapter::new("ryft.test.aot");
+            let custom_call = KernelCustomCall::from_output(&verified, b"configuration", &(), &adapter).unwrap();
+            assert!(custom_call.operation().effects().classes().is_empty());
+        }
+
+        // The assertion of a mapping that may fail at a launch is not discharged by verification.
+        let definition = mapping_assertion_definition();
+        let verified = definition.verify().unwrap();
+        assert_eq!(verified.effects(), definition.effects());
+        assert!(verified.effects().classes().contains(EffectClass::OrderedAssertion));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_from_output_rejects_invalid_custom_calls() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let scalar = ArrayType::scalar(DataType::I32);
+        let changed_output = CustomCallOperation::new("test.fixed", vec![ArrayType::scalar(DataType::F32)])
+            .with_input_output_alias(0, 0)
+            .unwrap();
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(changed_output)),
+            Err(KernelCallError::Invalid { message })
+                if message == "compiler output types differ from the logical kernel outputs",
+        ));
+        for target in ["", "test\0fixed"] {
+            let invalid_target =
+                CustomCallOperation::new(target, vec![scalar.clone()]).with_input_output_alias(0, 0).unwrap();
+            assert!(matches!(
+                KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(invalid_target)),
+                Err(KernelCallError::Invalid { message })
+                    if message == "custom call target must be non-empty and contain no NUL",
+            ));
+        }
+        let reserved_attribute = CustomCallOperation::new("test.fixed", vec![scalar.clone()])
+            .with_input_output_alias(0, 0)
+            .unwrap()
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(reserved_attribute)),
+            Err(KernelCallError::Invalid { message })
+                if message == "duplicate or reserved custom call attribute `ryft.kernel.schema`",
+        ));
+        let duplicate_attribute = CustomCallOperation::new("test.fixed", vec![scalar])
+            .with_input_output_alias(0, 0)
+            .unwrap()
+            .with_attribute("custom.key", 1i64)
+            .with_attribute("custom.key", 2i64);
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, b"config", &(), &FixedAdapter(duplicate_attribute)),
+            Err(KernelCallError::Invalid { message })
+                if message == "duplicate or reserved custom call attribute `custom.key`",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_definition() {
+        let custom_call = copy_custom_call();
+        assert_eq!(custom_call.definition().to_source(), Ok(definition().to_source().unwrap()));
+    }
+
+    #[test]
+    fn test_kernel_custom_call_operation() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let custom_call = KernelCustomCall::from_output(
+            &verified,
+            b"fixture configuration",
+            &DeferredCopy { schema: 1 },
+            &DeferredAdapter,
+        )
+        .unwrap();
+        let scalar = ArrayType::scalar(DataType::I32);
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(scalar.clone().into());
+        let output = builder.add_instruction(custom_call.operation().clone(), vec![], vec![input], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert!(program.reference_analysis(0).unwrap().roots().next().is_none());
+        let lowered = program
+            .to_mlir(
+                "main",
+                &LoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&vec![scalar.clone()])
+                    .with_output_types(&vec![scalar])
+                    .without_boundary_shardings(),
+            )
+            .unwrap();
+        let (module, boundary_mapping, _requirements) = lowered.into_parts();
+        assert!(!boundary_mapping.requires_assertion_handler());
+        let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
+        let configuration = "6dea220b6278c1cf02bdf72bf1a7969892b830605f8a1a1baea5af53bfcad12e";
+        assert_eq!(
+            module,
+            formatdoc! {r#"
+                module {{
+                  func.func @main(%arg0: tensor<i32>) -> tensor<i32> {{
+                    %0 = stablehlo.custom_call @ryft.test.deferred_copy(%arg0) {{api_version = 4 : i32, backend_config = {{deferred.schema = 1 : i64, ryft.kernel.configuration = "{configuration}", ryft.kernel.schema = 1 : i64, ryft.kernel.semantic = "{semantic}"}}, operand_layouts = [dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<> : tensor<0xindex>]}} : (tensor<i32>) -> tensor<i32>
+                    return %0 : tensor<i32>
+                  }}
+                }}
+            "#},
+        );
+    }
+
+    #[test]
+    fn test_kernel_custom_call_bind() {
+        let custom_call = copy_custom_call();
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| custom_call.bind(inputs[0].context(), &inputs),
+            vec![Type::Array(ArrayType::scalar(DataType::I32))],
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {r#"
+                lambda %0:i32[] .
+                let %1:i32[] = custom_call [
+                    target=ryft.test.deferred_copy,
+                    deferred.schema=1,
+                    ryft.kernel.schema=1,
+                    ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
+                    ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
+                    input_output_alias=0->0,
+                ] %0
+                in (%1)
+            "#}
+            .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_kernel_custom_call_bind_invalid_signature() {
+        let custom_call = copy_custom_call();
+        let scalar = ArrayType::scalar(DataType::I32);
+        for input in [
+            ArrayType::scalar(DataType::F32),
+            ArrayType::new_static(DataType::I32, [1]),
+            scalar.clone().with_memory(Memory::Host { pinned: true }),
+            scalar.with_layout(Layout::Tiled(TiledLayout::new(vec![], vec![]))),
+        ] {
+            let error = TracingContext::<Constant, Operation>::trace(
+                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                    custom_call.bind(inputs[0].context(), &inputs)
+                },
+                vec![Type::Array(input)],
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                ProgramError::Type(TypeError::invalid(format!(
+                    "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
+                ))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_custom_call_bind_placed_inputs() {
+        let custom_call = copy_custom_call();
+
+        // The output aliases the input. Its declaration must preserve replication and manual variation.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let replicated = Sharding::replicated(mesh, 0);
+        for (sharding, expected_program) in [
+            (
+                replicated.clone(),
+                indoc! {r#"
+                    lambda %0:i32[][sharding={mesh<['device'=2:manual]>, []}] .
+                    let %1:i32[][sharding={mesh<['device'=2:manual]>, []}] = custom_call [
+                        target=ryft.test.deferred_copy,
+                        deferred.schema=1,
+                        ryft.kernel.schema=1,
+                        ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
+                        ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
+                        input_output_alias=0->0,
+                    ] %0
+                    in (%1)
+                "#},
+            ),
+            (
+                replicated.with_varying_manual_axes(["device"]).unwrap(),
+                indoc! {r#"
+                    lambda %0:i32[][sharding={mesh<['device'=2:manual]>, [], varying_manual={'device'}}] .
+                    let %1:i32[][sharding={mesh<['device'=2:manual]>, [], varying_manual={'device'}}] = custom_call [
+                        target=ryft.test.deferred_copy,
+                        deferred.schema=1,
+                        ryft.kernel.schema=1,
+                        ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
+                        ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
+                        input_output_alias=0->0,
+                    ] %0
+                    in (%1)
+                "#},
+            ),
+        ] {
+            let placed = Type::Array(ArrayType::scalar(DataType::I32).with_sharding(sharding).unwrap());
+            let (output_types, program) = TracingContext::<Constant, Operation>::trace(
+                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                    custom_call.bind(inputs[0].context(), &inputs)
+                },
+                vec![placed.clone()],
+            )
+            .unwrap();
+            assert_eq!(output_types, vec![placed.clone()]);
+            assert_eq!(program.to_string(), expected_program.trim_end());
+            let Operation::CustomCall(operation) = program.instructions()[0].operation() else {
+                panic!("expected a custom call");
+            };
+            let Type::Array(placed) = placed else { unreachable!() };
+            assert_eq!(operation.output_types(), std::slice::from_ref(&placed));
+            assert_eq!(operation.infer_output_types(std::slice::from_ref(&placed), &[]), Ok(vec![placed]));
+        }
+    }
+
+    #[test]
+    fn test_kernel_custom_call_into_operation() {
+        let custom_call = copy_custom_call();
+        assert_eq!(&custom_call.clone().into_operation(), custom_call.operation());
+    }
+
+    #[test]
+    fn test_kernel_custom_call_into_parts() {
+        let custom_call = copy_custom_call();
+        let (definition, operation) = custom_call.clone().into_parts();
+        assert_eq!(definition.to_source(), Ok(custom_call.definition().to_source().unwrap()));
+        assert_eq!(&operation, custom_call.operation());
+    }
+
+    #[test]
+    fn test_custom_call_operation_has_kernel_marker() {
+        let raw = CustomCallOperation::new("ryft.test.raw", vec![]);
+        assert!(!raw.has_kernel_attribute());
+        assert!(!raw.clone().with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, "digest").has_kernel_attribute());
+        assert!(raw.with_attribute(KERNEL_SCHEMA_ATTRIBUTE, "malformed").has_kernel_attribute());
+        assert!(copy_custom_call().operation().has_kernel_attribute());
+    }
+
+    #[test]
+    fn test_custom_call_operation_validate_kernel_identity() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let adapter_key = DeferredAdapter.configuration_key().unwrap();
+
+        // Raw calls without annotations pass when no configuration is expected and fail when one is required.
+        let raw = CustomCallOperation::new("ryft.test.raw", vec![]);
+        assert_eq!(raw.validate_kernel_identity(&verified, None), Ok(()));
+        assert!(matches!(
+            raw.validate_kernel_identity(&verified, Some((b"producer", &adapter_key))),
+            Err(KernelCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+
+        // Compiled calls pass both without and with the matching producer and adapter configuration bytes.
+        let custom_call =
+            KernelCustomCall::from_output(&verified, b"producer", &DeferredCopy { schema: 1 }, &DeferredAdapter)
+                .unwrap();
+        let call = custom_call.operation();
+        assert_eq!(call.validate_kernel_identity(&verified, None), Ok(()));
+        assert_eq!(call.validate_kernel_identity(&verified, Some((b"producer", &adapter_key))), Ok(()));
+
+        // Duplicate, incomplete, mistyped, unsupported schema, malformed hex, and mismatched annotations are rejected.
+        let duplicate = call.clone().with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION));
+        assert!(matches!(
+            duplicate.validate_kernel_identity(&verified, None),
+            Err(KernelCallError::Invalid { message })
+                if message == "duplicate kernel annotation `ryft.kernel.schema`",
+        ));
+
+        let incomplete = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION));
+        assert!(matches!(
+            incomplete.validate_kernel_identity(&verified, None),
+            Err(KernelCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+
+        let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
+        let configuration = configuration_digest(b"producer", &adapter_key);
+        let mistyped = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, "1")
+            .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, semantic.clone())
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration.clone());
+        assert!(matches!(
+            mistyped.validate_kernel_identity(&verified, None),
+            Err(KernelCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+
+        let bad_schema = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION) + 1)
+            .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, semantic.clone())
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration.clone());
+        assert!(matches!(
+            bad_schema.validate_kernel_identity(&verified, None),
+            Err(KernelCallError::Invalid { message })
+                if message == format!("unsupported kernel identity schema `{}`", i64::from(KERNEL_KEY_VERSION) + 1),
+        ));
+
+        for malformed in ["abcd".to_owned(), "A".repeat(64), "g".repeat(64)] {
+            let bad_hex = CustomCallOperation::new("ryft.test.raw", vec![])
+                .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
+                .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, malformed)
+                .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration.clone());
+            assert!(matches!(
+                bad_hex.validate_kernel_identity(&verified, None),
+                Err(KernelCallError::Invalid { message })
+                    if message == "invalid SHA-256 kernel identity annotation",
+            ));
+        }
+
+        let semantic_mismatch = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
+            .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, "0".repeat(64))
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration);
+        assert!(matches!(
+            semantic_mismatch.validate_kernel_identity(&verified, None),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel semantic digest differs from the verified definition",
+        ));
+
+        assert!(matches!(
+            call.validate_kernel_identity(&verified, Some((b"other", &adapter_key))),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel configuration digest differs from the expected binding",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_call_operation_validate_dense_row_major_buffers() {
+        let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
+        let scalar = ArrayType::scalar(DataType::F32);
+        let explicit = matrix.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
+        let operation = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                KernelParameter::whole_array(matrix.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(explicit, KernelParameterAccess::ReadWrite).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(operation.validate_dense_row_major_buffers("fixture kernel"), Ok(()));
+
+        for access in
+            [KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly, KernelParameterAccess::ReadWrite]
+        {
+            for layout in [
+                Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])),
+                Layout::Strided(StridedLayout::new(vec![12, 4])),
+                Layout::Strided(StridedLayout::new(vec![16, 4])),
+            ] {
+                let parameter = KernelParameter::whole_array(matrix.clone().with_layout(layout), access).unwrap();
+                let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+                assert_eq!(
+                    operation.validate_dense_row_major_buffers("fixture kernel"),
+                    Err(KernelCallError::Invalid {
+                        message: "fixture kernel requires untiled dense row-major array layouts".into(),
+                    }),
+                );
+            }
+
+            let host = scalar.clone().with_memory(Memory::Host { pinned: false });
+            let parameter = KernelParameter::whole_array(host, access).unwrap();
+            let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            assert_eq!(
+                operation.validate_dense_row_major_buffers("fixture kernel"),
+                Err(KernelCallError::Invalid { message: "fixture kernel requires static device array buffers".into() }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants() {
+        let client = execution_client();
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .iter()
+            .map(Device::from_pjrt)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("device", devices.len(), MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices,
+        )
+        .unwrap();
+        assert_eq!(client.validate_kernel_participants(&mesh), Ok(()));
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants_multiple_local_devices() {
+        let client = cpu_client(2);
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .iter()
+            .map(Device::from_pjrt)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(devices.len(), 2);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices,
+        )
+        .unwrap();
+        assert_eq!(client.validate_kernel_participants(&mesh), Ok(()));
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants_remote_process() {
+        let client = execution_client();
+        let device = client.addressable_devices().unwrap().remove(0);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::new(device.id().unwrap(), client.process_index().unwrap() + 1)],
+        )
+        .unwrap();
+        let expected =
+            "cross-process kernel execution requires a qualified collective ordering and completion contract";
+        assert!(matches!(
+            client.validate_kernel_participants(&mesh),
+            Err(KernelCallError::Invalid { message }) if message == expected,
+        ));
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants_nonaddressable_device() {
+        let client = execution_client();
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::new(usize::MAX, client.process_index().unwrap())],
+        )
+        .unwrap();
+        let expected = "kernel execution requires every mesh device to be addressable by the submitting client";
+        assert!(matches!(
+            client.validate_kernel_participants(&mesh),
+            Err(KernelCallError::Invalid { message }) if message == expected,
+        ));
+    }
+
+    #[test]
+    fn test_placed_custom_call() {
+        let scalar = ArrayType::scalar(DataType::I32);
+        let operation = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let custom_call = CustomCallOperation::new("ryft.test.copy", vec![scalar.clone()]);
+
+        // Non-aliased write-only output preserves its declaration and matches the kernel call's inferred output.
+        let placed = placed_custom_call(&operation, &custom_call, &[Type::Array(scalar.clone())]).unwrap();
+        assert_eq!(placed, custom_call);
+
+        // Adapting an aliased output for placed inputs preserves input layouts, batching, attributes, aliases, and
+        // effect class on the reconstructed custom call.
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let row_major = Layout::Tiled(TiledLayout::new(vec![0], vec![]));
+        let aliased_operation = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                KernelParameter::whole_array(
+                    vector.clone().with_layout(row_major.clone()),
+                    KernelParameterAccess::ReadWrite,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let aliased_call =
+            CustomCallOperation::new("ryft.test.placed", vec![vector.clone().with_layout(row_major.clone())])
+                .with_input_layouts([Some(row_major.clone())])
+                .with_batching(CustomCallBatching::Sequential { unroll: CustomCallUnrolling::default() })
+                .with_attribute("custom.flag", true)
+                .with_input_output_alias(0, 0)
+                .unwrap()
+                .with_effect_class(EffectClass::OrderedAssertion);
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let placed_vector = vector.with_layout(row_major.clone()).with_sharding(Sharding::replicated(mesh, 1)).unwrap();
+        let reconstructed =
+            placed_custom_call(&aliased_operation, &aliased_call, &[Type::Array(placed_vector.clone())]).unwrap();
+        assert_eq!(reconstructed.output_types(), std::slice::from_ref(&placed_vector));
+        assert_eq!(reconstructed.input_layouts(), &[Some(row_major)]);
+        assert_eq!(reconstructed.batching(), CustomCallBatching::Sequential { unroll: CustomCallUnrolling::default() });
+        assert_eq!(reconstructed.attributes(), aliased_call.attributes());
+        assert_eq!(reconstructed.input_output_aliases(), aliased_call.input_output_aliases());
+        assert_eq!(reconstructed.effect_class(), Some(EffectClass::OrderedAssertion));
+
+        // Mismatched custom call output type is rejected explicitly.
+        let wrong_output = CustomCallOperation::new("ryft.test.copy", vec![ArrayType::scalar(DataType::F32)]);
+        assert_eq!(
+            placed_custom_call(&operation, &wrong_output, &[Type::Array(scalar)]),
+            Err(TypeError::invalid(
+                "selected kernel custom call does not have the output types of the kernel call that it replaces",
+            )),
+        );
+    }
+
+    #[test]
+    fn test_validate_kernel_input_sharding() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["device"])])
+            .unwrap()
+            .with_varying_manual_axes(["device"])
+            .unwrap();
+        let bound = BTreeMap::from([("device".to_owned(), mesh.clone())]);
+        assert_eq!(validate_kernel_input_sharding(0, &sharding, &bound), Ok(()));
+
+        // An enclosing region must bind the named axis on a mesh with the same topology.
+        let different_size_mesh =
+            LogicalMesh::new(vec![MeshAxis::new("device", 4, MeshAxisType::Manual).unwrap()]).unwrap();
+        let different_topology_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("other", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        for bound_axes in [
+            BTreeMap::new(),
+            BTreeMap::from([("device".to_owned(), different_size_mesh)]),
+            BTreeMap::from([("device".to_owned(), different_topology_mesh)]),
+        ] {
+            assert_eq!(
+                validate_kernel_input_sharding(0, &sharding, &bound_axes),
+                Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "device") }),
+            );
+        }
+
+        for pending_sharding in [
+            Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["device"]).unwrap(),
+            Sharding::replicated(mesh.clone(), 1).with_reduced_axes(["device"]).unwrap(),
+        ] {
+            assert!(matches!(
+                validate_kernel_input_sharding(0, &pending_sharding, &bound),
+                Err(KernelCallError::Invalid { message })
+                    if message == "kernel input 0 carries a pending reduction, which a kernel cannot complete",
+            ));
+        }
+
+        assert_eq!(
+            unbound_kernel_axis_message(0, "device"),
+            "kernel input 0 is placed on or varies along mesh axis `device`, which no enclosing `shard_map` binds, so \
+             one device holds only a part of it; replicate the input along `device` before the call, or apply the \
+             kernel inside a `shard_map` over `device`",
+        );
+    }
+
+    #[test]
+    fn test_validate_kernel_input_placements() {
+        let options = CompilationOptions::new(device_mesh_2x2());
+        let mesh = options.mesh().logical_mesh().clone();
+        let input = ArrayType::new_static(DataType::F32, [8]);
+        let replicated = input.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap();
+        assert_eq!(validate_kernel_input_placements(&[input.clone(), replicated], &options), Ok(()));
+
+        // An input without sharding still occupies its position in diagnostics.
+        let unconstrained = Sharding::new(mesh.clone(), vec![ShardingDimension::Unconstrained]).unwrap();
+        let placed = input.clone().with_sharding(unconstrained).unwrap();
+        assert!(matches!(
+            validate_kernel_input_placements(&[input.clone(), placed], &options),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel input 1 has an unconstrained dimension placement, so it is not known to be a \
+                               local shard",
+        ));
+
+        // An auto-axis split can only reach validation through the original placement request.
+        let automatic = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        assert!(matches!(
+            input.clone().with_sharding(automatic.clone()),
+            Err(ShardingError::AutoAxisInArrayType { .. })
+        ));
+        assert_eq!(
+            validate_kernel_input_placements(&[input], &options.with_input_shardings(vec![automatic])),
+            Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(0, "x") }),
+        );
+    }
+}

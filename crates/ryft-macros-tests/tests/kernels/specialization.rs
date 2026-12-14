@@ -107,13 +107,17 @@ mod nested {
     #[allow(non_upper_case_globals)]
     const definition: usize = 3;
 
-    /// Resolves both constants in the launch metadata and the traced body.
+    /// Step size in the launch and in the body, named after the specialization function.
+    #[allow(non_upper_case_globals)]
+    const specialize: usize = 1;
+
+    /// Resolves all three constants in the launch metadata and the traced body.
     #[kernel(crate = "kernels_alias", grid(i = prepare))]
     pub(super) fn blocks(
-        #[output(data_type = I32, shape = [prepare * definition], block = [definition], index = [i])]
+        #[output(data_type = I32, shape = [prepare * definition * specialize], block = [definition], index = [i])]
         output: &mut Array,
     ) {
-        output.store(iota::<i32>(definition) + scalar::<i32>(prepare));
+        output.store(iota::<i32>(definition) + scalar::<i32>(prepare * specialize));
     }
 
     /// Copies one selected block into the state.
@@ -226,6 +230,11 @@ fn test_kernel_specialized_prefetch() {
     let input = Array::vector(vec![1f32, 2., 3., 4.]).unwrap();
     let state = Array::vector(vec![0f32; 2]).unwrap();
     assert_eq!(nested::gather::<f32, i32, 2, _>(&offset, &input, &state), Ok(Array::vector(vec![3f32, 4.]).unwrap()));
+    let (definition, binder) =
+        nested::gather::specialize::<f32, i32, 2>(&offset.r#type(), &input.r#type(), &state.r#type()).unwrap();
+    let ((values, initial, index), finish) = binder.bind(&offset, &input, &state).unwrap();
+    let outputs = definition.interpret(vec![values, initial, index], 1).unwrap();
+    assert_eq!(finish(outputs), Ok(Array::vector(vec![3f32, 4.]).unwrap()));
     let invalid = ArrayType::scalar(DataType::F32);
     assert_eq!(
         nested::gather::definition::<f32, f32, 2>(&invalid, &input.r#type(), &state.r#type()).unwrap_err(),
@@ -247,6 +256,9 @@ fn test_kernel_specialized_zero_inputs() {
         output.store(values.load() + full::<T>([LENGTH * 2], 2) + ones::<T>([LENGTH * 2]));
     }
     assert_eq!(sequence::<2, i16, Array>(), Ok(Array::vector(vec![3i16, 5, 7, 9]).unwrap()));
+    let (definition, binder) = sequence::specialize::<2, i16>().unwrap();
+    let ((), finish) = binder.bind::<Array>().unwrap();
+    assert_eq!(finish(definition.interpret(vec![], 1).unwrap()), Ok(Array::vector(vec![3i16, 5, 7, 9]).unwrap()));
     assert_eq!(sequence::<0, i32, Array>(), Ok(Array::vector(Vec::<i32>::new()).unwrap()));
     assert_eq!(
         sequence::definition::<{ usize::MAX }, i32>().unwrap_err(),

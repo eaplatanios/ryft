@@ -72,7 +72,7 @@
 //! ```
 //!
 //! By default, the [`kernel`](ryft_macros::kernel) macro replaces the annotated function with a callable of the same
-//! name and a module with `definition` and `prepare` functions. The callable accepts any [`KernelCall`] type.
+//! name and a module with `definition`, `specialize` and `prepare`. The callable accepts any [`KernelCall`] type.
 //! It interprets concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
 //! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
@@ -85,11 +85,38 @@
 //! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
 //! execute a definition while retaining its signature checks.
 //!
+//! To reuse an executable, call `specialize` once with the placed argument types in declaration order. Keep the
+//! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again.
+//! It checks the exact input types and returns the inputs in binding order and a new result checker for each call.
+//! A [`KernelProfile`] describes the fixed signature, [`KernelProfileTarget`] and required [`KernelNumerics`] of a
+//! verified kernel or a larger region. A [`KernelCatalog`] selects a warmed implementation for the current occupancy,
+//! weight generation, scratch budget and replay mode. See [`profiles`] for selection, cancellation and retirement.
+//!
+//! Use `#[kernel(batch(...))]` to declare read-only arguments that travel together. The binder's [`KernelInputBatch`]
+//! packs dense host arrays into one byte vector. Unpack that vector in the staged program to recover the original typed
+//! arguments. Use [`KernelPagePool`] to bind independently versioned pages before those inputs. Read shared pages
+//! directly and return private replacement pages as outputs. The caller can publish them together after completion
+//! or reject the entire update.
+//!
+//! To reuse host storage, pass an exact byte slice to `binder.pack_into` or provide [`KernelInputBuffers`] to
+//! `binder.try_pack`. The latter returns a shared packet that the transport can retain until its upload completes.
+//! When all buffers are busy it returns `Ok(None)`. Queue work such as asynchronous readback with
+//! [`KernelSubmission::then`] or [`KernelPageSubmission::then`]. The resulting submission keeps the program and any
+//! page reservations alive until every stage completes. Use [`KernelReadback`] to recover a reusable destination from
+//! a single-use transfer event.
+//!
+//! To overlap work across independent requests, pass a [`KernelPipeline`] to `binder.try_submit` and give each request
+//! a key. The pipeline limits outstanding submissions and upload buffers. Collect results by key, since independent
+//! requests can finish out of order. Use a shared [`KernelPagePool`] for conflicting page accesses. For concurrent host
+//! submission, use [`KernelPipeline::dispatcher`] with `binder.try_dispatch`. See the [pipeline example](pipeline)
+//! for a complete scoped call.
+//!
 //! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
-//! When staging into `ryft-xla`, `stage_kernel` in the `kernels` module of `ryft-xla` also accepts an explicit
-//! [`KernelDefinition`] directly, and `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`,
-//! and `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback program, because kernel calls
-//! have no implicit differentiation rule.
+//! To bind a [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
+//! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent.
+//! Kernel calls have no implicit differentiation rule. In XLA, the `ryft_xla::KernelStagingContext` functions
+//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback`
+//! attach explicit derivative rules or a pure fallback program.
 //!
 //! This crate does not re-export the `#[kernel]` macro, which is `ryft_macros::kernel` and is also available as
 //! `ryft::kernel` through the facade. The code that it generates names this crate through the `ryft` facade path
@@ -382,7 +409,7 @@
 //! A [`KernelExtension`] adds target-specific operations whose semantics an adapter owns. Select a
 //! family `E` with `#[kernel(extension = E)]` to generate only the definition module. A helper can then bind a
 //! [`KernelOperation::Extension`] in the trace. Verify the resulting `KernelDefinition<E>` and compile it with
-//! a compatible adapter. For `ryft-xla`, pass the definition to `stage_kernel` and select the adapter with
+//! a compatible adapter. For `ryft-xla`, use [`KernelCallContext::call_kernel`] and select the adapter with
 //! `KernelCompilerBinding::new_with_extensions`. The ordinary [`KernelCall`] interface uses the portable family.
 //! Asynchronous producers, commits, and waits declare a [`KernelExtensionCompletionProtocol`] in their
 //! [`KernelExtensionMemorySemantics`]. For example, `ryft_mosaic::kernels::gpu::tmem_matmul` allocates tensor memory,
@@ -450,10 +477,15 @@ pub mod compilation;
 pub mod grids;
 pub mod indexing;
 pub mod initialization;
+pub mod inputs;
 pub mod interpretation;
 pub mod mappings;
 pub mod memory;
 pub mod operations;
+pub mod pages;
+pub mod pipeline;
+pub mod profiles;
+pub mod readback;
 pub mod scheduling;
 pub mod serialization;
 pub mod transforms;
@@ -478,6 +510,7 @@ pub use indexing::{
 pub use initialization::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
 };
+pub use inputs::{KernelInputBatch, KernelInputBuffers};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions, KernelInterpretationError, KernelTraceAccess,
     KernelTraceEntry,
@@ -494,6 +527,13 @@ pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
     KernelOperationKey, KernelReferenceOperation, NoKernelExtension, SerializedKernelOperation,
 };
+pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
+pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPending, KernelPipeline};
+pub use profiles::{
+    KernelCatalog, KernelNumerics, KernelProfile, KernelProfileError, KernelProfileTarget, KernelReplay, KernelRequest,
+    KernelSelection, KernelSubmission, KernelVariant,
+};
+pub use readback::KernelReadback;
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
 pub use transforms::{KernelBatch, KernelTransformError};
@@ -513,14 +553,14 @@ pub use validation::{
 /// staged arrays leave their scope. Each unrolled iteration calls
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 /// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
-/// [`kernel_results`](authoring::kernel_results) validates the placed signature of a prepared call.
+/// [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel specialization.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_results, kernel_unroll_iteration,
+        KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;
 }

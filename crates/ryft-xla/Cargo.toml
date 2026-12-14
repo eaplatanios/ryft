@@ -1,24 +1,16 @@
 [package]
 name = "ryft-xla"
-version = "0.0.3"
+version = "0.0.1"
 readme = "README.md"
 description = "XLA backend for the Ryft library."
 keywords = ["ryft", "xla", "pjrt", "gpu", "tpu"]
-include = [
-    "src/**/*",
-    "Cargo.toml",
-    "CHANGELOG.md",
-    "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
-]
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [
@@ -29,22 +21,28 @@ pre-release-replacements = [
 
 [dependencies]
 ryft-core.workspace = true
+ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir.workspace = true
 ryft-pjrt.workspace = true
 ryft-xla-sys.workspace = true
 half.workspace = true
-ndarray = { workspace = true, optional = true }
+hex.workspace = true
+libloading.workspace = true
+prost.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
+num-complex.workspace = true
 pretty_assertions.workspace = true
+tempfile.workspace = true
 
 [features]
 default = []
-ndarray = ["dep:ndarray"]
 cuda-12 = ["ryft-pjrt/cuda-12"]
 cuda-13 = ["ryft-pjrt/cuda-13"]
 rocm-10 = ["ryft-pjrt/rocm-10"]

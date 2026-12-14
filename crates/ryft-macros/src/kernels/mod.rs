@@ -31,6 +31,7 @@ mod views;
 const CRATE_ARGUMENT: Symbol = Symbol::new("crate");
 const INLINE_ARGUMENT: Symbol = Symbol::new("inline");
 const INLINE_HELPERS_ARGUMENT: Symbol = Symbol::new("inline_helpers");
+const BATCH_ARGUMENT: Symbol = Symbol::new("batch");
 const EXTENSION_ARGUMENT: Symbol = Symbol::new("extension");
 const REQUIRES_ARGUMENT: Symbol = Symbol::new("requires");
 const GRID_ARGUMENT: Symbol = Symbol::new("grid");
@@ -113,6 +114,9 @@ pub(crate) struct KernelCodeGenerator {
     /// Helper paths that take only the author-declared generic arguments at their call sites.
     inline_helpers: Vec<InlineHelper>,
 
+    /// Read-only arguments in packing order. An empty list omits the batch methods.
+    batch: Vec<syn::Ident>,
+
     /// Operation family selected by `extension = ...`. Only the default family supports the generated callable.
     extension: Option<syn::Path>,
 
@@ -181,7 +185,8 @@ impl KernelCodeGenerator {
     /// pub mod copy {
     ///     use super::*;
     ///
-    ///     // The companion `prepare` returns this definition with its inputs and a result checker.
+    ///     // The companion `specialize` returns this definition and a reusable binder. `prepare` also
+    ///     // binds the first set of values and returns the definition, inputs and result checker.
     ///     pub fn definition(
     ///         input: &core::ArrayType,
     ///     ) -> ::core::result::Result<::ryft::kernels::KernelDefinition, ::ryft::kernels::KernelError> {
@@ -236,6 +241,7 @@ impl KernelCodeGenerator {
             core,
             inline: None,
             inline_helpers: Vec::new(),
+            batch: Vec::new(),
             extension: None,
             generics: syn::Generics::default(),
             requirement,
@@ -261,9 +267,11 @@ impl KernelCodeGenerator {
     /// Adjusts paths from the annotated function for use one module deeper in the generated definition. The callable
     /// stays in the original module, so its code must be generated before this step.
     fn rebase_definition_paths(&mut self, block: &mut syn::Block) {
-        /// Rewrites explicit `self` and `super` prefixes. The definition module imports unqualified names from its
-        /// parent with `use super::*`.
-        struct DefinitionPaths;
+        /// Rewrites explicit `self` and `super` prefixes and parent types hidden by generated items.
+        struct DefinitionPaths {
+            /// The portable kernel module declares a `Binder` type that hides the same name in `use super::*`.
+            shadows_binder: bool,
+        }
 
         impl DefinitionPaths {
             /// Keep the end of the trait path in `<T as super::Trait>::Item` after the inserted `super` segment.
@@ -279,6 +287,12 @@ impl KernelCodeGenerator {
 
         impl VisitMut for DefinitionPaths {
             fn visit_expr_path_mut(&mut self, expression: &mut syn::ExprPath) {
+                // An unqualified value, including a local, does not compete with the generated type.
+                if expression.qself.is_none()
+                    && expression.path.get_ident().is_some_and(|name| name.unraw() == "Binder")
+                {
+                    return;
+                }
                 self.visit_qualified_path(&mut expression.qself, &mut expression.path);
             }
 
@@ -299,7 +313,7 @@ impl KernelCodeGenerator {
                 {
                     if first.ident == "self" {
                         first.ident = syn::Ident::new("super", first.ident.span());
-                    } else if first.ident == "super" {
+                    } else if first.ident == "super" || self.shadows_binder && first.ident.unraw() == "Binder" {
                         let span = first.ident.span();
                         path.segments.insert(0, syn::parse_quote_spanned!(span=> super));
                     }
@@ -311,46 +325,50 @@ impl KernelCodeGenerator {
             }
         }
 
+        let mut paths = DefinitionPaths {
+            shadows_binder: !self.definition_only()
+                && !self.generics.type_params().any(|parameter| parameter.ident.unraw() == "Binder"),
+        };
         let Self { kernels, core, extension, requirement, grid, parameters, .. } = self;
-        DefinitionPaths.visit_path_mut(kernels);
-        DefinitionPaths.visit_generics_mut(&mut self.generics);
+        paths.visit_path_mut(kernels);
+        paths.visit_generics_mut(&mut self.generics);
         *core = quote!(#kernels::__private::core);
 
         if let Some(extension) = extension {
-            DefinitionPaths.visit_path_mut(extension);
+            paths.visit_path_mut(extension);
         }
 
         for helper in &mut self.inline_helpers {
-            DefinitionPaths.visit_path_mut(&mut helper.path);
+            paths.visit_path_mut(&mut helper.path);
         }
 
         if let Some(requirement) = requirement {
-            DefinitionPaths.visit_expr_mut(requirement);
+            paths.visit_expr_mut(requirement);
         }
 
         for axis in grid.iter_mut().flatten() {
             if let GridExtent::Static(extent) = &mut axis.extent {
-                DefinitionPaths.visit_expr_mut(extent);
+                paths.visit_expr_mut(extent);
             }
         }
 
         for parameter in parameters {
             if let ShapeAnnotation::Shape(shape) = &mut parameter.shape {
-                DefinitionPaths.visit_expr_mut(shape);
+                paths.visit_expr_mut(shape);
             }
             match &mut parameter.window {
                 Window::WholeArray => {}
-                Window::Tiled(tiling) => DefinitionPaths.visit_expr_mut(&mut tiling.tile),
+                Window::Tiled(tiling) => paths.visit_expr_mut(&mut tiling.tile),
                 Window::Block(block) => {
-                    DefinitionPaths.visit_expr_mut(&mut block.shape);
+                    paths.visit_expr_mut(&mut block.shape);
                     for expression in &mut block.expressions {
-                        DefinitionPaths.visit_expr_mut(expression);
+                        paths.visit_expr_mut(expression);
                     }
                 }
             }
         }
 
-        DefinitionPaths.visit_block_mut(block);
+        paths.visit_block_mut(block);
     }
 
     /// Returns the [`Parameter`]s that are arguments of the kernel callable and of the `definition` function (i.e.,
@@ -381,12 +399,12 @@ impl KernelCodeGenerator {
     }
 
     /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import.
-    /// Inline helpers stay in the author's module and only portable kernels generate `prepare`. A const parameter
-    /// or an unrolled index already resolves inside the definition.
+    /// Inline helpers stay in the author's module and only portable kernels generate `prepare` and `specialize`.
+    /// A const parameter or an unrolled index already resolves inside the definition.
     fn shadows_parent_item(&self, name: &syn::Ident, scope: Option<&Scope>) -> bool {
         let name = name.unraw();
         self.inline.is_none()
-            && (name == "definition" || name == "prepare" && !self.definition_only())
+            && (name == "definition" || (name == "prepare" || name == "specialize") && !self.definition_only())
             && !scope.is_some_and(|scope| scope.contains(&name))
             && !self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name))
     }
@@ -410,16 +428,17 @@ impl KernelCodeGenerator {
     /// which receives the `input` and `inout` arguments in declaration order followed by the `prefetch` arguments,
     /// each with its own sharding. The callable returns its one result directly and several results as a tuple, in
     /// the declaration order of the `output` and `inout` parameters. It allows the Clippy lint that passing a single
-    /// cloned argument triggers. The companion `prepare` leaves dispatch to the caller and returns a checked
-    /// result packer. Generate it after rebasing paths because it belongs to the definition module.
-    fn generate_callable(&self, function: &syn::ItemFn, prepare: bool) -> TokenStream {
+    /// cloned argument triggers. For custom dispatch, `specialize` traces once for the placed argument types and
+    /// `prepare` also binds the supplied values. Generate these companions after rebasing paths because they belong
+    /// to the definition module.
+    fn generate_callable(&self, function: &syn::ItemFn, companions: bool) -> TokenStream {
         let Self { kernels, core, .. } = self;
 
         // The lint attribute of the generated function goes below its documentation and above its other attributes.
         let (documentation, attributes): (Vec<_>, Vec<_>) =
             function.attrs.iter().partition(|attribute| attribute.path().is_ident("doc"));
         let parameters = self.generics.params.iter();
-        let (_, specialization, constraints) = self.generics.split_for_impl();
+        let (generics, specialization, constraints) = self.generics.split_for_impl();
         let specialization = specialization.as_turbofish();
         let arguments = self.arguments().map(|parameter| &parameter.name).collect::<Vec<_>>();
         let types = arguments.iter().map(|argument| format_ident!("__kernel_{}_type", argument)).collect::<Vec<_>>();
@@ -434,22 +453,18 @@ impl KernelCodeGenerator {
         // Destructure the owned outputs in declaration order. Converting the vector to an array checks its length
         // and moves each result once, even for kernels with many outputs.
         let outputs = (0..count).map(|index| format_ident!("__kernel_output_{index}")).collect::<Vec<_>>();
-        let (result, results) = if let [output] = outputs.as_slice() {
-            (quote!(__KernelValue), quote!(#output))
-        } else {
-            let types = (0..count).map(|_| quote!(__KernelValue));
-            (quote!((#(#types),*)), quote!((#(#outputs),*)))
-        };
-
+        let (result, results) = Self::result_tuple(&outputs);
         let count = Literal::usize_unsuffixed(count);
 
         let visibility = &function.vis;
         let name = &function.sig.ident;
-        let definition = if prepare { quote!(self::definition) } else { quote!(#name::definition) };
+        let definition = if companions { quote!(self::definition) } else { quote!(#name::definition) };
+        let sources = arguments.iter().map(|argument| {
+            if companions { quote!(#argument.clone()) } else { quote!(#core::Typed::r#type(#argument).into_owned()) }
+        });
         let build = quote! {
             #(
-                let #types = #core::Typed::r#type(#arguments)
-                    .into_owned()
+                let #types = #sources
                     .with_sharding(::core::option::Option::<#core::Sharding>::None)
                     .map_err(#core::TypeError::from)?;
             )*
@@ -458,7 +473,7 @@ impl KernelCodeGenerator {
                 .map_err(#core::ProgramError::custom)?;
         };
 
-        if prepare {
+        if companions {
             let (input_type, input) = if let [input] = inputs.as_slice() {
                 (quote!(__KernelValue), quote!(#input.clone()))
             } else {
@@ -466,10 +481,138 @@ impl KernelCodeGenerator {
                 (quote!((#(#types),*)), quote!((#(#inputs.clone()),*)))
             };
 
-            // Capture the kernel's type and const parameters but no borrows of the arguments.
+            // The result checker borrows neither the binder nor the arguments. Only `prepare` also has the original
+            // kernel's type and const parameters in scope.
             let elements = self.generics.type_params().map(|parameter| &parameter.ident);
             let sizes = self.generics.const_params().map(|parameter| &parameter.ident);
+            let input_names = inputs.iter().map(|name| name.to_string());
+
+            let finish = quote!(
+                impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
+                    -> ::core::result::Result<#result, #core::ProgramError>
+            );
+
+            let bind = quote! {
+                bind::<__KernelValue, #count, _>(
+                    &[#((#input_names, #inputs)),*],
+                    |[#(#outputs),*]| #results,
+                )?
+            };
+
+            let signature = quote! {
+                #build
+                let __kernel_signature =
+                    #kernels::__private::KernelSignature::new(&__kernel_definition, &[#(#inputs),*])?;
+            };
+
+            let argument_types = quote!(#(&#core::Typed::r#type(#arguments)),*);
+            let batch = &self.batch;
+            let batched = !batch.is_empty();
+            let batch_field = batched.then(|| quote!(batch: #kernels::KernelInputBatch,));
+            let batch_init =
+                batched.then(|| quote!(, batch: #kernels::KernelInputBatch::new(::std::vec![#(#batch.clone()),*])?));
+            let batch_errors = batched.then(|| {
+                quote! {
+                    /// The selected batch arguments must also support packing into a byte vector.
+                }
+            });
+
+            // The ordinary `prepare` path never packs its inputs. Share the placed signature with `specialize` without
+            // imposing batch constraints on values that will be passed individually.
+            let batch_methods = batched.then(|| {
+                let methods = self.generate_batch_methods();
+                quote! {
+                    /// Traces and checks the placed signature without requiring an input batch.
+                    #[allow(clippy::too_many_arguments)]
+                    fn signature #generics(
+                        #(#arguments: &#core::ArrayType),*
+                    ) -> ::core::result::Result<(
+                        #kernels::KernelDefinition, #kernels::__private::KernelSignature,
+                    ), #core::ProgramError>
+
+                    #constraints
+
+                    {
+                        #signature
+                        ::core::result::Result::Ok((__kernel_definition, __kernel_signature))
+                    }
+
+                    #methods
+                }
+            });
+
+            let (specialize, prepare) = if batched {
+                let trace = quote!(self::Binder::signature #specialization);
+                (
+                    quote! {
+                        let (__kernel_definition, __kernel_signature) = #trace(#(#arguments),*)?;
+                    },
+                    quote! {
+                        let (__kernel_definition, __kernel_signature) = #trace(#argument_types)?;
+                        let __kernel_finish = __kernel_signature.#bind;
+                        let __kernel_inputs = #input;
+                    },
+                )
+            } else {
+                (
+                    signature,
+                    quote! {
+                        let (__kernel_definition, __kernel_binder) = self::specialize #specialization(#argument_types)?;
+                        let (__kernel_inputs, __kernel_finish) =
+                            __kernel_binder.bind::<__KernelValue>(#(#arguments),*)?;
+                    },
+                )
+            };
+
             return quote! {
+                /// Checked argument and result types for repeated calls to one kernel specialization.
+                #[derive(::core::clone::Clone, ::core::fmt::Debug)]
+                pub struct Binder {
+                    signature: #kernels::__private::KernelSignature,
+                    #batch_field
+                }
+
+                impl Binder {
+                    #batch_methods
+
+                    /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
+                    /// inputs in call order and an independent result checker, as in [`prepare`].
+                    ///
+                    /// # Errors
+                    ///
+                    /// Rejects a change to any argument type, including its placement. The result function checks
+                    /// types and count before returning the kernel's single result or tuple.
+                    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+                    pub fn bind<__KernelValue: #kernels::KernelCall>(
+                        &self,
+                        #(#arguments: &__KernelValue),*
+                    ) -> ::core::result::Result<(
+                        #input_type,
+                        #finish + use<__KernelValue>,
+                    ), #core::ProgramError> {
+                        let __kernel_finish = self.signature.#bind;
+                        ::core::result::Result::Ok((#input, __kernel_finish))
+                    }
+                }
+
+                /// Traces the kernel for the placed argument types in declaration order and returns the physical
+                /// definition and a reusable [`Binder`]. Verify or compile the definition before dispatch.
+                ///
+                /// # Errors
+                ///
+                /// Returns an error if the definition or the argument placements are invalid.
+                #batch_errors
+                pub fn specialize #generics(
+                    #(#arguments: &#core::ArrayType),*
+                ) -> ::core::result::Result<(#kernels::KernelDefinition, self::Binder), #core::ProgramError>
+                #constraints
+                {
+                    #specialize
+                    ::core::result::Result::Ok((
+                        __kernel_definition, self::Binder { signature: __kernel_signature #batch_init }
+                    ))
+                }
+
                 /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
                 /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
                 /// as `()`. Supply the outputs and `inout`s in declaration order.
@@ -483,23 +626,17 @@ impl KernelCodeGenerator {
                 ) -> ::core::result::Result<(
                     #kernels::KernelDefinition,
                     #input_type,
-                    impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
-                        -> ::core::result::Result<#result, #core::ProgramError>
-                        + use<#(#elements,)* #(#sizes,)* __KernelValue>,
+                    #finish + use<#(#elements,)* #(#sizes,)* __KernelValue>,
                 ), #core::ProgramError>
                 #constraints
                 {
-                    #build
-                    let __kernel_finish = #kernels::__private::kernel_results::<__KernelValue, #count, _>(
-                        &__kernel_definition,
-                        &[#(#inputs),*],
-                        |[#(#outputs),*]| #results,
-                    )?;
-                    ::core::result::Result::Ok((__kernel_definition, #input, __kernel_finish))
+                    #prepare
+                    ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
                 }
             };
         }
 
+        let unpack = self.unpack_results(&outputs);
         quote! {
             #(#documentation)*
             #[allow(clippy::cloned_ref_to_slice_refs)]
@@ -514,13 +651,161 @@ impl KernelCodeGenerator {
                     &__kernel_definition,
                     &[#(#inputs.clone()),*],
                 )?;
-                let [#(#outputs),*] = <[__KernelValue; #count] as ::core::convert::TryFrom<_>>::try_from(
-                    __kernel_outputs,
-                ).map_err(|__kernel_outputs| #core::ProgramError::InvalidOutputCount {
-                    expected: #count,
-                    actual: __kernel_outputs.len(),
-                })?;
+                #unpack
+                ::core::result::Result::Ok(#results)
+            }
+        }
+    }
 
+    /// A single result is returned directly. Return several in a tuple, preserving their order.
+    fn result_tuple(outputs: &[syn::Ident]) -> (TokenStream, TokenStream) {
+        if let [output] = outputs {
+            (quote!(__KernelValue), quote!(#output))
+        } else {
+            let types = outputs.iter().map(|_| quote!(__KernelValue));
+            (quote!((#(#types),*)), quote!((#(#outputs),*)))
+        }
+    }
+
+    /// Check the count and move each value out of the result vector once.
+    fn unpack_results(&self, outputs: &[syn::Ident]) -> TokenStream {
+        let core = &self.core;
+        let count = Literal::usize_unsuffixed(outputs.len());
+        quote! {
+            let [#(#outputs),*] = <[__KernelValue; #count] as ::core::convert::TryFrom<_>>::try_from(
+                __kernel_outputs,
+            ).map_err(|__kernel_outputs| #core::ProgramError::InvalidOutputCount {
+                expected: #count,
+                actual: __kernel_outputs.len(),
+            })?;
+        }
+    }
+
+    /// Generates the typed host and staging methods of a binder with a declared input batch.
+    fn generate_batch_methods(&self) -> TokenStream {
+        let Self { batch, kernels, core, .. } = self;
+        let fields = (0..batch.len()).map(|index| format_ident!("__kernel_field_{index}")).collect::<Vec<_>>();
+        let packet = quote!(::std::sync::Arc<[::core::primitive::u8]>);
+        let (result, results) = Self::result_tuple(&fields);
+        let unpack = self.unpack_results(&fields);
+        quote! {
+            /// Returns the batch in the order specified by `batch(...)`.
+            pub fn batch(&self) -> &#kernels::KernelInputBatch {
+                &self.batch
+            }
+
+            /// Packs the host arrays in batch order into one byte vector.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if an input type or storage size differs from the specialization.
+            #[allow(clippy::too_many_arguments)]
+            pub fn pack(&self, #(#batch: &#core::Array),*)
+                -> ::core::result::Result<#core::Array, #core::ProgramError>
+            {
+                self.batch.pack(&[#(#batch),*])
+            }
+
+            /// Writes the host arrays in batch order into an exact-size byte slice.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error for a wrong destination length or mismatched inputs, leaving the slice unchanged.
+            #[allow(clippy::too_many_arguments)]
+            pub fn pack_into(
+                &self,
+                __kernel_destination: &mut [::core::primitive::u8],
+                #(#batch: &#core::Array),*
+            ) -> ::core::result::Result<(), #core::ProgramError> {
+                self.batch.pack_into(__kernel_destination, &[#(#batch),*])
+            }
+
+            /// Packs the host arrays into a reusable buffer. Returns `Ok(None)` if no buffer is available.
+            /// Keep the returned bytes alive until the transfer has finished reading them.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error for incompatible buffers or mismatched inputs, even when every buffer is in use.
+            #[allow(clippy::too_many_arguments)]
+            pub fn try_pack(
+                &self,
+                __kernel_buffers: &mut #kernels::KernelInputBuffers,
+                #(#batch: &#core::Array),*
+            ) -> ::core::result::Result<::core::option::Option<#packet>, #core::ProgramError> {
+                self.batch.try_pack(__kernel_buffers, &[#(#batch),*])
+            }
+
+            /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)`
+            /// without invoking the callback if the key is pending, the pipeline is full or every buffer is in
+            /// use. Give the transport ownership of the bytes until the transfer finishes reading them.
+            ///
+            /// # Errors
+            ///
+            /// Propagates input validation and submission errors. The callback must drain any work it enqueued
+            /// before returning an error. The pipeline reports the outcome of accepted requests with their keys.
+            #[allow(clippy::too_many_arguments)]
+            pub fn try_submit<__KernelKey, __KernelSubmission, __KernelError>(
+                &self,
+                __kernel_pipeline: &mut #kernels::KernelPipeline<__KernelKey, __KernelSubmission>,
+                __kernel_key: __KernelKey,
+                #(#batch: &#core::Array,)*
+                __kernel_submit: impl ::core::ops::FnOnce(#packet)
+                    -> ::core::result::Result<__KernelSubmission, __KernelError>,
+            ) -> ::core::result::Result<::core::primitive::bool, __KernelError>
+            where
+                __KernelKey: ::core::cmp::Eq,
+                __KernelSubmission: #kernels::KernelPending,
+                __KernelError: ::core::convert::From<#core::ProgramError>,
+            {
+                __kernel_pipeline.try_submit(&self.batch, __kernel_key, &[#(#batch),*], __kernel_submit)
+            }
+
+            /// Packs the inputs in batch order and hands the callback to the scoped dispatcher. Returns
+            /// `Ok(false)` without invoking the callback when the key, pipeline, packet or queue is busy.
+            /// The pipeline returns callback and device errors with the request key.
+            ///
+            /// # Errors
+            ///
+            /// Propagates input validation and dispatch errors. The callback must drain any work it enqueued
+            /// before returning an error.
+            #[allow(clippy::too_many_arguments)]
+            pub fn try_dispatch<'__kernel_thread, __KernelKey, __KernelSubmission>(
+                &self,
+                __kernel_pipeline: &mut #kernels::KernelPipeline<
+                    __KernelKey,
+                    #kernels::KernelDispatch<__KernelSubmission>,
+                >,
+                __kernel_dispatcher: &#kernels::KernelDispatcher<'__kernel_thread>,
+                __kernel_key: __KernelKey,
+                #(#batch: &#core::Array,)*
+                __kernel_submit: impl '__kernel_thread + ::core::marker::Send + ::core::ops::FnOnce(#packet)
+                    -> ::core::result::Result<__KernelSubmission, __KernelSubmission::Error>,
+            ) -> ::core::result::Result<::core::primitive::bool, #core::ProgramError>
+            where
+                __KernelKey: ::core::cmp::Eq,
+                __KernelSubmission: '__kernel_thread + ::core::marker::Send + #kernels::KernelPending,
+                __KernelSubmission::Error: '__kernel_thread + ::core::marker::Send
+                    + ::core::convert::From<#core::ProgramError>,
+            {
+                __kernel_pipeline.try_dispatch(
+                    __kernel_dispatcher, &self.batch, __kernel_key, &[#(#batch),*], __kernel_submit,
+                )
+            }
+
+            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the packed type differs or an array operation fails.
+            #[allow(clippy::type_complexity)]
+            pub fn unpack<__KernelValue>(&self, __kernel_packed: &__KernelValue)
+                -> ::core::result::Result<#result, #core::ProgramError>
+            where
+                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
+                    + #core::ConvertElementType,
+            {
+                let __kernel_outputs = self.batch.unpack(__kernel_packed)?;
+                #unpack
                 ::core::result::Result::Ok(#results)
             }
         }
@@ -1721,6 +2006,9 @@ struct KernelParser {
     /// Complete paths listed in `inline_helpers(...)`.
     inline_helpers: Vec<InlineHelper>,
 
+    /// The `batch` option and its argument names, in packing order.
+    batch: Option<(syn::Path, Vec<syn::Ident>)>,
+
     /// Explicit operation family for the kernel definition or inline helper, if provided.
     extension: Option<syn::Path>,
 
@@ -1738,14 +2026,15 @@ impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), and `inline` selects helper generation.
     /// Both modes support `inline_helpers(...)` and an explicit operation family in `extension`. For a launch,
-    /// `requires` sets a shape constraint and `grid(...)` declares the grid axes. Each [`GridAxis`] has a unique
-    /// name and is written as `name = extent`, `name = parallel(extent)`, or `name = sequential(extent)`, where
-    /// `extent` is shape metadata or `symbolic(name)`. Argument errors are collected for
-    /// [`Self::extract_code_generator`] to report alongside errors in the function.
+    /// `batch(...)` selects read-only arguments, `requires` sets a shape constraint and `grid(...)` declares the
+    /// grid axes. Each [`GridAxis`] has a unique name and is written as `name = extent`, `name = parallel(extent)`,
+    /// or `name = sequential(extent)`, where `extent` is shape metadata or `symbolic(name)`. Argument errors are
+    /// collected for [`Self::extract_code_generator`] to report alongside errors in the function.
     fn new(attributes: TokenStream) -> Self {
         let mut kernels = Attribute::<syn::Path>::new(CRATE_ARGUMENT);
         let mut inline = Attribute::<bool>::new(INLINE_ARGUMENT);
         let mut inline_helpers = None;
+        let mut batch = None;
         let mut extension = None;
         let mut requirement = Attribute::<syn::Expr>::new(REQUIRES_ARGUMENT);
         let mut grid = None::<Vec<GridAxis>>;
@@ -1756,16 +2045,43 @@ impl KernelParser {
                 if inline_helpers.is_some() {
                     return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `inline_helpers`"));
                 }
+
                 inline_helpers = Some(InlineHelper::parse(&meta)?);
+
+                Ok(())
+            }
+            path if path == &BATCH_ARGUMENT => {
+                if batch.is_some() {
+                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `batch`"));
+                }
+
+                if !meta.input.peek(syn::token::Paren) {
+                    return Err(syn::Error::new_spanned(path, "expected `batch(name, ...)`"));
+                }
+
+                let content;
+                syn::parenthesized!(content in meta.input);
+
+                let names = content
+                    .parse_terminated(|input| input.parse::<syn::Ident>(), syn::Token![,])
+                    .map_err(|error| syn::Error::new(error.span(), "kernel `batch` requires argument names"))?;
+                if names.is_empty() {
+                    return Err(syn::Error::new_spanned(path, "kernel `batch` requires at least one argument"));
+                }
+
+                batch = Some((path.clone(), names.into_iter().collect()));
+
                 Ok(())
             }
             path if path == &EXTENSION_ARGUMENT => {
                 if extension.is_some() {
                     return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `extension`"));
                 }
+
                 extension = Some(meta.value()?.parse::<syn::Path>().map_err(|error| {
                     syn::Error::new(error.span(), "kernel `extension` requires an operation family type path")
                 })?);
+
                 Ok(())
             }
             path if path == &REQUIRES_ARGUMENT => requirement.set(&meta),
@@ -1814,7 +2130,7 @@ impl KernelParser {
             }
             _ => Err(meta.error(format_args!(
                 "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
-                `extension = ...`, `requires = ...`, or `grid(...)`)",
+                `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
                 meta.path.to_compact_string(),
             ))),
         });
@@ -1825,6 +2141,7 @@ impl KernelParser {
             kernels: kernels.get().unwrap_or_else(|| syn::parse_quote!(::ryft::kernels)),
             inline: inline.get().unwrap_or(false),
             inline_helpers: inline_helpers.unwrap_or_default(),
+            batch,
             extension,
             requirement: requirement.get(),
             grid,
@@ -1871,9 +2188,37 @@ impl KernelParser {
         Self::validate_grid(self.grid.as_deref(), &parameters, &function.sig.generics)?;
 
         let mut generator = KernelCodeGenerator::new(self.kernels, self.requirement, self.grid, parameters);
+
         generator.generics = function.sig.generics.clone();
         generator.inline_helpers = self.inline_helpers;
         generator.extension = self.extension;
+
+        if let Some((path, names)) = self.batch {
+            if generator.definition_only() {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    "kernel `batch` requires a portable kernel without `extension` or symbolic grid axes",
+                ));
+            }
+
+            for name in names {
+                let Some(parameter) = generator.parameters.iter().find(|parameter| same_name(&parameter.name, &name))
+                else {
+                    return Err(syn::Error::new_spanned(name, "unknown kernel batch argument"));
+                };
+
+                if !matches!(parameter.access, Access::Input | Access::Prefetch) {
+                    return Err(syn::Error::new_spanned(name, "kernel `batch` only accepts `input` and `prefetch`"));
+                }
+
+                if generator.batch.contains(&parameter.name) {
+                    return Err(syn::Error::new_spanned(name, "duplicate kernel batch argument"));
+                }
+
+                generator.batch.push(parameter.name.clone());
+            }
+        }
+
         Ok(generator)
     }
 
@@ -3111,6 +3456,61 @@ mod tests {
                     #[allow(unused_imports)]
                     use super::*;
 
+                    /// Checked argument and result types for repeated calls to one kernel specialization.
+                    #[derive(::core::clone::Clone, ::core::fmt::Debug)]
+                    pub struct Binder {
+                        signature: kernels::__private::KernelSignature,
+                    }
+
+                    impl Binder {
+                        /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
+                        /// inputs in call order and an independent result checker, as in [`prepare`].
+                        ///
+                        /// # Errors
+                        ///
+                        /// Rejects a change to any argument type, including its placement. The result function checks
+                        /// types and count before returning the kernel's single result or tuple.
+                        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+                        pub fn bind<__KernelValue: kernels::KernelCall>(
+                            &self,
+                            input: &__KernelValue
+                        ) -> ::core::result::Result<(
+                            __KernelValue,
+                            impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
+                                -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
+                                + use<__KernelValue>,
+                        ), kernels::__private::core::ProgramError> {
+                            let __kernel_finish = self.signature.bind::<__KernelValue, 1, _>(
+                                &[("input", input)],
+                                |[__kernel_output_0]| __kernel_output_0,
+                            )?;
+                            ::core::result::Result::Ok((input.clone(), __kernel_finish))
+                        }
+                    }
+
+                    /// Traces the kernel for the placed argument types in declaration order and returns the physical
+                    /// definition and a reusable [`Binder`]. Verify or compile the definition before dispatch.
+                    ///
+                    /// # Errors
+                    ///
+                    /// Returns an error if the definition or the argument placements are invalid.
+                    pub fn specialize(input: &kernels::__private::core::ArrayType)
+                        -> ::core::result::Result<
+                            (kernels::KernelDefinition, self::Binder), kernels::__private::core::ProgramError
+                        >
+                    {
+                        let __kernel_input_type = input.clone()
+                            .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
+                            .map_err(kernels::__private::core::TypeError::from)?;
+                        let __kernel_definition = self::definition(&__kernel_input_type)
+                            .map_err(kernels::__private::core::ProgramError::custom)?;
+                        let __kernel_signature =
+                            kernels::__private::KernelSignature::new(&__kernel_definition, &[input])?;
+                        ::core::result::Result::Ok((
+                            __kernel_definition, self::Binder { signature: __kernel_signature }
+                        ))
+                    }
+
                     /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
                     /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
                     /// as `()`. Supply the outputs and `inout`s in declaration order.
@@ -3128,18 +3528,11 @@ mod tests {
                             -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
                             + use<__KernelValue>,
                     ), kernels::__private::core::ProgramError> {
-                        let __kernel_input_type = kernels::__private::core::Typed::r#type(input)
-                            .into_owned()
-                            .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
-                            .map_err(kernels::__private::core::TypeError::from)?;
-                        let __kernel_definition = self::definition(&__kernel_input_type)
-                            .map_err(kernels::__private::core::ProgramError::custom)?;
-                        let __kernel_finish = kernels::__private::kernel_results::<__KernelValue, 1, _>(
-                            &__kernel_definition,
-                            &[input],
-                            |[__kernel_output_0]| __kernel_output_0,
+                        let (__kernel_definition, __kernel_binder) = self::specialize(
+                            &kernels::__private::core::Typed::r#type(input)
                         )?;
-                        ::core::result::Result::Ok((__kernel_definition, input.clone(), __kernel_finish))
+                        let (__kernel_inputs, __kernel_finish) = __kernel_binder.bind::<__KernelValue>(input)?;
+                        ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
                     }
 
                     #[doc = #definition_documentation]
@@ -3346,6 +3739,33 @@ mod tests {
             output.store(zeros::<<super::Marker as super::super::Types>::Element>([]));
         });
         assert_eq!(body.to_compact_string(), expected.to_compact_string());
+    }
+
+    #[test]
+    fn test_kernel_code_generator_rebase_definition_paths_binder() {
+        // A type or module from the author's scope needs qualification. A bare value keeps its original binding.
+        let mut generator = generator();
+        let mut body = parse_quote!({
+            let Binder = zeros::<Binder>([Binder::SIZE]);
+            output.store(Binder::project(Binder));
+            output.store(r#Binder::project(r#Binder));
+        });
+        generator.rebase_definition_paths(&mut body);
+        let expected: syn::Block = parse_quote!({
+            let Binder = zeros::<super::Binder>([super::Binder::SIZE]);
+            output.store(super::Binder::project(Binder));
+            output.store(super::r#Binder::project(r#Binder));
+        });
+        assert_eq!(body, expected);
+
+        // A generic element type shadows the generated type inside the kernel definition.
+        generator.generics = parse_quote!(<Binder: ArrayElement>);
+        let mut body: syn::Block = parse_quote!({
+            output.store(zeros::<Binder>([1]));
+        });
+        let expected = body.clone();
+        generator.rebase_definition_paths(&mut body);
+        assert_eq!(body, expected);
     }
 
     #[test]
@@ -4486,10 +4906,11 @@ mod tests {
 
     #[test]
     fn test_kernel_parser_new() {
-        let KernelParser { kernels, inline, inline_helpers, extension, requirement, grid, errors } =
+        let KernelParser { kernels, inline, inline_helpers, batch, extension, requirement, grid, errors } =
             KernelParser::new(quote!());
         assert!(!inline);
         assert!(inline_helpers.is_empty());
+        assert!(batch.is_none());
         assert!(errors.is_empty());
         assert_eq!(kernels.to_compact_string(), "::ryft::kernels");
         assert!(extension.is_none());
@@ -4534,10 +4955,13 @@ mod tests {
         );
         assert_eq!(error(quote!(requires = true, requires = false)), "duplicate ryft attribute `requires`");
         assert_eq!(error(quote!(crate = kernels)), "expected ryft `crate` attribute to be a string: `crate = \"...\"`");
+        assert_eq!(error(quote!(batch)), "expected `batch(name, ...)`");
+        assert_eq!(error(quote!(batch(x::field))), "kernel `batch` requires argument names");
+        assert_eq!(error(quote!(batch(0))), "kernel `batch` requires argument names");
         assert_eq!(
             error(quote!(schedule = [1])),
             "unsupported `kernel` argument `schedule` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
-            `extension = ...`, `requires = ...`, or `grid(...)`)",
+            `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
         );
         assert_eq!(error(quote!(grid(i = 1), grid(j = 1))), "duplicate ryft attribute `grid`");
         assert_eq!(error(quote!(grid(i = 1, i = 2))), "kernel grid axis names must be unique");
@@ -4607,6 +5031,27 @@ mod tests {
                 "kernel `input` and `inout` parameters require `rank` metadata",
                 "kernel outputs require `shape` metadata",
             ],
+        );
+    }
+
+    #[test]
+    fn test_kernel_parser_batch() {
+        let function = mapped_function();
+        let generator = KernelParser::new(quote!(batch(offset, r#left,), grid(i = 3, k = sequential(4))))
+            .extract_code_generator(&function)
+            .unwrap();
+        assert_eq!(generator.batch.iter().map(ToString::to_string).collect::<Vec<_>>(), ["offset", "left"]);
+        assert_eq!(
+            generator.arguments().map(|parameter| parameter.name.to_string()).collect::<Vec<_>>(),
+            ["left", "offset", "state"],
+        );
+        assert_eq!(
+            generator.generate_callable(&function, false).to_string(),
+            KernelParser::new(quote!(grid(i = 3, k = sequential(4))))
+                .extract_code_generator(&function)
+                .unwrap()
+                .generate_callable(&function, false)
+                .to_string(),
         );
     }
 
