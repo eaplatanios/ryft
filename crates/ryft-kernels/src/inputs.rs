@@ -19,6 +19,9 @@ use ryft_core::{
 
 /// The ordered input types and byte ranges of one dense host transfer.
 ///
+/// The ordered types returned by [`Self::input_types`] form the batch's input signature. The batch also records
+/// where each input starts and ends in the packed byte vector.
+///
 /// The encoding concatenates logical row-major array bytes, least significant byte first within each element.
 /// It preserves the bits of floating-point values, including NaN payloads and signed zeros. Only an explicitly
 /// aligned [group](Self::group) can introduce padding. The sender and receiver must agree on the batch, since
@@ -56,13 +59,13 @@ pub struct KernelInputBatch {
 }
 
 impl KernelInputBatch {
-    /// Checks a fixed signature and computes the byte range of each input.
+    /// Creates a batch by validating the input types and assigning each input a byte range without padding.
     ///
     /// # Parameters
     ///
     ///   - `types`: Unplaced, statically shaped integer or real floating-point arrays with whole-byte elements.
-    ///     Use default memory and no explicit layout or sharding. Scalars, zero-element arrays and the empty
-    ///     signature are supported.
+    ///     Use default memory and no explicit layout or sharding. Scalars, zero-element arrays and an empty list
+    ///     of input types are supported.
     ///
     /// # Errors
     ///
@@ -73,7 +76,18 @@ impl KernelInputBatch {
         Self::with_alignment(types, 1)
     }
 
-    /// Compute the same offsets for the host copies and the staged slices.
+    /// Creates a batch with aligned byte ranges that both host copies and staged slices use.
+    ///
+    /// # Parameters
+    ///
+    ///   - `types`: Input types in packing order, subject to the same constraints as [`Self::new`].
+    ///   - `alignment`: Required alignment in bytes. Each input starts at the first available byte offset that
+    ///     is a multiple of this positive value. Use `1` to pack the inputs without padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for unsupported input types or metadata, or if a dimension, input size, aligned
+    /// offset or total byte count cannot be represented on the host or by the staged operations.
     fn with_alignment(types: Vec<ArrayType>, alignment: usize) -> Result<Self, ProgramError> {
         let mut ranges = Vec::with_capacity(types.len());
         let mut start = 0usize;
@@ -132,9 +146,10 @@ impl KernelInputBatch {
         &self.packed_type
     }
 
-    /// Repeats this signature for a fixed number of independent requests. Create the group once, when specializing
-    /// the program, and reuse it for every set of `LANES` prepared requests. Each request occupies one contiguous
-    /// range in the packet, with its fields in the order of [`Self::input_types`].
+    /// Creates a [`KernelInputGroup`] for `LANES` independent requests. Each request occupies one contiguous range
+    /// in the packet and uses this batch's [input types](Self::input_types) in order. The group recomputes the byte
+    /// offsets across the packet using `alignment`. Create the group once when specializing the program and reuse it
+    /// for each set of prepared requests.
     ///
     /// # Parameters
     ///

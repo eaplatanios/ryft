@@ -6,7 +6,7 @@
 //!
 //! # Verification
 //!
-//! A compiler compiles only a [`VerifiedKernel`]. [`KernelDefinition::verify`] calls
+//! Compilation requires a [`VerifiedKernel`]. [`KernelDefinition::verify`] calls
 //! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to check reference accesses, definite
 //! initialization, window bounds, full output coverage and races between grid points. The returned [`VerifiedKernel`]
 //! borrows its definition immutably. Its body and call metadata cannot change while a compiler holds it, and a
@@ -702,8 +702,9 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>>;
 
     /// Returns a deterministic key for deduplicating code generation choices when tuning the same verified kernel.
-    /// The default returns [`Self::configuration_key`]. A compiler may omit settings it can prove have no effect on
-    /// the generated code for this body, such as the copy depth for a kernel without asynchronous copies.
+    /// The default returns [`Self::configuration_key`]. An implementation may omit settings it can prove have no
+    /// effect on the generated code for this body, such as the copy depth for a kernel without asynchronous copies.
+    /// The key need not identify the kernel itself. Compare keys only for the same verified body.
     ///
     /// Equal keys do not establish that both requests are admissible. For example, two scratch budgets may lead
     /// to the same code while only one permits it. Before [admission](Self::admit), compare only requests with
