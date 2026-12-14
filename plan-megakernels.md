@@ -23,9 +23,11 @@ qualifies cache mutation and dependent attention across three adapters. Cross-wo
 replay, a serving allocator and traffic qualification remain open.
 The [static assignment](#flat-workers-and-resource-use) now runs through all three adapters even for
 more than 10,000 tasks. The [queue comparison](#independent-task-scheduling)
-stopped at the first performance gate. The [projection comparisons](#projection-boundaries) keep
-the direct expert kernels experimental. A faster contraction produced different cache bytes.
-Preparing the vocabulary once is an independent control.
+stopped at the first performance gate. The
+[revised gate and up projection](#matching-the-ordinary-gate-and-up-projection) matches the ordinary
+Mini step on the measured Spark profile and removes the selected weight gather.
+Keep it opt-in because the numerical result depends on the chosen library algorithm. The combined
+path through down has yet to pass the state check. Preparing the vocabulary once is an independent control.
 
 | Mechanism                  | What it controls                               | Status here                |
 |----------------------------|------------------------------------------------|----------------------------|
@@ -319,9 +321,11 @@ the dense path. [Direct execution](crates/ryft-experiments/src/inkling2_decode/e
 explicit alternative for a single device and contiguous BF16 inputs. It has no transformation rule.
 Keep the ordinary body for differentiation, other precisions and unsupported shapes.
 
-One block projects eight rows of a matrix selected by a runtime route. Its 128 lanes accumulate products
-in F32 across successive tiles and reduce within each row. It rounds each output once to BF16. The
-shared projection uses one activation vector. The grouped projection uses one per selected slot.
+The first implementation projected eight rows of a matrix selected by a runtime route in each block.
+It accumulated 128 partial sums per row in F32 across successive tiles, reduced within each row and
+rounded each output once to BF16. The [revised gate and up kernel](#matching-the-ordinary-gate-and-up-projection)
+uses a different reduction. Both versions retain the same interface. The shared projection uses one
+activation vector. The grouped projection uses one per selected slot.
 The original activation, routing weights and final expert sum remain in the model. No host routing,
 packing, input donation or waiting between blocks is required.
 
@@ -365,21 +369,21 @@ the ordinary step. A cancellation trial drops the result only after the call com
 must remain unchanged. Publication of the entire next state is the only commit point. A cancellation
 can still incur the rest of a step. The benchmark neither interrupts work nor exposes partial results.
 
-Two processes used the registered single row with one prefix token and capacity eight. The table
-reports resident p50/p95 in ms, compilation in seconds and one post-submission cancellation drain in
+Two processes tested the original kernels on one row with one prefix token and capacity eight.
+The table reports resident p50/p95 in ms, compilation in seconds and one post-submission cancellation drain in
 ms per process. Read the paired values in forward then reverse process order. Both processes loaded
 and verified the release independently (287 and 283 s). The minimum available memory was 30.8 GiB.
 No GPU profiling overlapped these resident comparisons. The first process dumped optimized programs
 during compilation. Only that process ran the full-sequence reference.
 
-| Projection         | Forward p50/p95 | Reverse p50/p95 | Compile      | Cancel drain | State vs ordinary |
-|--------------------|----------------:|----------------:|-------------:|-------------:|-------------------|
-| Ordinary           |   100.30/102.69 |   101.05/102.59 |  33.40/35.24 |  42.07/42.15 | Reference         |
-| Direct gate and up |     71.06/71.99 |     71.28/72.17 |  37.35/37.45 |  31.41/32.42 | 278 leaves differ |
-| Direct through down|     70.54/72.14 |     70.88/72.21 |  44.21/46.25 |  31.39/32.12 | 283 leaves differ |
-| Prepared vocabulary|     87.87/89.52 |     88.19/91.49 |  34.42/32.07 |  31.46/28.30 | Identical         |
+| Projection          | Forward p50/p95 | Reverse p50/p95 | Compile      | Cancel drain | State vs ordinary |
+|---------------------|----------------:|----------------:|-------------:|-------------:|-------------------|
+| Ordinary            |   100.30/102.69 |   101.05/102.59 |  33.40/35.24 |  42.07/42.15 | Reference         |
+| Direct gate and up  |     71.06/71.99 |     71.28/72.17 |  37.35/37.45 |  31.41/32.42 | 278 leaves differ |
+| Direct through down |     70.54/72.14 |     70.88/72.21 |  44.21/46.25 |  31.39/32.12 | 283 leaves differ |
+| Prepared vocabulary |     87.87/89.52 |     88.19/91.49 |  34.42/32.07 |  31.46/28.30 | Identical         |
 
-For direct gate and up, one byte already differed in the first visit's expert history in the first
+For the original direct gate and up, one byte already differed in the first visit's expert history in the first
 prefix. The final step had maximum absolute logit error 1.5144 against ordinary. Both direct variants
 retained the greedy token in both processes. The speedups fail the state gate. In the 48-visit reduced
 model, replacing both projections also changed the greedy choice. The optimized Mini programs contained
@@ -395,13 +399,95 @@ resident throughout the comparison, so the measured peak difference alone overst
 against a process that only loads ordinary weights. The prepared series peaked at 56,627,178,496 bytes
 and ordinary at 57,430,248,448 bytes in both processes.
 
-Preparing the matrix took 14.44 and 14.29 ms after 42.69 and 31.35 ms of compilation. The preparation
-alone costs roughly two calls' worth of savings, or four to five calls including its compilation,
-assuming no extra step compilation. The median gain was **12.4% and 12.7%**. Both prepared series met
+Preparing the matrix took 14.44 and 14.29 ms after 42.69 and 31.35 ms of compilation. The measured
+savings would cover preparation in two calls, or four to five calls including its compilation, assuming
+no extra step compilation. The median gain was **12.4% and 12.7%**. Both prepared series met
 100 ms p95 and exactly matched ordinary logits and state. The first process's ordinary and prepared
 logits had 0.1284 maximum absolute error and 0.0052 total variation against full-sequence evaluation,
 with matching greedy tokens. Sixteen samples put p95 at the maximum. Two runs on one prefix cannot
 establish a serving latency distribution or general numerical agreement.
+
+#### Packed controls
+
+Six separate, unprofiled processes measured the small 12-visit checkpoint with dense routing. Each
+cell shows ordinary and prepared p95 in ms. Reversing the order changes which program runs first.
+
+| Rows × slots | Prefix lengths | Shared | Forward p95 | Reverse p95 | Full-sequence greedy matches |
+|--------------|----------------|-------:|------------:|------------:|-----------------------------:|
+| 4 × 16       | 0, 1, 7, 15    |      0 |   3.46/5.07 |   4.75/4.54 |                          3/4 |
+| 4 × 64       | 4, 7, 31, 63   |      4 |   4.69/4.24 |   5.18/4.59 |                          1/4 |
+| 8 × 64       | All 63         |      3 |   4.82/5.06 |   5.15/4.72 |                          4/8 |
+
+All six prepared series matched ordinary logits and state and finished within 250 ms p95. In forward
+order, the first and third profiles regressed by 46.5% and 5.1% respectively. Neither regression
+repeated in reverse order. This fails the 5% limit without establishing a stable slowdown. Keep the
+prepared matrix as a **single-row candidate**. A profile-specific comparison needs longer series on
+representative contexts and a separate check of incremental versus full-sequence quality.
+
+The empty-prefix, three-token and 127-token controls also matched ordinary with prepared weights.
+The original direct projections changed the returned state in each. In a separate three-token trace, ordinary
+and prepared each launched 510 kernels and copied 6,352 bytes device to device per step. Direct gate
+and up launched 518 kernels, including 12 custom calls. Direct through down launched 542, including 24
+custom calls. No host transfer occurred in those intervals.
+
+#### Matching the ordinary gate and up projection
+
+The ordinary one-row BF16 step is the reference. The
+[focused comparison](crates/ryft-experiments/README.md#comparing-projections) uses `--compare-gate-up`
+in place of `--compare-projections`. It leaves the grouped down projection and vocabulary unchanged.
+Every logit bit, prefix and returned cache byte must match. It also checks
+repeatability, finite state, lengths, greedy choice and prefix preservation after cancellation.
+
+On this Spark, XLA selected cuBLASLt algorithm 13 with custom option 75 for each of Mini's 48
+gate and up products. Each multiplies a BF16 matrix with 18,432 rows and 2,304 columns by a single
+vector. To distinguish different addition orders, put +2³⁰ and −2³⁰ in two columns and a unit in
+a third. In F32 the unit survives when the large terms cancel first.
+Moving the unit across the row for 252 pairs of columns identified a compatible order. Each of
+32 partial sums accumulates every 32nd product in increasing column order. Pair partials at distances
+16, 8, 4, 2 and 1, then convert to BF16. Each two-element reduction fixes one addition.
+
+For the tiny and reduced profiles XLA fused the multiply and reduction. It rounded individual
+products to BF16, then accumulated groups of two or four adjacent products from left to right in
+F32. Copying just the product precision matched a reduced decode step but failed 437 cancellation
+rows in an earlier probe. The [kernel](crates/ryft-experiments/src/inkling2_decode/experts.rs)
+now specializes on the number of selected experts, output rows and input columns. Other shapes and
+the grouped projection retain the original schedule.
+
+On Mini, four rows per block and four consecutive loads per iteration preserved the addition order
+and improved on the first exact kernel. A separate Nsight Systems run measured **379.66 µs** for
+the direct kernel against **1,020.61 µs** for the gather through the ordinary product, using the median
+of 32 alternating pairs. The direct kernel used 4,608 blocks of 128 threads, 36 registers per thread,
+no shared or local memory and zero executable temporary bytes. The ordinary executable needed
+118,489,344 temporary bytes. The reduced projection took 2.42 µs direct versus 1.17 µs ordinary.
+
+The isolated unprofiled run, the trace and a separate resource run each matched all 36,864 Mini
+and 2,048 reduced BF16 outputs across two runtime route sets. Half the rows test cancellation and
+half use dense products with mixed signs and exponents. One earlier run overlapping other GPU work
+differed on 5,344 Mini cancellation rows and zero dense rows. That run lacked an algorithm dump.
+Of the eight cuBLASLt candidates tested separately, algorithm 21 with tile 11 reproduced the count
+and first differing row. A different choice of ordinary algorithm can therefore invalidate a match.
+Capturing and replaying the isolated XLA autotuning result preserved algorithm 13, option 75 and
+passed the strict check in a fresh process.
+
+The tiny model matched every logit and state byte for prefix lengths 0, 3 and 127. The reduced
+48-visit model also matched at length 1. These controls ran during checkpoint import. Use the
+isolated projection timings for the small shapes and the separate resident series for Mini.
+
+The tuned Mini comparison used two fresh processes, one prefix token, capacity eight and 16 resident
+calls per variant. Each built its own prefix and checked all 200,058 F32 logits against the ordinary
+step. Neither run prepared the vocabulary or ran the separate full-sequence diagnostic. Both optimized
+programs replaced all 48 gate and up gathers with 48 direct calls. No other GPU experiment overlapped
+the resident measurements.
+
+| First variant | Ordinary p50/p95 (ms) | Direct p50/p95 (ms) | Median gain | Differing logits | Differing cache bytes |
+|---------------|----------------------:|--------------------:|------------:|-----------------:|----------------------:|
+| Ordinary      |         100.32/102.87 |         71.18/73.51 |      29.05% |                0 |                     0 |
+| Direct        |         100.71/103.37 |         71.49/73.05 |      29.01% |                0 |                     0 |
+
+Both runs passed the 10% median and 100 ms p95 screens. The greedy token matched and cancellation
+preserved the prefix. The direct step took 40.30 and 38.09 s to compile versus 29.87 and 34.05 s
+for ordinary. These resident timings exclude compilation. The agreement applies to the measured
+checkpoint, input and compiled algorithms. Repeat the checks before reusing the profile elsewhere.
 
 #### Paged attention and output projection
 
@@ -670,7 +756,7 @@ and hardware. A different region would need its own comparison.
   lowering, target, options, schedule, ABI and execution requirements in the appropriate configuration keys.
 - **Staging.** [XLA](crates/ryft-xla/src/kernels/mod.rs) retains the body until lowering to a custom call.
   Keep the reference for fallback, transformations and diagnostics. Supply explicit
-  [derivative rules](crates/ryft-xla/src/kernels/rules.rs) or a supported pure fallback where needed. Reject
+  [projected composites](crates/ryft-core/src/operations/composites/projections.rs) or a pure fallback. Reject
   unsupported transformations. A serving specialization need not supply its own training implementation.
 - **Execution.** Put both ends of a tile dependency in the same region when overlap requires it. XLA sees
   only declared effects, aliases and dependencies at its boundary. Host-launched binaries cannot be joined into
@@ -789,15 +875,17 @@ inter-worker dependencies. Keep the following requirements for reopening this st
 - [x] Check rounding, transforms on the ordinary path, numerical quality, state aliases, temporary storage,
       code size, startup, logical reads, resource limits and cancellation latency. Use the Stage 0 counter
       follow-up for physical bandwidth and stalls. Preserve the measurements of rejected candidates.
-- [x] Apply the stop rule. Keep the ordinary decode step as the publication boundary. The projection
-      experiments provide no basis to extend through residuals, normalization, loop control, whole blocks
-      or more layers. Reopen that work only after a smaller specialization passes the full step gates.
+- [x] Match the ordinary gate and up reduction on the Spark. Require exact projection bits in the
+      isolated tests and exact logits and cache bytes in both execution orders of the Mini step.
+- [x] Apply the stop rule. Keep the decode step as the publication boundary. Qualify this projection
+      before extending through residuals, normalization, loop control, whole blocks or more layers.
       Keeping workers alive across steps would require separate admission, backpressure and shutdown rules.
 
-**Decision.** Stop here. The direct expert path fails the state check. Repeating attention for each
-projection tile loses the smaller decomposition's advantage. Neither qualifies for Stage 4. A future
-expert kernel must reproduce the numerical behavior of the chosen reference across routing decisions
-and cache updates, then repeat both timing orders.
+**Decision.** Take the direct gate and up projection forward for profile qualification on one-row
+Mini. Record the ordinary algorithm with the device and software versions, recheck exactness when
+any changes and measure more contexts and routing decisions before enabling it in serving. Keep
+the ordinary down projection. Repeating attention for each projection tile still loses the smaller
+decomposition's advantage.
 
 ### Stage 4 — deploy by profile and qualify replay independently
 
@@ -1158,11 +1246,11 @@ module boundaries are provisional, especially in later stages. Each letter ident
 | `ryft-xla/src/kernels/mod.rs`                         | Existing | D H L N–P         |   135 |   265 |   75 |   475 |
 | `ryft-xla/src/kernels/outlining.rs`                   | New      | P                 |   385 |   730 |  120 | 1,235 |
 | `ryft-xla/src/kernels/peers.rs`                       | New      | O                 |   215 |   375 |   75 |   665 |
-| `ryft-xla/src/kernels/rules.rs`                       | Existing | D J K P           |   105 |   515 |   40 |   660 |
 | `ryft-xla/src/kernels/staging.rs`                     | Existing | D J K P           |   250 |   580 |   75 |   905 |
 | `ryft-xla/src/kernels/tuning.rs`                      | Existing | F K–M             |   205 |   445 |   70 |   720 |
 | `ryft-xla/src/lib.rs`                                 | Existing | N–P               |    15 |     0 |   15 |    30 |
 | `ryft-xla/src/lowering/programs.rs`                   | Existing | C D N             |    95 |   355 |   35 |   485 |
+| `ryft-xla/src/operations/composites.rs`               | Existing | D J K P           |   105 |   515 |   40 |   660 |
 | `ryft-xla/src/sessions/runtimes.rs`                   | Existing | C N O             |   250 |   515 |   85 |   850 |
 
 </details>

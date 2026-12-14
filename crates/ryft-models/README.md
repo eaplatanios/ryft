@@ -1,12 +1,7 @@
 <h1 align="center">
-  <picture>
-    <source
-      media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models-wordmark-dark.svg">
-    <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models-wordmark.svg"
-      alt="ryft-models" width="469">
-  </picture>
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models-wordmark.svg"
+    alt="ryft-models" width="469">
 </h1>
 
 <p align="center">

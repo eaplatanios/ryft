@@ -1,12 +1,7 @@
 <h1 align="center">
-  <picture>
-    <source
-      media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys-wordmark-dark.svg">
-    <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys-wordmark.svg"
-      alt="ryft-xla-sys" width="460">
-  </picture>
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys-wordmark.svg"
+    alt="ryft-xla-sys" width="460">
 </h1>
 
 `ryft-xla-sys` connects Rust to the native [XLA](https://openxla.org/xla) compiler and runtime. It provides the

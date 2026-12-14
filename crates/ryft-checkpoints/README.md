@@ -1,12 +1,7 @@
 <h1 align="center">
-  <picture>
-    <source
-      media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints-wordmark-dark.svg">
-    <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints-wordmark.svg"
-      alt="ryft-checkpoints" width="626">
-  </picture>
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints-wordmark.svg"
+    alt="ryft-checkpoints" width="626">
 </h1>
 
 <p align="center">

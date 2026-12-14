@@ -1,12 +1,7 @@
 <h1 align="center">
-  <picture>
-    <source
-      media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt-wordmark-dark.svg">
-    <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt-wordmark.svg"
-      alt="ryft-pjrt" width="361">
-  </picture>
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt-wordmark.svg"
+    alt="ryft-pjrt" width="361">
 </h1>
 
 `ryft-pjrt` lets you compile a program for a device, supply its inputs, and run it from Rust.

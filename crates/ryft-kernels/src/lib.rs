@@ -85,11 +85,11 @@
 //! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
 //! execute a definition while retaining its signature checks.
 //!
-//! A [`projected_composite`](ryft_core::projected_composite) can supply derivative or batching rules for the
-//! ordinary callable. When staging into `ryft-xla`, `stage_kernel` in the `kernels` module of `ryft-xla` also
-//! accepts an explicit [`KernelDefinition`] directly, and `stage_kernel_with_jvp`, `stage_kernel_with_vjp`,
-//! `stage_kernel_with_rules`, and `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback
-//! program, because kernel calls have no implicit differentiation rule.
+//! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
+//! When staging into `ryft-xla`, `stage_kernel` in the `kernels` module of `ryft-xla` also accepts an explicit
+//! [`KernelDefinition`] directly, and `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`,
+//! and `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback program, because kernel calls
+//! have no implicit differentiation rule.
 //!
 //! This crate does not re-export the `#[kernel]` macro, which is `ryft_macros::kernel` and is also available as
 //! `ryft::kernel` through the facade. The code that it generates names this crate through the `ryft` facade path

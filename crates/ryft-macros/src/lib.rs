@@ -239,9 +239,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// returns the same single value or tuple as the ordinary call. It owns the expected types and can outlive the argument
 /// borrows.
 ///
-/// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in
-/// `ryft::projected_composite`. An ordinary call has no implicit derivative. A symbolic grid or an explicit operation
-/// family still generates only `definition`.
+/// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in `ryft::composite`.
+/// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family still generates only
+/// `definition`.
 ///
 /// # Signatures
 ///

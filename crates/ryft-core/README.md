@@ -1,12 +1,7 @@
 <h1 align="center">
-  <picture>
-    <source
-      media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core-wordmark-dark.svg">
-    <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core-wordmark.svg"
-      alt="ryft-core" width="388">
-  </picture>
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core-wordmark.svg"
+    alt="ryft-core" width="388">
 </h1>
 
 `ryft-core` lets you write a numerical function in Rust and change how it runs. You can evaluate it on arrays, record
@@ -202,7 +197,9 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 
 - The [XLA example][xla-example] compiles `energy` for a device and shows which recordings can share the compiled code.
 - The [custom derivative examples][composites] use `composite` to give a function its own derivative rule while keeping
-  the original calculation.
+  the original calculation. Annotate the primal input with the tracer type to select the builder. For example,
+  `composite(|x: ArrayTracer| square(&x))` lets the primal and its rules work with projected XLA arrays while
+  keeping the native kernel in the enclosing operation family. See the [kernel example][kernel-example].
 - The [multilayer perceptron][mlp] differentiates a model while keeping training data fixed, then uses the gradients
   to update its parameters.
 
@@ -217,6 +214,7 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 [contexts]: https://docs.rs/crate/ryft-core/latest/source/src/contexts.rs
 [differentiation]: https://docs.rs/crate/ryft-core/latest/source/src/differentiation/mod.rs
 [interpretation]: https://docs.rs/crate/ryft-core/latest/source/src/interpretation.rs
+[kernel-example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
 [operation]: https://docs.rs/crate/ryft-core/latest/source/src/programs/operations.rs
 [operations]: https://docs.rs/crate/ryft-core/latest/source/src/operations/mod.rs

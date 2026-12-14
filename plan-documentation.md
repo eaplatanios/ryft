@@ -90,7 +90,7 @@ task, such as inspecting one operation, choose a more representative example.
 
 | Order | What to write | What a reviewer checks |
 |---|---|---|
-| Wordmark and opening | Retain the centered theme-aware `<picture>`, meaningful alt text and existing proportions. Explain what the reader can do, what Ryft does for them and what they need. | The first paragraph stands on its own with images disabled. Any warning affects the task at hand. |
+| Wordmark and opening | Keep the centered wordmark, meaningful alt text and existing proportions. Explain what the reader can do, what Ryft does for them and what they need. | The first paragraph stands on its own with images disabled. Any warning affects the task at hand. |
 | `## Example` | Name a concrete problem. State the exact dependencies, feature choices and prerequisites. Give one complete program with a visible result or assertion. | A new consumer can paste the example into `src/main.rs` and run it. A hardware requirement is visible before the code. |
 | Immediately after the code | Explain the surprising call, return value or annotation in the example's own names. | The reader can identify what they supplied and what Ryft produced. |
 | `## How … Works` | Follow the same input through the relevant abstractions. Explain who owns each resource, how the pieces compose and what the next layer receives. | Each new term answers a question raised by the program. The reader can predict what changes when one input, operation or configuration changes. |
@@ -910,8 +910,8 @@ when regeneration clears it.
   archive's normalized manifest, README, licenses and `NOTICE`. Confirm that the facade's `../../README.md`
   is present at the normalized path. Compare packaged README text with its source. Follow the
   [README link guidelines](.agents/documentation-guidelines.md#readme-files) and check the rendered links against
-  the destination packages' headings, their archived source files and public repository revisions. Verify the
-  `<picture>` sources, pinned image URLs, examples and license links on GitHub and the registry.
+  the destination packages' headings, their archived source files and public repository revisions. Check that
+  the logos render in both themes and verify examples and license links on GitHub and the registry.
 - Packaging proves file inclusion. Also build the unpacked crates and run their consumer recipes against a
   staged registry or the actual released dependencies. Check install order, coordinated version requirements,
   public docs.rs builds and the published package links. Never claim a successful release from a local

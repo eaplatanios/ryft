@@ -61,7 +61,7 @@ pub struct ProjectedComposite<
     TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
 {
     /// Composite whose closures lift their outputs back into the enclosing operation family.
-    function: Composite<V, O, Input, Output, Jvp, Vjp, Batching>,
+    composite: Composite<V, O, Input, Output, Jvp, Vjp, Batching>,
 
     /// Member type used at the call boundary.
     marker: PhantomData<fn() -> T>,
@@ -75,8 +75,8 @@ where
     Output: Parameterized<CustomRuleTracer<V, O>>,
 {
     /// Wraps a composite whose callbacks already perform their own projections.
-    fn new(function: Composite<V, O, Input, Output, Jvp, Vjp, Batching>) -> Self {
-        Self { function, marker: PhantomData }
+    fn new(composite: Composite<V, O, Input, Output, Jvp, Vjp, Batching>) -> Self {
+        Self { composite, marker: PhantomData }
     }
 
     /// Configures a named composite. Its signature rule uses the enclosing family's types, just like
@@ -90,7 +90,7 @@ where
         Output::Family: ParameterizedFamily<V::Type>,
         Output::To<V::Type>: Parameterized<V::Type, Family = Output::Family, To<CustomRuleTracer<V, O>> = Output>,
     {
-        Self::new(self.function.with_named_composite(key, output_types))
+        Self::new(self.composite.with_named_composite(key, output_types))
     }
 
     /// Selects a named composite key per input structure as in [`Composite::with_named_composite_per_structure`].
@@ -104,19 +104,19 @@ where
         Output::Family: ParameterizedFamily<V::Type>,
         Output::To<V::Type>: Parameterized<V::Type, Family = Output::Family, To<CustomRuleTracer<V, O>> = Output>,
     {
-        Self::new(self.function.with_named_composite_per_structure(key, output_types))
+        Self::new(self.composite.with_named_composite_per_structure(key, output_types))
     }
 
     /// Excludes the leading `count` leaves from differentiation as in [`Composite::with_non_differentiated_count`].
     #[inline]
     pub fn with_non_differentiated_count(self, count: usize) -> Self {
-        Self::new(self.function.with_non_differentiated_count(count))
+        Self::new(self.composite.with_non_differentiated_count(count))
     }
 
     /// Sets the name used in diagnostics and traces.
     #[inline]
     pub fn with_name(self, name: impl Into<Cow<'static, str>>) -> Self {
-        Self::new(self.function.with_name(name))
+        Self::new(self.composite.with_name(name))
     }
 
     /// Declares the named axes available to the rules as in [`Composite::with_rule_axes`].
@@ -126,20 +126,20 @@ where
         V::Type: Eq + Hash,
         O: CollectiveOperation,
     {
-        Self::new(self.function.with_rule_axes(axis_names))
+        Self::new(self.composite.with_rule_axes(axis_names))
     }
 
     /// Returns the underlying [`Composite`] for calls on full values, including eager values whose members
     /// contain their own data instead of holding a [`ProjectedValue`] view.
     #[inline]
-    pub fn as_composite(&self) -> &Composite<V, O, Input, Output, Jvp, Vjp, Batching> {
-        &self.function
+    pub fn composite(&self) -> &Composite<V, O, Input, Output, Jvp, Vjp, Batching> {
+        &self.composite
     }
 
     /// Returns the declared rule axes.
     #[inline]
     pub fn rule_axes(&self) -> Option<&[String]> {
-        self.function.rule_axes()
+        self.composite.rule_axes()
     }
 
     /// Calls this composite on projected values in the caller's enclosing context.
@@ -173,7 +173,7 @@ where
             + CompositeVjp<Vjp, CustomRuleTracer<V, O>, Input, Output>
             + CompositeBatching<Batching, CustomRuleTracer<V, O>, Input, Output>,
     {
-        let outputs = self.function.call::<A, _, C>(lift(input)?)?;
+        let outputs = self.composite.call::<A, _, C>(lift(input)?)?;
         project::<T, A, _>(outputs.parameter_structure(), outputs.into_parameters())
     }
 }
@@ -200,7 +200,7 @@ where
         + Send
         + Sync,
     ) -> ProjectedComposite<T, V, O, Input, Output, ExplicitJvp<Input, Output>, Vjp, Batching> {
-        ProjectedComposite::new(self.function.with_jvp(move |x, dx| {
+        ProjectedComposite::new(self.composite.with_jvp(move |x, dx| {
             let (y, dy) = jvp(x.project_parameters::<T>()?, dx.project_parameters::<T>()?)?;
             Ok((lift(y)?, lift(dy)?))
         }))
@@ -209,7 +209,7 @@ where
     /// Derives the JVP from the primal using [`Composite::with_jvp_from_primal`].
     #[inline]
     pub fn with_jvp_from_primal(self) -> ProjectedComposite<T, V, O, Input, Output, JvpFromPrimal, Vjp, Batching> {
-        ProjectedComposite::new(self.function.with_jvp_from_primal())
+        ProjectedComposite::new(self.composite.with_jvp_from_primal())
     }
 
     /// Applies a [symbolic-zero JVP](Composite::with_symbolic_zero_jvp) without materializing missing tangents.
@@ -240,7 +240,7 @@ where
                 To<MaybeZero<CustomRuleTracer<V, O>>> = Output::To<MaybeZero<CustomRuleTracer<V, O>>>,
             >,
     {
-        ProjectedComposite::new(self.function.with_symbolic_zero_jvp(move |x, dx| {
+        ProjectedComposite::new(self.composite.with_symbolic_zero_jvp(move |x, dx| {
             let (y, dy) = jvp(x.project_parameters::<T>()?, dx.try_map_parameters(project_zero::<T, V, O>)?)?;
             Ok((lift(y)?, dy.try_map_parameters(lift_zero::<T, V, O>)?))
         }))
@@ -284,7 +284,7 @@ where
             + Send
             + Sync,
     {
-        ProjectedComposite::new(self.function.with_vjp(
+        ProjectedComposite::new(self.composite.with_vjp(
             move |x| {
                 let (y, residual) = forward(x.project_parameters::<T>()?)?;
                 Ok((lift(y)?, lift(residual)?))
@@ -340,7 +340,7 @@ where
             + Sync,
         for<'t> &'t T: TryFrom<&'t V::Type, Error = TypeError>,
     {
-        ProjectedComposite::new(self.function.with_symbolic_zero_vjp(
+        ProjectedComposite::new(self.composite.with_symbolic_zero_vjp(
             move |x| {
                 let (y, residual) = forward(x.project_parameters::<T>()?)?;
                 Ok((lift(y)?, lift(residual)?))
@@ -393,7 +393,7 @@ where
             + Send
             + Sync,
     {
-        ProjectedComposite::new(self.function.with_accumulating_vjp(
+        ProjectedComposite::new(self.composite.with_accumulating_vjp(
             move |x| {
                 let (y, residual) = forward(x.project_parameters::<T>()?)?;
                 Ok((lift(y)?, lift(residual)?))
@@ -417,7 +417,7 @@ where
     /// Defers the forward rule to the backward pass.
     #[inline]
     pub fn with_deferred_forward(self) -> Self {
-        Self::new(self.function.with_deferred_forward())
+        Self::new(self.composite.with_deferred_forward())
     }
 }
 
@@ -433,7 +433,7 @@ where
     /// Defers the forward rule to the backward pass.
     #[inline]
     pub fn with_deferred_forward(self) -> Self {
-        Self::new(self.function.with_deferred_forward())
+        Self::new(self.composite.with_deferred_forward())
     }
 }
 
@@ -449,7 +449,7 @@ where
     /// Defers the forward rule to the backward pass.
     #[inline]
     pub fn with_deferred_forward(self) -> Self {
-        Self::new(self.function.with_deferred_forward())
+        Self::new(self.composite.with_deferred_forward())
     }
 }
 
@@ -480,7 +480,7 @@ where
         Input::Family: ParameterizedFamily<BatchAxis>,
         Output::Family: ParameterizedFamily<BatchAxis>,
     {
-        ProjectedComposite::new(self.function.with_batching(move |x, axes, extent| {
+        ProjectedComposite::new(self.composite.with_batching(move |x, axes, extent| {
             let (y, axes) = rule(x.project_parameters::<T>()?, axes, extent)?;
             Ok((lift(y)?, axes))
         }))
@@ -503,7 +503,7 @@ where
         Input::Family: ParameterizedFamily<BatchAxis>,
         Output::Family: ParameterizedFamily<BatchAxis>,
     {
-        ProjectedComposite::new(self.function.with_broadcast_sensitive_batching(move |x, axes, extent| {
+        ProjectedComposite::new(self.composite.with_broadcast_sensitive_batching(move |x, axes, extent| {
             let (y, axes) = rule(x.project_parameters::<T>()?, axes, extent)?;
             Ok((lift(y)?, axes))
         }))
@@ -512,13 +512,13 @@ where
     /// Batches the primal one item at a time as in [`Composite::with_sequential_batching`].
     #[inline]
     pub fn with_sequential_batching(self) -> ProjectedComposite<T, V, O, Input, Output, Jvp, Vjp, SequentialBatching> {
-        ProjectedComposite::new(self.function.with_sequential_batching())
+        ProjectedComposite::new(self.composite.with_sequential_batching())
     }
 
     /// Declares the axes of a structurally batched call as in [`Composite::with_batched_output_axes`].
     #[inline]
     pub fn with_batched_output_axes(self, axes: Vec<BatchAxis>) -> Self {
-        Self::new(self.function.with_batched_output_axes(axes))
+        Self::new(self.composite.with_batched_output_axes(axes))
     }
 }
 
@@ -690,6 +690,7 @@ where
 
 /// Checks the member metadata before discarding the view. A manually constructed view can report a type
 /// different from the one on the underlying value.
+#[inline]
 fn lift_value<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>>(
     value: ProjectedValue<T, V>,
 ) -> Result<V, ProgramError> {
@@ -700,6 +701,7 @@ fn lift_value<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>>(
 }
 
 /// Lifts a projected tree without changing its structure or the identity of any value.
+#[inline]
 fn lift<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>, Input>(
     input: Input,
 ) -> Result<Input::To<V>, ProgramError>
@@ -710,6 +712,7 @@ where
 }
 
 /// Projects the type of a structural zero and the value of a present tangent.
+#[inline]
 fn project_zero<T: Type, V: Value, O: Operation<Type = V::Type>>(
     value: MaybeZero<CustomRuleTracer<V, O>>,
 ) -> Result<MaybeZero<Member<T, V, O>>, ProgramError>
@@ -721,6 +724,7 @@ where
 }
 
 /// Lifts a structural zero without constructing a constant.
+#[inline]
 fn lift_zero<T: Type, V: Value, O: Operation<Type = V::Type>>(
     value: MaybeZero<Member<T, V, O>>,
 ) -> Result<MaybeZero<CustomRuleTracer<V, O>>, ProgramError>
@@ -736,6 +740,7 @@ where
 }
 
 /// Rebuilds a projected tree in parameter order, including the results returned to the caller.
+#[inline]
 fn project<
     T: Type,
     V: ValueProjection<T, Projected = ProjectedValue<T, V>>,
@@ -748,6 +753,7 @@ fn project<
 }
 
 /// Checks the projected metadata and keeps the program's flat value order.
+#[inline]
 fn flatten<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>>(
     values: impl Parameterized<ProjectedValue<T, V>>,
 ) -> Result<Vec<V>, ProgramError> {
@@ -827,9 +833,9 @@ mod tests {
     }
 
     #[test]
-    fn test_projected_composite_as_composite() {
+    fn test_projected_composite_composite() {
         let function = composite(|x: ArrayTracer| Ok(x.clone() * x));
-        assert_eq!(function.as_composite().call(scalar(3.0)), Ok(scalar(9.0)));
+        assert_eq!(function.composite().call(scalar(3.0)), Ok(scalar(9.0)));
     }
 
     #[test]
@@ -891,7 +897,7 @@ mod tests {
             .with_non_differentiated_count(1);
         let r#type = scalar(0.0).r#type().into_owned();
         let (_, program) =
-            TestContext::trace(|inputs| function.as_composite().call(inputs), (r#type.clone(), r#type)).unwrap();
+            TestContext::trace(|inputs| function.composite().call(inputs), (r#type.clone(), r#type)).unwrap();
         let jvp = program.into_flat_program().jvp_with_respect_to(&[1]).unwrap();
         assert_eq!(jvp.interpret(vec![scalar(2.0), scalar(3.0), scalar(4.0)]), Ok(vec![scalar(6.0), scalar(8.0)]));
     }
@@ -1004,7 +1010,7 @@ mod tests {
                 Ok((x + y, dx))
             });
         let (_, program) = TestContext::trace(
-            |inputs| function.as_composite().call(inputs),
+            |inputs| function.composite().call(inputs),
             (
                 ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
                 ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
@@ -1019,7 +1025,7 @@ mod tests {
     fn test_projected_composite_with_vjp() {
         let function = composite(|x: ArrayTracer| Ok(x.clone() * x))
             .with_vjp(|x| Ok((x.clone() * x.clone(), (vec![x], ()))), |(mut xs, ()), dy| Ok(xs.remove(0) * dy));
-        let (value, pullback) = differentiate_at(scalar(3.0)).vjp(|x| function.as_composite().call(x)).unwrap();
+        let (value, pullback) = differentiate_at(scalar(3.0)).vjp(|x| function.composite().call(x)).unwrap();
         assert_eq!(value, scalar(9.0));
         assert_eq!(pullback.apply(scalar(2.0)), Ok(MaybeZero::Value(scalar(6.0))));
     }
@@ -1035,7 +1041,7 @@ mod tests {
                 },
             )
             .with_deferred_forward();
-        let (_, pullback) = differentiate_at(scalar(3.0)).vjp(|x| Ok(function.as_composite().call(x)?.0)).unwrap();
+        let (_, pullback) = differentiate_at(scalar(3.0)).vjp(|x| Ok(function.composite().call(x)?.0)).unwrap();
         assert_eq!(pullback.apply(scalar(2.0)), Ok(MaybeZero::Value(scalar(2.0))));
     }
 
@@ -1052,7 +1058,7 @@ mod tests {
                 },
             )
             .with_deferred_forward();
-        let (_, pullback) = differentiate_at(scalar(3.0)).vjp(|x| function.as_composite().call(x)).unwrap();
+        let (_, pullback) = differentiate_at(scalar(3.0)).vjp(|x| function.composite().call(x)).unwrap();
         assert_eq!(pullback.apply(scalar(2.0)), Ok(MaybeZero::Value(scalar(4.0))));
     }
 
@@ -1061,7 +1067,7 @@ mod tests {
         let function = composite(|x: ArrayTracer| Ok(x))
             .with_vjp(|x| Ok((x, ())), |(), dy| Ok(dy.clone() + dy))
             .with_deferred_forward();
-        let (_, pullback) = differentiate_at(scalar(3.0)).vjp(|x| function.as_composite().call(x)).unwrap();
+        let (_, pullback) = differentiate_at(scalar(3.0)).vjp(|x| function.composite().call(x)).unwrap();
         assert_eq!(pullback.apply(scalar(2.0)), Ok(MaybeZero::Value(scalar(4.0))));
     }
 
@@ -1189,7 +1195,7 @@ mod tests {
             .with_batched_output_axes(vec![BatchAxis::new(0), BatchAxis::replicated()]);
         let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
         let (_, program) =
-            TestContext::trace(|inputs| function.as_composite().call(inputs), (scalar.clone(), scalar)).unwrap();
+            TestContext::trace(|inputs| function.composite().call(inputs), (scalar.clone(), scalar)).unwrap();
         let (_, axes) = program
             .into_flat_program()
             .batched_with_threaded_extent(

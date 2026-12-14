@@ -1,16 +1,18 @@
 //! Matches ordinary gather and dot against direct expert projections on resident, sorted routes.
 //!
-//! For a dedicated CUDA run, set `RYFT_INKLING2_COMPARE_PROJECTIONS=1`, configure `RYFT_CUTILE_TILEIRAS`
-//! and disable command buffers with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`. Run only
-//! `test_projections_on_cuda` with `--nocapture`. Each shape emits one JSON record in execution order.
+//! For a dedicated CUDA run, configure `RYFT_CUTILE_TILEIRAS`
+//! and disable command buffers with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`. Run
+//! `test_projections_on_cuda` with `RYFT_INKLING2_COMPARE_PROJECTIONS=1` for the integer controls or
+//! `test_gate_up_on_cuda` with `RYFT_INKLING2_COMPARE_GATE_UP=1` for the rounding probes,
+//! each in isolation with `--nocapture`. Each shape emits one JSON record in execution order.
 
 use std::error::Error;
 use std::time::Instant;
 
 use pretty_assertions::assert_eq;
 use ryft_core::{
-    Add, Array as HostArray, ArrayType, Compare, ConvertElementType, DataType, FillLike, Iota, MeshAxis, MeshAxisType,
-    ProgramError, Reduce, Rem, Reshape, Sub, Typed, Value, bf16,
+    Add, Array as HostArray, ArrayType, Compare, ConvertElementType, DataType, Div, FillLike, Iota, MeshAxis,
+    MeshAxisType, Mul, ProgramError, Reduce, Rem, Reshape, Select, Sub, Typed, Value, bf16,
 };
 use ryft_cuda::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
 use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
@@ -21,6 +23,14 @@ use ryft_xla::{
 use serde_json::json;
 
 use super::{DirectExpertProjector, binding};
+
+/// Shared and grouped integer controls and the separate shared projection rounding test.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Fixture {
+    Shared,
+    Grouped,
+    GateUp,
+}
 
 /// The ordinary GPU dot can round products to BF16 before reducing them. Keep every product
 /// representable even with that lowering. A prime period distinguishes successive matrix rows.
@@ -37,6 +47,82 @@ fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayComp
         .sub(&seed.fill_like(PERIOD / 2)?)?
         .convert_element_type(DataType::BF16)?
         .reshape(shape)
+}
+
+/// Even rows have three terms whose sum depends on the order of F32 additions. Rotate their
+/// positions through the columns whose activation is one, skipping every fourth column. Vary the
+/// spacing in powers of two so that the three terms can fall in one, two or three accumulator lanes.
+/// Odd rows have mixed signs, fractional products and a wider range of exponents on alternate pairs.
+fn gate_up_weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayCompilationTracer, ProgramError> {
+    let [experts, rows, depth] = shape;
+    let domain = seed.domain();
+    let row = domain.iota(&ArrayType::new_static(DataType::I32, [experts * rows, 1]), 0)?;
+    let column = domain.iota(&ArrayType::new_static(DataType::I32, [1, depth]), 1)?;
+    let scalar = |value: i32| seed.fill_like(value);
+    let pair = row.div(&scalar(2)?)?;
+    let start = pair.mul(&scalar(103)?)?.add(seed)?;
+    let index = start.rem(&scalar((3 * depth / 4) as i32)?)?;
+    let first = index.add(&index.div(&scalar(3)?)?)?;
+    let choices = depth.ilog2() as i32 - 3;
+    let choice = pair.rem(&scalar(choices)?)?;
+    let mut step = scalar(4)?;
+    for i in 1..choices {
+        step = choice.equal(&scalar(i)?)?.select(&scalar(4 << i)?, &step)?;
+    }
+    let term = |multiple, value| {
+        let target = first.add(&step.mul(&scalar(multiple)?)?)?.rem(&scalar(depth as i32)?)?;
+        column.equal(&target)?.select(&scalar(value)?, &scalar(0)?)
+    };
+    // Alternate which of the last two terms cancels the first so both outcomes occur even
+    // when each lane processes a contiguous group of products.
+    let swap = pair.div(&scalar(choices)?)?.rem(&scalar(2)?)?.equal(&scalar(1)?)?;
+    let second = swap.select(&term(1, 1)?, &term(1, -(1 << 30))?)?;
+    let third = swap.select(&term(2, -(1 << 30))?, &term(2, 1)?)?;
+    let sparse = term(0, 1 << 30)?.add(&second)?.add(&third)?;
+    let dense = column.mul(&column.add(&pair)?)?.add(&start)?.rem(&scalar(509)?)?.sub(&scalar(254)?)?;
+    let scale = column.rem(&scalar(7)?)?.equal(&scalar(0)?)?.select(&scalar(1 << 14)?, &scalar(1)?)?;
+    let dense = pair.rem(&scalar(2)?)?.equal(&scalar(0)?)?.select(&dense.mul(&scale)?, &dense)?;
+    row.rem(&scalar(2)?)?
+        .equal(&scalar(0)?)?
+        .select(&sparse, &dense)?
+        .convert_element_type(DataType::BF16)?
+        .reshape(shape)
+}
+
+/// Compares both routes to the ordinary projector bit for bit. Report each kind of row independently
+/// so a difference in the product precision cannot hide a difference in the addition order.
+fn gate_up_differences(
+    [ordinary, direct]: &[Vec<bf16>; 2],
+    indices: &[Vec<i32>; 2],
+    rows: usize,
+    report: &mut serde_json::Value,
+) -> usize {
+    let selected = indices[0].len();
+    assert_eq!(ordinary.len(), 2 * selected * rows);
+    assert_eq!(direct.len(), ordinary.len());
+    let mut total = 0;
+    for (parity, name) in ["triples", "dense"].into_iter().enumerate() {
+        let mut first = None;
+        let mut mismatches = 0;
+        for index in (parity..ordinary.len()).step_by(2) {
+            if ordinary[index].to_bits() != direct[index].to_bits() {
+                mismatches += 1;
+                first.get_or_insert_with(|| {
+                    let route = index / rows / selected;
+                    json!({
+                        "route": route,
+                        "expert": indices[route][index / rows % selected],
+                        "row": index % rows,
+                        "ordinary_bits": ordinary[index].to_bits(),
+                        "direct_bits": direct[index].to_bits(),
+                    })
+                });
+            }
+        }
+        report[name] = json!({"compared": ordinary.len() / 2, "mismatches": mismatches, "first": first});
+        total += mismatches;
+    }
+    total
 }
 
 /// Checks the output against an independent contraction of the routed rows. Every partial sum fits
@@ -70,9 +156,12 @@ fn check_output(
 fn compare(
     session: &Session,
     configuration: &Inkling2Configuration,
-    grouped: bool,
+    fixture: Fixture,
     cuda: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<usize, Box<dyn Error>> {
+    let grouped = fixture == Fixture::Grouped;
+    let sensitive = fixture == Fixture::GateUp;
+    let weights = if sensitive { gate_up_weights } else { weights };
     let experts = configuration.expert_count();
     let selected = configuration.experts_per_token();
     let hidden = configuration.hidden_size();
@@ -97,7 +186,13 @@ fn compare(
 
     let dimensions = if grouped { vec![1, selected, depth] } else { vec![1, depth] };
     let input = (0..dimensions.iter().product::<usize>())
-        .map(|i| bf16::from_f32((7 * i % 17) as f32 - 8.0))
+        .map(|i| {
+            if sensitive {
+                if i % 4 == 3 { bf16::from_f32((129 + 19 * i % 127) as f32 / 128.0) } else { bf16::ONE }
+            } else {
+                bf16::from_f32((7 * i % 17) as f32 - 8.0)
+            }
+        })
         .collect::<Vec<_>>();
     let activations = HostArray::from_elements(ArrayType::new_static(DataType::BF16, dimensions), &input)?;
     let resident = upload(&activations)?;
@@ -134,10 +229,21 @@ fn compare(
         });
         Ok::<_, Box<dyn Error>>((executable, report))
     };
+    let mut mismatches = 0;
+    let mut outputs = [Vec::new(), Vec::new()];
+    let mut check = |output: &Array, variant: usize, route: usize| {
+        if sensitive {
+            assert_eq!(output.r#type().static_dimensions(), Some(vec![1, selected, rows]));
+            outputs[variant].extend(output.copy_to_host()?.elements::<bf16>()?);
+            Ok(())
+        } else {
+            check_output(output, &input, &indices[route], shape)
+        }
+    };
     let (ordinary, ordinary_report) = compile(&FloatingExpertProjector::new(DataType::BF16), options.clone())?;
     assert!(ordinary.compiled_program().invocation().runtime_requirements().is_empty());
     let initial = ordinary.execute_async(session, arguments(0)).r#await()?;
-    check_output(&initial, &input, &indices[0], shape)?;
+    check(&initial, 0, 0)?;
     if cuda {
         let direct_options = options.clone().with_kernel_compiler_binding(binding(session.client())?);
         let (direct, direct_report) = compile(&DirectExpertProjector::new(true), direct_options)?;
@@ -146,7 +252,7 @@ fn compare(
             &[RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)],
         );
         let initial = direct.execute_async(session, arguments(0)).r#await()?;
-        check_output(&initial, &input, &indices[0], shape)?;
+        check(&initial, 1, 0)?;
 
         // The second and third output downloads bracket 4 warmup and 32 measured pairs. In each
         // eight-pair cycle both orders see both routes twice, once after a switch and once after a
@@ -169,25 +275,34 @@ fn compare(
                 }
             }
         }
-        for output in last {
-            check_output(&output.unwrap(), &input, &indices[1], shape)?;
+        for (variant, output) in last.into_iter().enumerate() {
+            check(&output.unwrap(), variant, 1)?;
         }
-        eprintln!(
-            "{}",
-            json!({
-                "shape": shape,
-                "grouped": grouped,
-                "routes": indices,
-                "selected_weight_bytes": selected * rows * depth * 2,
-                "ordinary": ordinary_report,
-                "direct": direct_report,
-                "ordinary_ns": times[0],
-                "direct_ns": times[1],
-            })
-        );
+        let mut report = json!({
+            "shape": shape,
+            "grouped": grouped,
+            "routes": indices,
+            "selected_weight_bytes": selected * rows * depth * 2,
+            "ordinary": ordinary_report,
+            "direct": direct_report,
+            "ordinary_ns": times[0],
+            "direct_ns": times[1],
+        });
+        if sensitive {
+            mismatches = gate_up_differences(&outputs, &indices, rows, &mut report);
+        }
+        eprintln!("{report}");
     } else {
         let output = ordinary.execute_async(session, arguments(1)).r#await()?;
-        check_output(&output, &input, &indices[1], shape)?;
+        check(&output, 0, 1)?;
+        if sensitive {
+            let mut triples = outputs[0].iter().step_by(2);
+            assert!(triples.all(|value| *value == bf16::ZERO || *value == bf16::ONE));
+            let dense = outputs[0].iter().skip(1).step_by(2);
+            assert!(dense.clone().all(|value| value.is_finite()));
+            assert!(dense.clone().any(|value| *value < bf16::ZERO));
+            assert!(dense.clone().any(|value| *value > bf16::ZERO));
+        }
     }
 
     assert_eq!(resident.copy_to_host_bytes()?, activations.logical_bytes());
@@ -208,21 +323,15 @@ fn compare(
     .execute_async(session, (seed, stack))
     .r#await()?;
     assert_eq!(unchanged.copy_to_host()?.elements::<bool>()?, [true]);
-    Ok(())
+    Ok(mismatches)
 }
 
-#[test]
-fn test_projection_reference() -> Result<(), Box<dyn Error>> {
-    let session = Session::builder().platform(Platform::Cpu).build()?;
-    let session = session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?);
-    compare(&session, &Inkling2Configuration::reduced(), false, false)?;
-    compare(&session, &Inkling2Configuration::reduced(), true, false)
-}
-
-#[test]
-fn test_projections_on_cuda() -> Result<(), Box<dyn Error>> {
-    if std::env::var("RYFT_INKLING2_COMPARE_PROJECTIONS").as_deref() != Ok("1") {
-        return Ok(());
+/// Creates a dedicated single-device session for the opt-in CUDA tests.
+fn cuda_session() -> Result<Session, Box<dyn Error>> {
+    let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
+    let command_buffer = flags.split_whitespace().rfind(|flag| flag.starts_with("--xla_gpu_enable_command_buffer"));
+    if command_buffer != Some("--xla_gpu_enable_command_buffer=") {
+        return Err("disable CUDA graph capture with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`".into());
     }
     // SAFETY: Only these verified projections use the private provider. All buffers stay live through
     // completion and the dedicated run owns its device context without graph capture through teardown.
@@ -231,10 +340,64 @@ fn test_projections_on_cuda() -> Result<(), Box<dyn Error>> {
         .platform(Platform::Cuda)
         .runtime_extensions(RuntimeExtensions::new().with_provider(provider)?)
         .build()?;
+    Ok(session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?))
+}
+
+#[test]
+fn test_gate_up_differences() {
+    let routes = [vec![0, 2], vec![1, 3]];
+    let mut values = [vec![bf16::ZERO; 8], vec![bf16::ZERO; 8]];
+    let mut report = json!({});
+    assert_eq!(gate_up_differences(&values, &routes, 2, &mut report), 0);
+    assert_eq!(report["triples"], json!({"compared": 4, "mismatches": 0, "first": null}));
+    values[1][2] = bf16::from_f32(-0.0);
+    values[1][4] = bf16::ONE;
+    values[0][7] = bf16::ONE;
+    assert_eq!(gate_up_differences(&values, &routes, 2, &mut report), 3);
+    assert_eq!(report["triples"]["mismatches"], 2);
+    assert_eq!(
+        report["triples"]["first"],
+        json!({"route": 0, "expert": 2, "row": 0, "ordinary_bits": 0, "direct_bits": 0x8000}),
+    );
+    assert_eq!(
+        report["dense"]["first"],
+        json!({"route": 1, "expert": 3, "row": 1, "ordinary_bits": 0x3f80, "direct_bits": 0}),
+    );
+}
+
+#[test]
+fn test_projection_reference() -> Result<(), Box<dyn Error>> {
+    let session = Session::builder().platform(Platform::Cpu).build()?;
     let session = session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?);
-    for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
-        compare(&session, &configuration, false, true)?;
-        compare(&session, &configuration, true, true)?;
+    for fixture in [Fixture::Shared, Fixture::Grouped, Fixture::GateUp] {
+        compare(&session, &Inkling2Configuration::reduced(), fixture, false)?;
     }
+    Ok(())
+}
+
+#[test]
+fn test_projections_on_cuda() -> Result<(), Box<dyn Error>> {
+    if std::env::var("RYFT_INKLING2_COMPARE_PROJECTIONS").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let session = cuda_session()?;
+    for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
+        compare(&session, &configuration, Fixture::Shared, true)?;
+        compare(&session, &configuration, Fixture::Grouped, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_gate_up_on_cuda() -> Result<(), Box<dyn Error>> {
+    if std::env::var("RYFT_INKLING2_COMPARE_GATE_UP").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let session = cuda_session()?;
+    let mut mismatches = 0;
+    for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
+        mismatches += compare(&session, &configuration, Fixture::GateUp, true)?;
+    }
+    assert_eq!(mismatches, 0);
     Ok(())
 }

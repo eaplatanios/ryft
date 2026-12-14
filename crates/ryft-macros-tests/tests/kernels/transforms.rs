@@ -8,7 +8,7 @@ use ryft::xla::{ArrayTracer, Operation, trace_with_context};
 use ryft::{Parameter, Parameterized};
 use ryft_core::{
     Array, ArrayType, DataType, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, Sharding, TypeError, Typed,
-    projected_composite,
+    composite,
 };
 use ryft_kernels::{KernelCall, KernelDefinition};
 use ryft_macros::kernel;
@@ -180,7 +180,7 @@ fn test_kernel_prepare_large_tuple() {
 }
 
 #[test]
-fn test_kernel_projected_composite() {
+fn test_kernel_composite_projected_inputs() {
     #[derive(Parameterized, Clone, Debug, PartialEq, Eq)]
     struct Inputs<P: Parameter> {
         values: P,
@@ -188,8 +188,7 @@ fn test_kernel_projected_composite() {
         offset: P,
     }
 
-    let function =
-        projected_composite(|input: Inputs<ArrayTracer>| update::<2, _>(&input.offset, &input.values, &input.state));
+    let function = composite(|input: Inputs<ArrayTracer>| update::<2, _>(&input.offset, &input.values, &input.state));
     let types = Inputs {
         values: ArrayType::new_static(DataType::F32, [4]),
         state: ArrayType::new_static(DataType::F32, [2]),

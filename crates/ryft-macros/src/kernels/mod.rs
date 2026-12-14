@@ -470,9 +470,9 @@ impl KernelCodeGenerator {
             let elements = self.generics.type_params().map(|parameter| &parameter.ident);
             let sizes = self.generics.const_params().map(|parameter| &parameter.ident);
             return quote! {
-                /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs and
-                /// `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs as `()`.
-                /// Supply the outputs and `inout`s in declaration order.
+                /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
+                /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
+                /// as `()`. Supply the outputs and `inout`s in declaration order.
                 ///
                 /// # Errors
                 ///

@@ -8,8 +8,8 @@
 use std::error::Error;
 use std::ops::{Add, Mul};
 
-use ryft::xla::{ArrayTracer, KernelRules, trace_with_context};
-use ryft::{Array, ArrayType, DataType, kernel};
+use ryft::xla::{ArrayTracer, trace_with_context};
+use ryft::{Array, ArrayType, DataType, composite, kernel};
 
 /// Squares one scalar.
 #[kernel]
@@ -34,8 +34,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(tangent, Array::scalar(12.0f32)?);
     println!("For x = 3 and dx = 2, the value is {value} and the tangent is {tangent}.");
 
-    let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| Ok(square_jvp(x, dx)));
-    let program = trace_with_context(|_, x| square::call_with(&rule, &x), ArrayType::scalar(DataType::F32))?;
+    let function = composite(|x: ArrayTracer| square(&x)).with_jvp(|x, dx| Ok(square_jvp(x, dx)));
+    let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
     println!("{}", program.into_flat_program().jvp()?);
     Ok(())
 }

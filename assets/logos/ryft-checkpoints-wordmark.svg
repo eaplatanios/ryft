@@ -1,6 +1,15 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="887" height="136" viewBox="0 0 887 136">
   <title>ryft-checkpoints</title>
   <desc>A database cylinder. The ryft-checkpoints wordmark appears alongside.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+      [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+      [fill="#0B0B12"] { fill: #fff; }
+      [fill="#626979"] { fill: #ACB2C1; }
+    }
+  </style>
   <g transform="translate(19.06667 13.06667) scale(0.85833)">
     <g transform="translate(-5.18919 -5.18919) scale(0.54054)">
       <defs>

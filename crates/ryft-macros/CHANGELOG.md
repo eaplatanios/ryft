@@ -20,27 +20,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `#[capability]` attribute macro, which validates the conventions of capability traits and, for each
   `projection(Family => Member)` argument, implements the capability for values of the `Family` universe by
   projecting them onto their `Member` values.
-- TODO(eaplatanios): Reorganize the `#[kernel]` items under a single cohesive item.
-- Added `#[kernel]` for tracing kernels over array references. Kernels can specialize on `ArrayElement` types and
-  `usize` constants, call Rust helpers that return one or several arrays, and borrow reference views. The macro supports
-  `scalar::<T>` for static extents, composed slices and indices, dynamic tile loads and stores, configurable dot
-  products, complex construction and conjugation, and `argmax`. Selecting an explicit operation family with
-  `extension = E` generates the definition module alone.
-- Added `#[kernel(inline)]` to express reusable array computations in kernel syntax. Inline helpers share the caller's
-  staging context and operation family. A Rust helper used as a statement can now return unit or one array inside its
-  `Result`, whether or not it borrows a reference view.
-- Added `#[specialize]` for static branch selection and `#[unroll]` for bounded loops. Kernel const parameters can also
-  select axes in reductions, permutations, broadcasts, reversals and dot products.
-- Added `symbolic(name)` to grid declarations. The generated definition accepts bounded dimension variables, so a caller
-  can specialize the grid without tracing the body again.
-- Added `window_mask` and `copy_to` on named and inline reference views, including indexed and sliced windows.
-- Added `#[bound(limit)]` on `while` to stop at a runtime predicate or a static iteration limit.
-- Added `#[kernel(inline, extension = E)]` for inline helpers that use a specific operation family. Callers can list
-  `inline_helpers(scale, extension(product))` to provide just the helpers' declared generic arguments.
-- Added `name::prepare` for ordinary portable kernels. It returns the definition, the arguments in binding order
-  and a function that checks and packs the results of a custom call.
-- Added diagnostics for unborrowed references, tokens and grid dimensions passed as arrays and for writes through
-  read-only input views.
+- Added `#[kernel]` for tracing kernels over array references. Portable kernels generate a definition and a
+  `name::prepare` helper that returns the definition, arguments in binding order and a function to check and pack custom
+  call results. With `extension = E`, the macro generates only the definition module.
+  - Kernels can specialize on `ArrayElement` types and `usize` constants, select branches with `#[specialize]`, unroll
+    loops with `#[unroll]` and limit runtime `while` loops with `#[bound(limit)]`. A grid declared with `symbolic(name)`
+    accepts bounded dimension variables so callers can specialize it without retracing the body.
+  - Kernel bodies support `scalar::<T>` for static extents, dynamic tile loads and stores, configurable dot products,
+    complex construction and conjugation, and `argmax`. Const parameters can select axes in reductions, permutations,
+    broadcasts, reversals and dot products.
+  - Reference views support composed slices and indices, `window_mask` and `copy_to`, both inline and through named
+    bindings. The macro diagnoses unborrowed references, writes through read-only inputs and attempts to use tokens
+    or grid dimensions as arrays.
+  - Rust helpers can borrow reference views and return one or several arrays. Calls used as statements can return unit
+    or one array inside a `Result`. Helpers written with `#[kernel(inline)]` share the caller's staging context and
+    operation family. Use `#[kernel(inline, extension = E)]` to fix the family and
+    `inline_helpers(scale, extension(product))` on the caller to supply only the helpers' declared generic arguments.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in
   `mermaid` code fences in rustdoc comments, choosing a light or dark diagram theme to match the rustdoc theme. It is
   meant to be applied as `#[cfg_attr(doc, mermaid)]`. It loads a vendored Mermaid bundle that it writes into the

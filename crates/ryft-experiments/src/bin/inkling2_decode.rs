@@ -44,6 +44,7 @@ usage: inkling2_decode [options]
   --samples <count>            paired measurements after warmup (default: 16)
   --append-kernel              use the cuTile cache update (requires cutile and CUDA)
   --compare-projections        compare expert and vocabulary projections (requires cutile and CUDA)
+  --compare-gate-up            require bitwise agreement on one row with direct gate and up (requires cutile and CUDA)
   --reverse                    reverse the projection comparison order
   --skip-reference             omit the full-sequence comparison on memory-limited Mini runs
   --memory-budget-mib <count>  budget for parameters and live cache storage in MiB (default: 65536)
@@ -79,18 +80,31 @@ impl Variant {
             Self::PreparedVocabulary => "prepared_vocabulary",
         }
     }
+}
 
-    /// Keeps packed and unsupported shapes on the ordinary projector.
-    fn projections(direct: bool, reverse: bool) -> Vec<Self> {
-        let mut variants = vec![Self::Ordinary];
-        if direct {
-            variants.extend([Self::DirectShared, Self::DirectGrouped]);
-        }
-        variants.push(Self::PreparedVocabulary);
+/// The full comparison measures independent candidates. The gate and up pair isolates one change and
+/// requires bitwise agreement with the ordinary step on every logit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ProjectionComparison {
+    All,
+    GateUp,
+}
+
+impl ProjectionComparison {
+    /// Packed and unsupported shapes can still use the vocabulary control in the full comparison.
+    fn variants(self, direct: bool, reverse: bool) -> Result<Vec<Variant>, Box<dyn Error>> {
+        let mut variants = match self {
+            Self::All if direct => {
+                vec![Variant::Ordinary, Variant::DirectShared, Variant::DirectGrouped, Variant::PreparedVocabulary]
+            }
+            Self::All => vec![Variant::Ordinary, Variant::PreparedVocabulary],
+            Self::GateUp if direct => vec![Variant::Ordinary, Variant::DirectShared],
+            Self::GateUp => return Err("option `--compare-gate-up` requires a supported single-row decoder".into()),
+        };
         if reverse {
             variants.reverse();
         }
-        variants
+        Ok(variants)
     }
 }
 
@@ -338,6 +352,38 @@ fn comparison(actual: &[f32], expected: &[f32], vocabulary: usize) -> Result<Val
     }))
 }
 
+/// Records bit mismatches, including signs of zero. Among equally large errors, report the earliest.
+/// The ordinary comparison separately rejects non-finite or malformed rows.
+fn exact_logits(actual: &[f32], expected: &[f32], report: &mut Value) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let error = |index: usize| (f64::from(actual[index]) - f64::from(expected[index])).abs();
+    let details = |index: usize| {
+        json!({
+            "index": index, "actual": actual[index], "expected": expected[index],
+            "actual_bits": actual[index].to_bits(), "expected_bits": expected[index].to_bits(),
+            "absolute_error": error(index),
+        })
+    };
+    let mut count = 0;
+    let mut first = None;
+    let mut largest = None;
+    for (index, (value, reference)) in actual.iter().zip(expected).enumerate() {
+        if value.to_bits() != reference.to_bits() {
+            count += 1;
+            first.get_or_insert(index);
+            if error(index).is_finite() && largest.is_none_or(|previous| error(index) > error(previous)) {
+                largest = Some(index);
+            }
+        }
+    }
+    report["mismatched_logits"] = json!(count);
+    report["first_mismatch"] = json!(first.map(details));
+    report["largest_mismatch"] = json!(largest.map(details));
+    count == 0
+}
+
 /// Reports paired measurements and nearest-rank percentiles in the original units.
 fn timings(samples: &[u64]) -> Value {
     let mut sorted = samples.to_vec();
@@ -552,7 +598,9 @@ fn measure(
 /// Compares every variant even if the ordinary executable ran last or a previous candidate failed.
 /// The full sequence may have a different reduction order. Its comparison is diagnostic. Acceptance requires
 /// finite, repeatable outputs, unchanged inputs, ordinary cache bytes and agreement on every greedy token.
+/// The gate and up comparison additionally requires identical logit bits.
 fn compare_projections(
+    mode: ProjectionComparison,
     observations: &[Observation],
     reference: Option<&[f32]>,
     lengths: &[usize],
@@ -572,6 +620,8 @@ fn compare_projections(
                 .unwrap_or_else(|error| json!({"error": error.to_string()}))
         };
         entry["ordinary_comparison"] = compare(&ordinary.logits);
+        let logits_match = mode != ProjectionComparison::GateUp
+            || exact_logits(&observation.logits, &ordinary.logits, &mut entry["ordinary_comparison"]);
         if let Some(reference) = reference {
             entry["reference_comparison"] = compare(reference);
         }
@@ -588,6 +638,7 @@ fn compare_projections(
             && finite_state(&observation.next);
         entry["finite"] = json!(finite);
         let passed = finite
+            && logits_match
             && entry["repeatable_logits"] == true
             && entry["repeatable_state"] == true
             && entry["preserved_prefix"] == true
@@ -630,7 +681,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut seed = 0;
     let mut samples = 16;
     let mut append_kernel = false;
-    let mut projections = false;
+    let mut projections = None;
     let mut reverse = false;
     let mut skip_reference = false;
     let mut memory_budget_mib = 65536usize;
@@ -663,7 +714,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--seed" => seed = parse(&argument, arguments.next())?,
             "--samples" => samples = parse(&argument, arguments.next())?,
             "--append-kernel" => append_kernel = true,
-            "--compare-projections" => projections = true,
+            "--compare-projections" | "--compare-gate-up" => {
+                let mode = if argument == "--compare-gate-up" {
+                    ProjectionComparison::GateUp
+                } else {
+                    ProjectionComparison::All
+                };
+                if projections.is_some_and(|previous| previous != mode) {
+                    return Err("options `--compare-projections` and `--compare-gate-up` require separate runs".into());
+                }
+                projections = Some(mode);
+            }
             "--reverse" => reverse = true,
             "--skip-reference" => skip_reference = true,
             "--memory-budget-mib" => memory_budget_mib = parse(&argument, arguments.next())?,
@@ -679,16 +740,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     if samples == 0 {
         return Err("expected at least one timed sample".into());
     }
-    if reverse && !projections {
-        return Err("option `--reverse` requires `--compare-projections`".into());
+    if reverse && projections.is_none() {
+        return Err("option `--reverse` requires `--compare-projections` or `--compare-gate-up`".into());
     }
-    if projections && append_kernel {
+    if projections.is_some() && append_kernel {
         return Err("projection and append comparisons require separate runs".into());
     }
-    if projections && (!cfg!(feature = "cutile") || compute_type != DataType::BF16) {
-        return Err("option `--compare-projections` requires the cutile feature and bf16".into());
+    if projections.is_some() && (!cfg!(feature = "cutile") || compute_type != DataType::BF16) {
+        return Err("projection comparisons require the cutile feature and bf16".into());
     }
-    if (append_kernel || projections) && !estimate_only {
+    if (append_kernel || projections.is_some()) && !estimate_only {
         if !cfg!(feature = "cutile") || platform != Platform::Cuda || compute_type != DataType::BF16 {
             return Err("kernel comparisons require the cutile feature, CUDA and bf16".into());
         }
@@ -725,10 +786,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let direct = DirectExpertProjector::supports(&configuration, batch);
     #[cfg(not(feature = "cutile"))]
     let direct = false;
-    let variants = Variant::projections(direct, reverse);
+    let variants = projections.map(|mode| mode.variants(direct, reverse)).transpose()?.unwrap_or_default();
     let vocabulary = configuration.usable_vocabulary_size();
-    let prepared_bytes = vocabulary * configuration.hidden_size() * size_of::<bf16>();
-    if projections {
+    let prepared_bytes = if variants.contains(&Variant::PreparedVocabulary) {
+        vocabulary * configuration.hidden_size() * size_of::<bf16>()
+    } else {
+        0
+    };
+    if projections.is_some() {
         budget_bytes += storage.projection_bytes(variants.len(), prepared_bytes);
     }
     if !estimate_only && budget_bytes > (memory_budget_mib as u128) << 20 {
@@ -750,11 +815,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         "budgeted_bytes": budget_bytes,
         "bf16_expert_projections": storage.bf16_projections.len(),
     });
-    if projections {
+    if let Some(mode) = projections {
         report["projection_order"] = json!(variants.iter().map(|variant| variant.name()).collect::<Vec<_>>());
         report["direct_eligible"] = json!(direct);
         report["prepared_vocabulary_bytes"] = json!(prepared_bytes);
-        report["prepared_vocabulary_shape"] = json!([vocabulary, configuration.hidden_size()]);
+        if mode == ProjectionComparison::GateUp {
+            report["require_exact_logits"] = json!(true);
+        } else {
+            report["prepared_vocabulary_shape"] = json!([vocabulary, configuration.hidden_size()]);
+        }
         if direct {
             // Logical payload per step, independent of tiling, caching and compiler-generated temporaries.
             let routes = configuration.layer_schedule().len() * configuration.experts_per_token();
@@ -770,7 +839,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let builder = Session::builder().platform(platform);
     #[cfg(feature = "cutile")]
-    let builder = if append_kernel || projections {
+    let builder = if append_kernel || projections.is_some() {
         // SAFETY: This private session only runs the decoder and verified kernels compiled in this process.
         // All inputs remain live through completion. We own the device context and never capture a graph.
         let provider = unsafe { ryft_cuda::xla::runtime_provider() };
@@ -821,9 +890,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     };
-    if projections {
+    if let Some(mode) = projections {
         let ordinary = inputs.0.clone();
-        let prepared = prepare_vocabulary(&session, &configuration, &ordinary, options.clone(), &mut report)?;
+        let prepared = if variants.contains(&Variant::PreparedVocabulary) {
+            prepare_vocabulary(&session, &configuration, &ordinary, options.clone(), &mut report)?
+        } else {
+            ordinary.clone()
+        };
         let mut observations = Vec::with_capacity(variants.len());
         for variant in variants {
             let mut entry = json!({});
@@ -853,7 +926,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let expected = (!skip_reference)
             .then(|| reference(&session, &handler, &configuration, &ordinary, &rows, &lengths))
             .transpose()?;
-        let valid = compare_projections(&observations, expected.as_deref(), &lengths, vocabulary, &mut report)?;
+        let valid = compare_projections(mode, &observations, expected.as_deref(), &lengths, vocabulary, &mut report)?;
         println!("{report}");
         if !valid {
             return Err("one or more projection variants failed validation".into());
@@ -927,13 +1000,45 @@ mod tests {
 
     use super::*;
 
+    /// Creates one passing observation per variant with the ordinary reference deliberately last.
+    fn observations(mode: ProjectionComparison) -> Vec<Observation> {
+        let prefix = Inkling2Cache::zeros(&Inkling2Configuration::reduced(), 1, 2).unwrap();
+        let mut next = prefix.clone();
+        *next.parameters_mut().next().unwrap() = HostArray::matrix(1, 1, vec![1i32]).unwrap();
+        mode.variants(true, true)
+            .unwrap()
+            .into_iter()
+            .map(|variant| Observation {
+                variant,
+                report: json!({
+                    "total_ns": {"p50": 50, "p95": 100},
+                    "repeatable_logits": true,
+                    "repeatable_state": true,
+                    "preserved_prefix": true,
+                    "cancellation_preserved_prefix": true,
+                }),
+                logits: vec![0.0, 1.0],
+                prefix: prefix.clone(),
+                next: next.clone(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn test_variant_projections() {
+    fn test_projection_comparison_variants() {
+        let all = ProjectionComparison::All;
         let order = [Variant::Ordinary, Variant::DirectShared, Variant::DirectGrouped, Variant::PreparedVocabulary];
-        assert_eq!(Variant::projections(true, false), order);
-        assert_eq!(Variant::projections(true, true), order.into_iter().rev().collect::<Vec<_>>());
-        assert_eq!(Variant::projections(false, false), [Variant::Ordinary, Variant::PreparedVocabulary]);
-        assert_eq!(Variant::projections(false, true), [Variant::PreparedVocabulary, Variant::Ordinary]);
+        assert_eq!(all.variants(true, false).unwrap(), order);
+        assert_eq!(all.variants(true, true).unwrap(), order.into_iter().rev().collect::<Vec<_>>());
+        assert_eq!(all.variants(false, false).unwrap(), [Variant::Ordinary, Variant::PreparedVocabulary]);
+        assert_eq!(all.variants(false, true).unwrap(), [Variant::PreparedVocabulary, Variant::Ordinary]);
+        let pair = ProjectionComparison::GateUp;
+        assert_eq!(pair.variants(true, false).unwrap(), [Variant::Ordinary, Variant::DirectShared]);
+        assert_eq!(pair.variants(true, true).unwrap(), [Variant::DirectShared, Variant::Ordinary]);
+        assert_eq!(
+            pair.variants(false, false).unwrap_err().to_string(),
+            "option `--compare-gate-up` requires a supported single-row decoder",
+        );
     }
 
     #[test]
@@ -969,6 +1074,7 @@ mod tests {
         let storage = Storage { bf16_projections: HashSet::new(), weight_bytes: 10, master_bytes: 18, cache_bytes: 2 };
         assert_eq!(storage.projection_bytes(4, 8), 26);
         assert_eq!(storage.projection_bytes(2, 8), 18);
+        assert_eq!(storage.projection_bytes(2, 0), 10);
     }
 
     #[test]
@@ -1032,6 +1138,22 @@ mod tests {
             comparison(&[f32::NAN], &[0.0], 1).unwrap_err().to_string(),
             "logits differ in size or contain non-finite values",
         );
+    }
+
+    #[test]
+    fn test_exact_logits() {
+        let mut report = json!({});
+        assert!(exact_logits(&[1.0, -0.0], &[1.0, -0.0], &mut report));
+        assert_eq!(report, json!({"mismatched_logits": 0, "first_mismatch": null, "largest_mismatch": null}));
+        assert!(!exact_logits(&[1.0, -0.0, 4.0, 2.0], &[1.0, 0.0, 2.0, 4.0], &mut report));
+        assert_eq!(report["mismatched_logits"], 3);
+        assert_eq!(report["first_mismatch"]["index"], 1);
+        assert_eq!(report["first_mismatch"]["expected_bits"], 0);
+        assert_eq!(report["first_mismatch"]["actual_bits"], (-0.0f32).to_bits());
+        assert_eq!(report["first_mismatch"]["absolute_error"], 0.0);
+        assert_eq!(report["largest_mismatch"]["index"], 2);
+        assert_eq!(report["largest_mismatch"]["absolute_error"], 2.0);
+        assert!(!exact_logits(&[1.0], &[1.0, 2.0], &mut report));
     }
 
     #[test]
@@ -1117,34 +1239,18 @@ mod tests {
 
     #[test]
     fn test_compare_projections() {
-        let prefix = Inkling2Cache::zeros(&Inkling2Configuration::reduced(), 1, 2).unwrap();
-        let mut next = prefix.clone();
-        *next.parameters_mut().next().unwrap() = HostArray::matrix(1, 1, vec![1i32]).unwrap();
-        let mut observations = Variant::projections(true, true)
-            .into_iter()
-            .map(|variant| Observation {
-                variant,
-                report: json!({
-                    "total_ns": {"p50": 50, "p95": 100},
-                    "repeatable_logits": true,
-                    "repeatable_state": true,
-                    "preserved_prefix": true,
-                    "cancellation_preserved_prefix": true,
-                }),
-                logits: vec![0.0, 1.0],
-                prefix: prefix.clone(),
-                next: next.clone(),
-            })
-            .collect::<Vec<_>>();
+        let mode = ProjectionComparison::All;
+        let mut observations = observations(mode);
+        observations[2].logits[0] = -0.0;
         let mut report = json!({});
-        assert!(compare_projections(&observations, Some(&[0.0, 1.0]), &[0], 2, &mut report).unwrap());
+        assert!(compare_projections(mode, &observations, Some(&[0.0, 1.0]), &[0], 2, &mut report).unwrap());
         assert_eq!(report["variants"]["direct_grouped"]["reference_comparison"]["max_absolute_error"], 0.0);
         observations[0].logits[0] = f32::NAN;
         observations[1].prefix.parameters_mut().last().unwrap().storage_bytes_mut()[0] = 1;
         observations[2].logits.reverse();
         observations[2].report["total_ns"] = json!({"p50": 45, "p95": 106});
         let mut report = json!({});
-        assert!(!compare_projections(&observations, None, &[0], 2, &mut report).unwrap());
+        assert!(!compare_projections(mode, &observations, None, &[0], 2, &mut report).unwrap());
         let variants = &report["variants"];
         assert_eq!(variants["prepared_vocabulary"]["finite"], false);
         assert_eq!(variants["direct_grouped"]["prefix_state_equal"], false);
@@ -1152,5 +1258,28 @@ mod tests {
         assert_eq!(variants["direct_shared"]["timing_screen"]["median_gain_at_least_10_percent"], true);
         assert_eq!(variants["direct_shared"]["timing_screen"]["p95_regression_at_most_5_percent"], false);
         assert_eq!(variants["ordinary"]["valid"], true);
+    }
+
+    #[test]
+    fn test_compare_projections_gate_up() {
+        let mode = ProjectionComparison::GateUp;
+        let mut pair = observations(mode);
+        let mut report = json!({});
+        assert!(compare_projections(mode, &pair, Some(&[1.0, 0.0]), &[0], 2, &mut report).unwrap());
+        pair[0].logits[0] = -0.0;
+        assert!(!compare_projections(mode, &pair, None, &[0], 2, &mut report).unwrap());
+        let comparison = &report["variants"]["direct_shared"]["ordinary_comparison"];
+        assert_eq!(comparison["mismatched_logits"], 1);
+        assert_eq!(comparison["greedy_matches"], 1);
+        assert_eq!(comparison["max_absolute_error"], 0.0);
+        assert_eq!(report["variants"]["ordinary"]["valid"], true);
+        pair[0].logits[0] = 0.0;
+        pair[0].prefix.parameters_mut().last().unwrap().storage_bytes_mut()[0] = 1;
+        assert!(!compare_projections(mode, &pair, None, &[0], 2, &mut report).unwrap());
+        assert_eq!(report["variants"]["direct_shared"]["prefix_state_equal"], false);
+        pair[0].prefix = pair[1].prefix.clone();
+        pair[0].next.parameters_mut().last().unwrap().storage_bytes_mut()[0] = 1;
+        assert!(!compare_projections(mode, &pair, None, &[0], 2, &mut report).unwrap());
+        assert_eq!(report["variants"]["direct_shared"]["ordinary_state_equal"], false);
     }
 }
