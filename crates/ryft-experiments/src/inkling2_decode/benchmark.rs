@@ -5,21 +5,27 @@
 //! `test_projections_on_cuda` with `RYFT_INKLING2_COMPARE_PROJECTIONS=1` for the integer controls.
 //! For the rounding probes, run `test_gate_up_on_cuda` with `RYFT_INKLING2_COMPARE_GATE_UP=1` or
 //! `test_down_on_cuda` with `RYFT_INKLING2_COMPARE_DOWN=1`. Run each in isolation with `--nocapture`.
-//! Each shape emits one JSON record in execution order.
+//! Each shape emits one JSON record in execution order. Use `RYFT_KERNEL_SELECTION=prepare` with
+//! `test_selection_on_cuda` and an empty `RYFT_KERNEL_SELECTION_CACHE` directory to qualify and publish a
+//! gate and up implementation. Repeat with `RYFT_KERNEL_SELECTION=reload` in a fresh process to check reuse.
 
 use std::error::Error;
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use pretty_assertions::assert_eq;
 use ryft_core::{
-    Add, Array as HostArray, ArrayType, Compare, ConvertElementType, DataType, Div, FillLike, Iota, MeshAxis,
-    MeshAxisType, Mul, ProgramError, Reduce, ReductionKind, Rem, Reshape, Select, Sub, Typed, Value, bf16,
+    Add, Array as HostArray, ArrayType, Compare, ConvertElementType, DataType, DiskCache, Div, FillLike, Iota,
+    MeshAxis, MeshAxisType, Mul, ParameterProjection, ProgramError, Reduce, ReductionKind, Rem, Reshape, Select, Sub,
+    Typed, Value, bf16,
 };
 use ryft_cuda::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
+use ryft_kernels::{KernelCatalog, KernelFamily, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest};
 use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
 use ryft_xla::{
-    Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Platform, RuntimeExtensions,
-    RuntimeRequirement, Session,
+    Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, KernelExecutionFacts, KernelRegion,
+    KernelSelectionOptions, KernelTuner, KernelTuningBudget, Platform, PreparedKernel, RuntimeExtensions,
+    RuntimeRequirement, Session, Value as XlaValue,
 };
 use serde_json::json;
 
@@ -32,6 +38,15 @@ enum Fixture {
     Grouped,
     GateUp,
     Down,
+}
+
+/// The selection probe shares both the input generator and the standalone ordinary executable with the
+/// paired comparison. It has its own measurement budget and always leaves the grouped down projection alone.
+#[derive(Copy, Clone)]
+enum Trial {
+    Reference,
+    Paired,
+    Select { cuda: bool, reload: bool },
 }
 
 /// The decoder widens the grouped results and sums them over experts. Compiling just the
@@ -47,8 +62,8 @@ enum Consumer {
 /// representable even with that lowering. A prime period distinguishes successive matrix rows.
 const PERIOD: i32 = 61;
 
-/// Builds the full BF16 stack on the device from a runtime scalar. The largest fixture occupies 1.27 GiB
-/// and neither its generation nor the bitwise comparison after the last call needs a host copy.
+/// Builds the full BF16 stack on the device from a runtime scalar. The largest fixture occupies 1.27 GiB.
+/// Only the family selection test copies that stack to the host to supply an immutable tuning seed.
 fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayCompilationTracer, ProgramError> {
     let indices = ArrayType::new_static(DataType::I32, [shape.iter().product()]);
     seed.domain()
@@ -188,7 +203,7 @@ fn compare(
     session: &Session,
     configuration: &Inkling2Configuration,
     fixture: Fixture,
-    cuda: bool,
+    trial: Trial,
 ) -> Result<usize, Box<dyn Error>> {
     let grouped = matches!(fixture, Fixture::Grouped | Fixture::Down);
     let sensitive = matches!(fixture, Fixture::GateUp | Fixture::Down);
@@ -292,7 +307,12 @@ fn compare(
     assert!(ordinary.compiled_program().invocation().runtime_requirements().is_empty());
     let initial = ordinary.execute_async(session, arguments(0)).r#await()?;
     check(&initial, 0, 0)?;
-    if cuda {
+    if let Trial::Select { cuda, reload } = trial {
+        assert!(fixture == Fixture::GateUp);
+        let second = ordinary.execute_async(session, arguments(1)).r#await()?;
+        check(&second, 0, 1)?;
+        select_gate_up(session, &resident, &stack, &routes, &[initial, second], cuda, reload)?;
+    } else if matches!(trial, Trial::Paired) {
         let direct_options = options.clone().with_kernel_compiler_binding(binding(session.client())?);
         let projector = DirectExpertProjector::new(true);
         let (direct, direct_report) = compile(&projector, direct_options.clone(), Consumer::Standalone)?;
@@ -396,8 +416,124 @@ fn compare(
     Ok(mismatches)
 }
 
+/// The reference and direct programs receive the same three arguments and return only the final BF16 result.
+fn gate_up_region<'o>(
+    name: &str,
+    options: CompilationOptions,
+    projector: &'o dyn ExpertProjector<ArrayCompilationTracer>,
+) -> KernelRegion<'o> {
+    KernelRegion::new(name, options, move |inputs| {
+        let inputs = inputs.project_parameters::<ArrayType>()?;
+        let [input, weights, route] = &inputs[..] else { unreachable!() };
+        let output = projector.project_selected_shared(0, input, weights, route)?;
+        Ok(vec![output.into_value()])
+    })
+}
+
+/// Register the two resident routes with identical activation and weight bytes. Qualify against the full
+/// ordinary BF16 output, including the cancellation triples and dense signed products. The coordinator
+/// receives immutable host seeds only during preparation. Repeated calls use the original device buffers.
+fn select_gate_up(
+    session: &Session,
+    input: &Array,
+    weights: &Array,
+    routes: &[Array; 2],
+    reference: &[Array; 2],
+    cuda: bool,
+    reload: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mesh = session.device_mesh()?;
+    let facts = KernelExecutionFacts::from_target(session.target()?, mesh)?;
+    let binding = cuda.then(|| binding(session.client())).transpose()?;
+    let compiler = match &binding {
+        Some(binding) => binding.configuration().into(),
+        None => b"ordinary XLA on CPU".as_slice().into(),
+    };
+    let target =
+        KernelProfileTarget::Device { mesh: mesh.clone(), execution: facts.configuration_key()?.into(), compiler };
+    let inputs = [input, weights, &routes[0]].map(|array| array.r#type().into_owned());
+    let profile = KernelProfile::new(
+        "routed gate and up",
+        target,
+        KernelNumerics::Exact,
+        inputs.into(),
+        vec![reference[0].r#type().into_owned()],
+    )?;
+    let family = KernelFamily::new(profile, 1, vec![])?;
+    let activations = input.copy_to_host()?;
+    let stack = weights.copy_to_host()?;
+    let mut seeds = Vec::new();
+    let mut expected = Vec::new();
+    for (route, output) in routes.iter().zip(reference) {
+        seeds.push(vec![activations.clone(), stack.clone(), route.copy_to_host()?]);
+        expected.push(vec![output.copy_to_host()?]);
+    }
+
+    let options = CompilationOptions::new(mesh.clone());
+    let floating = FloatingExpertProjector::new(DataType::BF16);
+    let ordinary = gate_up_region("ordinary", options.clone(), &floating);
+    let projector = DirectExpertProjector::new(false);
+    let direct = match binding {
+        Some(binding) => gate_up_region("direct", options.with_kernel_compiler_binding(binding), &projector),
+        None => KernelRegion::unsupported("direct", "requires cuTile"),
+    };
+    let budget = KernelTuningBudget::new(2, 4, 32, Duration::from_secs(300))?;
+    let options = KernelSelectionOptions::new(budget, b"BF16 gate and up, sorted routes, uncaptured".to_vec())
+        .with_compilation_limit(3)
+        .with_expected(expected);
+    let tuner = KernelTuner::for_session(session);
+    let mut catalog = KernelCatalog::new(0);
+    let report = tuner.prepare_family(
+        session,
+        &family,
+        ordinary,
+        vec![direct],
+        &seeds,
+        &options,
+        &AtomicBool::new(false),
+        &mut catalog,
+        1,
+    )?;
+    assert_eq!(report.cache_hit(), reload);
+    let after = session.compilation_cache().statistics();
+    eprintln!("gate and up {} winner {} reload {reload} cache {after:?}", weights.r#type(), report.winner());
+    if reload {
+        // The independent reference may already have loaded the winning executable from disk.
+        assert_eq!(after.compilations, 0);
+        assert!(after.persistent_hits > 0);
+    }
+    let [ordinary, direct] = report.candidates() else { panic!("expected two candidates") };
+    eprintln!("ordinary {ordinary:?}");
+    eprintln!("direct {direct:?}");
+    assert_eq!(ordinary.rejection(), None);
+    assert!(ordinary.configuration().is_empty());
+    assert_eq!(ordinary.samples().len(), 32);
+    if cuda {
+        assert_eq!(direct.rejection(), None);
+        assert_eq!(direct.configuration().len(), 1);
+        assert_eq!(direct.samples().len(), 32);
+        let faster = (direct.median(), direct.p95()) < (ordinary.median(), ordinary.p95());
+        assert_eq!(report.winner(), if faster { "direct" } else { "ordinary" });
+    } else {
+        assert_eq!(direct.rejection(), Some("invalid kernel tuning request: requires cuTile"));
+        assert!(direct.samples().is_empty());
+        assert_eq!(report.winner(), "ordinary");
+    }
+    for (route, expected) in routes.iter().zip(reference) {
+        let selected = catalog.select(family.profile(), KernelRequest::new(1, 1))?;
+        assert_eq!(selected.variant().name(), report.winner());
+        assert_eq!(selected.variant().is_fallback(), report.winner() == "ordinary");
+        let inputs = vec![input.clone(), weights.clone(), route.clone()];
+        let outputs = selected.submit(inputs, PreparedKernel::submit)?.r#await()?;
+        let [XlaValue::Array(result)] = &outputs[..] else { panic!("expected one projected array") };
+        assert_eq!(result.copy_to_host_bytes()?, expected.copy_to_host_bytes()?);
+    }
+    assert_eq!(session.compilation_cache().statistics(), after);
+    Ok(())
+}
+
 /// Creates a dedicated single-device session for the opt-in CUDA tests.
-fn cuda_session() -> Result<Session, Box<dyn Error>> {
+fn cuda_session(cache: Option<DiskCache>) -> Result<Session, Box<dyn Error>> {
     let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
     let command_buffer = flags.split_whitespace().rfind(|flag| flag.starts_with("--xla_gpu_enable_command_buffer"));
     if command_buffer != Some("--xla_gpu_enable_command_buffer=") {
@@ -406,10 +542,13 @@ fn cuda_session() -> Result<Session, Box<dyn Error>> {
     // SAFETY: Only these verified projections use the private provider. All buffers stay live through
     // completion and the dedicated run owns its device context without graph capture through teardown.
     let provider = unsafe { ryft_cuda::xla::runtime_provider() };
-    let session = Session::builder()
+    let mut builder = Session::builder()
         .platform(Platform::Cuda)
-        .runtime_extensions(RuntimeExtensions::new().with_provider(provider)?)
-        .build()?;
+        .runtime_extensions(RuntimeExtensions::new().with_provider(provider)?);
+    if let Some(cache) = cache {
+        builder = builder.disk_cache(cache);
+    }
+    let session = builder.build()?;
     Ok(session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?))
 }
 
@@ -440,7 +579,7 @@ fn test_projection_reference() -> Result<(), Box<dyn Error>> {
     let session = Session::builder().platform(Platform::Cpu).build()?;
     let session = session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?);
     for fixture in [Fixture::Shared, Fixture::Grouped, Fixture::GateUp, Fixture::Down] {
-        compare(&session, &Inkling2Configuration::reduced(), fixture, false)?;
+        compare(&session, &Inkling2Configuration::reduced(), fixture, Trial::Reference)?;
     }
     Ok(())
 }
@@ -450,10 +589,10 @@ fn test_projections_on_cuda() -> Result<(), Box<dyn Error>> {
     if std::env::var("RYFT_INKLING2_COMPARE_PROJECTIONS").as_deref() != Ok("1") {
         return Ok(());
     }
-    let session = cuda_session()?;
+    let session = cuda_session(None)?;
     for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
-        compare(&session, &configuration, Fixture::Shared, true)?;
-        compare(&session, &configuration, Fixture::Grouped, true)?;
+        compare(&session, &configuration, Fixture::Shared, Trial::Paired)?;
+        compare(&session, &configuration, Fixture::Grouped, Trial::Paired)?;
     }
     Ok(())
 }
@@ -463,10 +602,10 @@ fn test_gate_up_on_cuda() -> Result<(), Box<dyn Error>> {
     if std::env::var("RYFT_INKLING2_COMPARE_GATE_UP").as_deref() != Ok("1") {
         return Ok(());
     }
-    let session = cuda_session()?;
+    let session = cuda_session(None)?;
     let mut mismatches = 0;
     for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
-        mismatches += compare(&session, &configuration, Fixture::GateUp, true)?;
+        mismatches += compare(&session, &configuration, Fixture::GateUp, Trial::Paired)?;
     }
     assert_eq!(mismatches, 0);
     Ok(())
@@ -477,11 +616,39 @@ fn test_down_on_cuda() -> Result<(), Box<dyn Error>> {
     if std::env::var("RYFT_INKLING2_COMPARE_DOWN").as_deref() != Ok("1") {
         return Ok(());
     }
-    let session = cuda_session()?;
+    let session = cuda_session(None)?;
     let mut mismatches = 0;
     for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
-        mismatches += compare(&session, &configuration, Fixture::Down, true)?;
+        mismatches += compare(&session, &configuration, Fixture::Down, Trial::Paired)?;
     }
     assert_eq!(mismatches, 0);
+    Ok(())
+}
+
+#[test]
+fn test_selection_fallback() -> Result<(), Box<dyn Error>> {
+    let session = Session::builder().platform(Platform::Cpu).build()?;
+    let session = session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?);
+    let trial = Trial::Select { cuda: false, reload: false };
+    compare(&session, &Inkling2Configuration::reduced(), Fixture::GateUp, trial)?;
+    Ok(())
+}
+
+#[test]
+fn test_selection_on_cuda() -> Result<(), Box<dyn Error>> {
+    let Ok(mode) = std::env::var("RYFT_KERNEL_SELECTION") else { return Ok(()) };
+    let cache = match mode.as_str() {
+        "1" => None,
+        "prepare" | "reload" => {
+            let path = std::env::var_os("RYFT_KERNEL_SELECTION_CACHE").ok_or("missing RYFT_KERNEL_SELECTION_CACHE")?;
+            Some(DiskCache::open(path)?.with_write_thresholds(Duration::ZERO, 0))
+        }
+        _ => return Err("expected `1`, `prepare` or `reload`".into()),
+    };
+    let session = cuda_session(cache)?;
+    let trial = Trial::Select { cuda: true, reload: mode == "reload" };
+    for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
+        compare(&session, &configuration, Fixture::GateUp, trial)?;
+    }
     Ok(())
 }

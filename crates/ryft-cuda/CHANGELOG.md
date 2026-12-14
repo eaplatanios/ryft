@@ -25,5 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Encode uniform cuTile constants with one element, including Boolean tiles. Preserve negative zero at the start
   of a floating-point sum scan.
 - Reject changed toolkit files and expired compilation results before publishing a cubin.
+- Reject truncated compiler version output and bound diagnostics after replacing invalid UTF-8.
+- Reject unsupported one-bit integer buffers and malformed CUDA argument metadata when restoring XLA calls.
 - Retain the CUDA launcher through XLA execution and require exact agreement on ordered assertion effects.
 - Recognize legacy PTX targets in the 11.x family and exclude the optional PTX terminator from the cache budget.

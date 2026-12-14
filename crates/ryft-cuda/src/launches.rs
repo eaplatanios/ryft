@@ -188,31 +188,31 @@ impl CudaScalarValue {
 impl PartialEq for CudaScalarValue {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
-            (Self::Bool(lhs), Self::Bool(rhs)) => lhs == rhs,
-            (Self::I8(lhs), Self::I8(rhs)) => lhs == rhs,
-            (Self::I16(lhs), Self::I16(rhs)) => lhs == rhs,
-            (Self::I32(lhs), Self::I32(rhs)) => lhs == rhs,
-            (Self::I64(lhs), Self::I64(rhs)) => lhs == rhs,
-            (Self::U8(lhs), Self::U8(rhs))
-            | (Self::F4E2M1FN(lhs), Self::F4E2M1FN(rhs))
-            | (Self::F6E2M3FN(lhs), Self::F6E2M3FN(rhs))
-            | (Self::F6E3M2FN(lhs), Self::F6E3M2FN(rhs))
-            | (Self::F8E3M4(lhs), Self::F8E3M4(rhs))
-            | (Self::F8E4M3(lhs), Self::F8E4M3(rhs))
-            | (Self::F8E4M3FN(lhs), Self::F8E4M3FN(rhs))
-            | (Self::F8E4M3FNUZ(lhs), Self::F8E4M3FNUZ(rhs))
-            | (Self::F8E4M3B11FNUZ(lhs), Self::F8E4M3B11FNUZ(rhs))
-            | (Self::F8E5M2(lhs), Self::F8E5M2(rhs))
-            | (Self::F8E5M2FNUZ(lhs), Self::F8E5M2FNUZ(rhs))
-            | (Self::F8E5M3FNU(lhs), Self::F8E5M3FNU(rhs))
-            | (Self::F8E8M0FNU(lhs), Self::F8E8M0FNU(rhs)) => lhs == rhs,
-            (Self::U16(lhs), Self::U16(rhs))
-            | (Self::BF16(lhs), Self::BF16(rhs))
-            | (Self::F16(lhs), Self::F16(rhs)) => lhs == rhs,
-            (Self::U32(lhs), Self::U32(rhs)) => lhs == rhs,
-            (Self::U64(lhs), Self::U64(rhs)) => lhs == rhs,
-            (Self::F32(lhs), Self::F32(rhs)) => lhs.to_bits() == rhs.to_bits(),
-            (Self::F64(lhs), Self::F64(rhs)) => lhs.to_bits() == rhs.to_bits(),
+            (Self::Bool(left), Self::Bool(right)) => left == right,
+            (Self::I8(left), Self::I8(right)) => left == right,
+            (Self::I16(left), Self::I16(right)) => left == right,
+            (Self::I32(left), Self::I32(right)) => left == right,
+            (Self::I64(left), Self::I64(right)) => left == right,
+            (Self::U8(left), Self::U8(right))
+            | (Self::F4E2M1FN(left), Self::F4E2M1FN(right))
+            | (Self::F6E2M3FN(left), Self::F6E2M3FN(right))
+            | (Self::F6E3M2FN(left), Self::F6E3M2FN(right))
+            | (Self::F8E3M4(left), Self::F8E3M4(right))
+            | (Self::F8E4M3(left), Self::F8E4M3(right))
+            | (Self::F8E4M3FN(left), Self::F8E4M3FN(right))
+            | (Self::F8E4M3FNUZ(left), Self::F8E4M3FNUZ(right))
+            | (Self::F8E4M3B11FNUZ(left), Self::F8E4M3B11FNUZ(right))
+            | (Self::F8E5M2(left), Self::F8E5M2(right))
+            | (Self::F8E5M2FNUZ(left), Self::F8E5M2FNUZ(right))
+            | (Self::F8E5M3FNU(left), Self::F8E5M3FNU(right))
+            | (Self::F8E8M0FNU(left), Self::F8E8M0FNU(right)) => left == right,
+            (Self::U16(left), Self::U16(right))
+            | (Self::BF16(left), Self::BF16(right))
+            | (Self::F16(left), Self::F16(right)) => left == right,
+            (Self::U32(left), Self::U32(right)) => left == right,
+            (Self::U64(left), Self::U64(right)) => left == right,
+            (Self::F32(left), Self::F32(right)) => left.to_bits() == right.to_bits(),
+            (Self::F64(left), Self::F64(right)) => left.to_bits() == right.to_bits(),
             _ => false,
         }
     }
@@ -756,11 +756,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_cuda_scalar_value_equality_and_hash() {
+    fn test_cuda_scalar_value_equality_hash_and_debug() {
         // Bit-exact comparison makes NaN values reflexive and distinguishes `-0.0` from `+0.0`.
         let nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0001));
         let other_nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0002));
         let nan_f64 = CudaScalarValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
+        assert_eq!(format!("{nan_f32:?}"), "F32(NaN)");
         assert_eq!(nan_f32, nan_f32);
         assert_ne!(nan_f32, other_nan_f32);
         assert_eq!(nan_f64, nan_f64);
@@ -813,28 +814,30 @@ pub(crate) mod tests {
             let json = serde_json::to_string(&value).unwrap();
             assert_eq!(serde_json::from_str::<CudaScalarValue>(&json).unwrap(), value);
         }
-        for (invalid, expected) in [
+    }
+
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_scalar_value_serde_invalid_padding() {
+        for (invalid, encoded, expected) in [
             (
                 CudaScalarValue::F4E2M1FN(0x10),
+                serde_json::json!({"F4E2M1FN": 16}),
                 "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits",
             ),
             (
                 CudaScalarValue::F6E2M3FN(0x40),
+                serde_json::json!({"F6E2M3FN": 64}),
                 "CUDA `f6e2m3fn` scalar storage byte `0x40` has non-zero upper padding bits",
             ),
             (
                 CudaScalarValue::F6E3M2FN(0x80),
+                serde_json::json!({"F6E3M2FN": 128}),
                 "CUDA `f6e3m2fn` scalar storage byte `0x80` has non-zero upper padding bits",
             ),
         ] {
             assert_eq!(serde_json::to_string(&invalid).unwrap_err().to_string(), expected);
-        }
-        for (json, expected) in [
-            ("{\"F4E2M1FN\":16}", "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits"),
-            ("{\"F6E2M3FN\":64}", "CUDA `f6e2m3fn` scalar storage byte `0x40` has non-zero upper padding bits"),
-            ("{\"F6E3M2FN\":128}", "CUDA `f6e3m2fn` scalar storage byte `0x80` has non-zero upper padding bits"),
-        ] {
-            assert!(serde_json::from_str::<CudaScalarValue>(json).unwrap_err().to_string().contains(expected));
+            assert_eq!(serde_json::from_value::<CudaScalarValue>(encoded).unwrap_err().to_string(), expected);
         }
     }
 

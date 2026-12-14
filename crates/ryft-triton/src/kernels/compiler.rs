@@ -1,14 +1,16 @@
 //! In-process native compilation and concrete device artifact validation.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ryft_core::{EffectClass, Typed};
+use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, EffectClass, Typed};
 use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
 };
 use ryft_kernels::{
-    KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel,
+    KERNEL_CALL_OPERATION_NAME, KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelOperation,
+    KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
 use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
@@ -269,6 +271,81 @@ impl KernelCompiler for Compiler {
     type Options = Options;
     type Output = CompiledKernel;
     type Error = Error;
+
+    fn report(
+        &self,
+        kernel: &VerifiedKernel<'_>,
+        _target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> KernelAdapterReport {
+        let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::new(2).unwrap());
+        let mut effective = schedule.without_buffering_depth().without_pipeline_stages();
+        if stages.get() <= 8 {
+            effective = effective.with_pipeline_stages(stages);
+        }
+        let mut report = KernelAdapterReport::new(*schedule, effective)
+            .with_setting("warp_count", KernelSetting::Applied(options.warp_count().to_string()))
+            .with_dense_body(kernel, |id, operation| match operation {
+                KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
+                    requested: "async copy".into(),
+                    effective: "private snapshot published at wait".into(),
+                }),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
+                    let body = kernel.definition().body();
+                    let instruction = body.instruction(id).unwrap();
+                    let region = body.region(id.region()).unwrap();
+                    let array = |atom: AtomId| {
+                        <&ArrayType>::try_from(region.atoms()[atom.index()].r#type().as_ref()).unwrap().clone()
+                    };
+                    let inputs = [array(instruction.inputs()[0]), array(instruction.inputs()[1])];
+                    let output = array(instruction.outputs()[0]);
+                    Some(match lowering::validate_dot(dot, &inputs, &output) {
+                        Ok(()) => KernelSetting::Applied("tt.dot".into()),
+                        Err(error) => KernelSetting::Rejected { requested: "tt.dot".into(), reason: error.to_string() },
+                    })
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ScaledDot(_))) => {
+                    Some(KernelSetting::Rejected {
+                        requested: "scaled dot".into(),
+                        reason: "the portable Triton lowering only supports ordinary dot products".into(),
+                    })
+                }
+                _ => None,
+            });
+        if stages.get() > 8 {
+            report = report.with_setting(
+                "pipeline_stages",
+                KernelSetting::Rejected {
+                    requested: stages.to_string(),
+                    reason: "Triton supports at most eight pipeline stages".into(),
+                },
+            );
+        }
+        if let Some(depth) = schedule.buffering_depth() {
+            report = report.with_setting(
+                "buffering_depth",
+                KernelSetting::Rejected {
+                    requested: depth.to_string(),
+                    reason: "Triton has no buffering-depth override".into(),
+                },
+            );
+        }
+        report
+    }
+
+    fn effective_configuration_key(
+        &self,
+        _kernel: &VerifiedKernel<'_>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        // Both the lowering and the artifact check enforce the budget, but the compiler receives no such option.
+        let mut configuration = self.configuration(target, options, schedule)?;
+        configuration["maximum_scratch_bytes"] = Value::Null;
+        serde_json::to_vec(&configuration).map_err(Error::from).map_err(KernelCompilationError::from)
+    }
 
     fn configuration_key(
         &self,
@@ -603,7 +680,9 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayIrType, ArrayType, DataType, Operation, ReferenceRead, ReferenceWrite};
+    use ryft_core::{
+        ArrayIrType, DataType, DotAlgorithmPreset, Layout, Operation, ReferenceRead, ReferenceWrite, StridedLayout,
+    };
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_macros::kernel;
 
@@ -851,6 +930,114 @@ mod tests {
         unknown["schema"] = json!(2);
         assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&unknown).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
+    }
+
+    #[test]
+    fn test_compiler_effective_configuration_key() {
+        let array = ArrayType::new_static(DataType::F32, [32]);
+        let definition = vector::definition(&array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let configuration = |stages, maximum| {
+            let bytes = serde_json::to_vec(&json!({
+                "schema": COMPILER_SCHEMA_VERSION, "versions": versions(), "lowering_sha256": lowering_sha256(),
+                "target": target, "warp_count": 4, "pipeline_stages": stages, "maximum_scratch_bytes": maximum,
+            }))
+            .unwrap();
+            let compiler = Compiler::from_configuration(&bytes).unwrap();
+            let schedule = KernelSchedule::new()
+                .with_pipeline_stages(NonZeroUsize::new(stages).unwrap())
+                .with_maximum_scratch_bytes(maximum);
+            let key = compiler.effective_configuration_key(&kernel, &target, &Options::default(), &schedule).unwrap();
+            (bytes, key)
+        };
+        let (artifact, tuning) = configuration(2, 1024);
+        let (larger, equivalent) = configuration(2, 2048);
+        assert_ne!(artifact, larger);
+        assert_eq!(tuning, equivalent);
+        assert_ne!(tuning, configuration(3, 1024).1);
+    }
+
+    #[test]
+    fn test_compiler_report() {
+        let compiler = Compiler::new();
+        let array = ArrayType::new_static(DataType::F32, [32, 32]);
+        let definition = matrix::definition(&array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(4096);
+        let report = compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective(), schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()));
+        assert_eq!(report.settings()["warp_count"], KernelSetting::Applied("4".into()));
+        assert_eq!(report.settings()["layout[0]"], KernelSetting::Applied("row-major".into()));
+        assert!(report.settings().values().any(|choice| choice == &KernelSetting::Applied("tt.dot".into())));
+        assert!(report.settings().keys().any(|name| name.starts_with("precision[")));
+        let schedule = schedule
+            .with_pipeline_stages(NonZeroUsize::new(9).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        let report = compiler.report(&kernel, &target, &options, &schedule);
+        assert!(matches!(report.settings()["pipeline_stages"], KernelSetting::Rejected { .. }));
+        assert!(matches!(report.settings()["buffering_depth"], KernelSetting::Rejected { .. }));
+        assert_eq!(report.effective(), KernelSchedule::new().with_maximum_scratch_bytes(4096));
+    }
+
+    #[test]
+    fn test_compiler_report_dot_precision() {
+        let array = ArrayType::new_static(DataType::F32, [32, 32]);
+        let definition = matrix::definition(&array, &array).unwrap();
+        let body = definition
+            .body()
+            .map_operations(|operation| {
+                Ok(match operation {
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
+                        let dot = dot.clone().with_precision(DotAlgorithmPreset::TF32_TF32_F32);
+                        KernelOperation::Portable(ArrayIrOperation::from(ArrayOperation::Dot(dot)))
+                    }
+                    _ => operation.clone(),
+                })
+            })
+            .unwrap();
+        let definition = KernelDefinition::new(definition.operation().clone(), body).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+        assert!(report.settings().iter().any(|(key, setting)| key.starts_with("precision[")
+            && matches!(setting, KernelSetting::Rejected { reason, .. } if reason.contains("IEEE F32 dot"))));
+    }
+
+    #[test]
+    fn test_compiler_report_layout() {
+        let array = ArrayType::new_static(DataType::F32, [32, 32]);
+        let transposed = array.clone().with_layout(Layout::Strided(StridedLayout::new(vec![4, 128])));
+        let definition = matrix::definition(&array, &transposed).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+        assert_eq!(report.require_applied("layout[0]"), Ok(()));
+        assert!(matches!(report.settings()["layout[1]"], KernelSetting::Rejected { .. }));
+        assert!(report.require_applied("layout[1]").is_err());
+    }
+
+    #[test]
+    fn test_compiler_report_async_copy() {
+        #[kernel(crate = "ryft_kernels")]
+        fn copy(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+        ) {
+            let staging = scratch_aligned::<f32>([input.shape()[0]], 16);
+            let token = input.copy_to(staging);
+            token.wait();
+            output.store(staging.load());
+        }
+        let array = ArrayType::new_static(DataType::F32, [32]);
+        let definition = copy::definition(&array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+        assert!(matches!(report.settings()["instruction[1]"], KernelSetting::Emulated { .. }));
+        assert!(report.require_applied("instruction[1]").is_err());
     }
 
     #[test]

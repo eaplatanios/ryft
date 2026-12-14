@@ -21,12 +21,15 @@
 //!   - [`KernelRead`] and [`KernelWrite`] let Rust functions borrow references and views from a kernel body.
 //!     The caller selects the view and its access. The function stages operations through the borrowed handle.
 //!   - [`KernelContextExtension`] stages operations in a kernel body. [`KernelContextExtension::zeros`],
-//!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`] build
-//!     tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
+//!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`]
+//!     build tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
-//!     [`WhileOperation`]s with a range or an explicit predicate.
+//!     [`WhileOperation`]s with a range or an explicit predicate. [`KernelContextExtension::tile_pipeline`]
+//!     unrolls a bounded sequence of tile copies and consumers within the current region.
+//!     [`KernelContextExtension::tile_pipeline_with_stages`] selects the number of scratch buffers.
+//!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
 //!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
 //!     [`KernelContextExtension::tile_store`] access tiles at dynamic offsets. [`KernelContextExtension::async_copy`]
 //!     starts a copy between references and [`KernelContextExtension::wait`] completes it.
@@ -62,12 +65,13 @@ use ryft_core::{
     DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType,
     DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, OneOperation, Operation,
     ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
-    ReferenceAddUpdateOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation, SelectOperation, Sharding,
-    ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
-    WhileOperation, ZeroOperation, infer_reference_view_type,
+    ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation,
+    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch,
+    ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
+use crate::families::{KernelFamily, KernelFamilyError};
 use crate::grids::{Grid, GridAxis};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::initialization::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError};
@@ -77,6 +81,7 @@ use crate::memory::{
     MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
 };
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
+use crate::profiles::{KernelNumerics, KernelProfile, KernelProfileTarget};
 use crate::validation::KernelParameterAccess;
 
 pub mod control_flow;
@@ -1274,6 +1279,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// Returns [`ProgramError::Type`] when an extent exceeds [`MAX_DIMENSION_EXTENT`] and [`ProgramError::Custom`]
     /// holding [`KernelMemoryError::InvalidAlignment`] when `alignment` is not a positive power of two. Propagates
     /// other errors of constructing or binding the operation.
+    #[inline]
     fn scratch<T: ArrayElement>(
         &self,
         shape: impl Into<Vec<usize>>,
@@ -1282,16 +1288,111 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     where
         Self::Operation: From<ScratchOperation>,
     {
-        let referent = ArrayType::new_static(T::data_type(), shape);
-        validate_tile_shape(&referent)?;
-        let operation = match ScratchOperation::new(referent, alignment) {
-            Ok(operation) => operation,
-            Err(KernelMemoryError::Program(error)) => return Err(error),
-            Err(error) => return Err(ProgramError::custom(error)),
-        };
-        let mut outputs = self.bind(operation, vec![], &[])?;
-        check_count!("output", outputs, 1, ProgramError);
-        Ok(outputs.remove(0))
+        bind_scratch(self, ArrayType::new_static(T::data_type(), shape), alignment)
+    }
+
+    /// Stages one tile per leading position of a reference in the current kernel region. The first copy starts before
+    /// the loop. Each step starts the next copy, waits for the current copy and calls `consume` with the current index
+    /// and an immutable snapshot. Up to two private scratch buffers alternate, each aligned to 16 bytes. The generated
+    /// operations permit overlap on supported targets. The interpreter runs them in order.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: A statically shaped input reference or static view of shape `[count, ...]`. Every selected element
+    ///     must be valid. Handle a partially valid final tile separately with a masked load.
+    ///   - `maximum_tiles`: Upper bound on `count`. The definition's shared unrolling budget also applies.
+    ///   - `consume`: Called while tracing in ascending index order with the leading axis removed. It may update
+    ///     captured accumulators. An empty leading axis allocates no scratch and never calls `consume`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an invalid source, a missing leading axis, a dynamic view or an exceeded bound.
+    /// Propagates errors staging the scratch, copies, waits, reads and consumer. As with [`Self::async_copy`],
+    /// [`KernelDefinition::verify`] checks initialization and interference between pending accesses.
+    #[inline]
+    fn tile_pipeline(
+        &self,
+        source: &impl KernelReferenceTarget<Self::Value>,
+        maximum_tiles: usize,
+        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        self.tile_pipeline_with_stages(source, maximum_tiles, 2, consume)
+    }
+
+    /// Like [`Self::tile_pipeline`], with a caller-selected number of private scratch buffers. A single stage erializes
+    /// each copy with its consumer. With more stages, Ryft issues up to `min(stages, count)` copies before the first
+    /// wait and reuses a slot only after its previous consumer has returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for zero stages or any error of [`Self::tile_pipeline`].
+    #[inline]
+    fn tile_pipeline_with_stages(
+        &self,
+        source: &impl KernelReferenceTarget<Self::Value>,
+        maximum_tiles: usize,
+        stages: usize,
+        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        control_flow::tile_pipeline(self, source, maximum_tiles, stages, consume)
+    }
+
+    /// Stages a bounded [`WhileOperation`] over fixed windows of tiles. The body is traced once for a full window and
+    /// once more for a shorter final window if necessary. Only these traced tiles count against the unrolling budget.
+    /// Each window drains its copies before the next begins. No copy token escapes.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: A static read-only reference or view of shape `[count, ...]` with fully valid tiles.
+    ///   - `maximum_tiles`: Upper bound on the entire leading extent, including the last window.
+    ///   - `window`: Positive number of tiles per loop iteration.
+    ///   - `stages`: Positive maximum number of scratch slots rotating within each window.
+    ///   - `inputs`: Initial loop state. An empty source returns these values unchanged.
+    ///   - `consume`: Receives the absolute scalar `I64` tile index, the loaded tile and the current state.
+    ///     Return the next state with the same types and reference identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for a zero window or stage count, invalid source, exceeded bound or incompatible
+    /// state. Propagates errors from staging the loop, copies, waits and consumer.
+    #[inline]
+    fn tile_pipeline_loop<F>(
+        &self,
+        source: &impl KernelReferenceTarget<Self::Value>,
+        maximum_tiles: usize,
+        window: usize,
+        stages: usize,
+        inputs: Vec<Self::Value>,
+        consume: F,
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Self: StagingContext<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>>
+            + From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+        F: FnMut(
+            Tracer<NestedTracingContext<Self>>,
+            Tracer<NestedTracingContext<Self>>,
+            Vec<Tracer<NestedTracingContext<Self>>>,
+        ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
+    {
+        control_flow::tile_pipeline_loop(self, source, maximum_tiles, window, stages, inputs, consume)
     }
 
     /// Stages a [`TileLoadOperation`] that loads one masked tile of the reference `source`, translating tile indices
@@ -1805,6 +1906,9 @@ pub struct KernelSignature {
 
     /// Result types in declaration order, shared by all outstanding calls.
     outputs: Arc<[ArrayIrType]>,
+
+    /// Output and input positions of each read-write argument in call order.
+    aliases: Vec<(usize, usize)>,
 }
 
 impl KernelSignature {
@@ -1816,7 +1920,30 @@ impl KernelSignature {
     pub fn new(definition: &KernelDefinition, inputs: &[&ArrayType]) -> Result<Self, ProgramError> {
         let inputs = inputs.iter().map(|input| ArrayIrType::Array((*input).clone())).collect::<Arc<[_]>>();
         let outputs = definition.operation().output_types_for(&inputs)?.into();
-        Ok(Self { inputs, outputs })
+        Ok(Self { inputs, outputs, aliases: definition.operation().aliases() })
+    }
+
+    /// Describes a versioned reference computation with this placed signature and its read-write arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`KernelProfile::new`] and [`KernelFamily::new`].
+    pub fn family(
+        &self,
+        name: impl Into<String>,
+        version: u64,
+        target: KernelProfileTarget,
+        numerics: KernelNumerics,
+    ) -> Result<KernelFamily, KernelFamilyError> {
+        let arrays = |types: &[ArrayIrType]| {
+            types
+                .iter()
+                .map(<&ArrayType>::try_from)
+                .map(|r#type| r#type.cloned())
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let profile = KernelProfile::new(name, target, numerics, arrays(&self.inputs)?, arrays(&self.outputs)?)?;
+        KernelFamily::new(profile, version, self.aliases.clone())
     }
 
     /// Validates the named inputs of one call and returns an independent function that checks and packs the results.
@@ -1900,8 +2027,13 @@ thread_local! {
 /// Charges a single iteration of a loop marked with `#[unroll]`, before entering its body.
 #[doc(hidden)]
 pub fn kernel_unroll_iteration() -> Result<(), ProgramError> {
+    charge_unrolled_iterations(1)
+}
+
+/// Reserve an entire finite pipeline before issuing a copy, or one ordinary unrolled iteration before entering it.
+fn charge_unrolled_iterations(count: usize) -> Result<(), ProgramError> {
     let remaining = UNROLL_BUDGET.get().ok_or_else(|| TypeError::invalid("unrolling requires a kernel definition"))?;
-    let remaining = remaining.checked_sub(1).ok_or_else(|| {
+    let remaining = remaining.checked_sub(count).ok_or_else(|| {
         TypeError::invalid(format!(
             "kernel definition exceeds the limit of `{MAXIMUM_UNROLLED_ITERATIONS}` unrolled iterations",
         ))
@@ -2171,6 +2303,26 @@ fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     Ok(())
 }
 
+/// Allocates scratch with either an explicit element type or the element type inferred from a pipeline input.
+fn bind_scratch<C: Context<Type = ArrayIrType>>(
+    context: &C,
+    referent: ArrayType,
+    alignment: usize,
+) -> Result<C::Value, ProgramError>
+where
+    C::Operation: From<ScratchOperation>,
+{
+    validate_tile_shape(&referent)?;
+    let operation = match ScratchOperation::new(referent, alignment) {
+        Ok(operation) => operation,
+        Err(KernelMemoryError::Program(error)) => return Err(error),
+        Err(error) => return Err(ProgramError::custom(error)),
+    };
+    let mut outputs = context.bind(operation, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
+}
+
 /// Converts the rank-0 scalar `value` to the element data type, memory placement, and rank-0 sharding metadata of
 /// `r#type`, rejecting unreduced shardings because a constant scalar cannot represent an unreduced partial sum.
 fn scalar_for_type(value: Array, r#type: &ArrayType) -> Result<Array, ProgramError> {
@@ -2352,6 +2504,7 @@ mod tests {
     use crate::grids::GridError;
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME};
     use crate::memory::WAIT_OPERATION_NAME;
+    use crate::profiles::KernelProfileError;
 
     use super::MappingExpression::{Constant, GridCoordinate, Prefetch};
     use super::*;
@@ -6515,6 +6668,21 @@ mod tests {
         assert_eq!(
             KernelSignature::new(&definition, &[]).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid("`kernel_call` input types do not match its logical signature"))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_signature_family() {
+        let input = ArrayType::new_static(DataType::I32, [2]);
+        let definition = copy_definition();
+        let signature = KernelSignature::new(&definition, &[&input]).unwrap();
+        let family = signature.family("copy", 2, KernelProfileTarget::Interpreter, KernelNumerics::Exact).unwrap();
+        assert_eq!(family.profile().input_types(), std::slice::from_ref(&input));
+        assert_eq!(family.profile().output_types(), &[input]);
+        assert_eq!(family.validate_kernel(&definition.verify().unwrap()), Ok(()));
+        assert_eq!(
+            signature.family("", 2, KernelProfileTarget::Interpreter, KernelNumerics::Exact),
+            Err(KernelFamilyError::Profile(KernelProfileError::Invalid { message: "empty computation name" })),
         );
     }
 

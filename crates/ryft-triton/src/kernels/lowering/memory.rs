@@ -836,12 +836,15 @@ fn validate_read_write_values(
 
 /// Checks the common device storage contract for global parameters and private scratch windows.
 pub(super) fn device_shape(r#type: &ArrayType, operation: &'static str) -> Result<Vec<usize>, Error> {
-    if !matches!(r#type.data_type(), DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32)
+    if !matches!(r#type.data_type(), DataType::F16 | DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32)
         || r#type.memory() != Memory::Device
         || r#type.sharding().is_some()
         || !r#type.has_contiguous_row_major_layout()
     {
-        return Err(unsupported(operation, "requires unsharded dense row-major BF16, F32, I32 or U32 device arrays"));
+        return Err(unsupported(
+            operation,
+            "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays",
+        ));
     }
     shape(r#type)
 }

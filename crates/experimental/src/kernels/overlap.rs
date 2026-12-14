@@ -209,6 +209,13 @@ fn test_phase2_on_cuda() {
     }
 }
 
+#[test]
+fn test_submission_on_cuda() {
+    if let Ok(order) = env::var("RYFT_KERNEL_SUBMISSION") {
+        compare(&order, pages::submission);
+    }
+}
+
 /// Require each enabled adapter to launch the same workloads in one process.
 fn compare(order: &str, benchmark: impl Fn(&DeviceRunner, bool)) {
     let reverse = match order {

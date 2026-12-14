@@ -119,7 +119,7 @@ mod tests {
     };
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_pjrt::Version;
-    use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
+    use ryft_xla::{KernelCustomCall, KernelDeviceFacts, RUNTIME_REQUIREMENTS_ATTRIBUTE};
 
     use crate::kernels::cutile::tests::{cache_update, fixture_output, fixture_output_for, partial_matmul};
 
@@ -163,7 +163,10 @@ mod tests {
         assert_eq!(raw.effect_class(), None);
         assert_eq!(raw.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
         assert_eq!(raw.input_output_aliases(), &[CustomCallInputOutputAlias::new(0, 0)]);
-        assert!(!raw.attributes().iter().any(|(name, _)| name.starts_with("ryft.cutile.")));
+        assert_eq!(
+            raw.attributes().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            [RUNTIME_REQUIREMENTS_ATTRIBUTE, "ryft.cuda.image", "ryft.cuda.metadata", "ryft.cuda.sha256"],
+        );
         let (decoded, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap();
         assert_eq!(decoded.parameters(), output.arguments());
         assert!(decoded.row_major_layouts());
@@ -176,8 +179,11 @@ mod tests {
             CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             decoded,
         );
+    }
 
-        // Reject an artifact whose logical parameter types differ from the verified kernel boundary.
+    #[test]
+    fn test_cu_tile_custom_call_adapter_custom_call_rejects_mismatched_kernels() {
+        let (definition, output) = fixture_output();
         let mismatched_parameter_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -202,31 +208,24 @@ mod tests {
         ));
 
         // Reject an artifact compiled from a different body with the same logical parameter boundary.
-        let mismatched_body_call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::whole_array(
-                    ArrayType::new_static(DataType::I32, [2, 3]),
-                    KernelParameterAccess::ReadWrite,
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        let mismatched_body: KernelDefinition = KernelDefinition::trace(mismatched_body_call, |(references, _)| {
-            let value = references[0].read()?;
-            references[0].write(&value)?;
-            references[0].write(&value)
-        })
-        .unwrap();
+        let mismatched_body: KernelDefinition =
+            KernelDefinition::trace(definition.operation().clone(), |(references, _)| {
+                let value = references[0].read()?;
+                references[0].write(&value)?;
+                references[0].write(&value)
+            })
+            .unwrap();
         let mismatched_body = mismatched_body.verify().unwrap();
         assert!(matches!(
             CuTileCustomCallAdapter.custom_call(&mismatched_body, &output),
             Err(KernelCallError::Invalid { message })
                 if message == "cuTile artifact belongs to a different kernel definition",
         ));
+    }
 
-        // Preserve ordered assertion tokens for admissible infallible `DimensionFromScalar` kernels.
+    #[test]
+    fn test_cu_tile_custom_call_adapter_custom_call_preserves_assertions() {
+        // Every unsigned 32-bit value fits the dimension bounds, so the conversion itself cannot fail.
         let dimension_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![

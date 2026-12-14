@@ -146,7 +146,8 @@ impl<'o> CudaKernelGraph<'o> {
         }
         graph.bindings = bindings.into_iter().collect();
 
-        // SAFETY: All targets and bindings have been validated. The caller controls the stream and kernel ABI.
+        // SAFETY: All targets and bindings have been validated. The caller controls the stream and guarantees
+        // trusted images and matching kernel signatures.
         if let Err(error) = unsafe { graph.record(launches) } {
             return Err(match graph.shutdown() {
                 Ok(()) => error,
@@ -220,9 +221,9 @@ impl<'o> CudaKernelGraph<'o> {
     /// reclaim the remaining native resources. Calling shutdown again returns the same terminal error.
     pub fn shutdown(&mut self) -> Result<(), Error> {
         match &self.state {
+            State::Ready | State::Failed => {}
             State::Closed => return Ok(()),
             State::Uncertain(error) => return Err(error.clone()),
-            State::Ready | State::Failed => {}
         }
         if self.executable.is_some() || self.graph.is_some() || !self.kernels.is_empty() {
             let stream = self.preflight(false)?;
@@ -302,8 +303,8 @@ impl<'o> CudaKernelGraph<'o> {
     ///
     /// # Safety
     ///
-    /// All frames, bindings and devices must have passed capture validation. The current context and stream
-    /// must stay under exclusive control through the end of capture.
+    /// All frames, bindings and devices must have passed capture validation. The image and ABI requirements of
+    /// [`Self::capture`] apply. The current context and stream must stay under exclusive control through capture.
     unsafe fn record(&mut self, launches: &[(&CudaKernelArtifact, &CudaKernelLaunch<'o>)]) -> Result<(), Error> {
         let mut modules = HashMap::new();
         let mut prepared = Vec::with_capacity(launches.len());
@@ -311,9 +312,12 @@ impl<'o> CudaKernelGraph<'o> {
             let index = match modules.entry(artifact.content_address()) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    let kernel = self.driver.load_kernel(self.context, artifact).map_err(|error| match error {
-                        CudaKernelLoadError::NoModule(error) | CudaKernelLoadError::Uncertain(error) => error,
-                    })?;
+                    // SAFETY: The caller supplies complete, trusted images. The context is current and capture
+                    // does not begin until every module has loaded.
+                    let kernel =
+                        unsafe { self.driver.load_kernel(self.context, artifact) }.map_err(|error| match error {
+                            CudaKernelLoadError::NoModule(error) | CudaKernelLoadError::Uncertain(error) => error,
+                        })?;
                     self.kernels.push(kernel);
                     *entry.insert(self.kernels.len() - 1)
                 }
@@ -328,6 +332,7 @@ impl<'o> CudaKernelGraph<'o> {
         // SAFETY: The caller exclusively controls this validated, non-capturing stream on the current thread.
         let begin = unsafe { (self.api.stream_begin_capture())(stream, ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL) };
         self.driver.api().validate_status(begin, "cuStreamBeginCapture")?;
+
         // Always end capture, including after the first failed submission. Defer diagnostics, allocation and
         // resource release until the stream has left capture mode.
         for (index, dimensions, parameters) in &mut prepared {
@@ -410,7 +415,7 @@ impl<'o> CudaKernelGraph<'o> {
 
     /// Waits for this stream, preserving the completion obligation on failure.
     fn drain(&mut self, stream: *mut ffi::CUstream_st) -> Result<(), Error> {
-        // SAFETY: Only a previously checked stream can reach this method. Capture has ended.
+        // SAFETY: Only a previously checked stream can reach this function. Capture has ended.
         let status = unsafe { (self.api.stream_synchronize())(stream) };
         if let Err(error) = self.driver.api().validate_status(status, "cuStreamSynchronize") {
             self.state = State::Failed;
@@ -435,7 +440,7 @@ impl<'o> CudaKernelGraph<'o> {
         let mut errors = Vec::new();
         for kernel in self.kernels.drain(..) {
             // SAFETY: Neither graph handles nor pending work refer to these privately loaded modules.
-            if let Err(CudaUnloadError::Unloaded(error) | CudaUnloadError::Uncertain(error)) =
+            if let Err(CudaUnloadError::Uncertain(error) | CudaUnloadError::Unloaded(error)) =
                 unsafe { self.driver.unload_kernel(&kernel) }
             {
                 errors.push(error);
@@ -745,9 +750,10 @@ pub(super) mod tests {
                     self.load::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(c"cuStreamEndCapture");
                 let destroy = self.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuGraphDestroy");
                 let mut external = std::ptr::null_mut();
-                assert_eq!(begin(self.stream().to_c_api(), 0), 0);
+                assert_eq!(begin(self.stream().to_c_api(), ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL), 0);
                 let launch = graph.launch();
                 let shutdown = graph.shutdown();
+
                 // End capture before asserting or dropping any CUDA resources.
                 assert_eq!(end(self.stream().to_c_api(), &mut external), 0);
                 assert_eq!(destroy(external), 0);
@@ -1216,6 +1222,7 @@ pub(super) mod tests {
         let mut launcher = CudaKernelLauncher::new(version).unwrap();
         // SAFETY: The signature matches the CUDA stream wait and the context outlives all timed submissions.
         let wait = unsafe { context.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuStreamSynchronize") };
+
         // Keep both generations live so the allocator cannot recycle any of the original addresses.
         let rows = [0, 1].map(|_| Buffer::<4>::new(&context));
         let matrices = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
@@ -1312,9 +1319,9 @@ pub(super) mod tests {
                     retired_state = expected;
                     previous = graph.take();
                 }
-                // Destructor cleanup must drain the outstanding graph launches. The following read checks
-                // readiness with a stream query before issuing any transfer or synchronization.
                 "replacement" => {
+                    // Destructor cleanup must drain the outstanding graph launches. The following read checks
+                    // readiness with a stream query before issuing any transfer or synchronization.
                     drop(graph);
                     assert!(Error::take_cleanup_errors().is_empty());
                 }

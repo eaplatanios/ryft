@@ -1,10 +1,10 @@
 //! Direct typed TTIR compilation of verified portable kernels.
 //!
-//! The adapter admits static dense BF16, F32, I32 and U32 arrays, masked windows, private F32 scratch, reductions,
+//! The adapter admits static dense F16, BF16, F32, I32 and U32 arrays, masked windows, private F32 scratch, reductions,
 //! bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup barriers for
-//! supported cross-thread accesses. BF16 and F32 dot products use F32 accumulation. Unsupported effects fail before
-//! native compilation. The linked native bridge compiles without creating a GPU context. Artifact deployment uses the
-//! corresponding runtime adapter.
+//! supported cross-thread accesses. F16, BF16 and F32 dot products accumulate in F32. Unsupported effects fail
+//! before native compilation. The linked native bridge compiles without creating a GPU context. Artifact deployment
+//! uses the corresponding runtime adapter.
 
 use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
 use ryft_kernels::{KernelInstructionLocation, PRIVATE_SCRATCH_SHA256};

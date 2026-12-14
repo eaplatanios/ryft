@@ -111,6 +111,11 @@
 //! submission, use [`KernelPipeline::dispatcher`] with `binder.try_dispatch`. See the [pipeline example](pipeline)
 //! for a complete scoped call.
 //!
+//! To submit several compatible requests together, use a [group](KernelInputBatch::group) and a program specialized for
+//! that many requests. [Submit the group](KernelPagePool::submit_group) with one set of page accesses per request and a
+//! shared packet. A [single wait](KernelPageSubmission::await_group) returns independent updates, so the caller can
+//! publish one result even if another request was canceled.
+//!
 //! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
 //! To bind a [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
 //! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent.
@@ -474,6 +479,7 @@
 pub mod authoring;
 pub mod calls;
 pub mod compilation;
+pub mod families;
 pub mod grids;
 pub mod indexing;
 pub mod initialization;
@@ -500,9 +506,10 @@ pub use calls::{
     KernelParameter, KernelTracer,
 };
 pub use compilation::{
-    KernelCompilationError, KernelCompiler, KernelInstructionLocation, KernelSchedule, PRIVATE_SCRATCH_SHA256,
-    VerifiedKernel,
+    KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelInstructionLocation, KernelSchedule,
+    KernelSetting, PRIVATE_SCRATCH_SHA256, VerifiedKernel,
 };
+pub use families::{KernelFamily, KernelFamilyError};
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
@@ -510,7 +517,7 @@ pub use indexing::{
 pub use initialization::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
 };
-pub use inputs::{KernelInputBatch, KernelInputBuffers};
+pub use inputs::{KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions, KernelInterpretationError, KernelTraceAccess,
     KernelTraceEntry,
@@ -528,7 +535,7 @@ pub use operations::{
     KernelOperationKey, KernelReferenceOperation, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
-pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPending, KernelPipeline};
+pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
 pub use profiles::{
     KernelCatalog, KernelNumerics, KernelProfile, KernelProfileError, KernelProfileTarget, KernelReplay, KernelRequest,
     KernelSelection, KernelSubmission, KernelVariant,

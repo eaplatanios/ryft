@@ -6,7 +6,7 @@ use ryft_core::{
     Array, ArrayIrType, ArrayType, BroadcastLike, CompilationTracer, Concatenate, DataType, DomainTracingContext, Mul,
     ParameterProjection, ProgramError, Reshape, Slice, Typed, ValueProjection, ZeroLike,
 };
-use ryft_kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelSchedule};
+use ryft_kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelInputGroup, KernelSchedule};
 use ryft_xla::{Operation, Session, Value as XlaValue};
 
 use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
@@ -85,6 +85,63 @@ pub(super) fn paged(
         })
         .unwrap();
     (program, binder)
+}
+
+/// Mosaic can consume a slice of the packet directly and requires each device pointer to be aligned.
+pub(super) const FIELD_ALIGNMENT: usize = 256;
+
+/// Compile a single invocation over independent requests with identical row masks. Keep each explicit
+/// launch and replacement pair unchanged. Only the host boundary and the dense result assembly are shared.
+pub(super) fn requests<const LANES: usize>(
+    runner: &DeviceRunner,
+    mask: usize,
+    sample: &Sample,
+) -> (Program, append_and_attend::Binder) {
+    let (definitions, binder) = kernels(mask);
+    let group = binder.group::<LANES>(FIELD_ALIGNMENT).unwrap();
+    let mut types = Vec::new();
+    for _ in 0..LANES {
+        for definition in &definitions {
+            types.extend(definition.operation().input_types().into_iter().take(4));
+        }
+    }
+    types.push(ArrayIrType::Array(group.batch().packed_type().clone()));
+    types.push(ArrayIrType::Array(sample.inputs[9].r#type().into_owned()));
+    let calls = definitions.iter().collect::<Vec<_>>();
+    let binding = runner.binding_for(&calls, KernelSchedule::default(), false).unwrap();
+    let program = runner
+        .compile_inputs("traffic_requests", types, Some(binding), None, |inputs| {
+            stage_requests(mask, &definitions, &binder, &group, inputs)
+        })
+        .unwrap();
+    (program, binder)
+}
+
+/// Reuse the unpacked single-request computation. Each invocation has its own page inputs and private
+/// outputs. All requests observe the same weight generation.
+fn stage_requests<const LANES: usize>(
+    mask: usize,
+    definitions: &[KernelDefinition],
+    binder: &append_and_attend::Binder,
+    group: &KernelInputGroup<LANES>,
+    mut inputs: Vec<CompilationTracer<Session>>,
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    let weights = inputs.pop().unwrap();
+    let packet = ValueProjection::<ArrayType>::into_projected(inputs.pop().unwrap())?;
+    let pages = definitions.len() * 4;
+    assert_eq!(inputs.len(), LANES * pages);
+    let mut outputs = Vec::new();
+    let mut rows = Vec::with_capacity(LANES);
+    for (pages, fields) in inputs.chunks_exact(pages).zip(group.unpack(&packet)?) {
+        let mut arguments = pages.to_vec();
+        arguments.extend(fields.into_iter().map(|field| field.into_value()));
+        arguments.push(weights.clone());
+        let mut results = stage_pages(Path::Unpacked, mask, definitions, binder, arguments)?;
+        rows.push(ValueProjection::<ArrayType>::into_projected(results.pop().unwrap())?);
+        outputs.extend(results);
+    }
+    outputs.push(rows[0].concatenate_with(&rows[1..], 0)?.into_value());
+    Ok(outputs)
 }
 
 /// Both updated pools feed the decoder and remain visible to the caller for publication.
@@ -277,6 +334,29 @@ fn test_grouped_admission() {
     check_mosaic("grouped", &verified);
     check_cutile("grouped", &verified);
     assert!(!matches!(check_triton("grouped", &verified), TritonResult::MissingBarrier));
+}
+
+#[test]
+fn test_stage_requests() {
+    let page = ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [8, 16, 128]));
+    for mask in [1usize, 2, 3] {
+        let (definitions, binder) = kernels(mask);
+        let group = binder.group::<4>(FIELD_ALIGNMENT).unwrap();
+        let calls = 4 * mask.count_ones() as usize;
+        let mut inputs = vec![page.clone(); 4 * calls];
+        inputs.push(ArrayIrType::Array(ArrayType::new_static(DataType::U8, [99_088])));
+        inputs.push(ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [32])));
+        let (outputs, program) = DomainTracingContext::<Session, XlaValue>::trace(
+            |inputs| stage_requests(mask, &definitions, &binder, &group, inputs),
+            inputs,
+        )
+        .unwrap();
+        let mut expected = vec![page.clone(); 2 * calls];
+        expected.push(ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [8, 32, 128])));
+        assert_eq!(outputs, expected);
+        let kernels = program.instructions().iter().filter(|call| matches!(call.operation(), Operation::Kernel(_)));
+        assert_eq!(kernels.count(), calls);
+    }
 }
 
 #[test]

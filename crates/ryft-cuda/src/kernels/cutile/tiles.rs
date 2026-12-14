@@ -43,6 +43,7 @@ use cutile_ir::ir::{
     PartitionViewType, PointerType, RoundingMode, ScalarType, TensorViewType, TileElementType, TileType, Type,
 };
 use ryft_core::{ComparisonDirection, DataType};
+use ryft_kernels::KERNEL_CALL_OPERATION_NAME;
 
 use crate::kernels::cutile::Error;
 
@@ -157,6 +158,7 @@ impl Function {
         if strides.iter().any(|&stride| stride <= 0) {
             return Err(invalid("tensor views require positive strides"));
         }
+
         let r#type =
             TensorViewType { element_type: element, shape: vec![DYNAMIC; extents.len()], strides: strides.to_vec() };
         let operands = [&[pointer], extents].concat();
@@ -184,6 +186,7 @@ impl Function {
         let extents = tile_shape.iter().map(|&extent| i64::from(extent)).collect::<Vec<_>>();
         validate_tile_shape(&extents)?;
         let rank = i32::try_from(tile_shape.len()).map_err(|_| invalid("partition view rank overflows `i32`"))?;
+
         let r#type = PartitionViewType {
             tile_shape: tile_shape.to_vec(),
             tensor_view: tensor_view.clone(),
@@ -229,10 +232,11 @@ impl Function {
             _ => return Err(invalid("constants require an integer or floating-point element type")),
         };
         validate_tile_shape(shape)?;
+
         // A true Boolean sets every bit so that the byte also encodes the packed bits of a tile with up to eight lanes.
+        // `cutile-ir` prints the stored values according to `shape` and takes the tile shape from the result type.
         let bits = if element == ScalarType::I1 && bits != 0 { u64::MAX } else { bits };
         let r#type = tile(shape, element);
-        // `cutile-ir` prints the stored values according to `shape` and takes the tile shape from the result type.
         let value =
             DenseElements { element_type: r#type.clone(), shape: vec![], data: bits.to_le_bytes()[..width].to_vec() };
         let attributes = vec![("value", Attribute::DenseElements(value))];
@@ -261,7 +265,7 @@ impl Function {
     /// Appends a tile with the elements of `value` in the same order and the given shape, or returns `value` when it
     /// already has that shape.
     pub(super) fn reshape(&mut self, value: Value, shape: &[i64]) -> Result<Value, Error> {
-        let source = self.tile_type(value)?.clone();
+        let source = self.tile_type(value)?;
         let target_count = validate_tile_shape(shape)?;
         if source.shape == shape {
             return Ok(value);
@@ -270,48 +274,58 @@ impl Function {
         if source_count != target_count {
             return Err(invalid("reshapes preserve the element count"));
         }
-        let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type: source.element_type });
+        let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type: source.element_type.clone() });
         Ok(self.append(Opcode::Reshape, vec![value], vec![r#type], vec![])[0])
     }
 
     /// Appends the broadcast of `value` to `shape`, which repeats it along the leading axes that it lacks and along its
     /// axes of extent one, or returns `value` when it already has that shape.
-    pub(super) fn broadcast(&mut self, value: Value, shape: &[i64]) -> Result<Value, Error> {
+    pub(super) fn broadcast(&mut self, mut value: Value, shape: &[i64]) -> Result<Value, Error> {
         validate_tile_shape(shape)?;
-        let source = self.tile_type(value)?.clone();
+        let source = self.tile_type(value)?;
+        if source.shape == shape {
+            return Ok(value);
+        }
         let missing = shape.len().checked_sub(source.shape.len());
         let Some(missing) = missing.filter(|&missing| {
             source.shape.iter().zip(&shape[missing..]).all(|(source, target)| source == target || *source == 1)
         }) else {
             return Err(invalid("broadcasts require a shape that the operand shape extends to"));
         };
-        let expanded = [vec![1; missing], source.shape].concat();
-        let value = self.reshape(value, &expanded)?;
-        if expanded == shape {
-            return Ok(value);
+
+        // Tile IR broadcasts equal-rank operands. Prepending unit axes may already produce the requested shape.
+        let element_type = source.element_type.clone();
+        if missing > 0 {
+            let mut expanded = vec![1; shape.len()];
+            expanded[missing..].copy_from_slice(&source.shape);
+            value = self.reshape(value, &expanded)?;
+            if expanded == shape {
+                return Ok(value);
+            }
         }
-        let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type: source.element_type });
+        let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type });
         Ok(self.append(Opcode::Broadcast, vec![value], vec![r#type], vec![])[0])
     }
 
     /// Appends the tile whose axis `axis` is axis `permutation[axis]` of `value`, or returns `value` when `permutation`
     /// is the identity permutation, including rank-0 and rank-1 tiles.
     pub(super) fn permute(&mut self, value: Value, permutation: &[usize]) -> Result<Value, Error> {
-        let source = self.tile_type(value)?.clone();
+        let source = self.tile_type(value)?;
+        if permutation.len() != source.shape.len() {
+            return Err(invalid("permutations name every axis once"));
+        }
+        if permutation.iter().copied().enumerate().all(|(axis, source_axis)| axis == source_axis) {
+            return Ok(value);
+        }
+
         let mut seen = vec![false; source.shape.len()];
         for &axis in permutation {
             if axis >= seen.len() || std::mem::replace(&mut seen[axis], true) {
                 return Err(invalid("permutations name every axis once"));
             }
         }
-        if permutation.len() != seen.len() {
-            return Err(invalid("permutations name every axis once"));
-        }
-        if permutation.iter().copied().enumerate().all(|(axis, source_axis)| axis == source_axis) {
-            return Ok(value);
-        }
         let shape = permutation.iter().map(|&axis| source.shape[axis]).collect();
-        let r#type = Type::Tile(TileType { shape, element_type: source.element_type });
+        let r#type = Type::Tile(TileType { shape, element_type: source.element_type.clone() });
         let permutation = permutation.iter().map(|&axis| axis as i32).collect();
         let attributes = vec![("permutation", Attribute::DenseI32Array(permutation))];
         Ok(self.append(Opcode::Permute, vec![value], vec![r#type], attributes)[0])
@@ -327,7 +341,7 @@ impl Function {
         if source == element {
             return Ok(value);
         }
-        Ok(self.append(Opcode::Bitcast, vec![value], vec![tile(&shape, element)], vec![])[0])
+        Ok(self.append(Opcode::Bitcast, vec![value], vec![tile(shape, element)], vec![])[0])
     }
 
     /// Appends the conversion of the integer tile `value` to the wider integer element type `element`, extending its
@@ -338,7 +352,7 @@ impl Function {
             return Err(invalid("integer extensions require a strictly wider integer target type"));
         }
         let attributes = vec![("signedness", signedness_attribute(signedness))];
-        Ok(self.append(Opcode::ExtI, vec![value], vec![tile(&shape, element)], attributes)[0])
+        Ok(self.append(Opcode::ExtI, vec![value], vec![tile(shape, element)], attributes)[0])
     }
 
     /// Appends the conversion of the integer tile `value` to the narrower integer element type `element`, which keeps
@@ -349,7 +363,7 @@ impl Function {
             return Err(invalid("integer truncations require a strictly narrower integer target type"));
         }
         let attributes = vec![("overflow", Attribute::i32(IntegerOverflow::None as i64))];
-        Ok(self.append(Opcode::TruncI, vec![value], vec![tile(&shape, element)], attributes)[0])
+        Ok(self.append(Opcode::TruncI, vec![value], vec![tile(shape, element)], attributes)[0])
     }
 
     /// Appends the conversion of the integer tile `value`, read with `signedness`, to the floating-point element type
@@ -368,7 +382,7 @@ impl Function {
             ("signedness", signedness_attribute(signedness)),
             ("rounding_mode", Attribute::i32(RoundingMode::NearestEven as i64)),
         ];
-        Ok(self.append(Opcode::IToF, vec![value], vec![tile(&shape, element)], attributes)[0])
+        Ok(self.append(Opcode::IToF, vec![value], vec![tile(shape, element)], attributes)[0])
     }
 
     /// Appends the conversion of the floating-point tile `value` to the integer element type `element`, truncating
@@ -384,14 +398,14 @@ impl Function {
             || !matches!(element, ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
         {
             return Err(invalid(
-                "float-to-integer conversions require a floating-point operand and byte-wide integer target",
+                "float-to-integer conversions require a float and an integer target of at least 8 bits",
             ));
         }
         let attributes = vec![
             ("signedness", signedness_attribute(signedness)),
             ("rounding_mode", Attribute::i32(RoundingMode::NearestIntToZero as i64)),
         ];
-        Ok(self.append(Opcode::FToI, vec![value], vec![tile(&shape, element)], attributes)[0])
+        Ok(self.append(Opcode::FToI, vec![value], vec![tile(shape, element)], attributes)[0])
     }
 
     /// Appends the conversion of the floating-point tile `value` to the floating-point element type `element`, rounding
@@ -405,7 +419,7 @@ impl Function {
             return Ok(value);
         }
         let attributes = vec![("rounding_mode", Attribute::i32(RoundingMode::NearestEven as i64))];
-        Ok(self.append(Opcode::FToF, vec![value], vec![tile(&shape, element)], attributes)[0])
+        Ok(self.append(Opcode::FToF, vec![value], vec![tile(shape, element)], attributes)[0])
     }
 
     /// Appends the elementwise sum of two tiles, which wraps for integers and rounds to nearest for floating-point
@@ -631,7 +645,7 @@ impl Function {
         right: Value,
         signedness: Signedness,
     ) -> Result<Value, Error> {
-        let [left, right] = self.elementwise([left, right])?;
+        let (left, right) = self.elementwise(left, right)?;
         let (shape, element) = self.scalar_tile(left)?;
         let predicate = match direction {
             ComparisonDirection::Equal => ComparisonPredicate::Equal,
@@ -654,22 +668,25 @@ impl Function {
             return Err(invalid("comparisons require integer or IEEE/bfloat16 floating-point operands"));
         };
         let attributes = vec![("comparison_predicate", Attribute::i32(predicate as i64)), qualifier];
-        Ok(self.append(opcode, vec![left, right], vec![tile(&shape, ScalarType::I1)], attributes)[0])
+        Ok(self.append(opcode, vec![left, right], vec![tile(shape, ScalarType::I1)], attributes)[0])
     }
 
     /// Appends the elementwise choice between two tiles of one element type, taking the element of `on_true` where the
     /// Boolean tile `condition` holds and the element of `on_false` elsewhere.
     pub(super) fn select(&mut self, condition: Value, on_true: Value, on_false: Value) -> Result<Value, Error> {
-        let mut shape = Vec::new();
-        for value in [condition, on_true, on_false] {
-            shape = common_shape(&shape, &self.tile_type(value)?.shape)?;
+        let condition_type = self.tile_type(condition)?;
+        let true_type = self.tile_type(on_true)?;
+        let mut shape = common_shape(&condition_type.shape, &true_type.shape)?;
+        let false_type = self.tile_type(on_false)?;
+        if shape != false_type.shape {
+            shape = common_shape(&shape, &false_type.shape)?;
         }
-        let element = self.tile_type(on_true)?.element_type.clone();
-        if self.tile_type(condition)?.element_type != TileElementType::Scalar(ScalarType::I1)
-            || self.tile_type(on_false)?.element_type != element
+        if condition_type.element_type != TileElementType::Scalar(ScalarType::I1)
+            || false_type.element_type != true_type.element_type
         {
             return Err(invalid("selections require a Boolean condition and choices of one element type"));
         }
+
         let condition = self.broadcast(condition, &shape)?;
         let on_true = self.broadcast(on_true, &shape)?;
         let on_false = self.broadcast(on_false, &shape)?;
@@ -685,14 +702,16 @@ impl Function {
         axis: usize,
         signedness: Signedness,
     ) -> Result<Value, Error> {
-        let (mut shape, element) = self.scalar_tile(value)?;
+        let (shape, element) = self.scalar_tile(value)?;
         if axis >= shape.len() {
             return Err(invalid("reductions require an axis of the operand"));
         }
+        let mut shape = shape.to_vec();
         shape.remove(axis);
+        let result = Type::Tile(TileType { shape, element_type: TileElementType::Scalar(element) });
         let (identity, body) = self.reduction_region(reduction, element, signedness, 0.0)?;
         let attributes = vec![("dim", Attribute::i32(axis as i64)), ("identities", Attribute::Array(vec![identity]))];
-        Ok(self.append_nested(Opcode::Reduce, vec![value], vec![tile(&shape, element)], attributes, vec![body])[0])
+        Ok(self.append_nested(Opcode::Reduce, vec![value], vec![result], attributes, vec![body])[0])
     }
 
     /// Appends the inclusive scan of `value` along `axis` in forward or `reverse` order, preserving the shape of
@@ -709,6 +728,7 @@ impl Function {
         if axis >= shape.len() {
             return Err(invalid("scans require an axis of the operand"));
         }
+
         // An inclusive scan may combine its first element with the identity. Adding `-0.0` preserves either zero sign.
         let (identity, body) = self.reduction_region(reduction, element, signedness, -0.0)?;
         let attributes = vec![
@@ -716,7 +736,8 @@ impl Function {
             ("reverse", Attribute::Bool(reverse)),
             ("identities", Attribute::Array(vec![identity])),
         ];
-        Ok(self.append_nested(Opcode::Scan, vec![value], vec![tile(&shape, element)], attributes, vec![body])[0])
+        let result = self.r#type(value).clone();
+        Ok(self.append_nested(Opcode::Scan, vec![value], vec![result], attributes, vec![body])[0])
     }
 
     /// Appends the sum of the floating-point tile `accumulator` and the matrix product of the floating-point tiles
@@ -760,6 +781,7 @@ impl Function {
             return Err(invalid("pointer offsets require an integer offset tile"));
         }
         self.pointee(pointer)?;
+        let shape = shape.to_vec();
         let pointers = self.broadcast(pointer, &shape)?;
         let r#type = self.r#type(pointers).clone();
         Ok(self.append(Opcode::Offset, vec![pointers, offsets], vec![r#type], vec![])[0])
@@ -814,6 +836,7 @@ impl Function {
             }
             operands.push(mask);
         }
+
         let attributes = vec![
             ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::AcqRel as i64)),
             ("memory_scope", Attribute::i32(MemoryScope::Device as i64)),
@@ -873,6 +896,7 @@ impl Function {
         if !self.terminates(&body, Opcode::Continue, &types) {
             return Err(invalid("loop bodies continue with one value per carried value"));
         }
+
         let operands = [&[start, end, step], initial].concat();
         Ok(self.append_nested(Opcode::For, operands, types, vec![], vec![body]))
     }
@@ -911,6 +935,7 @@ impl Function {
         if self.blocks.len() != 1 {
             return Err(invalid("unclosed nested block"));
         }
+
         let mut entry = self.blocks.pop().unwrap();
         self.eliminate_dead_code(&mut entry);
         self.order_memory(&mut entry);
@@ -990,11 +1015,9 @@ impl Function {
     }
 
     /// Returns the shape and element type of `value`, which must be a tile of scalars.
-    fn scalar_tile(&self, value: Value) -> Result<(Vec<i64>, ScalarType), Error> {
+    fn scalar_tile(&self, value: Value) -> Result<(&[i64], ScalarType), Error> {
         match self.r#type(value) {
-            Type::Tile(TileType { shape, element_type: TileElementType::Scalar(element) }) => {
-                Ok((shape.clone(), *element))
-            }
+            Type::Tile(TileType { shape, element_type: TileElementType::Scalar(element) }) => Ok((shape, *element)),
             _ => Err(invalid("expected a tile of scalars")),
         }
     }
@@ -1041,21 +1064,19 @@ impl Function {
         Ok(tile(&shape, partition.tensor_view.element_type))
     }
 
-    /// Broadcasts the scalar tiles `values`, which must have one element type, to their common shape.
-    fn elementwise<const N: usize>(&mut self, mut values: [Value; N]) -> Result<[Value; N], Error> {
-        let element = self.scalar_tile(values[0])?.1;
-        let mut shape = Vec::new();
-        for value in values {
-            let (operand, operand_element) = self.scalar_tile(value)?;
-            if operand_element != element {
-                return Err(invalid("elementwise operations require operands of one element type"));
-            }
-            shape = common_shape(&shape, &operand)?;
+    /// Broadcasts the scalar tiles `left` and `right`, which must have one element type, to their common shape.
+    fn elementwise(&mut self, left: Value, right: Value) -> Result<(Value, Value), Error> {
+        let (left_shape, left_element) = self.scalar_tile(left)?;
+        let (right_shape, right_element) = self.scalar_tile(right)?;
+        if left_element != right_element {
+            return Err(invalid("elementwise operations require operands of one element type"));
         }
-        for value in &mut values {
-            *value = self.broadcast(*value, &shape)?;
+        if left_shape == right_shape {
+            validate_tile_shape(left_shape)?;
+            return Ok((left, right));
         }
-        Ok(values)
+        let shape = common_shape(left_shape, right_shape)?;
+        Ok((self.broadcast(left, &shape)?, self.broadcast(right, &shape)?))
     }
 
     /// Appends a unary floating-point operation `opcode` with `attributes` over `value`.
@@ -1092,6 +1113,7 @@ impl Function {
         if element == ScalarType::I1 && matches!(reduction, Reduction::Sum | Reduction::Product) {
             return Err(invalid("Boolean reductions require extremum or logical operators"));
         }
+
         let identity = match (reduction, float, signedness) {
             (Reduction::Sum, true, _) => Attribute::float(sum_identity, element),
             (Reduction::Product, true, _) => Attribute::float(1.0, element),
@@ -1109,6 +1131,7 @@ impl Function {
             (Reduction::Maximum, false, Signedness::Signed) => Attribute::int((1u64 << (width - 1)) as i64, element),
             (Reduction::Minimum, false, Signedness::Signed) => Attribute::int(i64::MAX >> (64 - width), element),
         };
+
         let operands = self.begin(&[tile(&[], element), tile(&[], element)]);
         let combined = match reduction {
             Reduction::Sum => self.add(operands[0], operands[1])?,
@@ -1168,7 +1191,7 @@ impl Function {
         right: Value,
         attributes: Vec<(&'static str, Attribute)>,
     ) -> Result<Value, Error> {
-        let [left, right] = self.elementwise([left, right])?;
+        let (left, right) = self.elementwise(left, right)?;
         let r#type = self.r#type(left).clone();
         Ok(self.append(opcode, vec![left, right], vec![r#type], attributes)[0])
     }
@@ -1180,8 +1203,9 @@ impl Function {
         let mut graph =
             Dependencies { edges: vec![Vec::new(); self.types.len()], controls: HashMap::new(), used: vec![] };
         graph.visit(entry, None, None, None);
+
         let mut used = vec![false; graph.edges.len()];
-        let mut pending = graph.used.clone();
+        let mut pending = graph.used;
         while let Some(node) = pending.pop() {
             if !std::mem::replace(&mut used[node], true) {
                 pending.extend(graph.edges[node].iter().copied().filter(|&dependency| !used[dependency]));
@@ -1215,6 +1239,7 @@ impl Function {
                 tokens.last_store = last_store;
             }
         };
+
         let mut operations = Vec::with_capacity(block.operations.len());
         for mut operation in std::mem::take(&mut block.operations) {
             match operation.opcode {
@@ -1229,6 +1254,7 @@ impl Function {
                     let token = self.value(Type::Token);
                     operation.results.push(token);
                     operations.push(operation);
+
                     let join = self.operation(
                         Opcode::JoinTokens,
                         vec![tokens.last_operation, token],
@@ -1302,6 +1328,7 @@ impl Function {
         let mut users = HashMap::<Value, Vec<usize>>::new();
         let mut candidates = Vec::new();
         collect_fusions(entry, &mut products, &mut users, &mut candidates);
+
         let mut removed = HashSet::new();
         let mut fused = HashMap::new();
         for (sum, subtraction, left, right) in candidates {
@@ -1386,6 +1413,7 @@ impl Function {
         self.emit(&mut module, block, entry, &mut values);
         let (terminator, _) = OpBuilder::new(Opcode::Return, Location::Unknown).build(&mut module);
         append_op(&mut module, block, terminator);
+
         let mut builder = OpBuilder::new(Opcode::Entry, Location::Unknown)
             .attr("sym_name", Attribute::String(symbol.into()))
             .attr("function_type", Attribute::Type(Type::Func(FuncType { inputs, results: vec![] })))
@@ -1405,6 +1433,7 @@ impl Function {
         }
         let (entry, _) = builder.build(&mut module);
         module.functions.push(entry);
+
         module.verify_dominance().map_err(|error| invalid(&error.to_string()))?;
         module.verify_bytecode_indices().map_err(|error| invalid(&error.to_string()))?;
         Ok(module)
@@ -1429,6 +1458,7 @@ impl Function {
                 self.emit(module, nested_block, nested, values);
                 builder = builder.region(region);
             }
+
             let (id, results) = builder.build(module);
             append_op(module, target, id);
             for (value, result) in operation.results.iter().zip(results) {
@@ -1485,7 +1515,7 @@ pub(super) fn pointer(element: ScalarType) -> Type {
 pub(super) fn validate_module(module: &Module, architecture: &str) -> Result<(), Error> {
     TargetCapabilities::new(BytecodeVersion::V13_3, architecture)
         .validate_module(module)
-        .map_err(|error| Error::Unsupported { operation: "kernel_call", reason: error.to_string() })
+        .map_err(|error| Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason: error.to_string() })
 }
 
 /// Encodes `module` as Tile IR bytecode of version `13.3`.
@@ -1582,14 +1612,14 @@ impl Dependencies {
                         operation.operands[3..].iter().zip(carried).zip(&operation.results)
                     {
                         self.edges[argument.0] = vec![initial.0, node];
-                        // A loop can run no iteration, which makes its initial values its results.
+                        // A loop with no iterations returns its initial values.
                         self.edges[result.0] = vec![node, initial.0];
                     }
                     let enclosing = EnclosingLoop { carried, results: &operation.results, node };
                     self.visit(&operation.blocks[0], Some(enclosing), None, Some(node));
                 }
                 Opcode::Continue => {
-                    // A loop that stays keeps every continuation, no matter how deeply it is nested.
+                    // A live loop depends on every continuation, including those inside nested conditions.
                     let enclosing = enclosing.unwrap();
                     self.edges[enclosing.node].extend(control);
                     for ((argument, result), next) in
@@ -1749,6 +1779,7 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
             index <= offset || mask.get(index - 1 - offset).copied().unwrap_or(true)
         });
     };
+
     let mut operations = Vec::with_capacity(block.operations.len());
     for mut operation in std::mem::take(&mut block.operations) {
         match operation.opcode {
@@ -1912,7 +1943,7 @@ fn hoist(
     stack.push(HoistFrame { operations: Vec::new(), loop_body, minimum_depth: 0 });
     let mut mobility = Mobility::Movable;
     for mut operation in std::mem::take(&mut block.operations) {
-        // Operations only leave loops, not the branches of conditions or combiner regions.
+        // Only operations in loop bodies can move outside their enclosing region.
         let mut stays = !loop_body;
         let mut outside_depth = 0;
         let mut depend = |dependency: usize, stays: &mut bool| {
@@ -2045,8 +2076,8 @@ mod tests {
         Function::new(vec![pointer(ScalarType::F32), pointer(ScalarType::F32), tile(&[], ScalarType::I32)])
     }
 
-    /// Returns a function over two rank-1 `f32` partition views of tile shape `(4)`, one zero index, and one `i32`
-    /// parameter, so pass tests can load and store in one operation without repeating pointer arithmetic.
+    /// Returns a function with two rank-1 `f32` partition views of tile shape `(4)`, a runtime grid index and an
+    /// additional `i32` parameter. The pass tests can load or store a tile without repeating pointer arithmetic.
     fn views() -> (Function, Value, Value, Value, Value) {
         let view_type = Type::PartitionView(PartitionViewType {
             tile_shape: vec![4],
@@ -2101,6 +2132,7 @@ mod tests {
         assert_eq!(function.r#type(assumed), &tile(&[], ScalarType::I32));
         let assumed_pointer = function.assume_divisible_by(arguments[1], 16).unwrap();
         assert_eq!(function.r#type(assumed_pointer), &pointer(ScalarType::F32));
+
         assert_eq!(
             failure(function.assume_divisible_by(arguments[2], 8)),
             "malformed Tile IR: divisibility assumptions require an integer or pointer tile",
@@ -2111,6 +2143,7 @@ mod tests {
                 "malformed Tile IR: divisibility assumptions require a power-of-two divisor at most `2^62`",
             );
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2156,6 +2189,7 @@ mod tests {
             tile(&[], ScalarType::F32),
         ]);
         function.tensor_view(arguments[0], &arguments[1..3], &[8, 1]).unwrap();
+
         assert_eq!(
             failure(function.tensor_view(arguments[3], &arguments[1..3], &[8, 1])),
             "malformed Tile IR: expected a tile of pointers",
@@ -2181,6 +2215,7 @@ mod tests {
                 "malformed Tile IR: tensor views require positive strides",
             );
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2197,6 +2232,7 @@ mod tests {
         let scalar_view = function.tensor_view(arguments[0], &[], &[]).unwrap();
         function.partition_view(view, &[4], None).unwrap();
         function.partition_view(view, &[2], Some(PaddingValue::Zero)).unwrap();
+
         assert_eq!(
             failure(function.partition_view(arguments[0], &[4], None)),
             "malformed Tile IR: partition views require a tensor view",
@@ -2213,6 +2249,7 @@ mod tests {
             failure(function.partition_view(view, &[4, 4], None)),
             "malformed Tile IR: partition views require one tile extent per array axis",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2242,6 +2279,7 @@ mod tests {
         let loaded = function.load(partition, &[index]).unwrap();
         assert_eq!(function.r#type(loaded), &tile(&[4], ScalarType::F32));
         function.store(partition, &[index], loaded).unwrap();
+
         let view_2d = function.tensor_view(arguments[0], &[arguments[2], arguments[2]], &[4, 1]).unwrap();
         let partition_2d = function.partition_view(view_2d, &[1, 4], None).unwrap();
         let wide_index = function.scalar(ScalarType::I64, 0).unwrap();
@@ -2263,6 +2301,7 @@ mod tests {
                 "malformed Tile IR: loads and stores require scalar integer grid indices of one element type",
             );
         }
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -2287,6 +2326,7 @@ mod tests {
         let index = function.scalar(ScalarType::I32, 0).unwrap();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         function.store(partition, &[index], value).unwrap();
+
         let view_2d = function.tensor_view(arguments[0], &[arguments[2], arguments[2]], &[4, 1]).unwrap();
         let partition_2d = function.partition_view(view_2d, &[1, 4], None).unwrap();
         let value_2d = function.full(&[1, 4], ScalarType::F32, 0).unwrap();
@@ -2315,6 +2355,7 @@ mod tests {
                 "malformed Tile IR: loads and stores require scalar integer grid indices of one element type",
             );
         }
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -2342,10 +2383,12 @@ mod tests {
         function.scalar(ScalarType::BF16, 0x3f80).unwrap();
         function.scalar(ScalarType::F32, f32::NEG_INFINITY.to_bits() as u64).unwrap();
         function.scalar(ScalarType::F64, 2.5f64.to_bits()).unwrap();
+
         assert_eq!(
             failure(function.scalar(ScalarType::I4, 0)),
             "malformed Tile IR: constants require an integer or floating-point element type",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2377,6 +2420,7 @@ mod tests {
             let expected = DenseElements { element_type: tile(&[2, 4], element), shape: vec![], data };
             assert_eq!(operation.attributes, [("value", Attribute::DenseElements(expected))]);
         }
+
         assert_eq!(
             failure(function.full(&[3], ScalarType::F32, 0)),
             "malformed Tile IR: tile dimensions must be positive powers of two",
@@ -2385,6 +2429,7 @@ mod tests {
             failure(function.full(&[1 << 20, 32], ScalarType::F32, 0)),
             "malformed Tile IR: tile exceeds 16777216 elements",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2400,6 +2445,7 @@ mod tests {
         let (mut function, _) = Function::new(vec![]);
         function.iota(4, ScalarType::I64).unwrap();
         function.iota(8, ScalarType::I32).unwrap();
+
         for extent in [0, -4, 3] {
             assert_eq!(
                 failure(function.iota(extent, ScalarType::I32)),
@@ -2420,6 +2466,7 @@ mod tests {
                 "malformed Tile IR: iota extent exceeds the range of its element type",
             );
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2447,6 +2494,7 @@ mod tests {
         assert_eq!(function.reshape(arguments[0], &[2, 4]).unwrap(), arguments[0]);
         function.reshape(arguments[0], &[8]).unwrap();
         function.reshape(arguments[0], &[1, 2, 4]).unwrap();
+
         assert_eq!(
             failure(function.reshape(arguments[0], &[4])),
             "malformed Tile IR: reshapes preserve the element count",
@@ -2455,6 +2503,7 @@ mod tests {
             failure(function.reshape(arguments[0], &[-2, -4])),
             "malformed Tile IR: tile dimensions must be positive powers of two",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2467,12 +2516,13 @@ mod tests {
     #[test]
     fn test_function_broadcast() {
         let (mut function, arguments) = Function::new(vec![tile(&[], ScalarType::F32), tile(&[1, 4], ScalarType::F32)]);
-        // A broadcast to the shape of the operand appends nothing, a new leading axis needs a reshape, and an axis
-        // of extent one that grows needs a broadcast.
+
+        // Only a new leading axis needs a reshape. Growing an axis of extent one needs a broadcast.
         assert_eq!(function.broadcast(arguments[1], &[1, 4]).unwrap(), arguments[1]);
         function.broadcast(arguments[0], &[1]).unwrap();
         function.broadcast(arguments[0], &[2, 4]).unwrap();
         function.broadcast(arguments[1], &[2, 4]).unwrap();
+
         assert_eq!(
             failure(function.broadcast(arguments[1], &[4])),
             "malformed Tile IR: broadcasts require a shape that the operand shape extends to",
@@ -2481,6 +2531,7 @@ mod tests {
             failure(function.broadcast(arguments[1], &[2, 8])),
             "malformed Tile IR: broadcasts require a shape that the operand shape extends to",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2499,20 +2550,22 @@ mod tests {
             tile(&[4], ScalarType::F32),
             tile(&[2, 4, 8], ScalarType::F32),
         ]);
-        // Identity permutations, including rank-0 and rank-1 tiles, return the operand directly without emitting an
-        // operation.
+
+        // Identity permutations return the original value at every rank.
         assert_eq!(function.permute(arguments[0], &[]).unwrap(), arguments[0]);
         assert_eq!(function.permute(arguments[1], &[0]).unwrap(), arguments[1]);
         assert_eq!(function.permute(arguments[2], &[0, 1, 2]).unwrap(), arguments[2]);
 
         let permuted = function.permute(arguments[2], &[2, 0, 1]).unwrap();
         assert_eq!(function.shape(permuted).unwrap(), &[8, 2, 4]);
+
         for permutation in [&[0, 1][..], &[0, 1, 1], &[0, 1, 3]] {
             assert_eq!(
                 failure(function.permute(arguments[2], permutation)),
                 "malformed Tile IR: permutations name every axis once",
             );
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2593,8 +2646,7 @@ mod tests {
         function.float_to_integer(arguments[0], ScalarType::I64, Signedness::Unsigned).unwrap();
         assert_eq!(
             failure(function.float_to_integer(arguments[1], ScalarType::I32, Signedness::Signed)),
-            "malformed Tile IR: float-to-integer conversions require a floating-point operand and byte-wide integer \
-             target",
+            "malformed Tile IR: float-to-integer conversions require a float and an integer target of at least 8 bits",
         );
         assert_eq!(
             appended(function),
@@ -2631,6 +2683,7 @@ mod tests {
         ]);
         function.add(arguments[1], arguments[0]).unwrap();
         function.add(arguments[2], arguments[3]).unwrap();
+
         assert_eq!(
             failure(function.add(arguments[0], arguments[3])),
             "malformed Tile IR: elementwise operations require operands of one element type",
@@ -2639,6 +2692,7 @@ mod tests {
             failure(function.add(arguments[3], arguments[4])),
             "malformed Tile IR: elementwise operations require operands of broadcastable shapes",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2991,6 +3045,7 @@ mod tests {
         function
             .compare(ComparisonDirection::GreaterThanOrEqual, arguments[0], arguments[0], Signedness::Unsigned)
             .unwrap();
+
         for direction in [
             ComparisonDirection::Equal,
             ComparisonDirection::NotEqual,
@@ -3000,6 +3055,7 @@ mod tests {
             let result = function.compare(direction, arguments[2], arguments[2], Signedness::Signed).unwrap();
             assert_eq!(function.r#type(result), &tile(&[4], ScalarType::I1));
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -3024,12 +3080,14 @@ mod tests {
             tile(&[], ScalarType::I32),
         ]);
         function.select(arguments[0], arguments[1], arguments[2]).unwrap();
+
         for [condition, on_true, on_false] in [[1, 1, 1], [0, 1, 3]] {
             assert_eq!(
                 failure(function.select(arguments[condition], arguments[on_true], arguments[on_false])),
                 "malformed Tile IR: selections require a Boolean condition and choices of one element type",
             );
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -3058,6 +3116,7 @@ mod tests {
         function.reduce(Reduction::Maximum, arguments[2], 0, Signedness::Signed).unwrap();
         function.reduce(Reduction::Minimum, arguments[2], 0, Signedness::Signed).unwrap();
         function.reduce(Reduction::Minimum, arguments[3], 0, Signedness::Signed).unwrap();
+
         assert_eq!(
             failure(function.reduce(Reduction::Sum, arguments[0], 2, Signedness::Signed)),
             "malformed Tile IR: reductions require an axis of the operand",
@@ -3072,12 +3131,13 @@ mod tests {
             failure(function.reduce(Reduction::Sum, arguments[2], 0, Signedness::Unsigned)),
             "malformed Tile IR: Boolean reductions require extremum or logical operators",
         );
+
         let module = {
             let entry = function.blocks.pop().unwrap();
             function.module(&entry, "kernel", None, None).unwrap()
         };
         validate_module(&module, "sm_121").unwrap();
-        assert!(bytecode(&module).is_ok());
+        bytecode(&module).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3127,6 +3187,7 @@ mod tests {
         assert_eq!(function.shape(forward).unwrap(), &[2, 4]);
         let reversed = function.scan(Reduction::Or, arguments[1], 0, true, Signedness::Unsigned).unwrap();
         assert_eq!(function.shape(reversed).unwrap(), &[4]);
+
         assert_eq!(
             failure(function.scan(Reduction::Sum, arguments[0], 2, false, Signedness::Signed)),
             "malformed Tile IR: scans require an axis of the operand",
@@ -3135,12 +3196,13 @@ mod tests {
             failure(function.scan(Reduction::Or, arguments[0], 0, true, Signedness::Unsigned)),
             "malformed Tile IR: bitwise reductions require integer elements",
         );
+
         let module = {
             let entry = function.blocks.pop().unwrap();
             function.module(&entry, "kernel", None, None).unwrap()
         };
         validate_module(&module, "sm_121").unwrap();
-        assert!(bytecode(&module).is_ok());
+        bytecode(&module).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3272,11 +3334,13 @@ mod tests {
         let float_value = function.scalar(ScalarType::F32, 1.0f32.to_bits() as u64).unwrap();
         let integer_value = function.scalar(ScalarType::I32, 2).unwrap();
         let mask = function.full(&[4], ScalarType::I1, 1).unwrap();
-        // Even when the returned old values are unused, DCE preserves all atomic updates and orders them by tokens.
+
+        // Atomic updates must survive dead code elimination and remain ordered even when their results are unused.
         function.atomic_add(float_pointers, float_value, None).unwrap();
         function.atomic_add(float_pointers, float_value, Some(mask)).unwrap();
         let previous = function.atomic_add(integer_pointers, integer_value, None).unwrap();
         assert_eq!(function.r#type(previous), &tile(&[4], ScalarType::I32));
+
         assert_eq!(
             failure(function.atomic_add(arguments[2], integer_value, None)),
             "malformed Tile IR: atomic additions require 32/64-bit integer or IEEE/bfloat16 floating-point elements",
@@ -3289,9 +3353,10 @@ mod tests {
             failure(function.atomic_add(float_pointers, float_value, Some(float_value))),
             "malformed Tile IR: atomic additions require a Boolean mask matching the pointer shape",
         );
+
         let module = finish(function).unwrap();
         validate_module(&module, "sm_121").unwrap();
-        assert!(bytecode(&module).is_ok());
+        bytecode(&module).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3328,12 +3393,14 @@ mod tests {
         let start = function.scalar(ScalarType::I32, 0).unwrap();
         let end = function.scalar(ScalarType::I32, 3).unwrap();
         let step = function.scalar(ScalarType::I32, 1).unwrap();
+
         let body = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         let doubled = function.add(body[1], body[1]).unwrap();
         function.continue_with(&[doubled]);
         let body = function.end();
         let results = function.repeat(start, end, step, &arguments[..1], body.clone()).unwrap();
         assert_eq!(function.r#type(results[0]), &tile(&[4], ScalarType::F32));
+
         assert_eq!(
             failure(function.repeat(arguments[1], end, step, &arguments[..1], body.clone())),
             "malformed Tile IR: loops require `i32` bounds and a body that takes the counter and the carried values",
@@ -3342,6 +3409,7 @@ mod tests {
             failure(function.repeat(start, end, step, &arguments[1..], body.clone())),
             "malformed Tile IR: loops require `i32` bounds and a body that takes the counter and the carried values",
         );
+
         function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         function.continue_with(&[]);
         let body = function.end();
@@ -3349,6 +3417,7 @@ mod tests {
             failure(function.repeat(start, end, step, &arguments[..1], body)),
             "malformed Tile IR: loop bodies continue with one value per carried value",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -3362,13 +3431,13 @@ mod tests {
             "},
         );
 
-        let (mut view_loop, view_argument, _, zero_index, _) = views();
+        let (mut view_loop, view_argument, _, index, _) = views();
         let view_type = view_loop.r#type(view_argument).clone();
         let view_body = view_loop.begin(&[tile(&[], ScalarType::I32), view_type]);
         view_loop.continue_with(&[view_body[1]]);
         let view_body = view_loop.end();
         assert_eq!(
-            failure(view_loop.repeat(zero_index, zero_index, zero_index, &[view_argument], view_body)),
+            failure(view_loop.repeat(index, index, index, &[view_argument], view_body)),
             "malformed Tile IR: loops require tile carried values",
         );
     }
@@ -3380,12 +3449,15 @@ mod tests {
         let negated = function.negate(arguments[1]).unwrap();
         function.yield_with(&[negated]);
         let then = function.end();
+
         function.begin(&[]);
         function.yield_with(&[arguments[1]]);
         let otherwise = function.end();
+
         let types = [tile(&[4], ScalarType::F32)];
         let results = function.branch(arguments[0], then.clone(), otherwise.clone(), &types).unwrap();
         assert_eq!(function.r#type(results[0]), &types[0]);
+
         assert_eq!(
             failure(function.branch(arguments[1], then.clone(), otherwise.clone(), &types)),
             "malformed Tile IR: conditions require a Boolean scalar",
@@ -3394,6 +3466,7 @@ mod tests {
             failure(function.branch(arguments[0], then.clone(), otherwise.clone(), &[])),
             "malformed Tile IR: branches yield one value per result",
         );
+
         function.begin(&[tile(&[4], ScalarType::F32)]);
         function.yield_with(&[arguments[1]]);
         let parameterized_then = function.end();
@@ -3405,6 +3478,7 @@ mod tests {
             failure(function.branch(arguments[0], then, otherwise, &[Type::Token])),
             "malformed Tile IR: conditions require tile result types",
         );
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -3450,7 +3524,7 @@ mod tests {
         let (function, _) = Function::new(vec![]);
         let module = function.finish_with_hints("kernel", Some(8), Some(2)).unwrap();
         validate_module(&module, "sm_121").unwrap();
-        assert!(bytecode(&module).is_ok());
+        bytecode(&module).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -3484,6 +3558,7 @@ mod tests {
         function.load(source, &[index]).unwrap();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         let body = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         let loaded = function.load(source, &[index]).unwrap();
         let sum = function.add(body[1], loaded).unwrap();
@@ -3491,6 +3566,7 @@ mod tests {
         let body = function.end();
         function.repeat(start, end, step, &[value], body).unwrap();
         function.store(target, &[index], value).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3514,6 +3590,7 @@ mod tests {
             tile(&[4], ScalarType::F32),
             tile(&[4], ScalarType::F32),
         ];
+
         let body = function.begin(&types);
         let sum = function.add(body[1], body[2]).unwrap();
         let unused = function.add(body[3], body[3]).unwrap();
@@ -3521,6 +3598,7 @@ mod tests {
         let body = function.end();
         let results = function.repeat(start, end, step, &[value, value, value], body).unwrap();
         function.store(target, &[index], results[0]).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3547,17 +3625,21 @@ mod tests {
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         let zero = function.scalar(ScalarType::I32, 0).unwrap();
         let condition = function.compare(ComparisonDirection::LessThan, scalar, zero, Signedness::Signed).unwrap();
+
         function.begin(&[]);
         let negated = function.negate(value).unwrap();
         let doubled = function.add(value, value).unwrap();
         function.yield_with(&[negated, doubled]);
         let then = function.end();
+
         function.begin(&[]);
         function.yield_with(&[value, value]);
         let otherwise = function.end();
+
         let types = [tile(&[4], ScalarType::F32), tile(&[4], ScalarType::F32)];
         let results = function.branch(condition, then, otherwise, &types).unwrap();
         function.store(target, &[index], results[1]).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3584,10 +3666,11 @@ mod tests {
         let (mut function, source, target, index, _) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         function.store(source, &[index], value).unwrap();
-        let first = function.load(source, &[index]).unwrap();
-        let second = function.load(target, &[index]).unwrap();
-        let sum = function.add(first, second).unwrap();
+        let source_value = function.load(source, &[index]).unwrap();
+        let target_value = function.load(target, &[index]).unwrap();
+        let sum = function.add(source_value, target_value).unwrap();
         function.store(target, &[index], sum).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3613,6 +3696,7 @@ mod tests {
         // A loop that loads and stores carries both the token of the last operation and the token of the last store.
         let (mut function, source, target, index, _) = views();
         let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         let counter = function.begin(&[tile(&[], ScalarType::I32)])[0];
         let loaded = function.load(source, &[index]).unwrap();
         let counter = function.integer_to_float(counter, ScalarType::F32, Signedness::Signed).unwrap();
@@ -3623,6 +3707,7 @@ mod tests {
         function.repeat(start, end, step, &[], body).unwrap();
         let loaded = function.load(source, &[index]).unwrap();
         function.store(target, &[index], loaded).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3654,12 +3739,13 @@ mod tests {
 
     #[test]
     fn test_function_order_memory_loading_loop() {
-        // A loop that only loads carries the token of the last operation alone, and memory loads stay inside the loop
-        // body rather than hoisting speculatively across potentially zero-trip loop bounds.
+        // A read-only loop carries just the last operation token. Its loads must stay inside the loop since the
+        // runtime bound can be zero.
         let (mut function, source, target, index, end_bound) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         function.store(source, &[index], value).unwrap();
         let [start, step] = [0, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         let body = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         let counter = function.integer_to_float(body[0], ScalarType::F32, Signedness::Signed).unwrap();
         let loaded = function.load(source, &[index]).unwrap();
@@ -3669,6 +3755,7 @@ mod tests {
         let body = function.end();
         let results = function.repeat(start, end_bound, step, &[value], body).unwrap();
         function.store(target, &[index], results[0]).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3703,16 +3790,20 @@ mod tests {
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         let zero = function.scalar(ScalarType::I32, 0).unwrap();
         let condition = function.compare(ComparisonDirection::LessThan, scalar, zero, Signedness::Signed).unwrap();
+
         function.begin(&[]);
         function.store(source, &[index], value).unwrap();
         function.yield_with(&[]);
         let then = function.end();
+
         function.begin(&[]);
         function.yield_with(&[]);
         let otherwise = function.end();
+
         function.branch(condition, then, otherwise, &[]).unwrap();
         let loaded = function.load(source, &[index]).unwrap();
         function.store(target, &[index], loaded).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3738,25 +3829,28 @@ mod tests {
 
     #[test]
     fn test_function_fuse_multiply_add() {
-        // The first sum has a finite result only when the product and sum round together.
+        // A single rounding keeps the sum finite even though the product alone would overflow.
         let [left, right, accumulator] = [f32::MAX, 2.0, -f32::MAX];
         assert_eq!(left * right + accumulator, f32::INFINITY);
         assert_eq!(left.mul_add(right, accumulator), f32::MAX);
 
         let (mut function, _, target, index, _) = views();
-        let [a, b, c] = [left, right, accumulator]
+        let [left, right, accumulator] = [left, right, accumulator]
             .map(|value| function.full(&[4], ScalarType::F32, value.to_bits() as u64).unwrap());
-        let product = function.multiply(a, b).unwrap();
-        let first = function.add(product, c).unwrap();
-        let product = function.multiply(a, b).unwrap();
-        let second = function.add(c, product).unwrap();
-        let product = function.multiply(a, b).unwrap();
-        let third = function.subtract(product, c).unwrap();
-        let product = function.multiply(a, b).unwrap();
-        let fourth = function.subtract(c, product).unwrap();
-        for value in [first, second, third, fourth] {
+
+        // Give each sum and difference its own product so that all four operand orders qualify for fusion.
+        let product = function.multiply(left, right).unwrap();
+        let sum = function.add(product, accumulator).unwrap();
+        let product = function.multiply(left, right).unwrap();
+        let reversed_sum = function.add(accumulator, product).unwrap();
+        let product = function.multiply(left, right).unwrap();
+        let difference = function.subtract(product, accumulator).unwrap();
+        let product = function.multiply(left, right).unwrap();
+        let reversed_difference = function.subtract(accumulator, product).unwrap();
+        for value in [sum, reversed_sum, difference, reversed_difference] {
             function.store(target, &[index], value).unwrap();
         }
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3784,27 +3878,30 @@ mod tests {
 
     #[test]
     fn test_function_fuse_multiply_add_shared_products() {
-        // Multi-use products, `p + p`, and integer products are never fused, while a single-use right-hand product
-        // still fuses when the left-hand operand is a shared product.
         let (mut function, _, target, index, _) = views();
-        let [a, b, c] =
+        let [left, right, factor] =
             [1.0f32, 2.0, 3.0].map(|value| function.full(&[4], ScalarType::F32, value.to_bits() as u64).unwrap());
-        let shared = function.multiply(a, b).unwrap();
-        let first = function.add(shared, a).unwrap();
+
+        // Storing the product keeps its separate rounding. A single-use product on the right can still fuse.
+        let shared = function.multiply(left, right).unwrap();
+        let unfused_sum = function.add(shared, left).unwrap();
         function.store(target, &[index], shared).unwrap();
-        let single_use_sum = function.multiply(b, c).unwrap();
-        let fourth = function.add(shared, single_use_sum).unwrap();
-        let single_use_difference = function.multiply(b, c).unwrap();
-        let fifth = function.subtract(shared, single_use_difference).unwrap();
-        let squared = function.multiply(a, b).unwrap();
-        let second = function.add(squared, squared).unwrap();
+        let product = function.multiply(right, factor).unwrap();
+        let fused_sum = function.add(shared, product).unwrap();
+        let product = function.multiply(right, factor).unwrap();
+        let fused_difference = function.subtract(shared, product).unwrap();
+
+        // Both uses in one sum count, and integer arithmetic never contracts.
+        let product = function.multiply(left, right).unwrap();
+        let doubled = function.add(product, product).unwrap();
         let integers = function.full(&[4], ScalarType::I32, 3).unwrap();
         let product = function.multiply(integers, integers).unwrap();
         let sum = function.add(product, integers).unwrap();
-        let third = function.integer_to_float(sum, ScalarType::F32, Signedness::Signed).unwrap();
-        for value in [first, fourth, fifth, second, third] {
+        let converted_sum = function.integer_to_float(sum, ScalarType::F32, Signedness::Signed).unwrap();
+        for value in [unfused_sum, fused_sum, fused_difference, doubled, converted_sum] {
             function.store(target, &[index], value).unwrap();
         }
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3847,28 +3944,34 @@ mod tests {
         let (mut function, _, target, index, _) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         let outer = function.begin(&[tile(&[], ScalarType::I32)])[0];
         let inner = function.begin(&[tile(&[], ScalarType::I32)])[0];
         let exponential = function.exp(value).unwrap();
         let scale = function.integer_to_float(outer, ScalarType::F32, Signedness::Signed).unwrap();
         let scaled = function.multiply(exponential, scale).unwrap();
         let zero = function.scalar(ScalarType::I32, 0).unwrap();
-        let first = function.compare(ComparisonDirection::Equal, inner, zero, Signedness::Signed).unwrap();
+        let first_iteration = function.compare(ComparisonDirection::Equal, inner, zero, Signedness::Signed).unwrap();
+
         function.begin(&[]);
         let negated = function.negate(value).unwrap();
         function.yield_with(&[negated]);
         let then = function.end();
+
         function.begin(&[]);
         function.yield_with(&[scaled]);
         let otherwise = function.end();
-        let chosen = function.branch(first, then, otherwise, &[tile(&[4], ScalarType::F32)]).unwrap();
+
+        let chosen = function.branch(first_iteration, then, otherwise, &[tile(&[4], ScalarType::F32)]).unwrap();
         function.store(target, &[index], chosen[0]).unwrap();
         function.continue_with(&[]);
         let body = function.end();
         function.repeat(start, end, step, &[], body).unwrap();
+
         function.continue_with(&[]);
         let body = function.end();
         function.repeat(start, end, step, &[], body).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3904,9 +4007,10 @@ mod tests {
 
     #[test]
     fn test_function_hoist_loop_invariants_assume() {
-        // Assumptions must stay inside potentially zero-trip loops rather than hoisting across loop bounds.
+        // The assumptions hold only when the loop executes at least once.
         let (mut function, _, target, index, value) = views();
         let [start, step] = [0, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         function.begin(&[tile(&[], ScalarType::I32)]);
         let non_negative = function.assume_non_negative(value).unwrap();
         let divisible = function.assume_divisible_by(non_negative, 4).unwrap();
@@ -3916,6 +4020,7 @@ mod tests {
         function.continue_with(&[]);
         let body = function.end();
         function.repeat(start, value, step, &[], body).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3944,17 +4049,20 @@ mod tests {
         let initial = function.full(&[4], ScalarType::F32, 0).unwrap();
         let one = function.full(&[4], ScalarType::F32, 1.0f32.to_bits() as u64).unwrap();
         let [start, end, step] = [0, 4, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         let outer_arguments = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         let inner_arguments = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         let next_inner = function.add(inner_arguments[1], one).unwrap();
         function.continue_with(&[next_inner]);
         let inner_body = function.end();
         let inner_results = function.repeat(start, outer_arguments[0], step, &[initial], inner_body).unwrap();
+
         let next_outer = function.add(outer_arguments[1], inner_results[0]).unwrap();
         function.continue_with(&[next_outer]);
         let outer_body = function.end();
         let outer_results = function.repeat(start, end, step, &[initial], outer_body).unwrap();
         function.store(target, &[index], outer_results[0]).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -3977,13 +4085,14 @@ mod tests {
             "},
         );
 
-        // An operation inside `Outer For -> If -> Inner For` that references the outer loop counter may hoist into
-        // the `If` branch, and the `If` itself must not hoist above `Outer For`.
+        // An operation that uses the outer loop counter can move from the inner loop into its enclosing branch.
+        // That dependency keeps the branch inside the outer loop.
         let (mut function, _, target, index, flag) = views();
         let zero = function.scalar(ScalarType::I32, 0).unwrap();
         let condition = function.compare(ComparisonDirection::NotEqual, flag, zero, Signedness::Signed).unwrap();
         let initial = function.full(&[4], ScalarType::F32, 0).unwrap();
         let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+
         let outer = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
         function.begin(&[]);
         let inner = function.begin(&[tile(&[], ScalarType::I32), tile(&[4], ScalarType::F32)]);
@@ -3994,15 +4103,18 @@ mod tests {
         let inner_results = function.repeat(start, end, step, &[initial], inner_body).unwrap();
         function.yield_with(&[inner_results[0]]);
         let then_branch = function.end();
+
         function.begin(&[]);
         function.yield_with(&[initial]);
         let else_branch = function.end();
+
         let branched = function.branch(condition, then_branch, else_branch, &[tile(&[4], ScalarType::F32)]).unwrap();
         let sum = function.add(outer[1], branched[0]).unwrap();
         function.continue_with(&[sum]);
         let outer_body = function.end();
         let outer_results = function.repeat(start, end, step, &[initial], outer_body).unwrap();
         function.store(target, &[index], outer_results[0]).unwrap();
+
         assert_eq!(
             finished(function),
             indoc! {"
@@ -4091,7 +4203,7 @@ mod tests {
         validate_module(&module, "sm_90").unwrap();
         assert!(matches!(
             validate_module(&module, "sm_80"),
-            Err(Error::Unsupported { operation: "kernel_call", reason }) if reason.contains("sm_90"),
+            Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason }) if reason.contains("sm_90"),
         ));
     }
 
@@ -4104,7 +4216,8 @@ mod tests {
             finish(function).unwrap()
         };
         let encoded = bytecode(&module()).unwrap();
-        assert_eq!(&encoded[..8], &[0x7f, b'T', b'i', b'l', b'e', b'I', b'R', 0x00]);
+        assert_eq!(&encoded[..8], b"\x7fTileIR\0");
+        assert_eq!(&encoded[8..12], &[13, 3, 0, 0]);
         assert_eq!(encoded, bytecode(&module()).unwrap());
     }
 

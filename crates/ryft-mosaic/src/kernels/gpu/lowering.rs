@@ -20,7 +20,7 @@
 //! destination view. Admission requires both tile loads and stores to prove that their limits fit the canonical
 //! dimension width and that in-bounds windows fit their views. Checked scalar conversions retain their own traps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
@@ -28,7 +28,7 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, ConstantOperation,
     DataType, EffectClass, Instruction, InstructionId, Operation as CoreOperation, ReferenceAccessOperation,
-    ReferenceTransform, RegionRef, Typed, ValueId, validated_reference_access_descriptors,
+    ReferenceTransform, RegionId, RegionRef, Typed, ValueId, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule,
@@ -111,7 +111,8 @@ enum ScalarView<'c, 't> {
 /// An allocation-preserving logical view; validity is checked before every physical reference access.
 #[derive(Clone)]
 struct Reference<'c, 't> {
-    /// Exact root-relative selection when established statically; dynamic windows carry no speculative proof.
+    /// Root-relative selection for synchronization. Read-only dynamic copies use a representative
+    /// aligned tile. Address generation always uses the actual offset, shape and strides.
     static_transform: Option<ArrayReferenceTransform>,
 
     /// Validity carried by indexed-away axes, including scalar views of masked windows.
@@ -186,6 +187,15 @@ struct Lowering<'c, 't> {
 
     /// Native by-value TMA descriptor pointers, keyed by the canonical completion token.
     tma_descriptors: HashMap<ValueId, KernelValue<'c, 't>>,
+
+    /// Maximum number of uncompleted per-thread copy groups.
+    copy_depth: usize,
+
+    /// Committed groups in FIFO order. Every thread commits once per copy, even for an empty selection.
+    copy_groups: Vec<(ValueId, KernelValue<'c, 't>)>,
+
+    /// Canonical scratch roots whose consumers must participate in the copy-publication proof.
+    copy_destinations: HashSet<ValueId>,
 
     /// Native operand transports owned by their canonical matrix instruction.
     instruction_scratch: HashMap<InstructionId, Vec<KernelValue<'c, 't>>>,
@@ -319,10 +329,21 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Publishes completed shared-memory writes before subsequent cross-thread reads.
     fn barrier(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        if self.cluster_rank.is_some() && !self.copy_groups.is_empty() {
+            // The peer observes shared storage only after a full local drain.
+            self.wait_groups(block, 0)?;
+        }
         if let Some(plans) = &self.synchronization {
             let participants = plans[0].participants().get();
+            let site = self.next_barrier;
+            let remaining = self.copy_groups.len();
             for thread in 0..participants {
-                self.record_synchronization(None, thread, SynchronizationEvent::Barrier { site: self.next_barrier })?;
+                let event = if remaining == 0 {
+                    SynchronizationEvent::Barrier { site }
+                } else {
+                    SynchronizationEvent::PipelineBarrier { site, remaining }
+                };
+                self.record_synchronization(None, thread, event)?;
             }
             self.next_barrier += 1;
         }
@@ -509,6 +530,11 @@ fn is_whole_reference_transforms(transforms: &[ArrayReferenceTransform], shape: 
     true
 }
 
+/// Maximum number of committed copy groups a single issuing thread can leave outstanding.
+pub(super) fn copy_depth(schedule: &KernelSchedule) -> usize {
+    schedule.buffering_depth().map(|depth| depth.get()).unwrap_or(1)
+}
+
 /// Checks source support before any native module is constructed or an artifact cache is consulted.
 pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
@@ -517,11 +543,14 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     schedule: &KernelSchedule,
 ) -> Result<validation::Plan, Error> {
     let entry = kernel.definition().body().entry_region_ref();
-    memory::validate_async_copies(entry.instructions().iter().map(Instruction::operation)).map_err(
-        |(index, error)| {
-            error.at_instruction(InstructionId::new(entry.id(), index), entry.instructions()[index].provenance())
-        },
-    )?;
+    // Each body owns its tokens. A loop must drain its groups before the next iteration reuses its storage.
+    for (index, region) in kernel.definition().body().regions().iter().enumerate() {
+        memory::validate_async_copies(region.instructions().iter().map(Instruction::operation), options.tma())
+            .map_err(|(position, error)| {
+                let id = InstructionId::new(RegionId::new(index), position);
+                error.at_instruction(id, region.instructions()[position].provenance())
+            })?;
+    }
     // Block mappings lower through the same dimension arithmetic as kernel bodies, so they are admitted by its rule.
     for parameter in kernel.definition().operation().parameters() {
         for instruction in parameter.mapping().program().instructions() {
@@ -707,36 +736,24 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             | KernelOperation::MaskedSwap(_)
             | KernelOperation::WindowMask(_) => true,
             KernelOperation::AsyncCopy(operation) => {
-                // A transform may drop singleton dimensions but must preserve the entire mapped window in order.
-                let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
-                for (input, transforms) in [
-                    (instruction.inputs()[0], operation.source_transforms()),
-                    (instruction.inputs()[1], operation.destination_transforms()),
-                ] {
-                    let whole = match atoms[input.index()].r#type().as_ref() {
-                        ArrayIrType::Reference(reference) => reference
-                            .referent()
-                            .static_shape()
-                            .is_some_and(|shape| is_whole_reference_transforms(transforms, shape.dimensions())),
-                        _ => false,
-                    };
-                    if !whole {
-                        return Err(Error::Unsupported {
-                            operation: operation.name(),
-                            reason: "native async copies require transforms that select whole references".to_owned(),
-                        });
-                    }
+                if instruction_id.region() != entry.id() {
+                    return memory::validate_loop_copy(kernel, instruction_id, operation, target, options);
                 }
-                // Every copied element is one native 4- or 8-byte transfer. The destination has the same element type,
-                // because copies require exactly matching referent types.
-                if !matches!(atoms[instruction.inputs()[0].index()].r#type().as_ref(),
-                ArrayIrType::Reference(reference) if matches!(
-                    reference.referent().data_type(),
-                    DataType::I32 | DataType::U32 | DataType::F32 | DataType::I64 | DataType::U64 | DataType::F64
-                )) {
+                // Copy directly into an entire scratch allocation. Preserve singleton axes when a
+                // batched view drops them so a TMA descriptor and the physical buffer retain the same rank.
+                let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
+                let whole = |input: AtomId, transforms: &[ArrayReferenceTransform]| {
+                    matches!(atoms[input.index()].r#type().as_ref(), ArrayIrType::Reference(reference)
+                        if reference.referent().static_shape().is_some_and(|shape|
+                            is_whole_reference_transforms(transforms, shape.dimensions())))
+                };
+                if !whole(instruction.inputs()[1], operation.destination_transforms())
+                    || options.tma() && !whole(instruction.inputs()[0], operation.source_transforms())
+                {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
-                        reason: "native async copies require matching shapes and 4- or 8-byte elements".to_owned(),
+                        reason: "native async copies require whole scratch destinations and whole TMA sources"
+                            .to_owned(),
                     });
                 }
                 let source = entry.input_ids().iter().position(|id| id == &instruction.inputs()[0]);
@@ -748,13 +765,17 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                 let source = source
                     .and_then(|index| call.parameters().get(index))
                     .filter(|parameter| parameter.access() == KernelParameterAccess::ReadOnly);
-                let (Some(source), true, true) = (source, scratch, instruction_id.region() == entry.id()) else {
+                let (Some(source), true) = (source, scratch) else {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "entry-region copies require a read-only global source and private scratch".to_owned(),
                     });
                 };
-                memory::validate_source_window(source, call.grid())?;
+                if options.tma() {
+                    memory::validate_source_window(source, operation.source_transforms(), call.grid())?;
+                } else {
+                    memory::validate_group(source, operation.source_transforms(), call.grid())?;
+                }
                 true
             }
             KernelOperation::Wait(_) => true,
@@ -884,6 +905,9 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                         })
                         .collect()
                 },
+                copy_depth: copy_depth(schedule),
+                copy_groups: Vec::new(),
+                copy_destinations: HashSet::new(),
                 mma_stages: schedule.pipeline_stages().map(|stages| stages.get()).unwrap_or(1),
                 synchronization: Some(vec![synchronization; target.blocks_per_cluster() as usize]),
                 current_instruction: None,
@@ -1111,6 +1135,7 @@ impl<'c, 't> Lowering<'c, 't> {
         other: Option<&Buffer<'c, 't>>,
         mask: Option<&Buffer<'c, 't>>,
     ) -> Result<(), Error> {
+        self.record_copy_read(reference)?;
         self.distributed(block, output.r#type.element_count()?.unwrap(), |lowering, body, index| {
             let value = lowering.read_element(body, reference, index, other, mask)?;
             lowering.store(body, output, index, value)
@@ -1257,6 +1282,14 @@ impl<'c, 't> Lowering<'c, 't> {
             // Resolve each access path before lowering the memory operation. Dynamic bindings are trailing inputs;
             // the operation itself then receives its original base inputs with the viewed reference substituted.
             let operation = instruction.operation();
+            // A partial wait cannot be moved into a nested path. Drain before any nonuniform region
+            // or native operation with an independent synchronization protocol.
+            if !self.copy_groups.is_empty()
+                && (!instruction.regions().is_empty() || matches!(operation, KernelOperation::Extension(_)))
+            {
+                self.wait_groups(block, 0)?;
+                self.barrier(block)?;
+            }
             let mut has_reference_access = false;
             for (input_index, descriptor) in
                 validated_reference_access_descriptors(operation, instruction.inputs().len())?.iter().enumerate()
@@ -1264,7 +1297,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 if let Some(descriptor) = descriptor {
                     has_reference_access = true;
                     // Empty paths also describe references with specialized storage, such as tensor memory.
-                    // Async copies use the complete window at its physical rank, including any singleton axes.
+                    // Async copies resolve their source selection separately to preserve the physical rank.
                     if descriptor.transforms().is_empty() || matches!(operation, KernelOperation::AsyncCopy(_)) {
                         continue;
                     }
@@ -1283,7 +1316,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     inputs[input_index] = Lowered::Reference(reference);
                 }
             }
-            if has_reference_access {
+            if has_reference_access && !matches!(operation, KernelOperation::AsyncCopy(_)) {
                 inputs.truncate(operation.base_input_count());
             }
             let output_ids =
@@ -1568,15 +1601,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![]
                 }
                 KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output().clone())?)],
-                KernelOperation::AsyncCopy(_) => {
-                    // The admitted transforms preserve flattened order. Keep both physical ranks so their
-                    // respective strides, synchronization selections and any TMA descriptor remain accurate.
-                    vec![Lowered::Token(self.async_copy(
-                        block,
-                        inputs[0].reference(),
-                        inputs[1].reference(),
-                        output_ids[0],
-                    )?)]
+                KernelOperation::AsyncCopy(operation) => {
+                    let source =
+                        self.copy_source(block, inputs[0].reference(), operation.source_transforms(), &inputs[2..])?;
+                    vec![Lowered::Token(self.async_copy(block, &source, inputs[1].reference(), output_ids[0])?)]
                 }
                 KernelOperation::Wait(_) => {
                     for input in &inputs {
@@ -1858,13 +1886,15 @@ impl<'c, 't> Lowering<'c, 't> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayIrType, CastOperation, Condition, ConditionOperation, Context as CoreContext, Dimension,
-        DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DimensionValue,
-        DimensionVariable, EffectClasses, GuardOperation, Layout, MAX_DIMENSION_EXTENT, NestedTracingContext,
-        Placeholder, ProgramBuilder, ProgramError, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
-        ReferenceWriteOperation, RegionId, Reshape, StridedLayout, WhileOperation,
+        AddOperation, ArrayElement, ArrayIrType, CastOperation, Condition, ConditionOperation, Context as CoreContext,
+        Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType,
+        DimensionValue, DimensionVariable, EffectClasses, GuardOperation, Layout, MAX_DIMENSION_EXTENT,
+        NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ReferenceAtomicAddUpdate, ReferenceRead,
+        ReferenceWrite, ReferenceWriteOperation, RegionId, Reshape, StridedLayout, WhileOperation, bf16,
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation,
@@ -1874,6 +1904,7 @@ mod tests {
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
+    use ryft_mlir::dialects::nvgpu;
     use ryft_mlir::{
         Attribute, BlockArgumentRef, IntegerAttributeRef, OperationRef, OperationResultRef, Region, WalkOrder,
         WalkResult,
@@ -1892,6 +1923,35 @@ mod tests {
         let token = input.copy_to(staging);
         token.wait();
         output.store(staging.load());
+    }
+
+    /// The compiler must publish each tile before this reduction reads it, including the final drain.
+    #[kernel(crate = "ryft_kernels")]
+    fn tile_sum<T: ArrayElement>(
+        #[input(data_type = T, rank = 2)] input: &Array,
+        #[output(data_type = F32, shape = [input.shape()[1]])] output: &mut Array,
+    ) {
+        let mut total = zeros::<f32>([input.shape()[1]]);
+        #[pipeline(8)]
+        for (_, tile) in input {
+            total += tile as f32;
+        }
+        output.store(total);
+    }
+
+    /// Each iteration uses two body-local scratch allocations, consuming both before the next iteration.
+    #[kernel(crate = "ryft_kernels", grid(batch = input.shape()[0]))]
+    fn loop_copies<T: ArrayElement>(
+        #[input(data_type = T, rank = 4, block = [1, input.shape()[1], 2, 4], index = [batch, 0, 0, 0])] input: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0], 2, 4], block = [1, 2, 4], index = [batch, 0, 0])]
+        output: &mut Array,
+    ) {
+        let mut total = zeros::<f32>([2, 4]);
+        #[pipeline(128, window = 2, stages = 2)]
+        for (_, tile) in input.index(0, 0) {
+            total += tile as f32;
+        }
+        output.index(0, 0).store(total);
     }
 
     /// Writes a row in width-four tiles, clipping the final store to the destination.
@@ -2197,6 +2257,245 @@ mod tests {
                 "gpu.terminator"
             ]
         );
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_module_tile_pipeline() {
+        let context = Context::new();
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        for tiles in [0, 1, 2, 3, 8] {
+            for (definition, width) in [
+                (tile_sum::definition::<f32>(&ArrayType::new_static(DataType::F32, [tiles, 4])).unwrap(), 1),
+                (tile_sum::definition::<bf16>(&ArrayType::new_static(DataType::BF16, [tiles, 4])).unwrap(), 2),
+            ] {
+                let kernel = definition.verify().unwrap();
+                for depth in [1, 2] {
+                    let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(depth).unwrap());
+                    let (module, _, _, shared) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+                    let mut copies = Vec::new();
+                    let mut waits = Vec::new();
+                    let mut groups = 0;
+                    module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                        match operation.name().as_str().unwrap() {
+                            "nvgpu.device_async_copy" => {
+                                copies.push(
+                                    operation
+                                        .integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE)
+                                        .unwrap()
+                                        .signless_value(),
+                                );
+                            }
+                            "nvgpu.device_async_create_group" => groups += 1,
+                            "nvgpu.device_async_wait" => {
+                                waits.push(
+                                    operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value(),
+                                );
+                            }
+                            _ => {}
+                        }
+                        WalkResult::Advance
+                    });
+                    assert_eq!(copies, vec![width; tiles]);
+                    assert_eq!(groups, tiles);
+                    let expected = (0..tiles).map(|i| i64::from(depth == 2 && i + 1 < tiles)).collect::<Vec<_>>();
+                    assert_eq!(waits, expected);
+                    assert_serializes(&module);
+                    if tiles == 8 {
+                        let schedule = schedule.with_maximum_scratch_bytes(shared - 1);
+                        assert!(matches!(
+                            validate(&kernel, &target, &options, &schedule),
+                            Err(Error::SharedMemory { required, maximum })
+                                if required == shared && maximum == shared - 1
+                        ));
+                    }
+                }
+            }
+        }
+        let definition = tile_sum::definition::<f32>(&ArrayType::new_static(DataType::F32, [2, 4])).unwrap();
+        let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(9).unwrap());
+        assert!(matches!(
+            validate(&definition.verify().unwrap(), &target, &options, &schedule),
+            Err(Error::Invalid { message }) if message == "copy buffering depth must be in [1, 8]"
+        ));
+    }
+
+    #[test]
+    fn test_module_loop_copies() {
+        // Verify the emitted source address depends on the clamped runtime index. No input selection
+        // computed solely for synchronization can replace this value.
+        fn dynamic_offset(value: ValueRef<'_, '_, '_>) -> bool {
+            let Some(result) = value.cast::<OperationResultRef>() else { return false };
+            let operation = result.operation().unwrap();
+            match operation.name().as_str().unwrap() {
+                "arith.addi" | "arith.muli" => {
+                    (0..2).any(|index| dynamic_offset(operation.operand_value(index).unwrap()))
+                }
+                "arith.index_castui" => {
+                    producer(operation.operand_value(0).unwrap()).name().as_str() == Ok("arith.minui")
+                }
+                _ => false,
+            }
+        }
+
+        let context = Context::new();
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        for (data_type, width) in [(DataType::F32, 1), (DataType::BF16, 2)] {
+            let mut storage = Vec::new();
+            for tiles in [4, 64, 65] {
+                let input = ArrayType::new_static(data_type, [3, tiles, 2, 4]);
+                let definition = if data_type == DataType::F32 {
+                    loop_copies::definition::<f32>(&input).unwrap()
+                } else {
+                    loop_copies::definition::<bf16>(&input).unwrap()
+                };
+                let kernel = definition.verify().unwrap();
+                let (module, _, _, shared) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+                storage.push(shared);
+                let mut loops = 0;
+                let mut copies = Vec::new();
+                let mut waits = Vec::new();
+                module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                    match operation.name().as_str().unwrap() {
+                        "scf.while" => loops += 1,
+                        "nvgpu.device_async_copy" => {
+                            assert!(dynamic_offset(operation.operand_value(3).unwrap()));
+                            copies.push(
+                                operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(),
+                            );
+                        }
+                        "nvgpu.device_async_wait" => {
+                            waits.push(
+                                operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    WalkResult::Advance
+                });
+                let tail = tiles % 2;
+                assert_eq!(loops, 1 + tail);
+                assert_eq!(copies, vec![width; 2 + tail]);
+                assert_eq!(waits, &[1, 0, 0][..2 + tail]);
+                assert_serializes(&module);
+                let limited = schedule.with_maximum_scratch_bytes(shared - 1);
+                assert!(matches!(validate(&kernel, &target, &options, &limited),
+                    Err(Error::SharedMemory { required, maximum }) if required == shared && maximum == shared - 1));
+            }
+            assert_eq!(storage[0], storage[1]);
+        }
+    }
+
+    #[test]
+    fn test_module_tile_pipeline_bf16_tail() {
+        let input = |tiles, width| {
+            tile_sum::definition::<bf16>(&ArrayType::new_static(DataType::BF16, [tiles, width])).unwrap()
+        };
+        // A single row has a naturally aligned origin. Its final element belongs to thread zero alone.
+        let context = Context::new();
+        for width in [1, 3, 127] {
+            let definition = input(1, width);
+            let verified = definition.verify().unwrap();
+            let (module, _, _, _) = module(
+                &context,
+                &verified,
+                &Target::new(9, 0).unwrap(),
+                &Options::default(),
+                &KernelSchedule::default(),
+            )
+            .unwrap();
+            let mut copies = Vec::new();
+            let mut stores = 0;
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                match operation.name().as_str().unwrap() {
+                    "nvgpu.device_async_copy" => {
+                        copies
+                            .push(operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());
+                    }
+                    "memref.store"
+                        if operation.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.if") =>
+                    {
+                        stores += 1;
+                    }
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(copies, vec![2; usize::from(width > 1)]);
+            // A conditional store publishes the result, and the other writes the scalar tail.
+            assert_eq!(stores, 2);
+            assert_serializes(&module);
+        }
+        assert_eq!(
+            rejection(&input(2, 127)),
+            ("async_copy", "BF16 copy rows must start at four-byte boundaries in every program".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_module_async_copy_masked_prefix() {
+        /// The first six lanes are guaranteed to exist. Only the ordinary load may touch the masked tail.
+        #[kernel(crate = "ryft_kernels")]
+        fn copy_prefix(
+            #[input(data_type = BF16, rank = 1, block = [8], index = [0], boundary = masked)] input: &Array,
+            #[output(data_type = BF16, shape = [8])] output: &mut Array,
+        ) {
+            let prefix = scratch_aligned::<bf16>([6], 16);
+            let token = input.slice([0..6]).copy_to(prefix);
+            let tail = input.slice([6..8]).load_or(0.0);
+            token.wait();
+            output.slice([0..6]).store(prefix.load());
+            output.slice([6..8]).store(tail);
+        }
+
+        let definition = |width| copy_prefix::definition(&ArrayType::new_static(DataType::BF16, [width])).unwrap();
+        let valid = definition(7);
+        let _ = lowered_module(&valid);
+        let partial = definition(5);
+        assert!(matches!(
+            partial.verify(),
+            Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess { operation: "async_copy" }))
+        ));
+    }
+
+    #[test]
+    fn test_module_async_copy_wait_prefix() {
+        /// Waiting for the middle token also drains its predecessor. The last token remains outstanding.
+        #[kernel(crate = "ryft_kernels")]
+        fn copy_three(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let a = scratch_aligned::<f32>([4], 16);
+            let b = scratch_aligned::<f32>([4], 16);
+            let c = scratch_aligned::<f32>([4], 16);
+            let first = input.copy_to(a);
+            let second = input.copy_to(b);
+            let third = input.copy_to(c);
+            second.wait();
+            first.wait();
+            let sum = a.load() + b.load();
+            third.wait();
+            output.store(sum + c.load());
+        }
+
+        let definition = copy_three::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let verified = definition.verify().unwrap();
+        let context = Context::new();
+        let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(3).unwrap());
+        let (module, _, _, _) =
+            module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &schedule).unwrap();
+        let mut waits = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            if operation.name().as_str() == Ok("nvgpu.device_async_wait") {
+                waits.push(operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value());
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(waits, [1, 0]);
         assert_serializes(&module);
     }
 
@@ -3344,7 +3643,7 @@ mod tests {
         ));
         let call = partial.operation();
         assert!(matches!(
-            memory::validate_source_window(&call.parameters()[0], call.grid()),
+            memory::validate_source_window(&call.parameters()[0], &[], call.grid()),
             Err(Error::Unsupported { operation: "async_copy", reason })
                 if reason == "native async copies require complete statically bounded source windows"
         ));
@@ -3365,9 +3664,41 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_partial_async_copy_transforms() {
-        // Admission rejects a partial source or destination selection before any native module is constructed.
-        // `test_module_async_copy_reference_transforms` covers the admitted full identity slices.
+    fn test_validate_async_copy_branch() {
+        // The second branch and a loop body both occupy region position one. Only the latter
+        // participates in the bounded loop's uniform issue and drain protocol.
+        #[kernel(crate = "ryft_kernels")]
+        fn branch(
+            #[input(data_type = Boolean, rank = 0)] skip: &Array,
+            #[input(data_type = I64, rank = 0)] row: &Array,
+            #[input(data_type = F32, rank = 2)] source: &Array,
+            #[inout(data_type = F32, rank = 1)] output: &mut Array,
+        ) {
+            if skip.load() {
+                output.store(zeros::<f32>([4]));
+            } else {
+                let tile = scratch_aligned::<f32>([4], 16);
+                let token = source.dynamic_index(0, row.load()).copy_to(tile);
+                token.wait();
+                output.store(tile.load());
+            }
+        }
+        let definition = branch::definition(
+            &ArrayType::scalar(DataType::Boolean),
+            &ArrayType::scalar(DataType::I64),
+            &ArrayType::new_static(DataType::F32, [4, 4]),
+            &ArrayType::new_static(DataType::F32, [4]),
+        )
+        .unwrap();
+        assert_eq!(
+            rejection(&definition),
+            ("async_copy", "loop copies require one direct loop body with a read-only global source".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_validate_async_copy_selections() {
+        // Static source selections are allowed. Each destination must still cover a full scratch allocation.
         for (source_extent, destination_extent) in [(3, 2), (2, 3)] {
             let operation = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
@@ -3394,16 +3725,20 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let verified = definition.verify().unwrap();
-            assert!(matches!(
-                validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
-                    .map_err(Error::into_cause),
-                Err(Error::Unsupported { operation: "async_copy", reason })
-                    if reason == "native async copies require transforms that select whole references",
-            ));
+            if destination_extent == 2 {
+                lowered_module(&definition);
+            } else {
+                assert_eq!(
+                    rejection(&definition),
+                    (
+                        "async_copy",
+                        "native async copies require whole scratch destinations and whole TMA sources".into()
+                    )
+                );
+            }
         }
 
-        // Indexing an axis whose static extent exceeds 1 selects less than the whole physical storage and is rejected.
+        // Selecting one row preserves native element alignment. TMA still requires a whole descriptor.
         let multi_row_operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -3431,23 +3766,24 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        lowered_module(&partial_index_definition);
         let partial_index_verified = partial_index_definition.verify().unwrap();
         assert!(matches!(
             validate(
                 &partial_index_verified,
                 &Target::new(9, 0).unwrap(),
-                &Options::default(),
+                &Options::default().with_tma(true),
                 &KernelSchedule::default(),
             )
-                .map_err(Error::into_cause),
+            .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "async_copy", reason })
-                if reason == "native async copies require transforms that select whole references",
+                if reason == "native async copies require whole scratch destinations and whole TMA sources",
         ));
     }
 
     #[test]
     fn test_validate_rejects_async_copy_element_types() {
-        // Every copied element is one native 4- or 8-byte transfer, so admission rejects 2-byte elements.
+        // Half precision uses a different transport. The paired path currently admits BF16.
         let r#type = ArrayType::new_static(DataType::F16, [4]);
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -3469,7 +3805,7 @@ mod tests {
             validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "async_copy", reason })
-                if reason == "native async copies require matching shapes and 4- or 8-byte elements",
+                if reason == "native async copies require 4- or 8-byte elements or aligned BF16 pairs",
         ));
     }
 
@@ -3633,6 +3969,9 @@ mod tests {
                         storage: HashMap::new(),
                         tma_descriptors: HashMap::new(),
                         instruction_scratch: HashMap::new(),
+                        copy_depth: 1,
+                        copy_groups: Vec::new(),
+                        copy_destinations: HashSet::new(),
                         mma_stages: 1,
                         cluster_rank: None,
                         synchronization: None,
@@ -3719,6 +4058,9 @@ mod tests {
                     storage: HashMap::new(),
                     tma_descriptors: HashMap::new(),
                     instruction_scratch: HashMap::new(),
+                    copy_depth: 1,
+                    copy_groups: Vec::new(),
+                    copy_destinations: HashSet::new(),
                     mma_stages: 1,
                     cluster_rank: None,
                     synchronization: None,

@@ -95,7 +95,7 @@ pub(super) fn validate_dimension(operation: &DimensionOperation<DimensionValue>)
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
@@ -122,6 +122,9 @@ mod tests {
             storage: HashMap::new(),
             tma_descriptors: HashMap::new(),
             instruction_scratch: HashMap::new(),
+            copy_depth: 1,
+            copy_groups: Vec::new(),
+            copy_destinations: HashSet::new(),
             mma_stages: 1,
             cluster_rank: None,
             synchronization: None,
@@ -163,6 +166,9 @@ mod tests {
             storage: HashMap::new(),
             tma_descriptors: HashMap::new(),
             instruction_scratch: HashMap::new(),
+            copy_depth: 1,
+            copy_groups: Vec::new(),
+            copy_destinations: HashSet::new(),
             mma_stages: 1,
             cluster_rank: None,
             synchronization: None,

@@ -44,6 +44,8 @@ mod comparison;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod execution;
 mod leases;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod matrix;
 mod megakernel;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod overlap;
@@ -3842,7 +3844,7 @@ mod adapters {
 
     /// Absolute path of a `tileiras` executable that does not exist. cuTile admission lowers the kernel to Tile IR
     /// before it probes the compiler installation, so failing to find this executable means that lowering succeeded.
-    const MISSING_TILEIRAS: &str = "/nonexistent/ryft/tileiras";
+    pub(super) const MISSING_TILEIRAS: &str = "/nonexistent/ryft/tileiras";
 
     /// Verifies the complete Mosaic module before serialization for XLA.
     pub(super) fn check_mosaic(name: &str, kernel: &VerifiedKernel<'_>) {

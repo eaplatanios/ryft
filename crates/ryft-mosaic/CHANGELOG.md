@@ -14,8 +14,17 @@
 - Added clipped tile stores through dynamic views and scalar lowering of BF16 matrix products with explicit F32
   accumulation for paged attention.
 - Preserved the failing instruction and its source scopes in compiler diagnostics when available.
+- Report which pipeline stages, copy groups and memory limits affect each body. Exclude inactive choices
+  from the tuning identity while retaining the full configuration for artifact compatibility.
+- Added static global source selections and aligned BF16 pairs with scalar tail handling for asynchronous copies.
+- Enabled cooperative work on independent tiles while newer copy groups remain in flight. Set the buffering
+  depth to two for a double buffer. By default a new copy waits for the previous group.
+- Added asynchronous copies of dynamically indexed F32 and BF16 tiles in bounded loops. Each iteration
+  finishes its transfers before reusing the same shared memory for the next window.
 
 ### Changed
 
 - Reduced shared memory and copies in bounded loops by reserving snapshots only for arrays forwarded to a different
   carry position.
+- Included the ordinary copy depth in compiler configuration keys. The synchronization checker now tracks
+  the number of outstanding groups in `WaitGroup` and checks their reservations across `PipelineBarrier` events.

@@ -246,6 +246,9 @@ impl CudaKernelLauncher {
     ///
     /// # Safety
     ///
+    /// `artifact` must contain a complete, trusted CUDA image suitable for loading with `cuModuleLoadDataEx`. The
+    /// driver receives a pointer without a byte count, and artifact validation cannot prove the image is complete.
+    ///
     /// `stream` and its owning CUDA context must remain live throughout the call, and every external runtime owning an
     /// observed context must remain alive until that context is released via [`Self::clear_context`],
     /// [`Self::clear_current_context`], [`Self::clear`], or [`Self::shutdown`], or until the launcher is dropped.
@@ -258,7 +261,8 @@ impl CudaKernelLauncher {
         }
         // SAFETY: `stream` is a live non-default stream handle supplied under `preload`'s safety contract.
         let stream = unsafe { stream.to_c_api() }.cast();
-        // SAFETY: The caller keeps `stream` and its owning context alive and excludes stream capture during loading.
+        // SAFETY: The caller supplies a trusted image, keeps the stream and context live, and excludes capture
+        // during module loading and unloading.
         unsafe { self.resolve_kernel(artifact, stream) }.map(|_| ())
     }
 
@@ -280,11 +284,12 @@ impl CudaKernelLauncher {
     ///
     /// # Safety
     ///
-    /// The executable image and declared ABI must agree exactly with the actual kernel signature, including parameter
-    /// count, sizes, and representations. Artifact and launch validation cannot prove this correspondence or the memory
-    /// safety of executable device code. Every argument must satisfy the kernel's requirements for allocation bounds,
-    /// alignment, access permissions, aliasing, and cross-stream ordering. Device allocations and other asynchronously
-    /// accessed resources must remain valid through GPU completion, even after this function returns.
+    /// The image must meet the loading requirements of [`Self::preload`]. The declared ABI must match the kernel's
+    /// actual signature exactly, including parameter count, sizes, and representations. Artifact and launch validation
+    /// cannot prove this correspondence or the memory safety of executable device code. Every argument must satisfy the
+    /// kernel's requirements for allocation bounds, alignment, access permissions, aliasing, and cross-stream ordering.
+    /// Device allocations and other asynchronously accessed resources must remain valid through GPU completion, even
+    /// after this function returns.
     ///
     /// Every external runtime owning an observed context must remain alive until that context is successfully released
     /// by [`Self::clear_context`] or [`Self::clear_current_context`], until [`Self::clear`] or [`Self::shutdown`]
@@ -304,7 +309,8 @@ impl CudaKernelLauncher {
         launch.validate(artifact)?;
         // SAFETY: `launch.stream()` is a live non-default stream handle supplied under `launch`'s safety contract.
         let stream = unsafe { launch.stream().to_c_api() }.cast();
-        // SAFETY: The caller keeps `stream` and its owning context alive and excludes stream capture during loading.
+        // SAFETY: The caller supplies a trusted image, keeps the stream and context live, and excludes capture
+        // during module loading and unloading.
         let kernel = unsafe { self.resolve_kernel(artifact, stream)? };
         let mut pointers = launch.arguments().iter().map(CudaKernelArgument::parameter_pointer).collect::<Vec<_>>();
         let parameters = if pointers.is_empty() { std::ptr::null_mut() } else { pointers.as_mut_ptr() };
@@ -398,6 +404,10 @@ impl CudaKernelLauncher {
     }
 
     /// Validates stream ownership, device compatibility, and module residency for `artifact` on `stream`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold the image, stream, and context requirements of [`Self::preload`].
     unsafe fn resolve_kernel(
         &self,
         artifact: &CudaKernelArtifact,
@@ -410,6 +420,7 @@ impl CudaKernelLauncher {
             let mut kernels = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
             kernels.entry(scope).or_default().clone()
         };
+
         // Query the partition's immutable device property outside the map lock.
         let capability = match cache.capability.get() {
             Some(capability) => capability,
@@ -419,11 +430,19 @@ impl CudaKernelLauncher {
             }
         };
         artifact.validate_device_compatibility(context.device(), *capability)?;
-        self.kernel(&cache, context, artifact)
+
+        // SAFETY: The partition belongs to the current context. The caller supplies a trusted image and
+        // excludes stream capture during loading and eviction.
+        unsafe { self.kernel(&cache, context, artifact) }
     }
 
     /// Obtains a borrow of a resident module, or joins the one load responsible for this image.
-    fn kernel(
+    ///
+    /// # Safety
+    ///
+    /// `cache` must belong to the live, current `context`. The caller must uphold the image and capture
+    /// requirements of [`Self::preload`].
+    unsafe fn kernel(
         &self,
         cache: &CudaKernelCache,
         context: CudaContext,
@@ -478,11 +497,13 @@ impl CudaKernelLauncher {
             state.loading.insert(address, load.clone());
             InFlightLoadGuard { cache, address, load, completed: false }
         };
+
         // One admission at a time per partition accounts for all retiring and loading handles. A cache hit never takes
         // this lock, and no driver calls are made with either map lock held.
         let _admission = cache.admission.lock().unwrap_or_else(PoisonError::into_inner);
         let result = self.make_cache_space(cache, artifact.image().len()).and_then(|()| {
-            self.driver.load_kernel(context, artifact).map(Arc::new).map_err(|error| match error {
+            // SAFETY: The caller guarantees a complete, trusted image and a current context free of capture.
+            unsafe { self.driver.load_kernel(context, artifact) }.map(Arc::new).map_err(|error| match error {
                 CudaKernelLoadError::NoModule(error) => error,
                 CudaKernelLoadError::Uncertain(error) => {
                     self.uncertain_unloads.fetch_add(1, Ordering::Relaxed);
@@ -495,6 +516,7 @@ impl CudaKernelLauncher {
             let last_used = state.next_use();
             state.entries.insert(address, CudaKernelCacheEntry { kernel: kernel.clone(), last_used });
         }
+
         // Existing waiters keep their own reference and receive this result even if a later attempt has started.
         guard.load.get_or_init(|| result.clone());
         state.loading.remove(&address);
@@ -546,12 +568,12 @@ impl CudaKernelLauncher {
                 Ok(()) => {
                     self.cache_evictions.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(CudaUnloadError::Unloaded(error)) => {
-                    self.cache_evictions.fetch_add(1, Ordering::Relaxed);
-                    return Err(error);
-                }
                 Err(CudaUnloadError::Uncertain(error)) => {
                     self.uncertain_unloads.fetch_add(1, Ordering::Relaxed);
+                    return Err(error);
+                }
+                Err(CudaUnloadError::Unloaded(error)) => {
+                    self.cache_evictions.fetch_add(1, Ordering::Relaxed);
                     return Err(error);
                 }
             }
@@ -899,7 +921,7 @@ pub(crate) mod tests {
             Ok(*self.compute_capability.lock().unwrap())
         }
 
-        fn load_kernel(
+        unsafe fn load_kernel(
             &self,
             context: CudaContext,
             artifact: &CudaKernelArtifact,
@@ -1051,12 +1073,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// Verifies a public launcher's startup error against the installed driver, including the message on platforms
-    /// where CUDA has no driver library.
+    /// Verifies the allowed driver startup failures and the exact diagnostic on unsupported platforms.
     fn assert_driver_load_error(error: Error) {
-        let expected = CudaDriver::load(CudaVersion::CUDA_12_0).err().unwrap();
-        assert_eq!(std::mem::discriminant(&error), std::mem::discriminant(&expected));
-        assert_eq!(error.to_string(), expected.to_string());
+        if cfg!(all(any(target_os = "linux", target_os = "windows"), target_pointer_width = "64")) {
+            assert!(matches!(error, Error::Unavailable { .. } | Error::Driver { .. }));
+        } else {
+            assert!(matches!(
+                error,
+                Error::Unavailable { message, .. }
+                    if message == format!("the CUDA Driver API is unavailable on `{}`", std::env::consts::OS),
+            ));
+        }
     }
 
     /// Creates an empty execution frame on the default synthetic stream.
@@ -1091,6 +1118,7 @@ pub(crate) mod tests {
         let cache = launcher.kernels.lock().unwrap().values().next().unwrap().clone();
         let address = artifact.content_address();
         let deadline = Instant::now() + Duration::from_secs(4);
+
         // The cache and loading thread each hold one reference. The third belongs to the waiter.
         while Arc::strong_count(&cache.state.lock().unwrap().loading[&address]) < 3 {
             assert!(Instant::now() < deadline, "peer failed to join the in-flight load");
@@ -1139,6 +1167,7 @@ pub(crate) mod tests {
                 eprintln!("skipping CUDA execution test on unsupported platform `{}`", std::env::consts::OS);
                 return None;
             }
+
             // Each symbol's concrete type below follows the installed CUDA Driver API declaration.
             unsafe {
                 let library = match Library::new("libcuda.so.1") {
@@ -1660,9 +1689,9 @@ pub(crate) mod tests {
 
     #[test]
     fn test_cuda_kernel_launcher_launch_artifact_byte_budget() {
-        let driver = Arc::new(TestCudaDriver::default());
         // Synthetic cubins carry a 64-byte ELF header, so the budget admits one 67-byte or one 68-byte artifact.
         let limits = CudaKernelCacheLimits::new(4, 69).unwrap();
+        let driver = Arc::new(TestCudaDriver::default());
         let mut launcher = test_launcher_with_limits(driver.clone(), limits);
         let first_artifact = test_artifact(Vec::new());
         let second_artifact = test_artifact_with_bytes(test_cubin(100, &[4, 5, 6, 7]), Vec::new());
@@ -1905,14 +1934,15 @@ pub(crate) mod tests {
         for (artifact, stream) in [(&first, 16), (&second, 17), (&first, 17), (&second, 16)] {
             assert_eq!(unsafe { launcher.launch(artifact, &test_launch_on_stream(stream)) }, Ok(()));
         }
+
         // Completing the last launches of the second module and the newer launch of the first leaves the first module's
         // initial stream outstanding.
         driver.outstanding.lock().unwrap().retain(|pair| *pair == (1, 16));
         assert_eq!(unsafe { launcher.launch(&third, &test_launch_on_stream(17)) }, Ok(()));
         assert_eq!(*driver.unloaded_modules.lock().unwrap(), [2]);
         assert!(driver.synchronized_contexts.lock().unwrap().is_empty());
-        // The host thread itself owes the signal that completes the first module, so the miss must return without
-        // blocking.
+
+        // This host thread must signal completion of the first module, so the miss cannot block.
         let miss = unsafe { launcher.launch(&second, &test_launch_on_stream(16)) };
         let expected = "CUDA kernel cache partition is full and all cached modules in that context/device are in use";
         assert!(matches!(miss, Err(Error::Unavailable { message, .. }) if message == expected));
@@ -2168,6 +2198,7 @@ pub(crate) mod tests {
         assert_eq!(unsafe { launcher.launch(&first, &test_launch()) }, Ok(()));
         assert_eq!(unsafe { launcher.launch(&second, &test_launch()) }, Ok(()));
         let (thread, resume) = start_blocked_launch(&launcher, &driver.launch_gate, &first, 16);
+
         // Touch the idle module last so the older active module cannot be selected for eviction.
         let second_result = unsafe { launcher.launch(&second, &test_launch()) };
         let third_result = unsafe { launcher.launch(&third, &test_launch()) };
@@ -2186,8 +2217,8 @@ pub(crate) mod tests {
         let first = test_artifact(Vec::new());
         let second = test_artifact_with_bytes(test_cubin(100, &[4]), Vec::new());
         assert_eq!(unsafe { launcher.launch(&first, &test_launch()) }, Ok(()));
-
         let (miss, resume) = start_blocked_launch(&launcher, &driver.idle_gate, &second, 16);
+
         // The miss has already observed an idle module. Complete a host submission before the query returns
         // so its borrow is gone but the new device work still needs the module.
         driver.hold_submissions.store(true, Ordering::SeqCst);
@@ -2263,6 +2294,7 @@ pub(crate) mod tests {
             }
             Err(error) => panic!("failed to run nvcc ({error})"),
         }
+
         // The major architecture's base cubin also tests forward minor compatibility on newer minor revisions.
         let architecture = context.capability() / 10 * 10;
         let directory = tempfile::tempdir().unwrap();
@@ -2319,22 +2351,25 @@ pub(crate) mod tests {
         unsafe {
             let begin =
                 load::<unsafe extern "C" fn(*mut c_void, i32) -> i32>(&context.library, c"cuStreamBeginCapture_v2");
-            assert_eq!(begin(context.stream, 0), 0);
-            // This miss would evict the first module if capture were not checked before cache mutation.
-            let result = launcher.launch(&test_ptx(true), &context.launch(41));
             let status =
                 load::<unsafe extern "C" fn(*mut c_void, *mut i32) -> i32>(&context.library, c"cuStreamIsCapturing");
-            let mut capture_status = 0;
-            let status_result = status(context.stream, &mut capture_status);
             let end = load::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(
                 &context.library,
                 c"cuStreamEndCapture",
             );
-            let mut graph = std::ptr::null_mut();
-            let end_result = end(context.stream, &mut graph);
-            // End capture before asserting so an assertion failure does not leave fixture cleanup inside capture.
-            assert_eq!(end_result, 0);
             let destroy = load::<unsafe extern "C" fn(*mut c_void) -> i32>(&context.library, c"cuGraphDestroy");
+
+            // This miss would evict the first module if capture were not checked before cache mutation.
+            let second = test_ptx(true);
+            let launch = context.launch(41);
+            assert_eq!(begin(context.stream, ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL), 0);
+            let result = launcher.launch(&second, &launch);
+            let mut capture_status = 0;
+            let status_result = status(context.stream, &mut capture_status);
+
+            // End capture before asserting so an assertion failure does not leave fixture cleanup inside capture.
+            let mut graph = std::ptr::null_mut();
+            assert_eq!(end(context.stream, &mut graph), 0);
             assert_eq!(destroy(graph), 0);
             assert!(matches!(
                 result,
@@ -2560,10 +2595,11 @@ pub(crate) mod tests {
         assert_eq!(driver.unload_count.load(Ordering::SeqCst), 2);
         let errors = Error::take_cleanup_errors();
         for expected in ["injected CUDA module 1 unload failure", "injected CUDA module 2 unload failure"] {
-            assert!(errors.iter().any(|error| matches!(
-                error,
-                Error::Internal { message, .. } if message == expected,
-            )));
+            let count = errors
+                .iter()
+                .filter(|error| matches!(error, Error::Internal { message, .. } if message == expected))
+                .count();
+            assert_eq!(count, 1, "{expected}");
         }
     }
 

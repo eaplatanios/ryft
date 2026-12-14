@@ -155,6 +155,7 @@ use ryft_mlir::{
 use crate::kernels::{Error, Options};
 
 use self::arrays::integer_comparison;
+pub(super) use self::arrays::validate_dot;
 use self::memory::{device_shape, known_scalars, validate_memory_ordering};
 
 mod arrays;
@@ -424,6 +425,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Constructs the native scalar or tensor type for one canonical shape.
     fn r#type(&self, data_type: DataType, shape: &[usize]) -> Result<TypeRef<'c, 't>, Error> {
         let element = match data_type {
+            DataType::F16 => self.context.float16_type().as_ref(),
             DataType::BF16 => self.context.bfloat16_type().as_ref(),
             DataType::F32 => self.context.float32_type().as_ref(),
             DataType::F64 => self.context.float64_type().as_ref(),
@@ -482,7 +484,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.physical(&shape)?;
         let bytes = value.logical_bytes();
         let size = match r#type.data_type() {
-            DataType::BF16 => 2,
+            DataType::F16 | DataType::BF16 => 2,
             DataType::F32 | DataType::I32 | DataType::U32 => 4,
             DataType::I64 => 8,
             DataType::Boolean => 1,
@@ -497,7 +499,7 @@ impl<'c, 't> Lowering<'c, 't> {
             bits[..size].copy_from_slice(&bytes[..size]);
         }
         let value = match r#type.data_type() {
-            DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32 => {
+            DataType::F16 | DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32 => {
                 let integer = append(
                     block,
                     arith::constant(
@@ -5426,16 +5428,16 @@ mod tests {
             ));
         }
 
-        // An F32 accumulation type is the default for F32 operands. Every other one is also the output type, which no
-        // Triton tile represents.
+        // F32 is the default accumulation type for F32 operands. The adapter can represent F16 and I64 tiles,
+        // but it cannot use either type as a dot accumulator.
         assert_eq!(
             dot(DotOperation::matmul().with_accumulation_type(DataType::F32)).ok(),
             dot(DotOperation::matmul()).ok(),
         );
         assert!(matches!(
             dot(DotOperation::matmul().with_accumulation_type(DataType::F16)),
-            Err(Error::Unsupported { operation: "array", reason })
-                if reason == "unsupported tile element type",
+            Err(Error::Unsupported { operation: "dot", reason })
+                if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
         ));
         assert!(matches!(
             lowered_array(
@@ -5443,7 +5445,7 @@ mod tests {
                 vec![ArrayType::new_static(DataType::I64, [2, 2]); 2],
             ),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "requires matching BF16 or F32 operands and F32 accumulation and results",
+                if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
         ));
         let batched = DotOperation::new(DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]));
         assert!(matches!(

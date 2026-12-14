@@ -9,7 +9,7 @@
 // TODO(eaplatanios): Review this.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CString, c_void};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{
@@ -176,6 +176,7 @@ impl CudaLoadedKernel {
 // SAFETY: CUDA module and function handles may be used from multiple host threads, and every operation is routed
 // through the thread-safe Driver API while retaining the owning context identity.
 unsafe impl Send for CudaLoadedKernel {}
+
 // SAFETY: Shared access to `CudaLoadedKernel` synchronizes mutable event state behind `Mutex<CudaLoadedKernelState>`
 // and issues only thread-safe CUDA Driver API calls.
 unsafe impl Sync for CudaLoadedKernel {}
@@ -202,7 +203,12 @@ pub(super) trait CudaDriverApi: Send + Sync {
     fn device_compute_capability(&self, device: i32) -> Result<CudaComputeCapability, Error>;
 
     /// Loads an image and configures its function in the supplied current context.
-    fn load_kernel(
+    ///
+    /// # Safety
+    ///
+    /// The caller must supply a trusted, complete CUDA image because the driver reads it without a length argument.
+    /// Keep `context` live and current and exclude stream capture in it throughout loading and any rollback.
+    unsafe fn load_kernel(
         &self,
         context: CudaContext,
         artifact: &CudaKernelArtifact,
@@ -403,35 +409,34 @@ impl CudaDriverApi for CudaDriver {
             .map_err(|_| Error::internal(format!("CUDA driver returned invalid compute capability `{major}.{minor}`")))
     }
 
-    fn load_kernel(
+    unsafe fn load_kernel(
         &self,
         context: CudaContext,
         artifact: &CudaKernelArtifact,
     ) -> Result<CudaLoadedKernel, CudaKernelLoadError> {
-        let owned_ptx;
-        let image = match artifact.format() {
-            CudaArtifactFormat::Cubin => artifact.bytes().as_ptr().cast(),
-            CudaArtifactFormat::Ptx => {
-                if artifact.bytes().ends_with(&[0]) {
-                    CStr::from_bytes_with_nul(artifact.bytes()).unwrap().as_ptr().cast()
-                } else {
-                    owned_ptx = CString::new(artifact.bytes()).unwrap();
-                    owned_ptx.as_ptr().cast()
-                }
-            }
-            CudaArtifactFormat::Fatbin => artifact.bytes().as_ptr().cast(),
+        // Artifact construction rules out interior NUL bytes in PTX. Only unterminated PTX needs a copy.
+        let bytes = artifact.bytes();
+        let terminated_ptx;
+        let image = if artifact.format() == CudaArtifactFormat::Ptx && !bytes.ends_with(&[0]) {
+            terminated_ptx = [bytes, &[0]].concat();
+            terminated_ptx.as_slice()
+        } else {
+            bytes
         };
         let mut module = std::ptr::null_mut();
-        // SAFETY: `context` is bound on the calling thread, `image` points to a validated cubin, fatbin, or
-        // NUL-terminated PTX buffer that outlives this call, and zero JIT options are passed.
-        self.api
-            .validate_status(
-                unsafe {
-                    (self.api.module_load_data_ex())(&mut module, image, 0, std::ptr::null_mut(), std::ptr::null_mut())
-                },
-                "cuModuleLoadDataEx",
+        // SAFETY: The caller guarantees a complete image and a current context. The artifact or local copy keeps
+        // the binary image or NUL-terminated PTX alive throughout the call. Both option arrays may be null because
+        // the option count is zero.
+        let status = unsafe {
+            (self.api.module_load_data_ex())(
+                &mut module,
+                image.as_ptr().cast(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
-            .map_err(CudaKernelLoadError::NoModule)?;
+        };
+        self.api.validate_status(status, "cuModuleLoadDataEx").map_err(CudaKernelLoadError::NoModule)?;
         if module.is_null() {
             return Err(CudaKernelLoadError::NoModule(Error::internal(
                 "CUDA driver returned a null module after loading an artifact",
@@ -817,7 +822,7 @@ impl Drop for CudaCurrentContextGuard<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
-    use std::ffi::c_char;
+    use std::ffi::{CStr, c_char};
     use std::sync::TryLockError;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
@@ -1224,6 +1229,8 @@ pub(super) mod tests {
     }
 
     /// Copies supplied PTX, cubin, or fatbin bytes before returning a configured module handle.
+    ///
+    /// The stub reads only the fixture's exact binary length or the NUL-terminated PTX prepared by the adapter.
     unsafe extern "C" fn module_load_data_ex(
         module: *mut *mut ffi::CUmod_st,
         image: *const c_void,
@@ -1477,43 +1484,18 @@ pub(super) mod tests {
 
     #[test]
     fn test_cuda_driver_context_for_stream_failures() {
-        let driver = test_driver();
-        // Every driver error is propagated without proceeding to later context or cache operations.
-        fail("cuCtxGetCurrent", [701]);
-        assert!(matches!(
-            unsafe { driver.context_for_stream(44usize as *mut ffi::CUstream_st) },
-            Err(Error::Driver { operation, code: 701, .. })
-                if operation == "cuCtxGetCurrent",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.calls.last().copied()), Some("cuCtxGetCurrent"));
-        fail("cuStreamGetCtx", [701]);
-        assert!(matches!(
-            unsafe { driver.context_for_stream(44usize as *mut ffi::CUstream_st) },
-            Err(Error::Driver { operation, code: 701, .. })
-                if operation == "cuStreamGetCtx",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.calls.last().copied()), Some("cuStreamGetCtx"));
-        fail("cuStreamIsCapturing", [701]);
-        assert!(matches!(
-            unsafe { driver.context_for_stream(44usize as *mut ffi::CUstream_st) },
-            Err(Error::Driver { operation, code: 701, .. })
-                if operation == "cuStreamIsCapturing",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.calls.last().copied()), Some("cuStreamIsCapturing"));
-        fail("cuCtxGetId", [701]);
-        assert!(matches!(
-            unsafe { driver.context_for_stream(44usize as *mut ffi::CUstream_st) },
-            Err(Error::Driver { operation, code: 701, .. })
-                if operation == "cuCtxGetId",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.calls.last().copied()), Some("cuCtxGetId"));
-        fail("cuCtxGetDevice", [701]);
-        assert!(matches!(
-            unsafe { driver.context_for_stream(44usize as *mut ffi::CUstream_st) },
-            Err(Error::Driver { operation, code: 701, .. })
-                if operation == "cuCtxGetDevice",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.calls.last().copied()), Some("cuCtxGetDevice"));
+        // A failure at any step must stop validation before the next driver call.
+        let operations = ["cuCtxGetCurrent", "cuStreamGetCtx", "cuStreamIsCapturing", "cuCtxGetId", "cuCtxGetDevice"];
+        for (index, &failed) in operations.iter().enumerate() {
+            let driver = test_driver();
+            fail(failed, [701]);
+            // SAFETY: The stub owns stream 44 in the synthetic current context.
+            assert!(matches!(
+                unsafe { driver.context_for_stream(44usize as *mut ffi::CUstream_st) },
+                Err(Error::Driver { operation, code: 701, .. }) if operation == failed,
+            ));
+            assert_eq!(calls(), &operations[..=index]);
+        }
     }
 
     #[test]
@@ -1546,7 +1528,7 @@ pub(super) mod tests {
         let driver = test_driver();
         let artifact = test_artifact(Vec::new());
         STATE.with_borrow_mut(|state| state.image_length = Some(artifact.bytes().len()));
-        let kernel = driver.load_kernel(test_kernel().context, &artifact).unwrap();
+        let kernel = unsafe { driver.load_kernel(test_kernel().context, &artifact) }.unwrap();
         assert_eq!(kernel.context, test_kernel().context);
         assert_eq!(kernel.module, test_kernel().module);
         assert_eq!(kernel.function, test_kernel().function);
@@ -1574,20 +1556,21 @@ pub(super) mod tests {
         // while exceeding that default limit configures the exact requested opt-in allowance.
         let at_default =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 48_128).unwrap());
-        let kernel = driver.load_kernel(test_kernel().context, &at_default).unwrap();
+        let kernel = unsafe { driver.load_kernel(test_kernel().context, &at_default) }.unwrap();
         assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 48_128);
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
 
         let opt_in =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 65_536).unwrap());
-        let kernel = driver.load_kernel(test_kernel().context, &opt_in).unwrap();
+        let kernel = unsafe { driver.load_kernel(test_kernel().context, &opt_in) }.unwrap();
         assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 65_536);
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), [(33, 8, 65_536)]);
 
         let excessive =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 97_281).unwrap());
         STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &excessive).err().unwrap()
+        let CudaKernelLoadError::NoModule(error) =
+            unsafe { driver.load_kernel(test_kernel().context, &excessive) }.err().unwrap()
         else {
             panic!("module was not released")
         };
@@ -1621,7 +1604,7 @@ pub(super) mod tests {
                 CudaKernelAbi::new("test", 1, Vec::new()).unwrap(),
             )
             .unwrap();
-            let kernel = driver.load_kernel(test_kernel().context, &artifact).unwrap();
+            let kernel = unsafe { driver.load_kernel(test_kernel().context, &artifact) }.unwrap();
             assert_eq!(kernel.artifact_bytes(), ptx.len());
             assert_eq!(artifact.bytes(), bytes);
             assert_eq!(STATE.with_borrow(|state| state.image.clone()), terminated);
@@ -1646,7 +1629,7 @@ pub(super) mod tests {
         )
         .unwrap();
         STATE.with_borrow_mut(|state| state.image_length = Some(bytes.len()));
-        let kernel = driver.load_kernel(test_kernel().context, &artifact).unwrap();
+        let kernel = unsafe { driver.load_kernel(test_kernel().context, &artifact) }.unwrap();
         assert_eq!(kernel.artifact_bytes(), bytes.len());
         assert_eq!(STATE.with_borrow(|state| state.image_address), artifact.bytes().as_ptr() as usize);
         assert_eq!(STATE.with_borrow(|state| state.image.clone()), bytes);
@@ -1660,7 +1643,8 @@ pub(super) mod tests {
             state.image_length = Some(artifact.bytes().len());
             state.handles[2] = 0;
         });
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
+        let CudaKernelLoadError::NoModule(error) =
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) }.err().unwrap()
         else {
             panic!("module was not released")
         };
@@ -1675,7 +1659,8 @@ pub(super) mod tests {
             state.handles[2] = 22;
             state.handles[3] = 0;
         });
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
+        let CudaKernelLoadError::NoModule(error) =
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) }.err().unwrap()
         else {
             panic!("module was not released")
         };
@@ -1690,71 +1675,34 @@ pub(super) mod tests {
     #[test]
     fn test_cuda_driver_load_kernel_failures() {
         let driver = test_driver();
-        let artifact = test_artifact(Vec::new());
+        let artifact = test_artifact(Vec::new())
+            .with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 65_536).unwrap());
         STATE.with_borrow_mut(|state| state.image_length = Some(artifact.bytes().len()));
         fail("cuModuleLoadDataEx", [701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
-        else {
-            panic!("module was not released")
-        };
-        assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuModuleLoadDataEx"));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), Vec::<usize>::new());
+        assert!(matches!(
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) },
+            Err(CudaKernelLoadError::NoModule(Error::Driver { operation, code: 701, .. }))
+                if operation == "cuModuleLoadDataEx",
+        ));
+        assert_eq!(calls(), ["cuModuleLoadDataEx"]);
 
-        // Once a module exists, every subsequent configuration failure must release it.
-        STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        fail("cuModuleGetFunction", [701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
-        else {
-            panic!("module was not released")
-        };
-        assert!(matches!(
-            error,
-            Error::Driver { operation, code: 701, .. }
-                if operation == "cuModuleGetFunction",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
-        STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        fail("cuFuncGetAttribute", [701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
-        else {
-            panic!("module was not released")
-        };
-        assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuFuncGetAttribute"));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
-        STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        fail("cuDeviceGetAttribute", [701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
-        else {
-            panic!("module was not released")
-        };
-        assert!(matches!(
-            error,
-            Error::Driver { operation, code: 701, .. }
-                if operation == "cuDeviceGetAttribute",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
-        STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        fail("cuDeviceGetAttribute", [0, 701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
-        else {
-            panic!("module was not released")
-        };
-        assert!(matches!(
-            error,
-            Error::Driver { operation, code: 701, .. }
-                if operation == "cuDeviceGetAttribute",
-        ));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
-        STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        let opt_in =
-            artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 65_536).unwrap());
-        fail("cuFuncSetAttribute", [701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &opt_in).err().unwrap()
-        else {
-            panic!("module was not released")
-        };
-        assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuFuncSetAttribute"));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
+        // After loading, every failure must release the module once. Exercise both device attribute queries
+        // and request enough shared memory to reach the opt-in configuration step.
+        for (failed, results) in [
+            ("cuModuleGetFunction", &[701][..]),
+            ("cuFuncGetAttribute", &[701]),
+            ("cuDeviceGetAttribute", &[701]),
+            ("cuDeviceGetAttribute", &[0, 701]),
+            ("cuFuncSetAttribute", &[701]),
+        ] {
+            STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
+            fail(failed, results.iter().copied());
+            assert!(matches!(
+                unsafe { driver.load_kernel(test_kernel().context, &artifact) },
+                Err(CudaKernelLoadError::NoModule(Error::Driver { operation, code: 701, .. })) if operation == failed,
+            ));
+            assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
+        }
     }
 
     #[test]
@@ -1765,7 +1713,7 @@ pub(super) mod tests {
         fail("cuModuleGetFunction", [701]);
         fail("cuModuleUnload", [702]);
         let CudaKernelLoadError::Uncertain(Error::Multiple { errors }) =
-            driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) }.err().unwrap()
         else {
             panic!("missing load and rollback failures")
         };
@@ -1786,7 +1734,7 @@ pub(super) mod tests {
                 state.shared_memory = limits;
             });
             let CudaKernelLoadError::NoModule(error) =
-                driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
+                unsafe { driver.load_kernel(test_kernel().context, &artifact) }.err().unwrap()
             else {
                 panic!("module was not released")
             };
@@ -1804,7 +1752,8 @@ pub(super) mod tests {
             state.unloaded_modules.clear();
             state.shared_memory = [512, 512, 1_024];
         });
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
+        let CudaKernelLoadError::NoModule(error) =
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) }.err().unwrap()
         else {
             panic!("module was not released")
         };
@@ -2225,8 +2174,7 @@ pub(super) mod tests {
         assert_eq!(STATE.with_borrow(|state| state.calls.iter().filter(|&&call| call == "cuEventQuery").count()), 1);
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22, 23]);
 
-        // Uncertain unload + restoration failure combines every error in order without recording a duplicate cleanup
-        // failure on drop.
+        // Return unload and context restoration errors in order. Dropping the guard must not report them again.
         STATE.with_borrow_mut(|state| {
             state.live_modules.push(22);
             state.unloaded_modules.clear();

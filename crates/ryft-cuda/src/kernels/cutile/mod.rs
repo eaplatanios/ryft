@@ -37,7 +37,8 @@ use ryft_core::{
     Typed,
 };
 use ryft_kernels::{
-    KernelInstructionLocation, KernelSchedule, NoKernelExtension, PRIVATE_SCRATCH_SHA256, VerifiedKernel,
+    KERNEL_CALL_OPERATION_NAME, KernelInstructionLocation, KernelSchedule, NoKernelExtension, PRIVATE_SCRATCH_SHA256,
+    VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
@@ -119,7 +120,7 @@ impl Error {
         }
     }
 
-    /// Preserve the innermost failing instruction when an enclosing control-flow operation propagates its error.
+    /// Preserves the innermost failing instruction when an enclosing control-flow operation propagates its error.
     fn at_instruction(self, instruction: InstructionId, provenance: &Provenance) -> Self {
         match self {
             Self::Instruction { .. } => self,
@@ -314,7 +315,9 @@ impl Options {
         Ok(self)
     }
 
-    /// Sets the maximum number of bytes retained per output stream.
+    /// Limits stdout and stderr separately for each tool invocation, including version probes. The supervisor stops
+    /// the process group if either stream exceeds `maximum` bytes. Exceeding the limit during capture or after
+    /// replacing invalid UTF-8 sequences returns [`Error::Tool`] with each diagnostic clipped at a character boundary.
     ///
     /// # Errors
     ///
@@ -370,7 +373,7 @@ impl Options {
         self.compiler_timeout
     }
 
-    /// Returns the outer child process deadline.
+    /// Returns the total timeout for one admission or compilation, including toolchain probes.
     pub fn process_timeout(&self) -> Duration {
         self.process_timeout
     }
@@ -800,6 +803,7 @@ impl Parameter {
                 reason: "array size exceeds the signed `i32` ABI".into(),
             });
         }
+
         // A rank-0 logical array has one physical element in the public ahead-of-time partition view contract.
         if shape.dimensions().is_empty() {
             return Ok(Self { data_type, shape: vec![1], strides: vec![1] });
@@ -962,12 +966,12 @@ fn data_type_name(data_type: DataType) -> Option<&'static str> {
 /// Computes the physical tile grid shared by lowering and runtime manifest verification.
 fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3], Error> {
     let count = kernel.definition().operation().grid().parallel_count().ok_or_else(|| Error::Unsupported {
-        operation: "kernel_call",
+        operation: KERNEL_CALL_OPERATION_NAME,
         reason: "requires a statically specialized grid".into(),
     })?;
     if count > i32::MAX as usize {
         return Err(Error::Unsupported {
-            operation: "kernel_call",
+            operation: KERNEL_CALL_OPERATION_NAME,
             reason: "parallel grid exceeds the signed `i32` launch range".into(),
         });
     }
@@ -977,8 +981,8 @@ fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashSet;
-    use std::hash::{DefaultHasher, Hash, Hasher};
 
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, Context, Dimension, DimensionBounds, DimensionVariable, DotAlgorithmPreset,
@@ -1092,7 +1096,7 @@ pub(crate) mod tests {
     }
 
     /// Returns the shared test toolchain digests.
-    fn test_toolchain() -> Toolchain {
+    pub(super) fn test_toolchain() -> Toolchain {
         Toolchain {
             tileiras_sha256: hex::encode(Sha256::digest("tileiras")),
             ptxas_sha256: hex::encode(Sha256::digest("ptxas")),
@@ -1187,7 +1191,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             Error::Tool { reason: "timed out".into(), stdout: "out".into(), stderr: "err".into() }.to_string(),
-            "cuTile compiler timed out\nstdout:\nout\nstderr:\nerr",
+            indoc! {"
+                cuTile compiler timed out
+                stdout:
+                out
+                stderr:
+                err"},
         );
         assert_eq!(
             Error::Unavailable {
@@ -1261,22 +1270,11 @@ pub(crate) mod tests {
 
     #[test]
     fn test_target_new() {
-        for (major, minor, architecture) in [
-            (8, 0, "sm_80"),
-            (8, 6, "sm_86"),
-            (8, 7, "sm_87"),
-            (8, 8, "sm_88"),
-            (8, 9, "sm_89"),
-            (9, 0, "sm_90"),
-            (10, 0, "sm_100"),
-            (10, 3, "sm_103"),
-            (11, 0, "sm_110"),
-            (12, 0, "sm_120"),
-            (12, 1, "sm_121"),
-        ] {
-            let target = Target::new(major, minor).unwrap();
-            assert_eq!(target.compute_capability(), (major, minor));
-            assert_eq!(target.architecture(), architecture);
+        for (major, minor) in
+            [(8, 0), (8, 6), (8, 7), (8, 8), (8, 9), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0), (12, 1)]
+        {
+            let compute_capability = CudaComputeCapability::new(major, minor).unwrap();
+            assert_eq!(Target::new(major, minor).unwrap(), Target { compute_capability });
         }
         for (major, minor) in [(7, 5), (8, 5), (9, 9), (12, 2)] {
             assert!(matches!(
@@ -1295,8 +1293,21 @@ pub(crate) mod tests {
 
     #[test]
     fn test_target_architecture() {
-        let target = Target::new(12, 1).unwrap();
-        assert_eq!(target.architecture(), "sm_121");
+        for (major, minor, architecture) in [
+            (8, 0, "sm_80"),
+            (8, 6, "sm_86"),
+            (8, 7, "sm_87"),
+            (8, 8, "sm_88"),
+            (8, 9, "sm_89"),
+            (9, 0, "sm_90"),
+            (10, 0, "sm_100"),
+            (10, 3, "sm_103"),
+            (11, 0, "sm_110"),
+            (12, 0, "sm_120"),
+            (12, 1, "sm_121"),
+        ] {
+            assert_eq!(Target::new(major, minor).unwrap().architecture(), architecture);
+        }
     }
 
     #[test]
@@ -1308,13 +1319,9 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_string(&target).unwrap(), record);
         let restored: Target = serde_json::from_str(record).unwrap();
         assert_eq!(restored, target);
-        let hash = |value: Target| {
-            let mut hasher = DefaultHasher::new();
-            value.hash(&mut hasher);
-            hasher.finish()
-        };
-        assert_eq!(hash(restored), hash(target));
-        assert_ne!(restored, Target::new(12, 0).unwrap());
+        let set = HashSet::from([target]);
+        assert!(set.contains(&restored));
+        assert!(!set.contains(&Target::new(12, 0).unwrap()));
         assert_eq!(
             serde_json::from_str::<Target>(r#"{"compute_capability":[9,9]}"#).unwrap_err().to_string(),
             "invalid cuTile configuration: unsupported compute capability `9.9`",
@@ -1546,6 +1553,9 @@ pub(crate) mod tests {
         let base = definition(false);
         let kernel = base.verify().unwrap();
         let bytes = cubin();
+        let original = manifest(&kernel, &bytes);
+        let valid_manifest = serde_json::to_vec(&original).unwrap();
+        let fields = serde_json::to_value(&original).unwrap();
         for (field, replacement, expected) in [
             (
                 "schema",
@@ -1593,7 +1603,7 @@ pub(crate) mod tests {
             ),
             ("sha256", serde_json::json!("changed"), "manifest does not match the kernel, ABI, toolchain, or bytes"),
         ] {
-            let mut value = serde_json::to_value(manifest(&kernel, &bytes)).unwrap();
+            let mut value = fields.clone();
             value[field] = replacement;
             assert!(
                 matches!(
@@ -1606,7 +1616,7 @@ pub(crate) mod tests {
 
         // Non-canonical `configuration_key` JSON (e.g., with trailing whitespace) deserializes to the same
         // `Configuration` but fails canonical key comparison.
-        let mut non_canonical = manifest(&kernel, &bytes);
+        let mut non_canonical = original;
         non_canonical.configuration_key.push(b' ');
         assert!(matches!(
             CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&non_canonical).unwrap(), bytes.clone()),
@@ -1625,7 +1635,6 @@ pub(crate) mod tests {
         ));
 
         // Oversized manifests and cubins are rejected before deserialization.
-        let valid_manifest = serde_json::to_vec(&manifest(&kernel, &bytes)).unwrap();
         assert!(matches!(
             CompiledKernel::from_manifest(&kernel, &vec![b' '; MAXIMUM_MANIFEST_BYTES + 1], Vec::new()),
             Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
@@ -1992,7 +2001,7 @@ pub(crate) mod tests {
         let kernel = definition.verify().unwrap();
         assert!(matches!(
             launch_grid(&kernel),
-            Err(Error::Unsupported { operation: "kernel_call", reason })
+            Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason })
                 if reason == "parallel grid exceeds the signed `i32` launch range",
         ));
     }

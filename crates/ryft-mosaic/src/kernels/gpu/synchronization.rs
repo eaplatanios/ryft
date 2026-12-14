@@ -7,8 +7,9 @@
 //! Initialization is established by portable kernel qualification and the lowerer's complete transport writes; this
 //! communication model detects conflicting or unfinished accesses, but does not independently prove initialized bytes.
 //!
-//! The baseline uses full-CTA barriers and drains all committed copy groups at each wait. Copy completion makes data
-//! available to the issuing thread; another thread needs a CTA barrier before consuming it. Relative copy offsets
+//! Each thread keeps at most eight committed groups in flight. A wait completes a FIFO prefix for that thread.
+//! A CTA barrier publishes the completed writes. The remaining groups retain their reservations and original
+//! accesses across the barrier, so a later wait still requires a barrier for other threads. Relative copy offsets
 //! and widths are checked here; native admission must additionally prove global/shared address spaces and base
 //! alignment. See the
 //! [NVGPU copy contract](https://mlir.llvm.org/docs/Dialects/NVGPU/#nvgpudevice_async_copy-nvgpudeviceasynccopyop)
@@ -152,8 +153,8 @@ pub enum SynchronizationEvent {
     /// Commits the issuing thread's preceding uncommitted transfers, including an empty group.
     CommitGroup,
 
-    /// Waits for every committed group of the issuing thread; uncommitted transfers remain pending.
-    WaitGroup,
+    /// Completes the oldest committed groups, leaving up to seven newer groups outstanding.
+    WaitGroup { remaining: usize },
 
     /// Publishes preceding generic shared writes to the asynchronous proxy in every warpgroup thread.
     AsyncProxyFence,
@@ -240,6 +241,9 @@ pub enum SynchronizationEvent {
     /// Full-CTA rendezvous at a native barrier site, shared by every participating thread.
     Barrier { site: usize },
 
+    /// Publishes completed writes while preserving exactly the same number of pending groups per thread.
+    PipelineBarrier { site: usize, remaining: usize },
+
     /// Copies one thread-owned shared selection from the named peer CTA into local shared storage.
     /// Every CTA thread participates at the same instruction, immediately between cluster publication barriers.
     DistributedCopy {
@@ -316,6 +320,9 @@ struct CtaState {
 
     /// Committed copy groups for each thread.
     groups: Vec<Vec<Vec<PendingCopy>>>,
+
+    /// Monotonic group generation per thread, including committed empty groups.
+    committed: Vec<usize>,
 
     /// Accesses since the relevant synchronization boundary.
     history: Vec<(u32, InstructionId, Access, Option<Completion>)>,
@@ -408,6 +415,9 @@ struct TransactionBarrier {
 /// Completion identity attached only to accesses made by an asynchronous native engine.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Completion {
+    /// Per-thread generation of a committed copy group.
+    Copy(usize),
+
     /// Canonical barrier owner and its monotonic generation.
     Transaction(ValueId, u64),
 
@@ -1159,6 +1169,7 @@ impl CtaState {
             positions,
             uncommitted,
             groups,
+            committed: vec![0; count],
             history,
             mma_uncommitted,
             mma_groups,
@@ -1180,6 +1191,7 @@ impl CtaState {
             positions,
             uncommitted,
             groups,
+            committed,
             history,
             mma_uncommitted,
             mma_groups,
@@ -1206,6 +1218,7 @@ impl CtaState {
             let mut transaction = None;
             let accesses = match event {
                 SynchronizationEvent::Barrier { .. }
+                | SynchronizationEvent::PipelineBarrier { .. }
                 | SynchronizationEvent::ClusterBarrier { .. }
                 | SynchronizationEvent::DistributedCopy { .. }
                 | SynchronizationEvent::IssueTensorMemoryCluster { .. }
@@ -1356,17 +1369,26 @@ impl CtaState {
                     vec![]
                 }
                 SynchronizationEvent::CommitGroup => {
+                    if groups[thread].len() == 8 {
+                        return Err(SynchronizationError::Limit { resource: "committed copy group", maximum: 8 });
+                    }
                     groups[thread].push(std::mem::take(&mut uncommitted[thread]));
+                    committed[thread] += 1;
                     vec![]
                 }
-                SynchronizationEvent::WaitGroup => {
-                    groups[thread].clear();
+                SynchronizationEvent::WaitGroup { remaining } => {
+                    if *remaining > 7 {
+                        return Err(SynchronizationError::Limit { resource: "copy wait depth", maximum: 7 });
+                    }
+                    let completed = groups[thread].len().saturating_sub(*remaining);
+                    groups[thread].drain(..completed);
                     vec![]
                 }
                 SynchronizationEvent::Access { value, transform, mode } => {
                     vec![plan.access(*value, transform, *mode == ReferenceAccessMode::Write)?]
                 }
                 SynchronizationEvent::AsyncCopy { source, destination } => {
+                    transaction = Some(Completion::Copy(committed[thread]));
                     vec![plan.access(source.0, &source.1, false)?, plan.access(destination.0, &destination.1, true)?]
                 }
             };
@@ -1632,8 +1654,10 @@ impl CtaState {
         }
         let waiting = (0..count)
             .filter_map(|thread| {
-                let (instruction, SynchronizationEvent::Barrier { site }) =
-                    plan.events[thread].get(positions[thread])?
+                let (
+                    instruction,
+                    SynchronizationEvent::Barrier { site } | SynchronizationEvent::PipelineBarrier { site, .. },
+                ) = plan.events[thread].get(positions[thread])?
                 else {
                     return None;
                 };
@@ -1647,9 +1671,21 @@ impl CtaState {
                     reason: "reaches a cta barrier before matrix groups are waited",
                 });
             }
+            let barrier = &plan.events[0][positions[0]].1;
             for (thread, site, instruction) in &waiting {
                 let position = *thread as usize;
-                if !uncommitted[position].is_empty() || groups[position].iter().any(|group| !group.is_empty()) {
+                let event = &plan.events[position][positions[position]].1;
+                let pending = match event {
+                    SynchronizationEvent::PipelineBarrier { remaining, .. } => {
+                        *remaining == 0
+                            || *remaining != groups[position].len()
+                            || clustered
+                            || *remaining != groups[0].len()
+                            || committed[position] != committed[0]
+                    }
+                    _ => groups[position].iter().any(|group| !group.is_empty()),
+                };
+                if !uncommitted[position].is_empty() || pending || event != barrier {
                     return Err(SynchronizationError::PendingBarrier { thread: *thread, site: *site });
                 }
                 positions[position] += 1;
@@ -1686,7 +1722,13 @@ impl CtaState {
                 })?;
                 observers.fill(true);
             }
-            history.clear();
+            // This rendezvous does not order a pending write with a future read on a different thread.
+            // Even after the issuing thread waits, retain that dependency until the next rendezvous.
+            history.retain(|(thread, _, _, completion)| {
+                let thread = *thread as usize;
+                matches!(completion, Some(Completion::Copy(index))
+                    if *index >= committed[thread] - groups[thread].len())
+            });
             progressed = true;
         }
         if !progressed {
@@ -1986,7 +2028,7 @@ mod tests {
     fn test_cta_synchronization_record() {
         let mut plan = plan(1);
         assert_eq!(plan.record(0, instruction(0), SynchronizationEvent::CommitGroup), Ok(()));
-        let error = plan.record(1, instruction(1), SynchronizationEvent::WaitGroup).unwrap_err();
+        let error = plan.record(1, instruction(1), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap_err();
         assert_eq!(error, SynchronizationError::Thread { thread: 1, participants: 1 });
         assert_eq!(error.to_string(), "cta thread 1 is outside the declared 1 participants");
         let error = plan
@@ -2138,7 +2180,7 @@ mod tests {
             )
             .unwrap();
             plan.record(thread, instruction(1), SynchronizationEvent::CommitGroup).unwrap();
-            plan.record(thread, instruction(2), SynchronizationEvent::WaitGroup).unwrap();
+            plan.record(thread, instruction(2), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
             plan.record(thread, instruction(3), SynchronizationEvent::Barrier { site: 0 }).unwrap();
             plan.record(
                 thread,
@@ -2195,7 +2237,7 @@ mod tests {
                 },
             )
             .unwrap();
-        uncommitted.record(0, instruction(1), SynchronizationEvent::WaitGroup).unwrap();
+        uncommitted.record(0, instruction(1), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
         assert_eq!(uncommitted.simulate(), Err(SynchronizationError::PendingExit { thread: 0, copies: 1 }));
 
         let mut unsynchronized = plan(2);
@@ -2210,7 +2252,7 @@ mod tests {
             )
             .unwrap();
         unsynchronized.record(0, instruction(1), SynchronizationEvent::CommitGroup).unwrap();
-        unsynchronized.record(0, instruction(2), SynchronizationEvent::WaitGroup).unwrap();
+        unsynchronized.record(0, instruction(2), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
         unsynchronized.record(1, instruction(3), SynchronizationEvent::CommitGroup).unwrap();
         unsynchronized.record(1, instruction(4), SynchronizationEvent::CommitGroup).unwrap();
         unsynchronized
@@ -2251,6 +2293,106 @@ mod tests {
         plan.record(0, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
         plan.record(1, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
         assert_eq!(plan.simulate(), Err(SynchronizationError::PendingBarrier { thread: 0, site: 0 }));
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_pipeline_barrier() {
+        let mut plan = plan(2);
+        // The second thread commits empty groups. The first writes two disjoint selections of one root.
+        for (index, start) in [(0, 0), (2, 8)] {
+            plan.record(
+                0,
+                instruction(index),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(start, 8)),
+                    destination: (value(1), transform(start, 8)),
+                },
+            )
+            .unwrap();
+            collective(&mut plan, index + 1, SynchronizationEvent::CommitGroup);
+        }
+        collective(&mut plan, 4, SynchronizationEvent::WaitGroup { remaining: 1 });
+        collective(&mut plan, 5, SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 });
+        let read = |start| SynchronizationEvent::Access {
+            value: value(1),
+            transform: transform(start, 4),
+            mode: ReferenceAccessMode::Read,
+        };
+        plan.record(1, instruction(6), read(4)).unwrap();
+        collective(&mut plan, 7, SynchronizationEvent::PipelineBarrier { site: 1, remaining: 1 });
+        assert_eq!(plan.simulate(), Err(SynchronizationError::PendingExit { thread: 0, copies: 1 }));
+
+        let mut early = plan.clone();
+        early.record(1, instruction(8), read(12)).unwrap();
+        assert_eq!(
+            early.simulate(),
+            Err(SynchronizationError::PendingAccess { thread: 1, instruction: instruction(8), value: value(1) })
+        );
+
+        collective(&mut plan, 8, SynchronizationEvent::WaitGroup { remaining: 0 });
+        let mut unpublished = plan.clone();
+        unpublished.record(1, instruction(9), read(12)).unwrap();
+        assert_eq!(
+            unpublished.simulate(),
+            Err(SynchronizationError::Race {
+                value: value(1),
+                first_thread: 0,
+                first: instruction(2),
+                second_thread: 1,
+                second: instruction(9),
+            })
+        );
+
+        collective(&mut plan, 9, SynchronizationEvent::Barrier { site: 2 });
+        plan.record(1, instruction(10), read(12)).unwrap();
+        assert_eq!(plan.simulate().unwrap().len(), 18);
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_pipeline_membership() {
+        let mut incomplete = plan(2);
+        incomplete.record(0, instruction(0), SynchronizationEvent::CommitGroup).unwrap();
+        collective(&mut incomplete, 1, SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 });
+        assert_eq!(incomplete.simulate(), Err(SynchronizationError::PendingBarrier { thread: 1, site: 0 }));
+
+        // Equal outstanding counts cannot hide a missed generation by one participant.
+        let mut stale = plan(2);
+        stale.record(0, instruction(0), SynchronizationEvent::CommitGroup).unwrap();
+        stale.record(0, instruction(1), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
+        collective(&mut stale, 2, SynchronizationEvent::CommitGroup);
+        collective(&mut stale, 3, SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 });
+        assert_eq!(stale.simulate(), Err(SynchronizationError::PendingBarrier { thread: 1, site: 0 }));
+
+        let mut mismatch = plan(2);
+        collective(&mut mismatch, 0, SynchronizationEvent::CommitGroup);
+        mismatch
+            .record(0, instruction(1), SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 })
+            .unwrap();
+        mismatch.record(1, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+        assert_eq!(mismatch.simulate(), Err(SynchronizationError::PendingBarrier { thread: 1, site: 0 }));
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_copy_depth() {
+        let mut plan = plan(1);
+        for index in 0..8 {
+            collective(&mut plan, index, SynchronizationEvent::CommitGroup);
+        }
+        let mut overflow = plan.clone();
+        collective(&mut overflow, 8, SynchronizationEvent::CommitGroup);
+        assert_eq!(
+            overflow.simulate(),
+            Err(SynchronizationError::Limit { resource: "committed copy group", maximum: 8 })
+        );
+        let mut invalid = plan.clone();
+        collective(&mut invalid, 8, SynchronizationEvent::WaitGroup { remaining: 8 });
+        assert_eq!(invalid.simulate(), Err(SynchronizationError::Limit { resource: "copy wait depth", maximum: 7 }));
+
+        collective(&mut plan, 8, SynchronizationEvent::WaitGroup { remaining: 7 });
+        collective(&mut plan, 9, SynchronizationEvent::CommitGroup);
+        collective(&mut plan, 10, SynchronizationEvent::WaitGroup { remaining: 0 });
+        collective(&mut plan, 11, SynchronizationEvent::Barrier { site: 0 });
+        assert_eq!(plan.simulate().unwrap().len(), 12);
     }
 
     #[test]

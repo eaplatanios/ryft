@@ -42,8 +42,8 @@ use crate::kernels::cutile::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Compiles verified kernels with a local `tileiras` installation or checks compatibility with a recorded configuration.
-/// The compiler owns no CUDA runtime resources.
+/// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler
+/// owns no CUDA runtime resources.
 ///
 /// Keep the installation stable for the lifetime of this compiler and its clones. The first probe resolves the
 /// executable path and hashes `tileiras`, `ptxas`, and `libnvvm`. Later probes compare file metadata, including the
@@ -190,9 +190,10 @@ impl Compiler {
     /// before every read.
     fn digest_regular_file(&self, path: &Path, deadline: Instant) -> Result<(String, FileIdentity), Error> {
         self.validate_progress(deadline)?;
-        // A FIFO must not block the probe waiting for a writer before we can inspect the open descriptor.
         let mut options = File::options();
         options.read(true);
+
+        // A FIFO must not block the probe waiting for a writer before we can inspect the open descriptor.
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK);
         let mut file = options.open(path).map_err(|source| Error::Unavailable { path: path.to_owned(), source })?;
@@ -315,6 +316,8 @@ impl Compiler {
         let stderr_path = directory.join("stderr.log");
         let stdout_writer = File::create(&stdout_path)?;
         let stderr_writer = File::create(&stderr_path)?;
+
+        // Keep both read handles across the invocation, including when the tool removes a log's directory entry.
         let stdout_reader = File::open(&stdout_path)?;
         let stderr_reader = File::open(&stderr_path)?;
         let mut command = Command::new(tool);
@@ -350,20 +353,23 @@ impl Compiler {
             Err(reason) => reasons.push(reason),
         }
         let read = |file: File, name: &str, reasons: &mut Vec<String>| {
-            // Keep both read handles across the invocation, including when the tool removes a log's directory entry.
             let mut bytes = Vec::new();
             let limit = options.maximum_diagnostic_bytes();
             if let Err(error) = file.take(limit as u64 + 1).read_to_end(&mut bytes) {
                 reasons.push(format!("failed to read {name}: {error}"));
             }
-            if bytes.len() > limit {
+
+            // Replacement characters can expand invalid UTF-8. Never return clipped output as a success, since
+            // the version probe could then accept a truncated version number and cache it.
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if text.len() > limit {
                 let message = "exceeded the diagnostic capture limit";
                 if !reasons.iter().any(|reason| reason.starts_with(message)) {
                     reasons.push(message.into());
                 }
-                bytes.truncate(limit);
+                text.truncate(text.floor_char_boundary(limit));
             }
-            String::from_utf8_lossy(&bytes).into_owned()
+            text
         };
         let stdout = read(stdout_reader, "stdout", &mut reasons);
         let stderr = read(stderr_reader, "stderr", &mut reasons);
@@ -529,6 +535,7 @@ impl KernelCompiler for Compiler {
                 }
             };
             drop(directory);
+
             // The tools can change between the probe and assembly. Never publish the new image under an old key.
             pinned.validate_files()?;
             if self.cancellation.load(Ordering::Acquire) {
@@ -754,6 +761,7 @@ fn terminate_group(pid: u32) -> io::Result<()> {
         return Ok(());
     }
     let error = io::Error::last_os_error();
+
     // Darwin excludes zombies when counting members eligible for a group signal and reports `EPERM` when no live
     // members remain. Preserve an actual permission error on a live process group.
     #[cfg(target_os = "macos")]
@@ -805,6 +813,7 @@ fn supervise(
             }
             Err(error) => break Some(format!("failed while observing child: {error}")),
         };
+
         // Check ownership before acting on a timeout. An exit first observed after the deadline is still late.
         if Instant::now() >= deadline {
             break Some("timed out".to_owned());
@@ -895,6 +904,8 @@ mod tests {
     #[cfg(unix)]
     use std::sync::mpsc;
 
+    #[cfg(unix)]
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
 
@@ -903,7 +914,7 @@ mod tests {
     #[cfg(unix)]
     use crate::kernels::cutile::lowering_sha256;
     #[cfg(unix)]
-    use crate::kernels::cutile::tests::cubin;
+    use crate::kernels::cutile::tests::{cubin, test_toolchain};
     use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
 
     use super::*;
@@ -1249,7 +1260,7 @@ mod tests {
         let (probed_versions, pinned) = compiler.versions(&options, deadline()).unwrap();
         assert_eq!((probed_versions, pinned.tileiras.clone()), (versions(), tileiras.clone()));
 
-        // Newer CUDA 13.x and 14.x toolkits are accepted without patch level pinning.
+        // A newer minor release of `tileiras` can be paired with the same `ptxas`.
         let newer_directory = directory.join("newer");
         let newer_tileiras = toolchain(&newer_directory, "13.4.0", "exit 9");
         let newer_compiler = Compiler::new(&newer_tileiras);
@@ -1365,11 +1376,13 @@ mod tests {
             run(&compiler, &directory, "printf stdout; printf stderr >&2", &options).unwrap(),
             ("stdout".into(), "stderr".into()),
         );
-        // The tool observes its own directory as the search path and nothing else of the caller's environment.
+
+        // The tool receives its own directory as the search path and the invocation directory as `TMPDIR`.
         assert_eq!(
             run(&compiler, &directory, r#"printf '%s %s %s' "$PATH" "$TMPDIR" "${HOME-unset}""#, &options).unwrap(),
             (format!("/bin {} unset", directory.display()), String::new()),
         );
+
         let error = run(&compiler, &directory, "printf partial; printf diagnostic >&2; exit 7", &options).unwrap_err();
         match error {
             Error::Tool { reason, stdout, stderr } => {
@@ -1379,7 +1392,8 @@ mod tests {
             }
             error => panic!("unexpected error: {error}"),
         }
-        // A failed invocation retains no state capable of poisoning an independent successful invocation.
+
+        // Diagnostics from a failed invocation do not carry over to the next invocation.
         assert_eq!(
             run(&compiler, &directory, "printf recovered", &options).unwrap(),
             ("recovered".into(), String::new()),
@@ -1416,6 +1430,23 @@ mod tests {
                 if reason == "exceeded the diagnostic capture limit" && stdout == "abc" && stderr == "wxy",
         ));
 
+        // The raw byte limit splits the final `é`.
+        assert!(matches!(
+            run(&compiler, &directory, "printf 'abé' >&2", &options),
+            Err(Error::Tool { reason, stdout, stderr })
+                if reason == "exceeded the diagnostic capture limit" && stdout.is_empty() && stderr == "ab",
+        ));
+
+        // All eleven bytes fit before decoding. A clipped version would incorrectly identify a different toolkit.
+        let probe = Options::default().with_maximum_diagnostic_bytes(11).unwrap();
+        assert!(matches!(
+            run(&compiler, &directory, r"printf '\377 V13.3.123'", &probe),
+            Err(Error::Tool { reason, stdout, stderr })
+                if reason == "exceeded the diagnostic capture limit"
+                    && stdout == "\u{fffd} V13.3.1"
+                    && stderr.is_empty(),
+        ));
+
         // A running child that writes past the limit is terminated mid-execution without waiting for its sleep.
         let start = Instant::now();
         assert!(matches!(
@@ -1438,6 +1469,7 @@ mod tests {
             compiler.run(&missing, &directory, &[], deadline, &options),
             Err(Error::Unavailable { path, source }) if path == missing && source.kind() == io::ErrorKind::NotFound,
         ));
+
         // A bare tool name has an empty parent path, so `PATH` falls back to `/` instead of searching `directory`.
         script(&directory.join("bare-tool"), "exit 0");
         assert!(matches!(
@@ -1664,13 +1696,15 @@ mod tests {
         let uninvokable_directory = directory.join("uninvokable");
         fs::create_dir_all(uninvokable_directory.join("bin")).unwrap();
         fs::create_dir_all(uninvokable_directory.join("lib")).unwrap();
-        fs::write(uninvokable_directory.join("bin/tileiras"), "uninvokable-tileiras").unwrap();
-        fs::write(uninvokable_directory.join("bin/ptxas"), "uninvokable-ptxas").unwrap();
+        fs::write(uninvokable_directory.join("bin/tileiras"), "tileiras").unwrap();
+        fs::write(uninvokable_directory.join("bin/ptxas"), "ptxas").unwrap();
         fs::write(uninvokable_directory.join("lib/libnvvm.so.4"), "nvvm").unwrap();
-        assert!(
+        let expected = Configuration::new(test_toolchain(), target, &Options::default(), &schedule);
+        assert_eq!(
             Compiler::new(uninvokable_directory.join("bin/tileiras"))
                 .configuration_key(&target, &Options::default(), &schedule)
-                .is_ok(),
+                .unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
         );
 
         // Host paths, deadlines, and execution limits are excluded so keys stay relocatable across machines, while
@@ -1824,16 +1858,20 @@ mod tests {
     #[test]
     fn test_compiler_compile() {
         let (_guard, directory) = directory();
-        let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
+
         // The fixture records the received flags and bytecode and answers with an independently generated cubin.
+        let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
         let tileiras = toolchain(
             &directory,
             TEST_TILEIRAS_VERSION,
             &format!(
-                r#"printf '%s' "$*" > '{fixture}/received.args'
-/bin/cp kernel.tilebc '{fixture}/received.tilebc'
-/bin/cp '{fixture}/fixture.cubin' kernel.cubin
-printf 'compiled fixture'"#,
+                indoc! {r#"
+                    printf '%s' "$*" > '{fixture}/received.args'
+                    /bin/cp kernel.tilebc '{fixture}/received.tilebc'
+                    /bin/cp '{fixture}/fixture.cubin' kernel.cubin
+                    printf 'compiled fixture'
+                "#},
+                fixture = fixture,
             ),
         );
         let compiler = Compiler::new(tileiras);
@@ -1961,6 +1999,7 @@ printf 'compiled fixture'"#,
         let target = Target::new(12, 1).unwrap();
         let definition = definition(false);
         let kernel = definition.verify().unwrap();
+
         // The version probes have the whole process deadline and the compilation has the shorter one.
         let options = Options::default().with_timeouts(Duration::from_millis(50), Duration::from_secs(20)).unwrap();
         let start = Instant::now();
@@ -2042,6 +2081,7 @@ printf 'compiled fixture'"#,
     fn test_supervise_exit_observed_after_deadline() {
         let child = Command::new("/bin/sh").args(["-c", "exit 0"]).process_group(0).spawn().unwrap();
         let deadline = Instant::now();
+
         // Wait without reaping so the first observation in the supervisor sees both exit and timeout.
         while !has_exited(child.id()).unwrap() {
             assert!(deadline.elapsed() < Duration::from_secs(5));

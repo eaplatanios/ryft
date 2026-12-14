@@ -357,7 +357,7 @@ mod tests {
 
     use crate::kernels::cutile::lowering::tests::{empty_lowering, lowered};
     use crate::kernels::cutile::tests::cache_update;
-    use crate::kernels::cutile::tiles::{Function, pointer, tile};
+    use crate::kernels::cutile::tiles::tile;
 
     use super::*;
 
@@ -391,36 +391,134 @@ mod tests {
 
     #[test]
     fn test_lowering_dynamic_index() {
-        let (function, arguments) =
-            Function::new(vec![tile(&[], ScalarType::I64), tile(&[], ScalarType::I64), pointer(ScalarType::I64)]);
-        let mut lowering = empty_lowering(10);
-        lowering.function = function;
-        let row = lowering.dynamic_index("reference_read", &Expression::Tile(arguments[0]), DataType::I64, 2).unwrap();
-        let column =
-            lowering.dynamic_index("reference_read", &Expression::Tile(arguments[1]), DataType::U64, 3).unwrap();
-        let address = lowering.function.offset(arguments[2], row).unwrap();
-        let mask = lowering.function.scalar(ScalarType::I1, 1).unwrap();
-        lowering.function.store_pointers(address, column, mask).unwrap();
-        let module = lowering.function.finish_with_hints("kernel", None, None).unwrap();
+        // The second block has a padded row. Both blocks have a padded column at the end of the slice.
+        // Removing both axes must retain each coordinate's validity.
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn selected(
+            #[input(data_type = I32, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
+            #[input(data_type = I64, rank = 0)] row: &Array,
+            #[input(data_type = U64, rank = 0)] column: &Array,
+            #[output(data_type = Boolean, shape = [2], block = [1], index = [i])] mask: &mut Array,
+        ) {
+            let view = input.slice([.., 1..3]).dynamic_index(0, row.load()).dynamic_index(0, column.load());
+            mask.index(0, 0).store(view.window_mask());
+        }
+
+        let input = Array::matrix(3, 2, (1i32..=6).collect()).unwrap();
+        let definition =
+            selected::definition(&input.r#type(), &ArrayType::scalar(DataType::I64), &ArrayType::scalar(DataType::U64))
+                .unwrap();
+        for (row, column, mask) in [
+            (i64::MIN, 0, [true, true]),
+            (-2, 0, [true, true]),
+            (-1, 0, [true, false]),
+            (0, 0, [true, true]),
+            (1, 0, [true, false]),
+            (i64::MAX, 0, [true, false]),
+            (0, 1, [false, false]),
+            (0, 1 << 32, [false, false]),
+            (0, 1 << 63, [false, false]),
+            (0, u64::MAX, [false, false]),
+        ] {
+            let inputs = vec![input.clone(), Array::scalar(row).unwrap(), Array::scalar(column).unwrap()];
+            let expected = Array::vector(mask.to_vec()).unwrap();
+            assert_eq!(definition.interpret(inputs, 2), Ok(vec![expected]));
+        }
+
+        // Both coordinates are clamped relative to the slice. Compare their absolute positions with the clipped
+        // limits and store the conjunction, even after indexing has removed both axes.
+        let module = lowered(&definition);
+        assert_eq!(module.grid(), [2, 1, 1]);
         assert_eq!(
-            module.to_mlir_text(),
+            module.text(),
             indoc! {"
                 cuda_tile.module @ryft {
-                  entry @kernel(%0: tile<i64>, %1: tile<i64>, %2: tile<ptr<i64>>) {
-                    %3 = make_token : token
-                    %4 = constant <i64: 0> : tile<i64>
-                    %5 = constant <i64: 2> : tile<i64>
-                    %6 = cmpi less_than %0, %4, signed : tile<i64> -> tile<i1>
-                    %7 = select %6, %5, %4 : tile<i1>, tile<i64>
-                    %8 = addi %0, %7 : tile<i64>
-                    %9 = maxi %8, %4 signed : tile<i64>
-                    %10 = constant <i64: 1> : tile<i64>
-                    %11 = mini %9, %10 signed : tile<i64>
-                    %12 = constant <i64: 2> : tile<i64>
-                    %13 = mini %1, %12 unsigned : tile<i64>
-                    %14 = offset %2, %11 : tile<ptr<i64>>, tile<i64> -> tile<ptr<i64>>
-                    %15 = constant <i1: 1> : tile<i1>
-                    %16 = store_ptr_tko weak %14, %13, %15 token=%3 : tile<ptr<i64>>, tile<i64>, tile<i1> -> token
+                  entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
+                      %4: tile<i32>, %5: tile<ptr<i64>>, %6: tile<i32>, %7: tile<i32>, %8: tile<ptr<i64>>, \
+                      %9: tile<i32>, %10: tile<i32>, %11: tile<ptr<i1>>, %12: tile<i32>, %13: tile<i32>) {
+                    %14 = make_token : token
+                    %15 = assume div_by<2>, %12 : tile<i32>
+                    %16 = assume bounded<0, ?>, %6 : tile<i32>
+                    %17 = make_tensor_view %5, shape = [%16], strides = [1] : tile<i32> -> \
+                        tensor_view<?xi64, strides=[1]>
+                    %18 = assume bounded<0, ?>, %9 : tile<i32>
+                    %19 = make_tensor_view %8, shape = [%18], strides = [1] : tile<i32> -> \
+                        tensor_view<?xi64, strides=[1]>
+                    %20 = assume bounded<0, ?>, %15 : tile<i32>
+                    %21 = assume div_by<2>, %20 : tile<i32>
+                    %22, %23, %24 = get_tile_block_id : tile<i32>
+                    %25 = exti %22 signed : tile<i32> -> tile<i64>
+                    %26 = constant <i64: 2> : tile<i64>
+                    %27 = remi %25, %26 signed : tile<i64>
+                    %28 = constant <i64: 0> : tile<i64>
+                    %29 = cmpi less_than %27, %28, signed : tile<i64> -> tile<i1>
+                    %30 = constant <i1: 0> : tile<i1>
+                    %31 = xori %29, %30 : tile<i1>
+                    %32 = cmpi not_equal %27, %28, signed : tile<i64> -> tile<i1>
+                    %33 = andi %31, %32 : tile<i1>
+                    %34 = addi %27, %26 : tile<i64>
+                    %35 = select %33, %34, %27 : tile<i1>, tile<i64>
+                    %36 = constant <i64: 2> : tile<i64>
+                    %37 = muli %35, %36 : tile<i64>
+                    %38 = constant <i64: 1> : tile<i64>
+                    %39 = muli %35, %38 : tile<i64>
+                    %40 = constant <i32: 0> : tile<i32>
+                    %41 = make_partition_view %17 : partition_view<tile=(1), tensor_view<?xi64, strides=[1]>>
+                    %42, %43 = load_view_tko weak %41[%40] token = %14 : \
+                        partition_view<tile=(1), tensor_view<?xi64, strides=[1]>>, tile<i32> -> tile<1xi64>, token
+                    %44 = join_tokens %14, %43 : token
+                    %45 = reshape %42 : tile<1xi64> -> tile<i64>
+                    %46 = constant <i32: 0> : tile<i32>
+                    %47 = make_partition_view %19 : partition_view<tile=(1), tensor_view<?xi64, strides=[1]>>
+                    %48, %49 = load_view_tko weak %47[%46] token = %14 : \
+                        partition_view<tile=(1), tensor_view<?xi64, strides=[1]>>, tile<i32> -> tile<1xi64>, token
+                    %50 = join_tokens %44, %49 : token
+                    %51 = reshape %48 : tile<1xi64> -> tile<i64>
+                    %52 = constant <i64: 0> : tile<i64>
+                    %53 = addi %37, %52 : tile<i64>
+                    %54 = constant <i64: 2> : tile<i64>
+                    %55 = addi %37, %54 : tile<i64>
+                    %56 = constant <i64: 3> : tile<i64>
+                    %57 = mini %55, %56 signed : tile<i64>
+                    %58 = constant <i64: 2> : tile<i64>
+                    %59 = addi %53, %58 : tile<i64>
+                    %60 = mini %57, %59 signed : tile<i64>
+                    %61 = constant <i64: 0> : tile<i64>
+                    %62 = constant <i64: 1> : tile<i64>
+                    %63 = addi %61, %62 : tile<i64>
+                    %64 = constant <i64: 0> : tile<i64>
+                    %65 = constant <i64: 3> : tile<i64>
+                    %66 = addi %64, %65 : tile<i64>
+                    %67 = constant <i64: 2> : tile<i64>
+                    %68 = mini %66, %67 signed : tile<i64>
+                    %69 = constant <i64: 2> : tile<i64>
+                    %70 = addi %63, %69 : tile<i64>
+                    %71 = mini %68, %70 signed : tile<i64>
+                    %72 = constant <i64: 0> : tile<i64>
+                    %73 = constant <i64: 2> : tile<i64>
+                    %74 = cmpi less_than %45, %72, signed : tile<i64> -> tile<i1>
+                    %75 = select %74, %73, %72 : tile<i1>, tile<i64>
+                    %76 = addi %45, %75 : tile<i64>
+                    %77 = maxi %76, %72 signed : tile<i64>
+                    %78 = constant <i64: 1> : tile<i64>
+                    %79 = mini %77, %78 signed : tile<i64>
+                    %80 = addi %53, %79 : tile<i64>
+                    %81 = constant <i64: 1> : tile<i64>
+                    %82 = mini %51, %81 unsigned : tile<i64>
+                    %83 = addi %63, %82 : tile<i64>
+                    %84 = cmpi less_than %80, %60, signed : tile<i64> -> tile<i1>
+                    %85 = cmpi less_than %83, %71, signed : tile<i64> -> tile<i1>
+                    %86 = andi %84, %85 : tile<i1>
+                    %87 = constant <i64: 0> : tile<i64>
+                    %88 = addi %39, %87 : tile<i64>
+                    %89 = constant <i64: 1> : tile<i64>
+                    %90 = addi %39, %89 : tile<i64>
+                    %91 = cmpi less_than %88, %90, signed : tile<i64> -> tile<i1>
+                    %92 = exti %21 signed : tile<i32> -> tile<i64>
+                    %93 = cmpi less_than %88, %92, unsigned : tile<i64> -> tile<i1>
+                    %94 = offset %11, %88 : tile<ptr<i1>>, tile<i64> -> tile<ptr<i1>>
+                    %95 = andi %93, %91 : tile<i1>
+                    %96 = store_ptr_tko weak %94, %86, %95 token=%50 : tile<ptr<i1>>, tile<i1>, tile<i1> -> token
                     return
                   }
                 }
@@ -456,47 +554,9 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_dynamic_index_window_mask() {
-        // The second block has a padded row. Both blocks have a padded column at the end of the slice.
-        // Removing both axes must retain each coordinate's validity.
-        #[kernel(crate = "ryft_kernels", grid(i = 2))]
-        fn selected(
-            #[input(data_type = I32, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
-            #[input(data_type = I64, rank = 0)] row: &Array,
-            #[input(data_type = U64, rank = 0)] column: &Array,
-            #[output(data_type = Boolean, shape = [2], block = [1], index = [i])] mask: &mut Array,
-        ) {
-            let view = input.slice([.., 1..3]).dynamic_index(0, row.load()).dynamic_index(0, column.load());
-            mask.index(0, 0).store(view.window_mask());
-        }
-
-        let input = Array::matrix(3, 2, (1i32..=6).collect()).unwrap();
-        let definition =
-            selected::definition(&input.r#type(), &ArrayType::scalar(DataType::I64), &ArrayType::scalar(DataType::U64))
-                .unwrap();
-        for (row, column, mask) in [
-            (i64::MIN, 0, [true, true]),
-            (-2, 0, [true, true]),
-            (-1, 0, [true, false]),
-            (0, 0, [true, true]),
-            (1, 0, [true, false]),
-            (i64::MAX, 0, [true, false]),
-            (0, 1, [false, false]),
-            (0, 1 << 32, [false, false]),
-            (0, 1 << 63, [false, false]),
-            (0, u64::MAX, [false, false]),
-        ] {
-            let inputs = vec![input.clone(), Array::scalar(row).unwrap(), Array::scalar(column).unwrap()];
-            let expected = Array::vector(mask.to_vec()).unwrap();
-            assert_eq!(definition.interpret(inputs, 2), Ok(vec![expected]));
-        }
-        assert_eq!(lowered(&definition).grid(), [2, 1, 1]);
-    }
-
-    #[test]
     fn test_lowering_apply_transforms() {
         let mut lowering = empty_lowering(10);
-        let mut reference = Value::Reference {
+        let window = Value::Reference {
             parameter: 0,
             starts: vec![Expression::dimension(8)],
             shape: vec![4],
@@ -506,8 +566,8 @@ mod tests {
             validity: vec![],
         };
 
-        // A slice appends its start and its limit once, and an index then materializes the coordinate of the removed
-        // axis once and retains its validity.
+        // The slice materializes its start and limit once. Indexing removes the axis and retains its validity.
+        let mut reference = window.clone();
         lowering
             .apply_transforms(
                 "reference_read",
@@ -520,7 +580,7 @@ mod tests {
         let Value::Reference { starts, shape, limits, .. } = &reference else { unreachable!() };
         let (Expression::Tile(start), Expression::Tile(limit)) = (&starts[0], &limits[0]) else { unreachable!() };
         let (start, limit) = (*start, *limit);
-        assert_eq!(shape, &vec![2]);
+        assert_eq!(shape, &[2]);
         assert_eq!(lowering.function.r#type(start), &tile(&[], ScalarType::I64));
         assert_eq!(lowering.function.r#type(limit), &tile(&[], ScalarType::I64));
         lowering
@@ -537,32 +597,25 @@ mod tests {
         let [Some(Expression::Tile(coordinate))] = fixed.as_slice() else { unreachable!() };
         let coordinate = *coordinate;
         assert_eq!(lowering.function.r#type(coordinate), &tile(&[], ScalarType::I64));
-        assert_eq!(fixed, &vec![Some(Expression::Tile(coordinate))]);
-        assert_eq!(validity, &vec![Expression::less_than(Expression::Tile(coordinate), Expression::Tile(limit))]);
+        assert_eq!(validity, &[Expression::less_than(Expression::Tile(coordinate), Expression::Tile(limit))]);
         assert_eq!(lowering.remaining, 8);
 
-        assert!(matches!(
-            lowering.apply_transforms(
-                "reference_read",
-                &mut reference,
-                &[ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }],
-                &[],
-                &[],
+        for (transform, expected) in [
+            (
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+                "dynamic reference index requires a scalar binding",
             ),
-            Err(Error::Unsupported { operation: "reference_read", reason })
-                if reason == "dynamic reference index requires a scalar binding",
-        ));
-        assert!(matches!(
-            lowering.apply_transforms(
-                "reference_read",
-                &mut reference,
-                &[ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 2)] }],
-                &[],
-                &[],
+            (
+                ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 2)] },
+                "strided reference transforms are unsupported",
             ),
-            Err(Error::Unsupported { operation: "reference_read", reason })
-                if reason == "strided reference transforms are unsupported",
-        ));
+        ] {
+            let mut reference = window.clone();
+            assert!(matches!(
+                lowering.apply_transforms("reference_read", &mut reference, &[transform], &[], &[]),
+                Err(Error::Unsupported { operation: "reference_read", reason }) if reason == expected,
+            ));
+        }
     }
 
     #[test]

@@ -148,6 +148,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use crate::tests::CLEANUP_ERROR_TEST_LOCK;
+
     use super::*;
 
     #[test]
@@ -217,20 +219,20 @@ mod tests {
 
     #[test]
     fn test_error_take_cleanup_errors() {
-        let _guard = crate::tests::CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
-        // Other modules may record destructor failures concurrently, so identify this test's unique diagnostics.
+        let _guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+        let single = Error::internal("cleanup observation single");
+        let first = Error::internal("cleanup observation first");
+        let second = Error::internal("cleanup observation second");
         Error::Multiple { errors: vec![Error::Multiple { errors: vec![] }] }.record_cleanup_error();
-        Error::internal("cleanup observation single").record_cleanup_error();
-        Error::combine(vec![
-            Error::internal("cleanup observation first"),
-            Error::internal("cleanup observation second"),
-        ])
-        .unwrap()
-        .record_cleanup_error();
-        let errors = Error::take_cleanup_errors();
-        for expected in ["cleanup observation single", "cleanup observation first", "cleanup observation second"] {
-            assert_eq!(errors.iter().filter(|error| error.to_string() == expected).count(), 1);
-        }
+        single.clone().record_cleanup_error();
+        Error::Multiple { errors: vec![first.clone(), second.clone()] }.record_cleanup_error();
+
+        // Other modules may record destructor failures concurrently. Only our injected errors have this prefix.
+        let errors = Error::take_cleanup_errors()
+            .into_iter()
+            .filter(|error| error.to_string().starts_with("cleanup observation "))
+            .collect::<Vec<_>>();
+        assert_eq!(errors, [single, first, second]);
         assert!(
             Error::take_cleanup_errors()
                 .iter()

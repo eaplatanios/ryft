@@ -745,6 +745,34 @@ Every copy needs a fully valid tile. For a padded window, select the valid prefi
 Both forms issue and wait in the current program and region. An adapter may serialize these operations, so measure
 the effect of buffering on the intended device.
 
+### Carrying State Across Tile Windows
+
+For a long reduction, use `window` to trace a fixed number of tiles inside a bounded loop. For example, given a vector
+of row weights, the following loop accumulates a weighted sum:
+
+```rust
+let mut sums = zeros::<f32>([matrix.shape()[1]]);
+
+#[pipeline(4096, window = 4, stages = 2)]
+for (i, row) in matrix {
+    sums += row * weights.dynamic_index(0, i).load();
+}
+
+output.store(sums);
+```
+
+The bound of 4,096 applies to the entire leading axis. The absolute row index `i` is a staged `I64` scalar. For 101
+rows, the loop runs 25 times with four rows per window and once more for the final row. Only five rows count toward the
+unrolling limit. The accumulator carries across windows. Every window waits for all its own copies, so each scratch
+buffer is available again when the window repeats. Use a masked load for a partially valid tile. A shorter window still
+consists of complete tiles.
+
+Both settings take positive static integers. The `stages` argument controls how many scratch buffers rotate within each
+window, capped at its row count. It defaults to two and also works without `window`. The adapter's `buffering_depth`
+setting independently limits how many copy groups the device can leave outstanding. The corresponding tracing methods
+are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled form,
+`KernelContextExtension::tile_pipeline_with_stages`.
+
 ### Reusing and Extending a Kernel
 
 - Write a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the

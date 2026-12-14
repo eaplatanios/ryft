@@ -24,24 +24,19 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Native<'c, 't>, Error> {
         let location = self.location;
         let scalar = match data_type {
-            DataType::BF16 => append(
-                block,
-                arith::constant(
-                    self.context.float_attribute(self.context.bfloat16_type(), if one { 1.0 } else { 0.0 }),
-                    location,
-                )?,
-            )?,
+            DataType::F16 | DataType::BF16 | DataType::F32 => {
+                let value = if one { 1.0 } else { 0.0 };
+                let attribute = match data_type {
+                    DataType::F16 => self.context.float_attribute(self.context.float16_type(), value),
+                    DataType::BF16 => self.context.float_attribute(self.context.bfloat16_type(), value),
+                    _ => self.context.float_attribute(self.context.float32_type(), value),
+                };
+                append(block, arith::constant(attribute, location)?)?
+            }
             DataType::I32 | DataType::U32 => append(
                 block,
                 arith::constant(
                     self.context.integer_attribute(self.context.signless_integer_type(32), i64::from(one)),
-                    location,
-                )?,
-            )?,
-            DataType::F32 => append(
-                block,
-                arith::constant(
-                    self.context.float_attribute(self.context.float32_type(), if one { 1.0 } else { 0.0 }),
                     location,
                 )?,
             )?,
@@ -269,10 +264,10 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => {
                 match (types[0].data_type(), output.data_type()) {
-                    (DataType::BF16, DataType::F32) | (DataType::F32, DataType::F64) => {
+                    (DataType::F16 | DataType::BF16, DataType::F32) | (DataType::F32, DataType::F64) => {
                         append(block, arith::extf(inputs[0], output_type, location)?)?
                     }
-                    (DataType::F32, DataType::BF16) | (DataType::F64, DataType::F32) => {
+                    (DataType::F32, DataType::F16 | DataType::BF16) | (DataType::F64, DataType::F32) => {
                         append(block, arith::truncf(inputs[0], output_type, location)?)?
                     }
                     (DataType::I64, DataType::U32) => append(block, arith::trunci(inputs[0], output_type, location)?)?,
@@ -280,7 +275,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::Compare(operation) => {
-                if matches!(types[0].data_type(), DataType::F32 | DataType::BF16) {
+                if matches!(types[0].data_type(), DataType::F16 | DataType::BF16 | DataType::F32) {
                     append(
                         block,
                         arith::cmpf(values[0], values[1], float_comparison(operation.direction()), location)?,
@@ -339,13 +334,25 @@ impl<'c, 't> Lowering<'c, 't> {
             ArrayOperation::Reduce(operation)
                 if matches!(
                     (operation.kind(), output.data_type()),
-                    (ReductionKind::Sum | ReductionKind::Max, DataType::F32) | (ReductionKind::Sum, DataType::F64)
+                    (ReductionKind::Sum | ReductionKind::Max, DataType::F16 | DataType::F32)
+                        | (ReductionKind::Sum, DataType::F64)
                 ) =>
             {
+                if operation.axes().is_empty() {
+                    return Ok(inputs[0]);
+                }
                 let mut current_shape = shape(&types[0])?;
                 let (_, mask) = self.indices(block, &current_shape)?;
                 let maximum = operation.kind() == ReductionKind::Max;
-                let identity = if output.data_type() == DataType::F64 {
+                // Narrow sums accumulate in F32 across all axes and round only the final result. Widening also
+                // preserves the ordering of F16 values for maximum and lets both reductions share the same mask.
+                let (input, accumulator) = if output.data_type() == DataType::F16 {
+                    let wide = self.r#type(DataType::F32, &current_shape)?;
+                    (append(block, arith::extf(inputs[0], wide, location)?)?, DataType::F32)
+                } else {
+                    (inputs[0], output.data_type())
+                };
+                let identity = if accumulator == DataType::F64 {
                     self.context.float_attribute(self.context.float64_type(), 0.0)
                 } else {
                     let identity = if maximum { f64::NEG_INFINITY } else { 0.0 };
@@ -353,8 +360,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 };
                 let identity = append(block, arith::constant(identity, location)?)?;
                 let float = identity.r#type()?;
-                let identity = self.splat(block, identity, output.data_type(), &current_shape)?;
-                let mut result = append(block, arith::select(mask, inputs[0], identity, location)?)?;
+                let identity = self.splat(block, identity, accumulator, &current_shape)?;
+                let mut result = append(block, arith::select(mask, input, identity, location)?)?;
                 let mut axes = operation.axes().to_vec();
                 axes.sort_unstable_by(|left, right| right.cmp(left));
                 for axis in axes {
@@ -373,18 +380,22 @@ impl<'c, 't> Lowering<'c, 't> {
                         tt::reduce(
                             &[result],
                             axis as i64,
-                            &[self.r#type(output.data_type(), &current_shape)?],
+                            &[self.r#type(accumulator, &current_shape)?],
                             combine.try_into()?,
                             location,
                         )?,
                     )?;
                 }
-                result
+                if accumulator == output.data_type() {
+                    result
+                } else {
+                    append(block, arith::truncf(result, output_type, location)?)?
+                }
             }
             ArrayOperation::Dot(operation) => {
                 validate_dot(operation, types, output)?;
-                if types[0].data_type() == DataType::BF16 {
-                    return self.bf16_dot(block, inputs, types, &output_shape);
+                if matches!(types[0].data_type(), DataType::F16 | DataType::BF16) {
+                    return self.half_dot(block, inputs, types, &output_shape);
                 }
                 let zero = append(
                     block,
@@ -412,10 +423,10 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Computes a rank-two BF16 product with F32 accumulation. Replicate a short row tile to the minimum
+    /// Computes a rank-two F16 or BF16 product with F32 accumulation. Replicate a short row tile to the minimum
     /// matrix height of 16 and select just the original rows afterward. Rows are independent, and this keeps
     /// each dot operand and the accumulator within the same construction limits as ordinary tiles.
-    fn bf16_dot(
+    fn half_dot(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         inputs: &[Native<'c, 't>],
@@ -423,22 +434,26 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &[usize],
     ) -> Result<Native<'c, 't>, Error> {
         let location = self.location;
+        let element = types[0].data_type();
         let mut operands = Vec::new();
         for (input, r#type) in inputs.iter().zip(types) {
             let shape = shape(r#type)?;
             let (_, mask) = self.indices(block, &shape)?;
-            let zero = self.zero_or_one(block, DataType::BF16, &shape, false)?;
+            let zero = self.zero_or_one(block, element, &shape, false)?;
             operands.push(append(block, arith::select(mask, *input, zero, location)?)?);
         }
         let [rows, depth] = self.physical(&shape(&types[0])?)?[..] else { unreachable!() };
         let columns = self.physical(output)?[1];
         if depth < 16 || columns < 16 {
-            return Err(unsupported("dot", "BF16 products require physical depth and width of at least 16"));
+            return Err(unsupported(
+                DOT_OPERATION_NAME,
+                &format!("{element:?} products require physical depth and width of at least 16"),
+            ));
         }
         if rows < 16 {
-            let input = self.r#type(DataType::BF16, &[1, rows, depth])?;
-            let repeated = self.r#type(DataType::BF16, &[16 / rows, rows, depth])?;
-            let tile = self.r#type(DataType::BF16, &[16, depth])?;
+            let input = self.r#type(element, &[1, rows, depth])?;
+            let repeated = self.r#type(element, &[16 / rows, rows, depth])?;
+            let tile = self.r#type(element, &[16, depth])?;
             let grouped = append(block, tt::reshape(operands[0], false, false, input, location)?)?;
             let repeated = append(block, tt::broadcast(grouped, repeated, location)?)?;
             operands[0] = append(block, tt::reshape(repeated, false, false, tile, location)?)?;
@@ -468,19 +483,23 @@ impl<'c, 't> Lowering<'c, 't> {
 
 /// Accepts only a single product of the original operands with F32 accumulation. An algorithm that would
 /// additionally round its operands, decompose them, or permit imprecise accumulation requires a different lowering.
-fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayType) -> Result<(), Error> {
+pub(in crate::kernels) fn validate_dot(
+    operation: &DotOperation,
+    types: &[ArrayType],
+    output: &ArrayType,
+) -> Result<(), Error> {
     if operation.dimensions() != &DotDimensionNumbers::matmul() || types.iter().any(|r#type| r#type.rank() != 2) {
         return Err(unsupported(DOT_OPERATION_NAME, "only rank-2 matrix multiplications are supported"));
     }
     let element = types[0].data_type();
-    if !matches!(element, DataType::BF16 | DataType::F32)
+    if !matches!(element, DataType::F16 | DataType::BF16 | DataType::F32)
         || types[1].data_type() != element
         || output.data_type() != DataType::F32
         || operation.accumulation_type().is_some_and(|accumulation| accumulation != DataType::F32)
     {
         return Err(unsupported(
             DOT_OPERATION_NAME,
-            "requires matching BF16 or F32 operands and F32 accumulation and results",
+            "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
         ));
     }
     let ieee = match operation.precision() {
@@ -490,7 +509,9 @@ fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayTyp
         DotPrecision::Algorithm(algorithm) => algorithm == DotAlgorithm::new(element, element, DataType::F32),
         DotPrecision::Preset(preset) => matches!(
             (element, preset),
-            (DataType::F32, DotAlgorithmPreset::F32_F32_F32) | (DataType::BF16, DotAlgorithmPreset::BF16_BF16_F32)
+            (DataType::F16, DotAlgorithmPreset::F16_F16_F32)
+                | (DataType::BF16, DotAlgorithmPreset::BF16_BF16_F32)
+                | (DataType::F32, DotAlgorithmPreset::F32_F32_F32)
         ),
     };
     if !ieee {
@@ -539,7 +560,7 @@ fn float_comparison(direction: ComparisonDirection) -> arith::FloatingPointCompa
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::Typed;
+    use ryft_core::{Layout, StridedLayout, Typed, f16};
     use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_macros::kernel;
     use ryft_mlir::Context;
@@ -567,6 +588,30 @@ mod tests {
         #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
     ) {
         output.store(left.load().dot::<f32>(right.load()));
+    }
+
+    /// Both the short-row and full-row paths must keep the product inputs in F16.
+    #[kernel(crate = "ryft_kernels")]
+    fn half_product(
+        #[input(data_type = F16, rank = 2)] left: &Array,
+        #[input(data_type = F16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<f32>(right.load()));
+    }
+
+    /// Keeps the user-supplied fill distinct from the reduction identities in the physical padding.
+    #[kernel(crate = "ryft_kernels", grid(i = 1))]
+    fn half_reductions(
+        #[input(data_type = F16, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
+        #[output(data_type = F16, shape = [])] sum: &mut Array,
+        #[output(data_type = F16, shape = [2])] maximum: &mut Array,
+        #[output(data_type = F32, shape = [2])] wide: &mut Array,
+    ) {
+        let tile = input.load_or(-1.0);
+        sum.store(tile.sum([0, 1]));
+        maximum.store(tile.reduce_max([1]));
+        wide.store((tile as f32).sum([1]));
     }
 
     #[test]
@@ -673,6 +718,91 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_f16_dot() {
+        let context = Context::new();
+        for rows in [3, 16] {
+            let left = ArrayType::new_static(DataType::F16, [rows, 17]);
+            let right = ArrayType::new_static(DataType::F16, [17, 13]);
+            let output = ArrayType::new_static(DataType::F32, [rows, 13]);
+            let definition = half_product::definition(&left, &right).unwrap();
+            let kernel = definition.verify().unwrap();
+            let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert_eq!(lowered.parameter_types, vec![left, right, output]);
+            let module = lowered.module.to_string();
+            let dot = module.lines().find(|line| line.contains("tt.dot")).unwrap();
+            assert!(dot.contains("tensor<16x32xf16>"));
+            assert!(dot.contains("tensor<32x16xf16>"));
+            assert!(dot.contains("tensor<16x16xf32>"));
+            assert_eq!(module.matches("tt.gather").count(), usize::from(rows < 16));
+            assert!(!module.contains("arith.extf"));
+            assert!(!module.contains("arith.truncf"));
+        }
+        let left = ArrayType::new_static(DataType::F16, [16, 16]);
+        let narrow = ArrayType::new_static(DataType::F16, [16, 8]);
+        assert_eq!(
+            rejection(&half_product::definition(&left, &narrow).unwrap()),
+            (DOT_OPERATION_NAME, "F16 products require physical depth and width of at least 16".to_owned()),
+        );
+        let transposed = left.clone().with_layout(Layout::Strided(StridedLayout::new(vec![2, 32])));
+        assert_eq!(
+            rejection(&half_product::definition(&left, &transposed).unwrap()),
+            ("parameter", "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_lower_f16_dot_precision() {
+        let matrix = ArrayType::new_static(DataType::F16, [16, 16]);
+        let output = ArrayType::new_static(DataType::F32, [16, 16]);
+        let inputs = [matrix.clone(), matrix.clone()];
+        let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
+        for precision in [
+            DotPrecision::from(DotAlgorithmPreset::F16_F16_F32),
+            DotPrecision::from(DotAlgorithm::new(DataType::F16, DataType::F16, DataType::F32)),
+        ] {
+            validate_dot(&operation.clone().with_precision(precision), &inputs, &output).unwrap();
+        }
+        for preset in [DotAlgorithmPreset::F16_F16_F16, DotAlgorithmPreset::BF16_BF16_F32] {
+            assert!(matches!(
+                validate_dot(&operation.clone().with_precision(preset), &inputs, &output),
+                Err(Error::Unsupported { operation: DOT_OPERATION_NAME, reason })
+                    if reason == format!("precision `{preset}` requires conversions or accumulation other than an \
+                                          IEEE F32 dot"),
+            ));
+        }
+        for (operation, right, result) in [
+            (operation.clone(), ArrayType::new_static(DataType::BF16, [16, 16]), &output),
+            (operation.clone(), output.clone(), &output),
+            (operation.with_accumulation_type(DataType::F16), matrix.clone(), &matrix),
+        ] {
+            assert!(matches!(
+                validate_dot(&operation, &[matrix.clone(), right], result),
+                Err(Error::Unsupported { operation: DOT_OPERATION_NAME, reason })
+                    if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_lower_f16_reductions() {
+        // The first row sums to 2049. Rounding that partial sum to F16 before combining rows would yield 2043.
+        let input = Array::matrix(2, 2, [2048.0, 2.0, -2.0, -2.0].map(f16::from_f32).to_vec()).unwrap();
+        let definition = half_reductions::definition(&input.r#type()).unwrap();
+        let outputs = definition.interpret(vec![input], 1).unwrap();
+        assert_eq!(outputs[0], Array::scalar(f16::from_f32(2044.0)).unwrap());
+        assert_eq!(outputs[1], Array::vector(vec![f16::from_f32(2048.0), f16::NEG_ONE]).unwrap());
+        assert_eq!(outputs[2], Array::vector(vec![2049.0f32, -5.0]).unwrap());
+        let module = lowered_module(&definition);
+        assert!(module.contains("!tt.ptr<f16>"));
+        assert!(module.contains("i16 to f16"));
+        assert_eq!(module.matches("arith.extf").count(), 3);
+        assert_eq!(module.matches("arith.truncf").count(), 2);
+        assert_eq!(module.matches("arith.addf").count(), 3);
+        assert_eq!(module.matches("arith.maximumf").count(), 1);
+        assert!(!module.lines().any(|line| line.contains("arith.addf") && line.contains("f16")));
+    }
+
+    #[test]
     fn test_lower_normalization() {
         /// Reshapes a padded row through its logical vector and divides by one scalar before narrowing.
         #[kernel(crate = "ryft_kernels")]
@@ -725,6 +855,12 @@ mod tests {
                 &ArrayType::new_static(DataType::BF16, [128, 16]),
             )
             .unwrap(),
+            half_product::definition(
+                &ArrayType::new_static(DataType::F16, [3, 17]),
+                &ArrayType::new_static(DataType::F16, [17, 13]),
+            )
+            .unwrap(),
+            half_reductions::definition(&ArrayType::new_static(DataType::F16, [2, 2])).unwrap(),
         ] {
             let kernel = definition.verify().unwrap();
             let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();

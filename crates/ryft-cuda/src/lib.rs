@@ -43,8 +43,8 @@
 //! accelerated `a` targets require the exact SM revision, family `f` targets require the same major revision and at
 //! least the recorded minor revision, ordinary PTX targets require at least the recorded compute capability and support
 //! forward Just-In-Time (JIT) compilation, and fatbins follow the target architecture contract declared on their
-//! [`CudaKernelArtifact`]. For compatibility checks, the legacy PTX targets `sm_101`, `sm_101a`, and `sm_101f` belong to
-//! the `sm_110` family. The artifact retains the producer's target string. Header and parameter metadata checks do not
+//! [`CudaKernelArtifact`]. The launcher treats legacy PTX targets `sm_101`, `sm_101a`, and `sm_101f` as members of the
+//! `sm_110` family. The artifact retains the producer's target string. Header and parameter metadata checks do not
 //! establish the safety of executable code or verify its actual kernel signature.
 //! [`CudaKernelArtifact::with_launch_dimensions`] changes launch resources without copying or rehashing the image, so
 //! grid and thread block changes reuse the same cached function while a different dynamic shared memory size selects
@@ -66,6 +66,8 @@
 //! parameter and that its kernel writes within the supplied allocation. The framework owns the context, stream, and
 //! allocation throughout this function. Its synchronization callback must wait for the submitted work and report
 //! asynchronous [`Error`] failures. Calling code must satisfy every requirement of [`CudaKernelLauncher::launch`].
+//! If synchronization fails, the owner must retain the resources until it confirms completion or tears down the
+//! context. Retrying a launch after [`Error::Submission`] could repeat its writes.
 //!
 //! ```no_run
 //! use ryft_cuda::{
@@ -84,11 +86,14 @@
 //!         CudaKernelArgument::from(output),
 //!         CudaKernelArgument::from(41u32),
 //!     ]);
-//!     unsafe { launcher.launch(artifact, &launch) }?;
-//!     // Enqueue success does not make device output ready or release the external allocation borrow.
-//!     synchronize()?;
-//!     unsafe { launcher.shutdown() }?;
-//!     Ok(())
+//!
+//!     // An error recording the completion event can follow a successful enqueue. Wait in either case.
+//!     let submission = unsafe { launcher.launch(artifact, &launch) };
+//!     match (submission, synchronize()) {
+//!         (Ok(()), Ok(())) => unsafe { launcher.shutdown() },
+//!         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+//!         (Err(launch), Err(wait)) => Err(Error::Multiple { errors: vec![launch, wait] }),
+//!     }
 //! }
 //! ```
 //!

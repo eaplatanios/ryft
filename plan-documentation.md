@@ -4,7 +4,7 @@ A Rust developer should be able to run a small Ryft program on a laptop, explain
 computation to a device without relearning the model. Start with a working example. Follow its data through the
 important steps, show where the implementation makes a choice, and give the reader a useful next experiment.
 
-[READMEs](#2-readmes) · [Training example](#3-the-first-training-example) · [Guides](#4-guide-map) ·
+[READMEs](#2-readmes) · [XOR tutorial](#3-training-a-network-on-xor) · [Guides](#4-guide-map) ·
 [Extending Ryft](#5-architecture-and-extension-points) · [Example checks](#6-executable-examples) ·
 [Site](#7-the-guide-site) · [API reference](#8-api-reference-and-packaging) ·
 [Delivery](#9-delivery-and-verification)
@@ -18,7 +18,8 @@ that commit. Use docs.rs for released crates.
 
 | Reader's question | Start here | The reader should leave able to |
 |---|---|---|
-| Can I use Ryft in a Rust project? | Root README, Installation, Quickstart | Train XOR on built-in arrays without XLA or a device plugin and check four predictions. |
+| Can I use Ryft in a Rust project? | Root README, Installation, Quickstart | Run a Rust function, trace it, compute its gradient and compile a batched version for the CPU. |
+| How do I train my first model? | [Training a Network on XOR](#3-training-a-network-on-xor) | Train a two-layer network on built-in arrays with Adam and check all four predictions. |
 | How does this crate work? | Crate README, then its module docs | Explain the example's result, change an input and find the API that governs the change. |
 | How do I move work to a device? | Sessions and Platforms, Buffers and Data Transfers, Just-In-Time Compilation | Identify the selected platform, run a compiled step twice and recognize a host synchronization. |
 | How do I write a kernel? | The Kernel Language, then Using Kernels in Programs | Verify a boundary case on the host and distinguish compiler support from device execution. |
@@ -90,7 +91,7 @@ task, such as inspecting one operation, choose a more representative example.
 
 | Order | What to write | What a reviewer checks |
 |---|---|---|
-| Wordmark and opening | Keep the centered wordmark, meaningful alt text and existing proportions. Explain what the reader can do, what Ryft does for them and what they need. | The first paragraph stands on its own with images disabled. Any warning affects the task at hand. |
+| Wordmark and opening | Keep the centered wordmark, subtitle, meaningful alt text and existing proportions. Explain what the reader can do, what Ryft does for them and what they need. | The first paragraph stands on its own with images disabled. Any warning affects the task at hand. |
 | `## Example` | Name a concrete problem. State the exact dependencies, feature choices and prerequisites. Give one complete program with a visible result or assertion. | A new consumer can paste the example into `src/main.rs` and run it. A hardware requirement is visible before the code. |
 | Immediately after the code | Explain the surprising call, return value or annotation in the example's own names. | The reader can identify what they supplied and what Ryft produced. |
 | `## How … Works` | Follow the same input through the relevant abstractions. Explain who owns each resource, how the pieces compose and what the next layer receives. | Each new term answers a question raised by the program. The reader can predict what changes when one input, operation or configuration changes. |
@@ -114,9 +115,10 @@ explanation and Further Examples, or link to its authoritative home. Preserve ex
 Keep navigation lists and feature inventories off the path to the first program. For a command-line tool,
 show a complete command with an observable outcome.
 
-In the [root README](README.md), introduce the workspace before the training example. Group crates by role,
-put a small logo before each linked name and separate repository-only tools from public libraries. Link directly
-to the training example from the overview.
+Lead the [root README](README.md) with one Rust function and show how Ryft transforms it. Put the crate directory
+after the example. Group crates by role, put a small logo before each linked name and separate repository-only
+tools from public libraries. Link to the [XOR tutorial](#3-training-a-network-on-xor) from Further Examples
+once the chapter is published.
 
 When readers need to choose among distinct tools, open with a short comparison that links to each example.
 Use a heading for each tool or related group in place of a single `## Example` section. State shared dependencies
@@ -157,13 +159,13 @@ with one update taking the place of one tile.
 
 The table names the example and the reasoning it should support. Each row is a brief for one README. Every
 example stands on its own and is checked as a [downstream consumer](#6-executable-examples). When two crates
-share a computation, show the handoff explicitly. The core and XLA examples share the definition of `energy`.
+share a computation, show the handoff explicitly. The root, core and XLA examples share the definition of `energy`.
 The MLIR example prints the function the PJRT example runs. Keep that function in both pages so readers can
 start with either one.
 
 | Package | Example and observable result | Walkthrough and further examples |
 |---|---|---|
-| [`ryft`](README.md) | Train the [XOR model](#3-the-first-training-example) with built-in arrays and Adam. Check all four signs and values. | Trace shapes, gradients and one update. Link to the XLA variant, the larger MLP and the extension map. |
+| [`ryft`](README.md) | Evaluate and trace `energy`, compute its gradient and compile a batched version with XLA. Check one energy per recording. | Show how the same function works on arrays and tracers and how `batch` composes with `jit`. Link to the core and XLA examples for details. |
 | [`ryft-core`](crates/ryft-core/README.md) | Evaluate, trace, differentiate and batch one sum of squares. Check the replay on a new vector and the gradient against `2x`. | Explain how capability bounds let arrays and tracers use the same function. Compare reducing a matrix directly with mapping over its rows. |
 | [`ryft-macros`](crates/ryft-macros/README.md) | Introduce the [seven macros](crates/ryft-macros/src/lib.rs) by input and purpose. Group examples under Parameters, Operations, Kernels, Documentation and Sources. | Explain how Ryft preserves the layer's structure in its gradients, forwards operations and projects capabilities. Check both kernel entry points, the rendered diagram and which edits change the digest. |
 | [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/cutile_kernel.rs) and [paged attention](crates/ryft/examples/paged_decode/main.rs). |
@@ -204,17 +206,21 @@ in the contributor path.
 - Replace the Astro, MDX and deleted workflow instructions in `CONTRIBUTING.md` with commands that exist at the
   time the change lands. Add deployment instructions only when publication is enabled.
 
-## 3. The first training example
+## 3. Training a Network on XOR
 
-The root README and Introduction teach the same program. Given two numbers, each either −1 or 1, predict 1
-when their signs differ and −1 when they match. There are only four possible inputs. A reader can check the
-entire result by eye, including the order of the predictions. Draw the four points on a square. A straight
-line cannot put both positive examples on one side and both negative examples on the other. The hidden
-layer gives the model a nonlinear way to combine its inputs.
+Plan a standalone tutorial under [Training](#training) in `docs/src/training/xor.md`. Use the following material
+from the former README walkthrough when writing the chapter. Assume the reader has finished Quickstart. Show how
+the model's parameter structure determines the structure of its gradients and follow one weight through an Adam
+update. Save checkpointing and compilation of the full step for the later training guides.
+
+Given two numbers, each either −1 or 1, predict 1 when their signs differ and −1 when they match. There are
+only four possible inputs. A reader can check the entire result by eye, including the order of the predictions.
+Draw the four points on a square. A straight line cannot put both positive examples on one side and both
+negative examples on the other. The hidden layer gives the model a nonlinear way to combine its inputs.
 
 ### Example
 
-The root README shows the built-in version in full. Its dependencies are `ryft` and `ryft-optimizers`.
+Start the tutorial with the built-in version. Its dependencies are `ryft` and `ryft-optimizers`.
 Set `default-features = false` on `ryft` to run the example without XLA. Put the program in `src/main.rs`
 and run `cargo run`.
 
@@ -397,13 +403,12 @@ moves the whole step into a compiled function and keeps logging outside it.
 End with **Further Examples**. Link to the [MLP program](crates/ryft/examples/mlp.rs) for a generic training
 function, plain arrays and array IR values. It uses its own 300-step gradient descent loop. Link to
 [the optimizer crate](crates/ryft-optimizers/README.md) to change the update rule and to Architecture and
-Extension Points for the interfaces behind the example. The book routes new users to Quickstart and Installation.
-Keep its opening short enough that the dependency choice and the start of the program are easy to find.
+Extension Points for the interfaces behind the example.
 
 ## 4. Guide map
 
 Organize the sidebar by task and depth. The map is a writing plan. Only finished chapters enter `SUMMARY.md`.
-The [delivery stages](#9-delivery-and-verification) put 16 chapters in the first publication, eight more in the
+The [delivery stages](#9-delivery-and-verification) put 17 chapters in the first publication, eight more in the
 launch set, 19 in the core set and 21 in the advanced set. Keep prerequisites local until a linked chapter ships.
 
 - **Both** means a shared calculation with checked built-in and XLA examples. Show identical code once. Scope
@@ -436,7 +441,7 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Introduction (entry page) | Train the XOR model, explain the four outputs and choose the next task. | Both | 2a |
+| Introduction (entry page) | Compare direct and compiled calls to the same Rust function. Choose a next step from Installation, Quickstart and the training tutorial. | Both | 2a |
 | Installation | Start an empty project, select dependencies and features, check toolchain and native prerequisites, and diagnose a missing archive, plugin or runtime library. | Reference | 2a |
 | Quickstart | Create arrays, handle errors, differentiate and batch a function, split explicit random state for weights and inspect results. Compile one XLA call and reuse it. | Both | 2a |
 | Ryft for JAX Users | Map pytrees, `grad`, `vmap`, `jit`, `checkpoint`, custom derivatives, `shard_map`, export, Optax, Orbax and Pallas to tasks. Show explicit contexts, Rust types, errors and a working scalar broadcast. Flag partial equivalents. | Reference | 2a |
@@ -445,7 +450,7 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
-| Parameter Structures | Derive `Parameterized`, inspect leaf paths, map and filter parameters and use `Parameterwise` arithmetic. Locate the four gradients from the Introduction. | Built-in | 2a |
+| Parameter Structures | Derive `Parameterized`, inspect leaf paths, map and filter parameters and use `Parameterwise` arithmetic. Locate the four gradient arrays in the [XOR model](#3-training-a-network-on-xor). | Built-in | 2a |
 | Backends and Contexts | Compare eager and traced execution. Infer the context from inputs, then use `in_context` when inference is insufficient, including an example with no inputs. | Both | 2a |
 | Writing Backend-Independent Code | Move the forward pass behind `A: ArrayOperations`. Explain why a generic transform needs more bounds using `TrainingDomain` in `mlp.rs`. | Both | 2b |
 | Errors and Operators | Compare an invalid fallible call with the operator form. Explain ownership, clones, panics, a poisoned tracer and where the error surfaces. | Built-in | 2a |
@@ -519,6 +524,7 @@ where they prevent a concrete misunderstanding.
 
 | Guide | What the reader will do | Path | Stage |
 |---|---|---|---|
+| [Training a Network on XOR](#3-training-a-network-on-xor) | Train a two-layer model, follow the first Adam update and check all four predictions. Move the same loop to eager XLA and compare results. | Both | 2a |
 | Optimizers | Walk through `initialize`, `update` and `apply_updates`. Vary a schedule, chain transformations, mask a leaf and check accumulated gradients. | Both | 2a |
 | Checkpointing | Round-trip a small model with `save` and `load`. Resume with the training `Checkpointer`, including optimizer state, step and random state. Distinguish retention, formats, object storage and weight import. | Both | 2b |
 | A Complete Training Loop | Compile and reuse a donated step. Place fixed or bucketed mini-batches, bound prefetch, wait for completed work when timing, checkpoint and verify the next update after resume. | XLA | 3 |
@@ -674,11 +680,11 @@ ending normalization and a final newline. Offer an explicit local synchronizatio
    `ryft-optimizers` and disable the defaults of `ryft`. Only the second adds `features = ["xla"]`. Format the program
    with the workspace settings. Supply imports, feature gates, safety comments and fallible entry points.
 2. **Include the source.** Use [mdBook includes](https://rust-lang.github.io/mdBook/format/mdbook.html)
-   within fenced blocks. For example, `{{#include ../examples/xor/model.rs:model}}` in `src/index.md`
-   selects a named region delimited by `// ANCHOR: model` and `// ANCHOR_END: model`. A page one folder
-   deeper uses `../../examples/…`. Check that each region occurs exactly once and is present in the assembled
-   file. Keep source markers out of displayed code and downloads. Shared code may appear above the choices.
-   Label partial blocks as excerpts. Give each choice a complete program and matching Cargo manifest.
+   within fenced blocks. For example, `{{#include ../../examples/xor/model.rs:model}}` in `src/training/xor.md`
+   selects a named region delimited by `// ANCHOR: model` and `// ANCHOR_END: model`. Check that each region
+   occurs exactly once and is present in the assembled file. Keep source markers out of displayed code and downloads.
+   Shared code may appear above the choices. Label partial blocks as excerpts. Give each choice a complete program
+   and matching Cargo manifest.
 3. **Read the delivered text.** Parse Markdown fences and headings in READMEs and extract code and copy
    targets from the built HTML, including inactive tabs. Compare decoded text with the canonical source.
    Check the actual clipboard value in a browser. Catch hidden rustdoc lines, lost generics, stale imports,
@@ -923,10 +929,10 @@ when regeneration clears it.
 
 | Stage | Work | Exit criterion |
 |---|---|---|
-| 0. Prove the workflow | Build a private prototype of the Introduction, The Kernel Language and Sessions and Platforms. Use the real XOR and signal programs, a nested API link, math, a diagram and both backend choices. | A clean checkout produces a usable preview under `/ryft/`. A deliberately broken example, feature, fragment and copy target each fail the intended check. Measure time, memory, disk, site size and the cost of a cold native build. |
+| 0. Prove the workflow | Build a private prototype of the Introduction, Training a Network on XOR, The Kernel Language and Sessions and Platforms. Use the real XOR and signal programs, a nested API link, math, a diagram and both backend choices. | A clean checkout produces a usable preview under `/ryft/`. A deliberately broken example, feature, fragment and copy target each fail the intended check. Measure time, memory, disk, site size and the cost of a cold native build. |
 | 1. Establish the contracts | Land the example tool, documentation-mode fix, API profiles, crate overviews, package checks and CI without deployment. Correct misleading READMEs, native setup and contributor instructions. | Host and CPU consumers pass, both API artifacts build, the package inventory agrees with Cargo, every remaining example has an explicit check and only the documented generated warnings remain. |
-| 2a. First publication | Deliver the 16 first chapters, the root README and complete lessons for core, kernels, XLA and optimizers. Publish the selected API, full download and contributor workflow. | A new reader can install, train XOR, explain an update, batch a calculation, compile and reuse a function and identify the actual device. All public navigation works. Enable Pages deployment. |
-| 2b. Complete the launch set | Add the eight remaining launch chapters and finish the README work for every package. Link module overviews to live guides. | The 24 chapters cover the first checkpoint round trip and the route from tracing to execution. Every README passes the teaching and consumer checks. |
+| 2a. First publication | Deliver the first 17 chapters, including the standalone XOR tutorial. Finish the root README and the lessons for core, kernels, XLA and optimizers. Publish the selected API, full download and contributor workflow. | A new reader can install, train XOR, explain an update, batch a calculation, compile and reuse a function and identify the actual device. All public navigation works. Enable Pages deployment. |
+| 2b. Complete the launch set | Add the eight remaining launch chapters and finish the README work for every package. Link module overviews to live guides. | The 25 chapters cover the first checkpoint round trip and the route from tracing to execution. Every README passes the teaching and consumer checks. |
 | 3. Core guides | Add 19 chapters on practical transforms, placement, compilation, references, debugging, training and related topics. | A reader can run the compiled loop, interrupt it, restore the saved state and reproduce the next update. The host kernel, cache and multi-device lessons have reproducible checks. |
 | 4. Advanced guides | Add 21 chapters, including the extension implementations, low-level bindings, distributed execution and qualified compiler paths. | Each published claim links to a public contract and evidence for the demonstrated target. Keep any unverified recipe out of the live navigation until its checks pass. |
 | 5. Releases | Run on each supported release line as soon as packages are ready, independently of the writing schedule. Verify the registry, version selector, downloads, docs.rs and rollback. | An empty project can follow the released installation page using registry packages and reach the matching version of each API. |

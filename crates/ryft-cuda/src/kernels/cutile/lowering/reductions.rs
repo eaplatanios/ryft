@@ -222,7 +222,7 @@ mod tests {
     use ryft_macros::kernel;
 
     use crate::kernels::cutile::lowering::tests::{
-        array_body, empty_lowering, fragment_definition, lowered, rejection,
+        array_body, empty_lowering, fragment_definition, lower_array, lowered, rejection,
     };
     use crate::kernels::cutile::tiles::{Function, pointer, tile};
 
@@ -330,7 +330,7 @@ mod tests {
         );
         let operation = argmax(1, DataType::I64);
         let output = ArrayType::new_static(DataType::I64, [2]);
-        let definition = fragment_definition(&operation, &[matrix], &output).unwrap();
+        let definition = fragment_definition(&operation, &[matrix], &output);
         assert_eq!(
             rejection(&definition),
             (ARG_MAX_OPERATION_NAME, "argmax requires F32 inputs and I32 indices".to_owned()),
@@ -349,46 +349,45 @@ mod tests {
         }
 
         // Narrow `f16` and `bf16` sums accumulate in `f32` and round once to the output element type.
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0, 1], ReductionKind::Sum)),
-                &[ArrayType::new_static(DataType::F16, [2, 2])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<2xi32>
-                %2 = reshape %1 : tile<2xi32> -> tile<2x1xi32>
-                %3 = iota : tile<2xi32>
-                %4 = reshape %3 : tile<2xi32> -> tile<1x2xi32>
-                %5 = constant <i32: 2> : tile<i32>
-                %6 = reshape %5 : tile<i32> -> tile<1x1xi32>
-                %7 = broadcast %6 : tile<1x1xi32> -> tile<2x1xi32>
-                %8 = cmpi less_than %2, %7, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %9 = constant <i32: 2> : tile<i32>
-                %10 = reshape %9 : tile<i32> -> tile<1x1xi32>
-                %11 = broadcast %10 : tile<1x1xi32> -> tile<1x2xi32>
-                %12 = cmpi less_than %4, %11, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %13 = broadcast %8 : tile<2x1xi1> -> tile<2x2xi1>
-                %14 = broadcast %12 : tile<1x2xi1> -> tile<2x2xi1>
-                %15 = andi %13, %14 : tile<2x2xi1>
-                %16 = ftof %0 : tile<2x2xf16> -> tile<2x2xf32>
-                %17 = constant <f32: 0.0> : tile<f32>
-                %18 = reshape %17 : tile<f32> -> tile<1x1xf32>
-                %19 = broadcast %18 : tile<1x1xf32> -> tile<2x2xf32>
-                %20 = select %15, %16, %19 : tile<2x2xi1>, tile<2x2xf32>
-                %21 = reduce %20 dim=1 identities=[0] : tile<2x2xf32> -> tile<2xf32> {
-                ^bb0(%22: tile<f32>, %23: tile<f32>):
-                  %24 = addf %22, %23 : tile<f32>
-                  yield %24 : tile<f32>
-                }
-                %25 = reduce %21 dim=0 identities=[0] : tile<2xf32> -> tile<f32> {
-                ^bb0(%26: tile<f32>, %27: tile<f32>):
-                  %28 = addf %26, %27 : tile<f32>
-                  yield %28 : tile<f32>
-                }
-                %29 = ftof %25 : tile<f32> -> tile<f16>
-            "},
-        );
+        for (data_type, element) in [(DataType::F16, "f16"), (DataType::BF16, "bf16")] {
+            let operation = ArrayOperation::Reduce(ReduceOperation::new(vec![0, 1], ReductionKind::Sum));
+            assert_eq!(
+                array_body(operation, &[ArrayType::new_static(data_type, [2, 2])]).unwrap(),
+                formatdoc! {"
+                    %1 = iota : tile<2xi32>
+                    %2 = reshape %1 : tile<2xi32> -> tile<2x1xi32>
+                    %3 = iota : tile<2xi32>
+                    %4 = reshape %3 : tile<2xi32> -> tile<1x2xi32>
+                    %5 = constant <i32: 2> : tile<i32>
+                    %6 = reshape %5 : tile<i32> -> tile<1x1xi32>
+                    %7 = broadcast %6 : tile<1x1xi32> -> tile<2x1xi32>
+                    %8 = cmpi less_than %2, %7, signed : tile<2x1xi32> -> tile<2x1xi1>
+                    %9 = constant <i32: 2> : tile<i32>
+                    %10 = reshape %9 : tile<i32> -> tile<1x1xi32>
+                    %11 = broadcast %10 : tile<1x1xi32> -> tile<1x2xi32>
+                    %12 = cmpi less_than %4, %11, signed : tile<1x2xi32> -> tile<1x2xi1>
+                    %13 = broadcast %8 : tile<2x1xi1> -> tile<2x2xi1>
+                    %14 = broadcast %12 : tile<1x2xi1> -> tile<2x2xi1>
+                    %15 = andi %13, %14 : tile<2x2xi1>
+                    %16 = ftof %0 : tile<2x2x{element}> -> tile<2x2xf32>
+                    %17 = constant <f32: 0.0> : tile<f32>
+                    %18 = reshape %17 : tile<f32> -> tile<1x1xf32>
+                    %19 = broadcast %18 : tile<1x1xf32> -> tile<2x2xf32>
+                    %20 = select %15, %16, %19 : tile<2x2xi1>, tile<2x2xf32>
+                    %21 = reduce %20 dim=1 identities=[0] : tile<2x2xf32> -> tile<2xf32> {{
+                    ^bb0(%22: tile<f32>, %23: tile<f32>):
+                      %24 = addf %22, %23 : tile<f32>
+                      yield %24 : tile<f32>
+                    }}
+                    %25 = reduce %21 dim=0 identities=[0] : tile<2xf32> -> tile<f32> {{
+                    ^bb0(%26: tile<f32>, %27: tile<f32>):
+                      %28 = addf %26, %27 : tile<f32>
+                      yield %28 : tile<f32>
+                    }}
+                    %29 = ftof %25 : tile<f32> -> tile<{element}>
+                "},
+            );
+        }
 
         // Only valid NaNs reach the combiner. Normalize the final scalar once.
         assert_eq!(
@@ -448,8 +447,10 @@ mod tests {
         for (kind, data_type, element, identity, combiner) in [
             (ReductionKind::Max, DataType::U16, "i16", 0, "maxi %11, %12 unsigned"),
             (ReductionKind::Min, DataType::I8, "i8", 127, "mini %11, %12 signed"),
-            (ReductionKind::All, DataType::Boolean, "i1", 1, "andi %11, %12"),
+            (ReductionKind::Max, DataType::Boolean, "i1", 0, "ori %11, %12"),
+            (ReductionKind::Min, DataType::Boolean, "i1", 1, "andi %11, %12"),
             (ReductionKind::Any, DataType::Boolean, "i1", 0, "ori %11, %12"),
+            (ReductionKind::All, DataType::Boolean, "i1", 1, "andi %11, %12"),
         ] {
             let operation = ArrayOperation::Reduce(ReduceOperation::new(vec![0], kind));
             assert_eq!(
@@ -509,11 +510,8 @@ mod tests {
                 .with_output_sharding(Sharding::replicated(mesh, 0))
                 .unwrap(),
         );
-        let sharded_output = requested.infer_output_types(std::slice::from_ref(&sharded_input), &[]).unwrap().remove(0);
-        assert!(fragment_definition(&requested, std::slice::from_ref(&sharded_input), &sharded_output).is_none());
-        let dummy = Expression::dimension(0);
         assert!(matches!(
-            empty_lowering(10).array(&requested, &[&dummy], &[sharded_input], &sharded_output),
+            lower_array(&requested, &[sharded_input]),
             Err(Error::Unsupported { operation: "reduce", reason }) if reason == "output shardings are unsupported",
         ));
     }
@@ -566,7 +564,7 @@ mod tests {
         for values in [vec![-0.0f32], vec![1.0, 2.0, -0.0]] {
             let input = Array::vector(values).unwrap();
             let vector = input.r#type().into_owned();
-            let definition = fragment_definition(&operation, std::slice::from_ref(&vector), &vector).unwrap();
+            let definition = fragment_definition(&operation, std::slice::from_ref(&vector), &vector);
             let result = definition.interpret(vec![input], 1).unwrap().remove(0);
             assert_eq!(result.elements::<f32>().unwrap().last().unwrap().to_bits(), (-0.0f32).to_bits());
         }
@@ -612,7 +610,7 @@ mod tests {
             (CumulativeKind::Min, true, "inf", "minf", [f32::NAN; 3]),
         ] {
             let operation = ArrayOperation::Cumulative(CumulativeOperation::new(0, kind).with_reverse(reverse));
-            let definition = fragment_definition(&operation, std::slice::from_ref(&vector), &vector).unwrap();
+            let definition = fragment_definition(&operation, std::slice::from_ref(&vector), &vector);
             let result = definition.interpret(vec![input.clone()], 1).unwrap().remove(0);
             let values = result.elements::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
             assert_eq!(values, expected.map(f32::to_bits));

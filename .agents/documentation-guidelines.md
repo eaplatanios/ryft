@@ -109,7 +109,10 @@ code comments. Preserve the documented contract, technical rationale, and links 
 
 ## README Files
 
-- Give each README a short subtitle that describes its purpose. Center it below the wordmark when there is one.
+- Give each README a short subtitle that describes its purpose. Put matching Markdown rules (`---`) above and below
+  it, with a blank line on each side of each rule. Use separate centered paragraphs for the wordmark and subtitle,
+  or a bold title and italic subtitle for text-only READMEs. GitHub gives an `h1` border different spacing and
+  contrast from a Markdown rule.
 - Give readers a sense of the crate's scope before the first example. When a crate offers several distinct tools,
   briefly show what each takes and produces. Link each tool to a section with a self-contained example and an
   explanation of how it works. Group tools that solve one task together, as the
@@ -122,11 +125,13 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
   uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
   imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.
-- In published READMEs, use absolute links for destinations outside the page. Link to another package's README
-  at `https://crates.io/crates/<package>#<heading>` and to packaged source at
-  `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo archive, including
-  the trailing slash on directory URLs. For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`.
-  Each SVG handles both light and dark themes. Embed a README wordmark with one centered `<img>` and meaningful alt
-  text. For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree`
-  for directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
+- In published READMEs, use absolute links for destinations outside the page. Across the workspace, link to other
+  crates' READMEs at `https://github.com/eaplatanios/ryft/blob/main/crates/<directory>/README.md`. For `ryft`, use
+  `https://github.com/eaplatanios/ryft/blob/main/README.md`. Keep section anchors when linking to specific examples.
+  Link to packaged source at `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo
+  archive, including the trailing slash on directory URLs.
+- For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`. Each SVG handles both light and dark themes.
+  Embed a README wordmark with one centered `<img>` and meaningful alt text.
+- For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree` for
+  directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
   Check the rendered links, especially when a package shares the root README.

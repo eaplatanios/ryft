@@ -568,9 +568,8 @@ impl CudaKernelArtifact {
                          not a virtual `compute_<N>` target",
                     )));
                 }
-                if let Some(CudaTargetArchitecture::Real { number, .. }) =
-                    CudaTargetArchitecture::parse(&target_architecture)
-                    && number != architecture
+                if let Some(target) = CudaTargetArchitecture::parse(&target_architecture)
+                    && target.number != architecture
                 {
                     return Err(Error::invalid_argument(format!(
                         "CUDA cubin ELF header targets `sm_{architecture}`, but the artifact records target \
@@ -675,7 +674,7 @@ impl CudaKernelArtifact {
         capability: CudaComputeCapability,
     ) -> Result<(), Error> {
         let parsed = CudaTargetArchitecture::parse(self.target_architecture());
-        let Some(number) = parsed.map(CudaTargetArchitecture::number).or(self.cubin_architecture()) else {
+        let Some(number) = parsed.map(|target| target.number).or(self.cubin_architecture()) else {
             return Ok(());
         };
         // PTX ISA 9.0 renamed Thor from 10.1 to 11.0. Either the producer or the driver can use the older number.
@@ -683,7 +682,7 @@ impl CudaKernelArtifact {
         let revision = |value| if self.format() == CudaArtifactFormat::Ptx && value == 101 { 110 } else { value };
         let target = revision(u64::from(number));
         let actual = revision(capability.number());
-        let compatible = match parsed.map_or(CudaTargetRestriction::None, CudaTargetArchitecture::restriction) {
+        let compatible = match parsed.map_or(CudaTargetRestriction::None, |target| target.restriction) {
             CudaTargetRestriction::None if self.format() != CudaArtifactFormat::Cubin => actual >= target,
             CudaTargetRestriction::Accelerated => actual == target,
             CudaTargetRestriction::None | CudaTargetRestriction::Family => {
@@ -743,52 +742,32 @@ enum CudaTargetRestriction {
     Other,
 }
 
-/// Producer-recorded target architecture parsed from strings such as `sm_100`, `compute_90`, `sm_90a`, or `sm_100f`.
+/// The parts of a producer's target used to check device compatibility. Cubins reject the `compute_` prefix
+/// before parsing, even if the rest of the spelling is unrecognized.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum CudaTargetArchitecture {
-    /// Real architecture (i.e., `sm_<N>` with an optional feature suffix).
-    Real { number: u32, restriction: CudaTargetRestriction },
+struct CudaTargetArchitecture {
+    /// SM number following the `sm_` or `compute_` prefix.
+    number: u32,
 
-    /// Virtual architecture (i.e., `compute_<N>` with an optional feature suffix).
-    Virtual { number: u32, restriction: CudaTargetRestriction },
+    /// Compatibility restriction encoded by the optional feature suffix.
+    restriction: CudaTargetRestriction,
 }
 
 impl CudaTargetArchitecture {
     /// Parses `sm_<N>` and `compute_<N>` targets, classifying optional lowercase feature suffixes such as `a` and `f`.
     /// Returns [`None`] for other representations so that unknown target encodings remain accepted.
     fn parse(target: &str) -> Option<Self> {
-        let (is_real, digits) = if let Some(digits) = target.strip_prefix("sm_") {
-            (true, digits)
-        } else {
-            (false, target.strip_prefix("compute_")?)
-        };
-        let digit_count = digits.bytes().take_while(u8::is_ascii_digit).count();
-        let suffix = &digits[digit_count..];
-        if digit_count == 0 || !suffix.bytes().all(|byte| byte.is_ascii_lowercase()) {
-            return None;
-        }
-        let number = digits[..digit_count].parse().ok()?;
+        let revision = target.strip_prefix("sm_").or_else(|| target.strip_prefix("compute_"))?;
+        let (digits, suffix) = revision.split_at(revision.bytes().take_while(u8::is_ascii_digit).count());
+        let number = digits.parse().ok()?;
         let restriction = match suffix {
             "" => CudaTargetRestriction::None,
             "a" => CudaTargetRestriction::Accelerated,
             "f" => CudaTargetRestriction::Family,
-            _ => CudaTargetRestriction::Other,
+            _ if suffix.bytes().all(|byte| byte.is_ascii_lowercase()) => CudaTargetRestriction::Other,
+            _ => return None,
         };
-        Some(if is_real { Self::Real { number, restriction } } else { Self::Virtual { number, restriction } })
-    }
-
-    /// Returns the SM number of this target.
-    fn number(self) -> u32 {
-        match self {
-            Self::Real { number, .. } | Self::Virtual { number, .. } => number,
-        }
-    }
-
-    /// Returns the feature suffix restriction of this target.
-    fn restriction(self) -> CudaTargetRestriction {
-        match self {
-            Self::Real { restriction, .. } | Self::Virtual { restriction, .. } => restriction,
-        }
+        Some(Self { number, restriction })
     }
 }
 
@@ -1067,6 +1046,7 @@ mod tests {
             assert_eq!(format.to_string(), expected);
         }
         let format = CudaArtifactFormat::Cubin;
+        assert_eq!(format!("{format:?}"), "Cubin");
         let formats = HashMap::from([(format, "cubin")]);
         assert_eq!(format, CudaArtifactFormat::Cubin);
         assert_ne!(format, CudaArtifactFormat::Ptx);
@@ -1079,7 +1059,6 @@ mod tests {
     fn test_cuda_compute_capability_new() {
         let capability = CudaComputeCapability::new(12, 1).unwrap();
         assert_eq!(capability, CudaComputeCapability { major: 12, minor: 1 });
-        assert_eq!(format!("{capability:?}"), "CudaComputeCapability { major: 12, minor: 1 }");
     }
 
     #[test]
@@ -1118,21 +1097,26 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_compute_capability_display_from_str_and_ordering() {
-        let hopper = CudaComputeCapability::new(9, 0).unwrap();
-        let blackwell = CudaComputeCapability::new(10, 0).unwrap();
-        assert_eq!(hopper.to_string(), "9.0");
-        assert_eq!("9.0".parse::<CudaComputeCapability>(), Ok(hopper));
-        assert_eq!("12.1".parse::<CudaComputeCapability>(), Ok(CudaComputeCapability::new(12, 1).unwrap()));
-        assert!(hopper < blackwell);
-        assert_eq!(HashMap::from([(hopper, "hopper")]).get(&hopper), Some(&"hopper"));
+    fn test_cuda_compute_capability_display_and_debug() {
+        let capability = CudaComputeCapability::new(12, 1).unwrap();
+        assert_eq!(capability.to_string(), "12.1");
+        assert_eq!(format!("{capability:?}"), "CudaComputeCapability { major: 12, minor: 1 }");
+    }
 
-        for invalid in ["", "90", "9.", ".0", "9.0.0", " 9.0", "9.0 ", "+9.0", "9.+0", "-9.0", "09.0", "9.00", "sm_90"]
-        {
+    #[test]
+    fn test_cuda_compute_capability_from_str() {
+        assert_eq!("9.0".parse::<CudaComputeCapability>(), Ok(CudaComputeCapability::new(9, 0).unwrap()));
+        assert_eq!("12.1".parse::<CudaComputeCapability>(), Ok(CudaComputeCapability::new(12, 1).unwrap()));
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_from_str_invalid() {
+        let invalid = ["", "90", "9.", ".0", "9.0.0", " 9.0", "9.0 ", "+9.0", "9.+0", "-9.0", "09.0", "9.00", "sm_90"];
+        for value in invalid {
             assert!(matches!(
-                invalid.parse::<CudaComputeCapability>(),
+                value.parse::<CudaComputeCapability>(),
                 Err(Error::InvalidArgument { message, .. })
-                    if message == format!("invalid CUDA compute capability `{invalid}`; expected `<major>.<minor>`"),
+                    if message == format!("invalid CUDA compute capability `{value}`; expected `<major>.<minor>`"),
             ));
         }
         assert!(matches!(
@@ -1145,6 +1129,18 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA compute capability minor revision `10` must be less than 10",
         ));
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_equality_ordering_and_hash() {
+        let hopper = CudaComputeCapability::new(9, 0).unwrap();
+        let blackwell = CudaComputeCapability::new(10, 0).unwrap();
+        assert_eq!(hopper, hopper);
+        assert_ne!(hopper, blackwell);
+        assert!(hopper < blackwell);
+        let capabilities = HashMap::from([(hopper, "hopper")]);
+        assert_eq!(capabilities.get(&"9.0".parse::<CudaComputeCapability>().unwrap()), Some(&"hopper"));
+        assert_eq!(capabilities.get(&blackwell), None);
     }
 
     #[test]
@@ -1179,6 +1175,7 @@ mod tests {
             assert_eq!(scalar.to_string(), expected);
         }
         let scalar = CudaScalarType::F8E4M3FN;
+        assert_eq!(format!("{scalar:?}"), "F8E4M3FN");
         let scalars = HashMap::from([(scalar, 8)]);
         assert_eq!(scalar, CudaScalarType::F8E4M3FN);
         assert_ne!(scalar, CudaScalarType::F8E5M3FNU);
@@ -1244,6 +1241,7 @@ mod tests {
         assert_eq!(CudaKernelParameterType::DevicePointer.to_string(), "device_pointer");
         assert_eq!(CudaKernelParameterType::Scalar(CudaScalarType::Bool).to_string(), "bool");
         let parameter = CudaKernelParameterType::Scalar(CudaScalarType::U64);
+        assert_eq!(format!("{parameter:?}"), "Scalar(U64)");
         let parameters = HashMap::from([(parameter, 64)]);
         assert_eq!(parameter, CudaKernelParameterType::Scalar(CudaScalarType::U64));
         assert_ne!(parameter, CudaKernelParameterType::DevicePointer);
@@ -1286,6 +1284,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_parameter_binding_equality_and_hash() {
         let binding = CudaKernelParameterBinding::Array(0);
+        assert_eq!(format!("{binding:?}"), "Array(0)");
         let nan_binding = CudaKernelParameterBinding::from(f32::from_bits(0x7fc0_1234));
         let bindings = HashMap::from([(binding, "array"), (nan_binding, "nan")]);
         assert_eq!(binding, CudaKernelParameterBinding::Array(0));
@@ -1303,11 +1302,11 @@ mod tests {
         let encoded = serde_json::to_string(&nan_binding).unwrap();
         assert_eq!(encoded, r#"{"Scalar":{"F32":2143294004}}"#);
         assert_eq!(serde_json::from_str::<CudaKernelParameterBinding>(&encoded).unwrap(), nan_binding);
-        assert!(
-            serde_json::from_str::<CudaKernelParameterBinding>("{\"Scalar\":{\"F4E2M1FN\":16}}")
-                .unwrap_err()
-                .to_string()
-                .contains("CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits")
+
+        let invalid = serde_json::json!({"Scalar": {"F4E2M1FN": 16}});
+        assert_eq!(
+            serde_json::from_value::<CudaKernelParameterBinding>(invalid).unwrap_err().to_string(),
+            "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits",
         );
     }
 
@@ -1605,12 +1604,16 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin ELF header has `e_machine` 62, expected 190 (NVIDIA CUDA)",
         ));
-        assert!(matches!(
-            test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "compute_100"),
-            Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA cubin target architecture `compute_100` must name a real `sm_<N>` target, \
-                               not a virtual `compute_<N>` target",
-        ));
+        for target in ["compute_100", "compute_"] {
+            assert!(matches!(
+                test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), target),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!(
+                        "CUDA cubin target architecture `{target}` must name a real `sm_<N>` target, \
+                         not a virtual `compute_<N>` target",
+                    ),
+            ));
+        }
         for mismatched in ["sm_90", "sm_90a", "sm_120f"] {
             assert!(matches!(
                 test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), mismatched),
@@ -1735,102 +1738,125 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_artifact_validate_device_compatibility() {
-        let capability = |major, minor| CudaComputeCapability::new(major, minor).unwrap();
         let cubin = test_artifact(Vec::new());
-        assert_eq!(cubin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
-        assert_eq!(cubin.validate_device_compatibility(0, capability(10, 3)), Ok(()));
+        assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(10, 0).unwrap()), Ok(()));
+        assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(10, 3).unwrap()), Ok(()));
         assert!(matches!(
-            cubin.validate_device_compatibility(1, capability(9, 0)),
+            cubin.validate_device_compatibility(1, CudaComputeCapability::new(9, 0).unwrap()),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_100`, but CUDA device 1 has compute capability 9.0",
         ));
         assert!(matches!(
-            cubin.validate_device_compatibility(0, capability(12, 0)),
+            cubin.validate_device_compatibility(0, CudaComputeCapability::new(12, 0).unwrap()),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_100`, but CUDA device 0 has compute capability 12.0",
         ));
-        let unparsed_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "hopper").unwrap();
-        assert_eq!(unparsed_cubin.validate_device_compatibility(0, capability(9, 0)), Ok(()));
-        assert!(matches!(
-            unparsed_cubin.validate_device_compatibility(0, capability(8, 0)),
-            Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA cubin targets `sm_90`, but CUDA device 0 has compute capability 8.0",
-        ));
 
-        // Ordinary PTX and fatbins can run on equal or newer capabilities.
-        let ptx = test_ptx_artifact("compute_90");
-        assert_eq!(ptx.validate_device_compatibility(0, capability(9, 0)), Ok(()));
-        assert_eq!(ptx.validate_device_compatibility(0, capability(12, 1)), Ok(()));
-        assert!(matches!(
-            ptx.validate_device_compatibility(2, capability(8, 9)),
-            Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA PTX targets `compute_90`, but CUDA device 2 has compute capability 8.9",
-        ));
-        assert_eq!(test_ptx_artifact("sm_90").validate_device_compatibility(0, capability(10, 0)), Ok(()));
-        assert_eq!(test_ptx_artifact("hopper").validate_device_compatibility(0, capability(7, 0)), Ok(()));
-
-        let fatbin = test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_90").unwrap();
-        assert_eq!(fatbin.validate_device_compatibility(0, capability(9, 0)), Ok(()));
-        assert_eq!(fatbin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
-        assert!(matches!(
-            fatbin.validate_device_compatibility(0, capability(8, 6)),
-            Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA fatbin targets `sm_90`, but CUDA device 0 has compute capability 8.6",
-        ));
-
-        // Minor revisions within an ordinary major family are forward-compatible.
-        let older_minor = test_image(CudaArtifactFormat::Cubin, test_cubin(80, &[]), "sm_80").unwrap();
-        assert_eq!(older_minor.validate_device_compatibility(0, capability(8, 6)), Ok(()));
         let newer_minor = test_image(CudaArtifactFormat::Cubin, test_cubin(86, &[]), "sm_86").unwrap();
         assert!(matches!(
-            newer_minor.validate_device_compatibility(0, capability(8, 0)),
+            newer_minor.validate_device_compatibility(0, CudaComputeCapability::new(8, 0).unwrap()),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_86`, but CUDA device 0 has compute capability 8.0",
         ));
+    }
 
-        // Architecture accelerated `a` targets require the exact `(major, minor)` capability.
-        let accelerated_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90a").unwrap();
-        assert_eq!(accelerated_cubin.validate_device_compatibility(0, capability(9, 0)), Ok(()));
+    #[test]
+    fn test_cuda_kernel_artifact_validate_device_compatibility_ptx_and_fatbin() {
+        let matching = CudaComputeCapability::new(9, 0).unwrap();
+        let newer = CudaComputeCapability::new(10, 0).unwrap();
+        let older = CudaComputeCapability::new(8, 9).unwrap();
+        let ptx = test_ptx_artifact("compute_90");
+        assert_eq!(ptx.validate_device_compatibility(0, matching), Ok(()));
+        assert_eq!(ptx.validate_device_compatibility(0, newer), Ok(()));
         assert!(matches!(
-            accelerated_cubin.validate_device_compatibility(0, capability(9, 2)),
+            ptx.validate_device_compatibility(2, older),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA PTX targets `compute_90`, but CUDA device 2 has compute capability 8.9",
+        ));
+        assert_eq!(test_ptx_artifact("sm_90").validate_device_compatibility(0, newer), Ok(()));
+
+        let fatbin = test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_90").unwrap();
+        assert_eq!(fatbin.validate_device_compatibility(0, matching), Ok(()));
+        assert_eq!(fatbin.validate_device_compatibility(0, newer), Ok(()));
+        assert!(matches!(
+            fatbin.validate_device_compatibility(0, older),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin targets `sm_90`, but CUDA device 0 has compute capability 8.9",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_artifact_validate_device_compatibility_accelerated() {
+        let matching = CudaComputeCapability::new(9, 0).unwrap();
+        let newer_major = CudaComputeCapability::new(10, 0).unwrap();
+        let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90a").unwrap();
+        assert_eq!(cubin.validate_device_compatibility(0, matching), Ok(()));
+        assert!(matches!(
+            cubin.validate_device_compatibility(0, CudaComputeCapability::new(9, 2).unwrap()),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_90a`, but CUDA device 0 has compute capability 9.2",
         ));
         assert!(matches!(
-            accelerated_cubin.validate_device_compatibility(0, capability(10, 0)),
+            cubin.validate_device_compatibility(0, newer_major),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_90a`, but CUDA device 0 has compute capability 10.0",
         ));
-        let accelerated_ptx = test_ptx_artifact("compute_90a");
-        assert_eq!(accelerated_ptx.validate_device_compatibility(0, capability(9, 0)), Ok(()));
+
+        let ptx = test_ptx_artifact("compute_90a");
+        assert_eq!(ptx.validate_device_compatibility(0, matching), Ok(()));
         assert!(matches!(
-            accelerated_ptx.validate_device_compatibility(0, capability(10, 0)),
+            ptx.validate_device_compatibility(0, newer_major),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA PTX targets `compute_90a`, but CUDA device 0 has compute capability 10.0",
         ));
+    }
 
-        // Family specific `f` targets require the same major architecture and an equal or newer minor revision.
-        let family_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "sm_100f").unwrap();
-        assert_eq!(family_cubin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
-        assert_eq!(family_cubin.validate_device_compatibility(0, capability(10, 3)), Ok(()));
+    #[test]
+    fn test_cuda_kernel_artifact_validate_device_compatibility_family() {
+        let matching = CudaComputeCapability::new(10, 0).unwrap();
+        let newer_minor = CudaComputeCapability::new(10, 3).unwrap();
+        let newer_major = CudaComputeCapability::new(12, 0).unwrap();
+        let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "sm_100f").unwrap();
+        assert_eq!(cubin.validate_device_compatibility(0, matching), Ok(()));
+        assert_eq!(cubin.validate_device_compatibility(0, newer_minor), Ok(()));
         assert!(matches!(
-            family_cubin.validate_device_compatibility(0, capability(12, 0)),
+            cubin.validate_device_compatibility(0, newer_major),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_100f`, but CUDA device 0 has compute capability 12.0",
         ));
-        let family_ptx = test_ptx_artifact("compute_120f");
-        assert_eq!(family_ptx.validate_device_compatibility(0, capability(12, 0)), Ok(()));
-        assert_eq!(family_ptx.validate_device_compatibility(0, capability(12, 1)), Ok(()));
-        assert!(matches!(
-            family_ptx.validate_device_compatibility(0, capability(10, 3)),
-            Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA PTX targets `compute_120f`, but CUDA device 0 has compute capability 10.3",
-        ));
 
-        // Other lowercase feature suffixes defer validation to CUDA.
-        assert_eq!(test_ptx_artifact("sm_90x").validate_device_compatibility(0, capability(8, 0)), Ok(()));
-        let custom_suffix_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90x").unwrap();
-        assert_eq!(custom_suffix_cubin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
+        let ptx = test_ptx_artifact("compute_100f");
+        assert_eq!(ptx.validate_device_compatibility(0, matching), Ok(()));
+        assert_eq!(ptx.validate_device_compatibility(0, newer_minor), Ok(()));
+        assert!(matches!(
+            ptx.validate_device_compatibility(0, newer_major),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA PTX targets `compute_100f`, but CUDA device 0 has compute capability 12.0",
+        ));
+        assert!(matches!(
+            test_ptx_artifact("compute_103f").validate_device_compatibility(0, matching),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA PTX targets `compute_103f`, but CUDA device 0 has compute capability 10.0",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_artifact_validate_device_compatibility_unknown_targets() {
+        // When the target is unrecognized, only cubins have an ELF header to fall back on.
+        let older = CudaComputeCapability::new(8, 0).unwrap();
+        let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "hopper").unwrap();
+        assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(9, 0).unwrap()), Ok(()));
+        assert!(matches!(
+            cubin.validate_device_compatibility(0, older),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin targets `sm_90`, but CUDA device 0 has compute capability 8.0",
+        ));
+        assert_eq!(test_ptx_artifact("hopper").validate_device_compatibility(0, older), Ok(()));
+
+        // An unrecognized suffix defers the check to CUDA even for a cubin with a known SM number.
+        let custom_suffix = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90x").unwrap();
+        assert_eq!(custom_suffix.validate_device_compatibility(0, older), Ok(()));
+        assert_eq!(test_ptx_artifact("sm_90x").validate_device_compatibility(0, older), Ok(()));
     }
 
     #[test]
@@ -1923,55 +1949,27 @@ mod tests {
     fn test_cuda_target_architecture_parse() {
         assert_eq!(
             CudaTargetArchitecture::parse("sm_100"),
-            Some(CudaTargetArchitecture::Real { number: 100, restriction: CudaTargetRestriction::None }),
+            Some(CudaTargetArchitecture { number: 100, restriction: CudaTargetRestriction::None }),
         );
         assert_eq!(
             CudaTargetArchitecture::parse("compute_90"),
-            Some(CudaTargetArchitecture::Virtual { number: 90, restriction: CudaTargetRestriction::None }),
+            Some(CudaTargetArchitecture { number: 90, restriction: CudaTargetRestriction::None }),
         );
         assert_eq!(
             CudaTargetArchitecture::parse("sm_90a"),
-            Some(CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::Accelerated }),
+            Some(CudaTargetArchitecture { number: 90, restriction: CudaTargetRestriction::Accelerated }),
         );
         assert_eq!(
             CudaTargetArchitecture::parse("compute_120f"),
-            Some(CudaTargetArchitecture::Virtual { number: 120, restriction: CudaTargetRestriction::Family }),
+            Some(CudaTargetArchitecture { number: 120, restriction: CudaTargetRestriction::Family }),
         );
         assert_eq!(
             CudaTargetArchitecture::parse("sm_90x"),
-            Some(CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::Other }),
+            Some(CudaTargetArchitecture { number: 90, restriction: CudaTargetRestriction::Other }),
         );
         for target in ["sm_", "compute_", "sm_90A", "sm_9_0", "gfx942", "sm_99999999999999"] {
             assert_eq!(CudaTargetArchitecture::parse(target), None);
         }
-    }
-
-    #[test]
-    fn test_cuda_target_architecture_number() {
-        for target in [
-            CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::None },
-            CudaTargetArchitecture::Virtual { number: 90, restriction: CudaTargetRestriction::Accelerated },
-            CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::Family },
-        ] {
-            assert_eq!(target.number(), 90);
-        }
-    }
-
-    #[test]
-    fn test_cuda_target_architecture_restriction() {
-        assert_eq!(
-            CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::None }.restriction(),
-            CudaTargetRestriction::None,
-        );
-        assert_eq!(
-            CudaTargetArchitecture::Virtual { number: 90, restriction: CudaTargetRestriction::Accelerated }
-                .restriction(),
-            CudaTargetRestriction::Accelerated,
-        );
-        assert_eq!(
-            CudaTargetArchitecture::Real { number: 100, restriction: CudaTargetRestriction::Family }.restriction(),
-            CudaTargetRestriction::Family,
-        );
     }
 
     #[test]

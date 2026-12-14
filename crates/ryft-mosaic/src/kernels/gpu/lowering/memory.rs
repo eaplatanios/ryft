@@ -1,19 +1,20 @@
 //! Native global-to-shared copy groups and their emitted CTA communication contract.
 
 use ryft_core::{
-    ArrayAddressing, ArrayIrOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, Instruction,
-    InstructionId, Operation, Typed, ValueId,
+    ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex,
+    ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, DataType, Instruction, InstructionId, Operation,
+    ReferenceAccessMode, ReferenceSource, ReferenceTransform, Typed, ValueId,
 };
 use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, Grid, KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess,
-    VerifiedKernel,
+    ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, Grid, KernelExtension, KernelOperation, KernelParameter,
+    KernelParameterAccess, VerifiedKernel,
 };
 use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm, scf};
 use ryft_mlir::{Attribute, Block, DetachedBlock, TypeRef, UnknownLocationRef};
 
-use crate::kernels::gpu::lowering::{KernelValue, Lowering, Reference, Storage, append};
+use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, Storage, append};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
-use crate::kernels::gpu::{Error, Target};
+use crate::kernels::gpu::{Error, Options, Target};
 
 // TODO(eaplatanios): Review this module.
 
@@ -33,8 +34,8 @@ pub(super) struct TmaCopyPlan {
 /// Native completion representation; neither form escapes into the portable value family.
 #[derive(Copy, Clone)]
 pub(super) enum CopyToken<'c, 't> {
-    /// Per-thread cp.async group token.
-    Group(KernelValue<'c, 't>),
+    /// Ordinary copy owner. A completed or entirely scalar copy needs only the publication barrier.
+    Group(ValueId),
 
     /// Shared transaction barrier owned by the canonical completion token.
     Tma { barrier: KernelValue<'c, 't>, owner: ValueId },
@@ -46,33 +47,33 @@ pub(super) fn plan<Extension: KernelExtension>(
     target: &Target,
 ) -> Result<Vec<TmaCopyPlan>, Error> {
     if target.compute_capability().0 < 9 {
-        return Err(tma_error("TMA requires compute capability 9.0 or newer"));
+        return Err(copy_error("TMA requires compute capability 9.0 or newer"));
     }
     let body = kernel.definition().body();
     let entry = body.entry_region_ref();
     let plan = |id: InstructionId, instruction: &Instruction<KernelOperation<Extension>>| {
         if id.region() != entry.id() {
-            return Err(tma_error("TMA copies require the entry region"));
+            return Err(copy_error("TMA copies require the entry region"));
         }
         let source_parameter = entry
             .input_ids()
             .iter()
             .position(|value| value == &instruction.inputs()[0])
-            .ok_or_else(|| tma_error("TMA source must be a full global reference parameter"))?;
+            .ok_or_else(|| copy_error("TMA source must be a full global reference parameter"))?;
         let parameter = &kernel.definition().operation().parameters()[source_parameter];
         let parameter_type = parameter.r#type();
-        let shape = parameter_type.static_shape().ok_or_else(|| tma_error("TMA shapes must be static"))?;
+        let shape = parameter_type.static_shape().ok_or_else(|| copy_error("TMA shapes must be static"))?;
         if parameter.access() != KernelParameterAccess::ReadOnly
             || parameter.mapping().block_shape() != shape.dimensions()
             || !parameter.mapping().tiling_axes().is_some_and(|axes| axes.iter().all(Option::is_none))
         {
-            return Err(tma_error("TMA source must be a full read-only global reference parameter"));
+            return Err(copy_error("TMA source must be a full read-only global reference parameter"));
         }
         validate_tma_type(&parameter.r#type())?;
         let destination =
             entry.instructions().iter().find(|candidate| candidate.outputs().contains(&instruction.inputs()[1]));
         if !destination.is_some_and(|instruction| matches!(instruction.operation(), KernelOperation::Scratch(_))) {
-            return Err(tma_error("TMA destination must be a full scratch allocation"));
+            return Err(copy_error("TMA destination must be a full scratch allocation"));
         }
         Ok(TmaCopyPlan {
             token: ValueId::new(entry.id(), instruction.outputs()[0]),
@@ -96,74 +97,225 @@ pub(super) fn validate_tma_type(r#type: &ArrayType) -> Result<(), Error> {
     if !(1..=5).contains(&shape.dimensions().len())
         || shape.dimensions().iter().any(|extent| !(1..=256).contains(extent))
     {
-        return Err(tma_error("TMA whole-window shapes require rank 1 through 5 and extents 1 through 256"));
+        return Err(copy_error("TMA whole-window shapes require rank 1 through 5 and extents 1 through 256"));
     }
     let bytes = match r#type.data_type() {
         DataType::F16 | DataType::BF16 => 2usize,
         DataType::I32 | DataType::U32 | DataType::F32 => 4usize,
         DataType::I64 | DataType::U64 | DataType::F64 => 8usize,
-        _ => return Err(tma_error("TMA requires 2-, 4-, or 8-byte scalar elements")),
+        _ => return Err(copy_error("TMA requires 2-, 4-, or 8-byte scalar elements")),
     };
     let mut stride = bytes;
     for extent in shape.dimensions().iter().rev() {
-        stride = stride.checked_mul(*extent).ok_or_else(|| tma_error("TMA byte strides overflow"))?;
+        stride = stride.checked_mul(*extent).ok_or_else(|| copy_error("TMA byte strides overflow"))?;
         if stride % 16 != 0 || stride >= (1usize << 40) {
-            return Err(tma_error(
+            return Err(copy_error(
                 "TMA dense byte strides and innermost window bytes must be multiples of 16 below 2^40",
             ));
         }
     }
     if stride > (1 << 20) - 1 {
-        return Err(tma_error("TMA transfer exceeds the transaction barrier byte-count limit"));
+        return Err(copy_error("TMA transfer exceeds the transaction barrier byte-count limit"));
     }
     Ok(())
 }
 
 /// Constructs a precise asynchronous-copy admission diagnostic.
-fn tma_error(reason: &str) -> Error {
+fn copy_error(reason: &str) -> Error {
     Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason: reason.to_owned() }
 }
 
-/// Proves each copied window is complete. A separable tiling places windows that differ on a mapped axis in
-/// disjoint intervals. Unmapped program coordinates may share the same immutable source. Each program has its
-/// own scratch. The dense global ABI and element strides preserve the alignment of each individual transfer.
-pub(super) fn validate_source_window(parameter: &KernelParameter, grid: &Grid) -> Result<(), Error> {
+/// Proves the entire selected box fits every program's mapped window. A separable tiling advances by the
+/// declared block extent, including padding. A masked final block may therefore copy a complete prefix.
+pub(super) fn validate_source_window(
+    parameter: &KernelParameter,
+    transforms: &[ArrayReferenceTransform],
+    grid: &Grid,
+) -> Result<Vec<ArraySliceAxis>, Error> {
     let mapping = parameter.mapping();
     let source = parameter.r#type();
-    let complete = mapping.tiling_axes().zip(source.static_shape()).is_some_and(|(axes, shape)| {
-        axes.iter().zip(mapping.block_shape()).zip(shape.dimensions()).all(|((axis, extent), size)| {
-            let programs = match axis {
-                Some(axis) => grid.axes().get(*axis).and_then(|axis| axis.extent().value()),
+    let axes = source_axes(source.data_type(), mapping.block_shape(), transforms)?;
+    let complete = mapping.tiling_axes().zip(source.static_shape()).is_some_and(|(tiling, shape)| {
+        axes.iter().enumerate().all(|(i, selection)| {
+            let programs = match tiling[i] {
+                Some(axis) => grid.axes().get(axis).and_then(|axis| axis.extent().value()),
                 None => Some(1),
             };
-            programs.and_then(|count| count.checked_mul(*extent)).is_some_and(|limit| limit <= *size)
+            programs == Some(0)
+                || programs
+                    .and_then(|count| (count - 1).checked_mul(mapping.block_shape()[i]))
+                    .and_then(|offset| offset.checked_add(selection.start()))
+                    .and_then(|offset| offset.checked_add(selection.size()))
+                    .is_some_and(|limit| limit <= shape.dimensions()[i])
         })
     });
     if !complete {
-        return Err(Error::Unsupported {
-            operation: ASYNC_COPY_OPERATION_NAME,
-            reason: "native async copies require complete statically bounded source windows".to_owned(),
-        });
+        return Err(copy_error("native async copies require complete statically bounded source windows"));
+    }
+    Ok(axes)
+}
+
+/// Folds a static source selection against the mapped window, preserving the original rank even for
+/// indexed-away dimensions. Native addresses and the synchronization checker use this same box.
+fn source_axes(
+    data_type: DataType,
+    shape: &[usize],
+    transforms: &[ArrayReferenceTransform],
+) -> Result<Vec<ArraySliceAxis>, Error> {
+    let mut path = ArrayReferenceTransformPath::root();
+    for transform in transforms {
+        if transform.binding_count() != 0 {
+            return Err(copy_error("native async copies require static source selections"));
+        }
+        path.push_transform(transform.clone());
+    }
+    path.root_slice_axes(&ArrayType::new_static(data_type, shape.to_vec()))
+        .ok_or_else(|| copy_error("native async copies require static source selections"))
+}
+
+/// Proves that a selected BF16 pair is adjacent and aligned in both arrays, including after translating the
+/// source to any program in the grid. Checking stride parity avoids forming a potentially overflowing offset.
+pub(super) fn validate_group(
+    source: &KernelParameter,
+    transforms: &[ArrayReferenceTransform],
+    grid: &Grid,
+) -> Result<(), Error> {
+    let r#type = source.r#type();
+    let mapping = source.mapping();
+    let axes = validate_source_window(source, transforms, grid)?;
+    match r#type.data_type() {
+        DataType::I32 | DataType::U32 | DataType::F32 | DataType::I64 | DataType::U64 | DataType::F64 => return Ok(()),
+        DataType::BF16 => {}
+        _ => return Err(copy_error("native async copies require 4- or 8-byte elements or aligned BF16 pairs")),
+    }
+    if axes.iter().any(|axis| axis.size() == 0) || axes.iter().all(|axis| axis.size() == 1) {
+        return Ok(());
+    }
+    // No packed transfer crosses a row boundary. A final scalar is possible on a single row.
+    let shape = r#type.static_shape().unwrap();
+    let tiling = mapping.tiling_axes().unwrap();
+    let mut odd_stride = true;
+    let mut odd_origin = false;
+    let mut aligned_rows = true;
+    for (dimension, axis) in axes.iter().enumerate().rev() {
+        if odd_stride {
+            odd_origin ^= !axis.start().is_multiple_of(2);
+            if tiling[dimension].is_some_and(|index| grid.axes()[index].extent().value().unwrap() > 1)
+                && !mapping.block_shape()[dimension].is_multiple_of(2)
+            {
+                aligned_rows = false;
+            }
+        }
+        if dimension + 1 != axes.len() && axis.size() > 1 {
+            aligned_rows &= !odd_stride && axes.last().unwrap().size().is_multiple_of(2);
+        }
+        odd_stride &= !shape.dimensions()[dimension].is_multiple_of(2);
+    }
+    if odd_origin || !aligned_rows {
+        return Err(copy_error("BF16 copy rows must start at four-byte boundaries in every program"));
     }
     Ok(())
 }
 
-/// Selects one logical element from a full-rank mapped window for CTA simulation. Its all-zero program origin
-/// represents every CTA, since translating a read-only window changes neither conflicts nor element alignment.
-fn copy_element(mut index: usize, shape: &[usize]) -> ArrayReferenceTransform {
-    let mut axes = vec![ArraySliceAxis::new(0, 1, 1); shape.len()];
-    for (axis, &extent) in axes.iter_mut().zip(shape).rev() {
-        *axis = ArraySliceAxis::new(index % extent, 1, 1);
-        index /= extent;
+/// A complete mapped input and an unchanged reference carry make each clamped tile valid on every
+/// iteration. Local scratch has one physical allocation per site. Every issue and wait, including
+/// publication of the final group, runs uniformly before the backedge.
+pub(super) fn validate_loop_copy<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    id: InstructionId,
+    operation: &AsyncCopyOperation,
+    target: &Target,
+    options: &Options,
+) -> Result<(), Error> {
+    let definition = kernel.definition();
+    let body = definition.body();
+    let region = body.region(id.region())?;
+    if options.tma()
+        || options.mma().is_some()
+        || target.blocks_per_cluster() != 1
+        || region.instructions().iter().any(|instruction| {
+            !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::Extension(_))
+        })
+    {
+        return Err(copy_error("loop copies require one CTA per cluster and a flat body without TMA or native MMA"));
     }
-    ArrayReferenceTransform::Slice { axes }
+
+    // Region-local atom numbers can coincide with those of unrelated entry parameters. Resolve the
+    // actual binding, rejecting shared bodies and any source other than a read-only entry parameter.
+    let inputs = region.instructions()[id.index()].inputs();
+    let source = ValueId::new(id.region(), inputs[0]);
+    let analysis = definition.references().analysis().analysis();
+    let mut bindings = analysis.region_input_bindings().iter().filter(|binding| binding.input() == source);
+    let entry = body.entry_region_ref();
+    let parameter = if let Some(binding) = bindings.next()
+        && bindings.next().is_none()
+        && binding.instruction().region() == entry.id()
+        && binding.region_index() == 1
+        && matches!(
+            entry.instructions()[binding.instruction().index()].operation(),
+            KernelOperation::Portable(ArrayIrOperation::While(_))
+        )
+        && let Some(ReferenceSource::Input { index }) = analysis.external_source(binding.root())
+        && let Some(parameter) = definition.operation().parameters().get(index)
+        && parameter.access() == KernelParameterAccess::ReadOnly
+    {
+        parameter
+    } else {
+        return Err(copy_error("loop copies require one direct loop body with a read-only global source"));
+    };
+
+    let destination = region.instructions().iter().find(|candidate| candidate.outputs().contains(&inputs[1]));
+    if !operation.destination_transforms().is_empty()
+        || !matches!(destination.map(Instruction::operation), Some(KernelOperation::Scratch(s)) if s.alignment() == 16)
+    {
+        return Err(copy_error("loop copies require a whole 16-byte aligned scratch allocation in the body"));
+    }
+
+    let transforms = operation.source_transforms();
+    let leading = matches!(transforms.split_last(), Some((
+        ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }, prefix
+    )) if prefix.iter().all(|transform| matches!(transform,
+        ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(_) }
+    )));
+    let shape = parameter.mapping().block_shape();
+    let r#type = parameter.r#type();
+    if !leading
+        || inputs.len() != 3
+        || transforms.len() > shape.len()
+        || shape.contains(&0)
+        || !matches!(r#type.data_type(), DataType::F32 | DataType::BF16)
+        || !r#type
+            .static_shape()
+            .is_some_and(|root| root.dimensions()[transforms.len()..] == shape[transforms.len()..])
+        || !matches!(region.atoms()[inputs[2].index()].r#type().as_ref(),
+            ArrayIrType::Array(index) if index.data_type() == DataType::I64 && index.rank() == 0)
+    {
+        return Err(copy_error("loop copies require a leading dynamic I64 index and complete F32 or BF16 tiles"));
+    }
+    // Prove alignment and bounds for every possible row, not just for the first iteration.
+    validate_group(parameter, &[], definition.operation().grid())
 }
 
-/// Rejects instructions whose cooperative lowering would rendezvous before pending copies have been completed.
-/// Pure dimension arithmetic and transform application may occur between issue and wait; copying itself also remains
-/// asynchronous. This conservative baseline deliberately excludes overlapping unrelated cooperative array work.
+/// Selects one aligned transfer within the mapped source or scratch box. Program zero represents every
+/// CTA because the grid changes only the origin of an immutable source with a proven aligned translation.
+fn copy_element(mut index: usize, axes: &[ArraySliceAxis], width: usize) -> ArrayReferenceTransform {
+    let mut selection = axes.to_vec();
+    // An identity projection may have dropped trailing singleton axes of the scratch allocation.
+    let contiguous = axes.iter().rposition(|axis| axis.size() > 1);
+    for (dimension, axis) in selection.iter_mut().enumerate().rev() {
+        let start = axis.start() + index % axis.size();
+        index /= axis.size();
+        let count = if Some(dimension) == contiguous { width } else { 1 };
+        *axis = ArraySliceAxis::new(start, count, 1);
+    }
+    ArrayReferenceTransform::Slice { axes: selection }
+}
+
+/// The portable verifier reserves the complete pending scratch destination, including aliases. This permits
+/// unrelated work before an ordinary group wait. TMA has a separate whole-CTA publication protocol.
 pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
     operations: impl IntoIterator<Item = &'o KernelOperation<Extension>>,
+    tma: bool,
 ) -> Result<(), (usize, Error)> {
     // Verification matches each wait to exactly one issue. Count every outstanding token here, even when
     // a particular transport happens to drain several hardware groups at the first wait.
@@ -175,13 +327,23 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
                 pending += 1;
                 last_issue = index;
             }
-            KernelOperation::Wait(_) => pending = pending.saturating_sub(1),
+            KernelOperation::Wait(_) => {
+                let Some(remaining) = pending.checked_sub(1) else {
+                    let error = Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "native waits require a pending copy in the same region".to_owned(),
+                    };
+                    return Err((index, error));
+                };
+                pending = remaining;
+            }
             KernelOperation::Scratch(_)
             | KernelOperation::Portable(ArrayIrOperation::Dimension(_) | ArrayIrOperation::DimensionSize(_)) => {}
-            _ if pending != 0 => {
+            _ if tma && pending != 0 => {
                 let error = Error::Unsupported {
                     operation: operation.name(),
-                    reason: "cooperative work between async copy and wait is outside the native baseline".to_owned(),
+                    reason: "cooperative work between TMA issue and wait requires separate transaction barriers"
+                        .to_owned(),
                 };
                 return Err((index, error));
             }
@@ -199,9 +361,70 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Issues one aligned 4- or 8-byte copy per element, partitioned by CUDA thread. Admission proves the global
-    /// source window is in bounds. Singleton projections preserve its logical element order even when the mapped
-    /// axes separate consecutive elements in physical storage. The destination is a complete scratch allocation.
+    /// Checks the actual readers of copied scratch, including any aliases through a projected or masked
+    /// view. A copy always reserves an entire destination, so checking its root is conservative even for
+    /// a dynamically selected element. The following CTA barrier orders these reads before slot reuse.
+    pub(super) fn record_copy_read(&mut self, reference: &Reference<'c, 't>) -> Result<(), Error> {
+        let value = reference.buffer.owner;
+        if !self.copy_destinations.contains(&value) {
+            return Ok(());
+        }
+        let shape = super::shape(&reference.buffer.r#type)?;
+        let axes = shape.into_iter().map(|size| ArraySliceAxis::new(0, size, 1)).collect();
+        let event = SynchronizationEvent::Access {
+            value,
+            transform: ArrayReferenceTransform::Slice { axes },
+            mode: ReferenceAccessMode::Read,
+        };
+        let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
+        let count = reference.shape.iter().product::<usize>().min(participants as usize);
+        for thread in 0..count as u32 {
+            self.record_synchronization(None, thread, event.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the source window relative to the actual program origin. A loop uses the same signed
+    /// index normalization and clamping as ordinary reference reads, including on later iterations.
+    pub(super) fn copy_source(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        transforms: &[ArrayReferenceTransform],
+        bindings: &[Lowered<'c, 't>],
+    ) -> Result<Reference<'c, 't>, Error> {
+        if !bindings.is_empty() {
+            let mut view = source.clone();
+            let mut bindings = bindings;
+            for transform in transforms {
+                let (indices, remaining) = bindings.split_at(transform.binding_count());
+                view = self.apply_transform(block, &view, transform, indices)?;
+                bindings = remaining;
+            }
+            // Synchronization checks one aligned element range per physical transfer. Every
+            // possible tile has the same layout and an immutable source, so tile zero represents
+            // these reads. The actual address uses the offset and strides computed above.
+            let mut representative = transforms.to_vec();
+            *representative.last_mut().unwrap() =
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
+            let axes = source_axes(source.buffer.r#type.data_type(), &source.shape, &representative)?;
+            view.static_transform = Some(ArrayReferenceTransform::Slice { axes });
+            return Ok(view);
+        }
+        let axes = source_axes(source.buffer.r#type.data_type(), &source.shape, transforms)?;
+        let mut view = if super::is_whole_slice(&axes, &source.shape) {
+            source.clone()
+        } else {
+            let starts = axes.iter().map(|axis| self.index(block, axis.start())).collect::<Result<Vec<_>, _>>()?;
+            let shape = axes.iter().map(|axis| axis.size()).collect::<Vec<_>>();
+            self.window(block, source, &starts, &shape)?
+        };
+        view.static_transform = Some(ArrayReferenceTransform::Slice { axes });
+        Ok(view)
+    }
+
+    /// Issues aligned transfers from a verified source to a full scratch allocation. Each thread
+    /// owns its strided set of transfers, including when one instruction packs two adjacent BF16 elements.
     pub(super) fn async_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -212,58 +435,93 @@ impl<'c, 't> Lowering<'c, 't> {
         if !matches!(source.buffer.storage, Storage::Global(_))
             || !matches!(destination.buffer.storage, Storage::Shared(_))
         {
-            return Err(Error::Unsupported {
-                operation: ASYNC_COPY_OPERATION_NAME,
-                reason: "native async copies require a global source and a shared destination".to_owned(),
-            });
+            return Err(copy_error("native async copies require a global source and a shared destination"));
         }
         let count = source.shape.iter().product::<usize>();
-        if !matches!(
-            source.buffer.r#type.data_type(),
-            DataType::I32 | DataType::U32 | DataType::F32 | DataType::I64 | DataType::U64 | DataType::F64
-        ) || source.buffer.r#type.data_type() != destination.buffer.r#type.data_type()
-            || count != destination.shape.iter().product::<usize>()
-        {
-            return Err(Error::Unsupported {
-                operation: ASYNC_COPY_OPERATION_NAME,
-                reason: "native async copies require matching shapes and 4- or 8-byte elements".to_owned(),
-            });
+        let data_type = source.buffer.r#type.data_type();
+        if data_type != destination.buffer.r#type.data_type() || count != destination.shape.iter().product::<usize>() {
+            return Err(copy_error("native async copies require matching element counts and types"));
         }
         if let Some(descriptor) = self.tma_descriptors.get(&token).copied() {
             return self.tma_copy(block, source, destination, token, descriptor);
         }
+        self.copy_destinations.insert(destination.buffer.owner);
+        let Some(ArrayReferenceTransform::Slice { axes: from }) = source.static_transform.as_ref() else {
+            return Err(copy_error("native async copies require a verified source selection"));
+        };
+        let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
+            return Err(copy_error("native async copies require a static scratch destination"));
+        };
+        let width = if data_type == DataType::BF16 { 2 } else { 1 };
+        let transfers = count / width;
+        if transfers != 0 && self.copy_groups.len() == self.copy_depth {
+            self.wait_groups(block, self.copy_depth - 1)?;
+        }
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
         for thread in 0..participants {
-            for index in (thread as usize..count).step_by(participants as usize) {
+            for index in (thread as usize..transfers).step_by(participants as usize) {
                 self.record_synchronization(
                     None,
                     thread,
                     SynchronizationEvent::AsyncCopy {
-                        source: (source.buffer.owner, copy_element(index, &source.shape)),
-                        destination: (destination.buffer.owner, copy_element(index, &destination.shape)),
+                        source: (source.buffer.owner, copy_element(index * width, from, width)),
+                        destination: (destination.buffer.owner, copy_element(index * width, to, width)),
                     },
                 )?;
             }
+        }
+        if transfers != 0 {
+            self.distributed(block, transfers, |lowering, body, index| {
+                let index = if width == 1 {
+                    index
+                } else {
+                    let width = lowering.index(body, width)?;
+                    append(body, arith::muli(index, width, lowering.location)?)?
+                };
+                let (source_offset, _) = lowering.address(body, source, index)?;
+                let (destination_offset, _) = lowering.address(body, destination, index)?;
+                body.append_operation(nvgpu::device_async_copy(
+                    destination.buffer.memref(),
+                    &[destination_offset],
+                    source.buffer.memref(),
+                    &[source_offset],
+                    width as i64,
+                    None,
+                    false,
+                    lowering.location,
+                )?)?;
+                Ok(())
+            })?;
+        }
+        if !count.is_multiple_of(width) {
+            // Do not round the physical read up to another pair. The same publication barrier that
+            // follows the wait makes this disjoint scalar write visible to all consumers.
+            for (owner, transform, mode) in [
+                (source.buffer.owner, copy_element(count - 1, from, 1), ReferenceAccessMode::Read),
+                (destination.buffer.owner, copy_element(count - 1, to, 1), ReferenceAccessMode::Write),
+            ] {
+                self.record_synchronization(None, 0, SynchronizationEvent::Access { value: owner, transform, mode })?;
+            }
+            self.with_participants(block, false, false, |lowering, body| {
+                let index = lowering.index(body, count - 1)?;
+                let (source_offset, _) = lowering.address(body, source, index)?;
+                let (destination_offset, _) = lowering.address(body, destination, index)?;
+                let value = lowering.load(body, &source.buffer, source_offset)?;
+                lowering.store(body, &destination.buffer, destination_offset, value)
+            })?;
+        }
+        if transfers == 0 {
+            // A purely scalar selection needs publication at its lexical wait, but no hardware group.
+            return Ok(CopyToken::Group(token));
+        }
+        // Commit outside the strided loop, including on lanes with no copies. PTX commit_group captures
+        // every preceding uncommitted transfer in the issuing thread.
+        for thread in 0..participants {
             self.record_synchronization(None, thread, SynchronizationEvent::CommitGroup)?;
         }
-        self.distributed(block, count, |lowering, body, index| {
-            let (source_offset, _) = lowering.address(body, source, index)?;
-            let (destination_offset, _) = lowering.address(body, destination, index)?;
-            body.append_operation(nvgpu::device_async_copy(
-                destination.buffer.memref(),
-                &[destination_offset],
-                source.buffer.memref(),
-                &[source_offset],
-                1,
-                None,
-                false,
-                lowering.location,
-            )?)?;
-            Ok(())
-        })?;
-        // Commit is outside the strided loop so every lane commits exactly one group, including lanes with no copies.
-        // Its empty SSA operand list is intentional: PTX commit_group captures every preceding uncommitted cp.async.
-        Ok(CopyToken::Group(append(block, nvgpu::device_async_create_group(&[], self.location)?)?))
+        let group = append(block, nvgpu::device_async_create_group(&[], self.location)?)?;
+        self.copy_groups.push((token, group));
+        Ok(CopyToken::Group(token))
     }
 
     /// Issues one whole-window tensor transfer with a leader-owned transaction barrier.
@@ -401,28 +659,46 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Completes all preceding committed groups in each issuing thread, then publishes those writes to the full CTA.
+    /// Completes the smallest FIFO prefix that contains the requested token. A wait for a later copy
+    /// or a capacity drain may already have completed it. Publication still uses a CTA barrier.
     pub(super) fn wait(&mut self, block: &mut DetachedBlock<'c, 't>, token: CopyToken<'c, 't>) -> Result<(), Error> {
         let token = match token {
             CopyToken::Group(token) => token,
             CopyToken::Tma { barrier, owner } => return self.wait_tma(block, barrier, owner),
         };
-        for thread in 0..self.synchronization.as_ref().unwrap()[0].participants().get() {
-            self.record_synchronization(None, thread, SynchronizationEvent::WaitGroup)?;
+        if let Some(position) = self.copy_groups.iter().position(|(owner, _)| *owner == token) {
+            self.wait_groups(block, self.copy_groups.len() - position - 1)?;
         }
-        block.append_operation(nvgpu::device_async_wait(token, Some(0), self.location)?)?;
         self.barrier(block)
+    }
+
+    /// Emits a uniform partial wait, leaving only the newest `remaining` groups reserved.
+    pub(super) fn wait_groups(&mut self, block: &mut DetachedBlock<'c, 't>, remaining: usize) -> Result<(), Error> {
+        let completed = self.copy_groups.len() - remaining;
+        let token = self.copy_groups[completed - 1].1;
+        for thread in 0..self.synchronization.as_ref().unwrap()[0].participants().get() {
+            self.record_synchronization(None, thread, SynchronizationEvent::WaitGroup { remaining })?;
+        }
+        block.append_operation(nvgpu::device_async_wait(token, Some(remaining as i32), self.location)?)?;
+        self.copy_groups.drain(..completed);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::num::NonZeroU32;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayOperation, ArrayType, AtomId, ConstantOperation, InstructionId, RegionId, ValueId};
-    use ryft_kernels::{AsyncCopyOperation, WaitOperation};
+    use ryft_core::{
+        Array, ArrayOperation, ArrayReferenceTransformIndex, ArrayType, AtomId, ConstantOperation, InstructionId,
+        ReferenceView, RegionId, ValueId,
+    };
+    use ryft_kernels::{
+        AsyncCopyOperation, BoundaryPolicy, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
+        MappingExpression, ParameterWindow, WaitOperation,
+    };
     use ryft_mlir::{Block, Context, Module, Operation, Value, WalkOrder, WalkResult};
 
     use crate::kernels::gpu::Target;
@@ -488,6 +764,9 @@ mod tests {
                     current_instruction: Some(InstructionId::new(RegionId::new(0), 0)),
                     next_barrier: 0,
                     instruction_scratch: HashMap::new(),
+                    copy_depth: 1,
+                    copy_groups: Vec::new(),
+                    copy_destinations: HashSet::new(),
                     mma_stages: 1,
                 };
                 let source = lowering.reference(
@@ -504,24 +783,152 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_loop_copy() {
+        let definition = |axis, access, alignment| {
+            let parameter = KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [4, 4]), access).unwrap();
+            let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter]).unwrap();
+            KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..4, references.clone(), |index, state| {
+                    let source = ReferenceView::new(state[0].clone())?.dynamic_index(axis, &index)?;
+                    let scratch = index.context().scratch::<f32>([4], alignment)?;
+                    let token = index.context().async_copy(&source, &scratch)?;
+                    index.context().wait(&token)?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let validate = |definition: &KernelDefinition, target: &Target, options: &Options| {
+            let kernel = definition.verify().unwrap();
+            let (id, copy) = definition
+                .body()
+                .entry_region_ref()
+                .instructions_in_closure()
+                .find_map(|(id, instruction)| match instruction.operation() {
+                    KernelOperation::AsyncCopy(copy) => Some((id, copy)),
+                    _ => None,
+                })
+                .unwrap();
+            validate_loop_copy(&kernel, id, copy, target, options)
+        };
+
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        let source = KernelParameterAccess::ReadOnly;
+        let complete = definition(0, source, 16);
+        assert!(validate(&complete, &target, &options).is_ok());
+        assert!(matches!(
+            validate(&definition(1, source, 16), &target, &options),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "loop copies require a leading dynamic I64 index and complete F32 or BF16 tiles"
+        ));
+        assert!(matches!(
+            validate(&definition(0, KernelParameterAccess::ReadWrite, 16), &target, &options),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "loop copies require one direct loop body with a read-only global source"
+        ));
+        assert!(matches!(
+            validate(&definition(0, source, 8), &target, &options),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "loop copies require a whole 16-byte aligned scratch allocation in the body"
+        ));
+        for result in [
+            validate(&complete, &target, &options.clone().with_tma(true)),
+            validate(&complete, &target.with_blocks_per_cluster(2).unwrap(), &options),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported { operation: "async_copy", reason })
+                    if reason == "loop copies require one CTA per cluster and a flat body without TMA or native MMA"
+            ));
+        }
+    }
+
+    #[test]
     fn test_validate_async_copies() {
         let copy: KernelOperation = KernelOperation::AsyncCopy(AsyncCopyOperation::new());
         let wait = KernelOperation::Wait(WaitOperation);
         let compute = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(
             ConstantOperation::new(Array::vector(vec![1i32]).unwrap()),
         )));
-        assert!(validate_async_copies([&compute, &copy, &wait, &compute]).is_ok());
-        assert!(validate_async_copies([&copy, &copy, &wait, &wait, &compute]).is_ok());
+        assert!(validate_async_copies([&compute, &copy, &wait, &compute], true).is_ok());
+        assert!(validate_async_copies([&copy, &copy, &wait, &wait, &compute], false).is_ok());
+        assert!(validate_async_copies([&copy, &copy, &wait, &compute, &wait], false).is_ok());
         assert!(matches!(
-            validate_async_copies([&copy, &copy, &wait, &compute, &wait]),
+            validate_async_copies([&copy, &copy, &wait, &compute, &wait], true),
             Err((3, Error::Unsupported { operation: "constant", .. }))
         ));
-        assert!(matches!(validate_async_copies([&copy, &compute, &wait]),
+        assert!(matches!(validate_async_copies([&copy, &compute, &wait], true),
             Err((1, Error::Unsupported { operation: "constant", reason }))
-                if reason == "cooperative work between async copy and wait is outside the native baseline"));
-        assert!(matches!(validate_async_copies([&copy]),
+                if reason == "cooperative work between TMA issue and wait requires separate transaction barriers"));
+        assert!(matches!(validate_async_copies([&copy], false),
             Err((0, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason }))
                 if reason == "native async copies must be waited before region exit"));
+        assert!(matches!(validate_async_copies([&copy, &wait, &wait], false),
+            Err((2, Error::Unsupported { operation: "wait", reason }))
+                if reason == "native waits require a pending copy in the same region"));
+    }
+
+    #[test]
+    fn test_validate_group() {
+        let grid = Grid::new(vec![GridAxis::parallel(2usize)]).unwrap();
+        let source = |rows, width| {
+            KernelCallOperation::from_windows(
+                grid.clone(),
+                vec![(
+                    ArrayType::new_static(DataType::BF16, [2, rows, width]),
+                    KernelParameterAccess::ReadOnly,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![1, rows, width],
+                        boundary: BoundaryPolicy::InBounds,
+                        indices: vec![
+                            MappingExpression::GridCoordinate(0),
+                            MappingExpression::Constant(0),
+                            MappingExpression::Constant(0),
+                        ],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap()
+        };
+        let index = |index| ArrayReferenceTransform::Index { axis: 0, index };
+        let row = |i| [index(ArrayReferenceTransformIndex::Static(0)), index(ArrayReferenceTransformIndex::Static(i))];
+        let complete = source(3, 128);
+        let parameter = &complete.parameters()[0];
+        assert!(validate_source_window(parameter, &[], &grid).is_ok());
+        assert!(validate_group(parameter, &row(2), &grid).is_ok());
+        assert!(validate_group(parameter, &[], &grid).is_ok());
+        assert!(matches!(
+            validate_group(parameter, &[index(ArrayReferenceTransformIndex::Dynamic)], &grid),
+            Err(Error::Unsupported { reason, .. }) if reason == "native async copies require static source selections"
+        ));
+
+        // Program zero starts on a pair boundary. The next program advances by an odd number of BF16s.
+        let unaligned = source(3, 127);
+        assert!(matches!(
+            validate_group(&unaligned.parameters()[0], &row(0), &grid),
+            Err(Error::Unsupported { reason, .. })
+                if reason == "BF16 copy rows must start at four-byte boundaries in every program"
+        ));
+        // An even stride between programs permits a selected odd row length and scalar cleanup.
+        let padded = source(2, 127);
+        assert!(validate_group(&padded.parameters()[0], &row(0), &grid).is_ok());
+        assert!(validate_group(&padded.parameters()[0], &row(1), &grid).is_err());
+        assert!(validate_group(&padded.parameters()[0], &[], &grid).is_err());
+    }
+
+    #[test]
+    fn test_copy_element() {
+        let axes = [ArraySliceAxis::new(2, 1, 1), ArraySliceAxis::new(4, 6, 1), ArraySliceAxis::new(0, 1, 1)];
+        assert_eq!(
+            copy_element(2, &axes, 2),
+            ArrayReferenceTransform::Slice {
+                axes: vec![ArraySliceAxis::new(2, 1, 1), ArraySliceAxis::new(6, 2, 1), ArraySliceAxis::new(0, 1, 1)]
+            }
+        );
     }
 
     #[test]
@@ -570,6 +977,27 @@ mod tests {
             WalkResult::Advance
         });
         assert_eq!(names, ["nvgpu.device_async_copy", "nvgpu.device_async_create_group"]);
+    }
+
+    #[test]
+    fn test_lowering_record_copy_read() {
+        let context = Context::new();
+        copy_module(&context, false, |lowering, block, source, destination| {
+            let owner = ValueId::new(RegionId::new(0), AtomId::new(2));
+            let _ = lowering.async_copy(block, source, destination, owner)?;
+            // Projecting away a dimension cannot make an uncompleted copy visible.
+            let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
+            let alias = lowering.apply_transform(block, destination, &transform, &[])?;
+            let instruction = InstructionId::new(RegionId::new(0), 1);
+            lowering.current_instruction = Some(instruction);
+            lowering.record_copy_read(&alias)?;
+            assert_eq!(
+                lowering.synchronization.as_ref().unwrap()[0].simulate(),
+                Err(SynchronizationError::PendingAccess { thread: 0, instruction, value: destination.buffer.owner })
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

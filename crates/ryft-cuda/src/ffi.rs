@@ -132,15 +132,6 @@ pub(crate) const EVENT_DISABLE_TIMING: u32 = 2;
 /// `CUDA_ERROR_NOT_READY` from a non-blocking event query.
 pub(crate) const NOT_READY: i32 = 600;
 
-/// Signature of `cuGetProcAddress_v2` at the selected CUDA ABI version.
-pub(crate) type CuGetProcAddressV2 = unsafe extern "C" fn(
-    symbol: *const c_char,
-    function: *mut *mut c_void,
-    cuda_version: i32,
-    flags: u64,
-    symbol_status: *mut i32,
-) -> i32;
-
 /// Signature of `cuDeviceGetAttribute` at the selected CUDA ABI version.
 pub(crate) type CuDeviceGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, device: i32) -> i32;
 
@@ -290,6 +281,7 @@ macro_rules! driver_api {
             }
         }
     };
+
     // Generates `Api` fields, version-checked bootstrap loading, typed accessors, and status validation.
     ($(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?) => {
         /// Loaded CUDA functions and the library that owns them.
@@ -466,6 +458,15 @@ type CuInit = unsafe extern "C" fn(flags: u32) -> i32;
 
 /// Signature of `cuDriverGetVersion` at the selected CUDA ABI version.
 type CuDriverGetVersion = unsafe extern "C" fn(driver_version: *mut i32) -> i32;
+
+/// Signature of `cuGetProcAddress_v2` at the selected CUDA ABI version.
+type CuGetProcAddressV2 = unsafe extern "C" fn(
+    symbol: *const c_char,
+    function: *mut *mut c_void,
+    cuda_version: i32,
+    flags: u64,
+    symbol_status: *mut i32,
+) -> i32;
 
 /// Bootstrap entry points resolved directly from the canonical CUDA driver library.
 struct BootstrapApi {

@@ -33,7 +33,7 @@ use super::execution::{Backend, DeviceRunner, Program, run};
 use super::page_kernel::{append_and_attend, page};
 use super::page_program::{self, Path};
 use super::qualification::{Sample, compare_attention};
-use super::readback::{Readback, readback, readback_row, readback_with_layout};
+use super::readback::{Readback, readback, readback_row, readback_rows, readback_with_layout};
 use super::traffic::{self, COHORTS, Consumption, Frame, StreamSink, types};
 
 /// One weight allocation per policy generation, shared across the warmed row masks.
@@ -336,6 +336,51 @@ fn warm_path(runner: &DeviceRunner, mode: Mode, mask: usize, sample: &Sample, pa
     Warm { program: Arc::new(program), inputs, profile, variant }
 }
 
+/// Qualify the wider boundary on identical rows before comparing distinct per-request data. Pages stay
+/// separate so each request can publish its replacements without a device copy of another request's state.
+fn warm_requests(runner: &DeviceRunner, mask: usize, sample: &Sample) -> Warm {
+    let start = Instant::now();
+    let (program, binder) = page_program::requests::<{ LANES.len() }>(runner, mask, sample);
+    let group = binder.group::<{ LANES.len() }>(page_program::FIELD_ALIGNMENT).unwrap();
+    let inputs = Inputs::Paged(Box::new(binder));
+    let mut pages = host_inputs(&inputs, mask, sample, Path::Unpacked);
+    let weights = pages.pop().unwrap();
+    let fields = pages.split_off(pages.len() - 4);
+    let mut host = (0..LANES.len()).flat_map(|_| pages.iter().cloned()).collect::<Vec<_>>();
+    let fields = (0..LANES.len()).flat_map(|_| fields.iter()).collect::<Vec<_>>();
+    let packet = group.batch().pack(&fields).unwrap();
+    host.extend([packet, weights]);
+    let placed = program.upload_inputs(&host);
+    let (outputs, _) = program.invoke(&placed);
+    let startup = start.elapsed();
+    let count = mask.count_ones() as usize;
+    let (attention, replacements) = outputs.split_last().unwrap();
+    assert_eq!(replacements.len(), LANES.len() * count * 2);
+    for arrays in replacements.chunks_exact(count * 2) {
+        check_replacements(arrays, sample, mask);
+    }
+    let mut expected = sample.expected[2].clone();
+    for (row, bytes) in expected.storage_bytes_mut().as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate() {
+        if mask & (1 << row) == 0 {
+            bytes.fill(0);
+        }
+    }
+    let bytes = attention.copy_to_host_bytes().unwrap();
+    assert_eq!(bytes.len(), LANES.len() * 2 * ROW_BYTES);
+    for result in bytes.as_chunks::<{ 2 * ROW_BYTES }>().0 {
+        compare_attention("warm requests", result, &expected);
+    }
+    let profile = traffic::attention_profile(runner, format!("requests mask {mask}"), &placed, &outputs, 1);
+    let mut costs: [Duration; 9] = std::array::from_fn(|_| program.invoke(&placed).1);
+    costs.sort_unstable();
+    let occupancy = count * LANES.len();
+    let variant = KernelVariant::new("requests", occupancy..=occupancy, startup, costs[4], costs[8])
+        .unwrap()
+        .with_scratch_bytes(program.scratch_bytes())
+        .with_changing_membership(true);
+    Warm { program: Arc::new(program), inputs, profile, variant }
+}
+
 /// Upload the new policy exactly once and publish all its variants together.
 fn publish(programs: &[Warm], generation: usize, frame: &Frame) -> KernelCatalog<Owner> {
     let mut catalog = KernelCatalog::new(generation as u64);
@@ -359,6 +404,26 @@ fn check_replacements(replacements: &[DeviceArray], sample: &Sample, mask: usize
         }
     }
     assert!(replacements.next().is_none());
+}
+
+/// Match every attention byte across policies, including speculative results. Verify the ordered
+/// replacement pairs against the independent page oracle before publishing or discarding them.
+fn validate_lane(
+    outputs: &mut [Vec<u8>],
+    tick: usize,
+    lane: usize,
+    frame: &Frame,
+    arrays: &[DeviceArray],
+    attention: &[u8],
+) {
+    compare_attention("independent", attention, &frame.sample().expected[2]);
+    check_replacements(arrays, frame.sample(), frame.mask());
+    let previous = &mut outputs[tick * LANES.len() + lane];
+    if previous.is_empty() {
+        previous.extend_from_slice(attention);
+    } else {
+        assert!(previous.as_slice() == attention, "changed result at tick {tick}, lane {lane}");
+    }
 }
 
 /// Verify the entire published state, including unbound pages and generations.
@@ -681,14 +746,8 @@ fn worker_thread() -> u32 {
     ID.with(|id| *id)
 }
 
-/// Bind one shared pool and one set of readback destinations for the full lifetime of the workers.
-fn independent_trial(
-    programs: &[Warm],
-    traces: &[Vec<Frame>; LANES.len()],
-    dispatch: Dispatch,
-    reference: Option<&mut [Vec<u8>]>,
-) -> (Streams, Json) {
-    let program = &programs[0].program;
+/// The workers and the single group submission share the same initial state and physical aliasing.
+fn shared_pool(program: &Program, traces: &[Vec<Frame>; LANES.len()]) -> KernelPagePool<DeviceArray, 2> {
     let mut pairs = Vec::new();
     for (lane, numbers) in LANES.iter().enumerate() {
         for (logical, &physical) in numbers.iter().enumerate() {
@@ -700,9 +759,19 @@ fn independent_trial(
             pairs.push(program.upload_inputs(&initial).try_into().unwrap());
         }
     }
+    KernelPagePool::new(pairs).unwrap()
+}
+
+/// Bind one shared pool and one set of readback destinations for the full lifetime of the workers.
+fn independent_trial(
+    programs: &[Warm],
+    traces: &[Vec<Frame>; LANES.len()],
+    dispatch: Dispatch,
+    reference: Option<&mut [Vec<u8>]>,
+) -> (Streams, Json) {
     let slots = if dispatch.path == Path::Rows { 2 } else { 1 };
     let resources = Resources {
-        pages: KernelPagePool::new(pairs).unwrap(),
+        pages: shared_pool(&programs[0].program, traces),
         destinations: Mutex::new(vec![vec![0u8; 2 * ROW_BYTES / slots]; dispatch.depth * slots]),
         workers: (0..traces[0].len() * LANES.len()).map(|_| OnceLock::new()).collect(),
     };
@@ -931,17 +1000,7 @@ fn run_independent<'t>(
                 let frame = &traces[lane][tick];
                 arrays.truncate(2 * frame.occupancy());
                 if let Some(outputs) = reference.as_deref_mut() {
-                    compare_attention("independent", &attention, &frame.sample().expected[2]);
-                    check_replacements(&arrays, frame.sample(), mask);
-                    let previous = &mut outputs[base + lane];
-                    if previous.is_empty() {
-                        previous.extend_from_slice(&attention);
-                    } else {
-                        assert!(
-                            previous.as_slice() == attention.as_ref(),
-                            "changed result at tick {tick}, lane {lane}"
-                        );
-                    }
+                    validate_lane(outputs, tick, lane, frame, &arrays, &attention);
                 }
                 if frame.commits() {
                     commit(update, arrays, &mut generations[lane], frame);
@@ -1025,6 +1084,8 @@ fn run_independent<'t>(
             "upload_ns": stamps(|stamp| stamp.upload),
             "uploaded_ns": stamps(|stamp| stamp.uploaded),
             "launched_ns": stamps(|stamp| stamp.launched),
+            "submission_ns": stamps(|stamp| stamp.launched - stamp.uploaded),
+            "submissions": callbacks.len(),
             "copy_ns": stamps(|stamp| stamp.copy),
             "wait_ns": wait,
             "wake_ns": wake,
@@ -1034,6 +1095,202 @@ fn run_independent<'t>(
         result.as_object_mut().unwrap().extend(details);
     }
     (streams, result)
+}
+
+/// Submit all four arrived requests together. The joint completion covers the dependent copy. Each
+/// successful lane still owns its own page update, which can be discarded independently of the others.
+fn request_trial(
+    programs: &[Warm],
+    traces: &[Vec<Frame>; LANES.len()],
+    mut reference: Option<&mut [Vec<u8>]>,
+) -> (Streams, Json) {
+    let validate = reference.is_some();
+    let program = &programs[0].program;
+    let pages = shared_pool(program, traces);
+    let mut catalog = publish(programs, 0, &traces[0][0]);
+    let mut generations = [[0; 4]; LANES.len()];
+    let mut streams = Streams::default();
+    let start = Instant::now();
+    let Inputs::Paged(binder) = &programs[0].inputs else { unreachable!() };
+    let group = binder.group::<{ LANES.len() }>(page_program::FIELD_ALIGNMENT).unwrap();
+    let mut buffers = KernelInputBuffers::new(group.batch(), 1).unwrap();
+    let mut destination = vec![0u8; LANES.len() * 2 * ROW_BYTES];
+    let startup = start.elapsed();
+    let marker = (!validate).then(|| program.upload_inputs(&[Array::vector(vec![0u32; 331]).unwrap()]));
+    let mark = || {
+        if let Some(marker) = &marker {
+            assert_eq!(marker[0].copy_to_host_bytes().unwrap().len(), 1324);
+        }
+    };
+    let cohort = traces[0].len() / COHORTS;
+    let masks = traces[0].iter().flat_map(|frame| [frame.mask(); LANES.len()]).collect::<Vec<_>>();
+    let mut arrival = vec![0; masks.len()];
+    let mut submit = vec![0; masks.len()];
+    let mut queued = vec![0; masks.len()];
+    let mut finish = vec![0; masks.len()];
+    let mut submission = Vec::with_capacity(traces[0].len());
+    let mut retries = 0;
+    mark();
+    let origin = Instant::now();
+    for (tick, first) in traces[0].iter().enumerate() {
+        let base = tick * LANES.len();
+        let indices = base..base + LANES.len();
+        let arrived = Instant::now();
+        arrival[indices.clone()].fill((arrived - origin).as_nanos());
+        let frames = traces.each_ref().map(|trace| &trace[tick]);
+        let mask = first.mask();
+        let generation = tick / cohort;
+        let warm = &programs[mask - 1];
+        let Inputs::Paged(binder) = &warm.inputs else { unreachable!() };
+        let old = validate.then(|| std::array::from_fn::<_, { LANES.len() }, _>(|lane| snapshots(&pages, lane)));
+        submit[indices.clone()].fill(origin.elapsed().as_nanos());
+        let fields = frames.map(|frame| {
+            assert_eq!(frame.mask(), mask);
+            assert_eq!(frame.cancelled(), first.cancelled());
+            let inputs = &frame.sample().inputs;
+            binder.prepare_inputs(&inputs[2], &inputs[3], &inputs[6], &inputs[8]).unwrap()
+        });
+        let bindings = std::array::from_fn::<_, { LANES.len() }, _>(|lane| {
+            accesses(frames[lane].sample(), mask, &generations[lane], lane)
+        });
+        let request = KernelRequest::new(generation as u64, first.occupancy() * LANES.len())
+            .with_changing_membership(first.changing())
+            .with_scratch_limit(warm.variant.scratch_bytes());
+        let selected = catalog.select(&warm.profile, request).unwrap();
+        let packet = loop {
+            if let Some(bytes) = group.try_pack(&mut buffers, &fields).unwrap() {
+                break bytes;
+            }
+            retries += 1;
+            assert!(arrived.elapsed() < Duration::from_secs(5), "upload packet still retained");
+            thread::yield_now();
+        };
+        let (program, weights) = selected.program();
+        let packet = program.upload_packet(packet, group.batch().packed_type());
+        let arguments = [packet, weights.as_ref().clone()];
+        let start = Instant::now();
+        let call = pages
+            .submit_group(selected, bindings.each_ref().map(Vec::as_slice), arguments, |(program, _), inputs| {
+                program.submit(inputs)
+            })
+            .unwrap();
+        submission.push(start.elapsed().as_nanos());
+        assert_eq!(call.generation(), generation as u64);
+        let call = call.then(|values| {
+            if first.cancelled() {
+                Execution::ready(Ok((values, None)))
+            } else {
+                readback_rows(values, std::mem::take(&mut destination), LANES.len() * 2)
+                    .and_then(|(arrays, readback)| Ok((arrays, Some(readback))))
+            }
+        });
+        queued[indices.clone()].fill(origin.elapsed().as_nanos());
+        let replacing = tick + 1 < traces[0].len() && (tick + 1).is_multiple_of(cohort);
+        let previous = replacing.then(|| {
+            let old = Arc::downgrade(&catalog.select(&warm.profile, request).unwrap().program().1);
+            catalog = publish(programs, generation + 1, &traces[0][tick + 1]);
+            assert!(old.upgrade().is_some());
+            assert!(catalog.select(&warm.profile, request).is_err());
+            old
+        });
+        if first.cancelled() {
+            call.discard().unwrap();
+            finish[indices].fill(origin.elapsed().as_nanos());
+        } else {
+            let ((values, copy), updates) = call.await_group().unwrap();
+            destination = copy.unwrap().into_buffer().unwrap();
+            let (arrays, _) = results(values, warm);
+            let mut arrays = arrays.into_iter();
+            for (lane, update) in updates.into_iter().enumerate() {
+                let frame = frames[lane];
+                let replacements = arrays.by_ref().take(2 * frame.occupancy()).collect::<Vec<_>>();
+                let start = lane * 2 * ROW_BYTES;
+                let attention = &destination[start..start + 2 * ROW_BYTES];
+                if let Some(outputs) = reference.as_deref_mut() {
+                    validate_lane(outputs, tick, lane, frame, &replacements, attention);
+                }
+                if frame.commits() {
+                    commit(update, replacements, &mut generations[lane], frame);
+                    frame.deliver(&mut streams[lane][generation], attention);
+                } else {
+                    drop(update);
+                }
+                finish[base + lane] = origin.elapsed().as_nanos();
+            }
+            assert!(arrays.next().is_none());
+        }
+        if let Some(previous) = previous {
+            assert!(previous.upgrade().is_none());
+        }
+        if let Some(old) = old {
+            for (lane, snapshots) in old.iter().enumerate() {
+                let frame = frames[lane];
+                let sample = frame.sample();
+                let published = if frame.commits() { &sample.expected } else { &sample.inputs };
+                check_snapshots(&pages, snapshots, frame, lane);
+                check_pages(&pages, &generations[lane], published, lane);
+            }
+        }
+    }
+    let mut consumption = Consumption::default();
+    for lane in &streams {
+        for (generation, sink) in lane.iter().enumerate() {
+            consumption.consume(sink, catalog.generation() as usize - generation);
+        }
+    }
+    let elapsed = origin.elapsed();
+    mark();
+    for (lane, trace) in traces.iter().enumerate() {
+        check_pages(&pages, &generations[lane], &trace.last().unwrap().sample().expected, lane);
+    }
+    let result = json!({
+        "elapsed_ns": elapsed.as_nanos(),
+        "arrival_ns": arrival,
+        "submit_ns": submit,
+        "queued_ns": queued,
+        "finish_ns": finish,
+        "masks": masks,
+        "retries": retries,
+        "submission_ns": submission,
+        "submissions": submission.len(),
+        "startup_ns": startup.as_nanos(),
+        "host_bytes": group.batch().packed_type().dense_size_in_bytes().unwrap() + destination.len(),
+        "program_ns": programs.iter().map(|warm| warm.variant.startup()).sum::<Duration>().as_nanos(),
+        "scratch_bytes": programs.iter().map(|warm| warm.program.scratch_bytes()).max().unwrap(),
+    });
+    (streams, result)
+}
+
+/// Compare the same held-out arrivals and device work in either order. The first validation pass fixes
+/// the exact returned bytes, including the proposals the caller rejects without publishing.
+pub(super) fn submission(runner: &DeviceRunner, reverse: bool) {
+    let traces = std::array::from_fn(|lane| traffic::trace_with_offset(lane + 2 * LANES.len()));
+    let sample = traces[0][1].sample();
+    let dense = (1..=3).map(|mask| warm(runner, Mode::Paged, mask, sample)).collect::<Vec<_>>();
+    let groups = (1..=3).map(|mask| warm_requests(runner, mask, sample)).collect::<Vec<_>>();
+    let mut policies = ["inline", "workers", "group"];
+    if reverse {
+        policies.reverse();
+    }
+    let mut reference = vec![Vec::new(); traces[0].len() * LANES.len()];
+    for policy in policies {
+        let trial = |outputs| {
+            if policy == "group" {
+                request_trial(&groups, &traces, outputs)
+            } else {
+                let workers = if policy == "workers" { LANES.len() } else { 0 };
+                let dispatch = Dispatch { phase2: true, ..Dispatch::new(LANES.len(), workers, false) };
+                independent_trial(&dense, &traces, dispatch, outputs)
+            }
+        };
+        let (expected, _) = trial(Some(&mut reference));
+        let (streams, mut result) = trial(None);
+        assert!(streams == expected);
+        result["backend"] = json!(format!("{:?}", runner.backend));
+        result["reverse"] = json!(reverse);
+        result["policy"] = json!(policy);
+        eprintln!("\nsubmission {result}");
+    }
 }
 
 /// Compile and warm each mask once, then compare queue depths or host dispatch policies.

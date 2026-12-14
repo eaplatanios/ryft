@@ -38,15 +38,34 @@
 //! distinction before execution. [`Options::with_tma`] selects whole-box global-to-shared transfers with checked
 //! descriptor geometry; completion still uses the canonical copy token.
 //!
+//! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each
+//! thread to one through eight committed groups. The default is one. Issue two copies to distinct scratch
+//! allocations before the first wait and select depth two to overlap the second transfer with use of the
+//! first result. Each wait publishes its completed prefix to the block. The remaining copies still reserve
+//! their destinations. Static source windows support 4- and 8-byte elements, plus aligned BF16 pairs with
+//! scalar cleanup of a final unpaired element.
+//!
+//! A bounded loop directly in the entry region can copy complete contiguous F32 or BF16 tiles from a
+//! read-only input. After any static leading indices, one scalar I64 index selects the tile along the
+//! next leading axis. Each iteration copies into whole, 16-byte aligned scratch buffers allocated in
+//! the body and waits for all copies before reuse. This requires one block per cluster, a body without
+//! nested regions or extensions, and ordinary copies and scalar dot lowering.
+//!
 //! Shared operand packing, barrier slots, and alignment gaps contribute to the conservative shared-memory bound.
 //! WGMMA uses [`KernelSchedule::pipeline_stages`] for its bounded commit/wait schedule. Tensor-memory references
 //! must be explicitly released after their completion tokens have been committed and waited; ordinary reference
 //! operations cannot access their physical storage. The compiler consumes the emitted communication events through
 //! [`synchronization`] before accepting a module.
 
-use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
+use std::num::NonZeroUsize;
+
+use ryft_core::{
+    ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, InstructionId, Operation as CoreOperation,
+    ProgramError, Provenance, TypeError, Typed,
+};
 use ryft_kernels::{
-    KernelCompilationError, KernelCompiler, KernelExtension, KernelInstructionLocation, KernelSchedule, VerifiedKernel,
+    KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelExtension, KernelInstructionLocation,
+    KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
 use ryft_mlir::{Context, Module};
@@ -368,8 +387,8 @@ impl CompiledKernel {
 /// never reports an unavailable or incompatible compiler.
 ///
 /// The configuration key identifies the pinned native sources, the target, the options, the effective schedule
-/// parameters (i.e., pipeline stages and scratch budget), and a SHA-256 digest of the non-test Rust sources of this
-/// adapter. Any non-test edit to those files, including a formatting or documentation edit, therefore changes the key
+/// parameters (i.e., pipeline stages, copy depth and scratch budget), and a SHA-256 digest of the non-test sources
+/// of this adapter. Any non-test edit, including a formatting or documentation edit, therefore changes the key
 /// and conservatively invalidates ahead-of-time bundles and tuning records.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Compiler;
@@ -394,6 +413,161 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
     type Output = CompiledKernel;
     type Error = Error;
 
+    fn report(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> KernelAdapterReport {
+        let body = kernel.definition().body();
+        let failure = lowering::validate(kernel, target, options, schedule).err();
+        let wgmma_target = target.compute_capability() == (9, 0) && target.threads_per_block() == 128;
+        let mut wgmma = false;
+        let mut dot = false;
+        let mut copy = false;
+        let mut groups = false;
+        // A lone BF16 value uses scalar cleanup only. Empty windows cannot produce any copy groups either.
+        let issues_group = |id: InstructionId| {
+            let destination = body.instruction(id).unwrap().inputs()[1];
+            let destination = body.region(id.region()).unwrap().atoms()[destination.index()].r#type();
+            let ArrayIrType::Reference(reference) = destination.as_ref() else { return false };
+            let array = reference.referent();
+            let count = array.element_count().ok().flatten().unwrap_or(0);
+            match array.data_type() {
+                DataType::BF16 => count >= 2,
+                data_type => count != 0 && matches!(data_type.bit_width(), 32 | 64),
+            }
+        };
+        for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
+            match instruction.operation() {
+                KernelOperation::Extension(extension) => {
+                    wgmma |= matches!(extension.clone().into(), GpuOperation::Wgmma)
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
+                )) => {
+                    dot = true;
+                }
+                KernelOperation::AsyncCopy(_) => {
+                    copy = true;
+                    groups |= !options.tma() && issues_group(id);
+                }
+                _ => {}
+            }
+        }
+        let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::MIN);
+        let depth = schedule.buffering_depth().unwrap_or(NonZeroUsize::MIN);
+        let mma_requested = wgmma || options.mma().is_some();
+        let mma_failure = failure.as_ref().filter(|_| mma_requested && (!wgmma_target || stages.get() > 8));
+        let mut effective = schedule.without_pipeline_stages().without_buffering_depth();
+        if (wgmma || (dot && options.mma().is_some())) && wgmma_target && stages.get() <= 8 {
+            effective = effective.with_pipeline_stages(stages);
+        }
+        if groups && depth.get() <= 8 {
+            effective = effective.with_buffering_depth(depth);
+        }
+        if matches!(failure, Some(Error::SharedMemory { .. })) {
+            effective = effective.without_maximum_scratch_bytes();
+        }
+        let mut report = KernelAdapterReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
+            if let Some(Error::Instruction { location, source }) = &failure
+                && location.instruction() == id
+            {
+                return Some(KernelSetting::Rejected {
+                    requested: operation.name().into(),
+                    reason: source.to_string(),
+                });
+            }
+            let uses_wgmma = match operation {
+                KernelOperation::Extension(extension) => matches!(extension.clone().into(), GpuOperation::Wgmma),
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
+                )) => options.mma().is_some(),
+                _ => false,
+            };
+            if uses_wgmma && let Some(error) = mma_failure {
+                return Some(KernelSetting::Rejected { requested: "WGMMA".into(), reason: error.to_string() });
+            }
+            match operation {
+                KernelOperation::AsyncCopy(_) if options.tma() => Some(KernelSetting::Applied("TMA".into())),
+                KernelOperation::AsyncCopy(_) if issues_group(id) => Some(KernelSetting::Applied("cp.async".into())),
+                KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
+                    requested: "async copy".into(),
+                    effective: "no committed copy group".into(),
+                }),
+                KernelOperation::Extension(extension) => Some(KernelSetting::Applied(extension.name().into())),
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
+                )) => Some(KernelSetting::Applied(if options.mma().is_some() { "WGMMA" } else { "scalar dot" }.into())),
+                _ => None,
+            }
+        });
+        if let Some(bytes) = schedule.maximum_scratch_bytes()
+            && let Some(error @ Error::SharedMemory { .. }) = &failure
+        {
+            report = report.with_setting(
+                "maximum_scratch_bytes",
+                KernelSetting::Rejected { requested: bytes.to_string(), reason: error.to_string() },
+            );
+        }
+        if let Some(error) = mma_failure {
+            let reason = error.to_string();
+            report = report
+                .with_setting("mma", KernelSetting::Rejected { requested: "WGMMA".into(), reason: reason.clone() });
+            if schedule.pipeline_stages().is_some() {
+                report = report
+                    .with_setting("pipeline_stages", KernelSetting::Rejected { requested: stages.to_string(), reason });
+            }
+        } else if mma_requested {
+            let choice = if wgmma || dot {
+                KernelSetting::Applied("WGMMA".into())
+            } else {
+                KernelSetting::Ignored("WGMMA".into())
+            };
+            report = report.with_setting("mma", choice);
+        }
+        if !options.tma() && depth.get() > 8 {
+            report = report.with_setting(
+                "buffering_depth",
+                KernelSetting::Rejected {
+                    requested: depth.to_string(),
+                    reason: "Mosaic supports at most eight committed copy groups".into(),
+                },
+            );
+        }
+        if options.tma() {
+            let choice = if copy { KernelSetting::Applied("TMA".into()) } else { KernelSetting::Ignored("TMA".into()) };
+            report = report.with_setting("tma", choice);
+        }
+        report
+    }
+
+    fn effective_configuration_key(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        let report = self.report(kernel, target, options, schedule);
+        let mut options = options.clone();
+        if matches!(report.settings().get("mma"), Some(KernelSetting::Ignored(_))) {
+            options.mma = None;
+        }
+        if matches!(report.settings().get("tma"), Some(KernelSetting::Ignored(_))) {
+            options.tma = false;
+        }
+        // These limits constrain admission only and cannot change the generated code of a successful candidate.
+        options.maximum_instructions = Options::default().maximum_instructions;
+        <Self as KernelCompiler<Extension>>::configuration_key(
+            self,
+            target,
+            &options,
+            &report.effective().without_maximum_scratch_bytes(),
+        )
+    }
+
     fn configuration_key(
         &self,
         target: &Target,
@@ -401,17 +575,17 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
         // The lowering digest identifies the Rust lowering and admission policy, so that ahead-of-time bundles and
-        // tuning records of a different lowering never match this key. `buffering_depth` is omitted because Mosaic GPU
-        // lowering and admission ignore it.
+        // tuning records of a different lowering never match this key. TMA has its own completion barriers.
         Ok(format!(
-            "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
-             pipeline_stages={:?}; maximum_scratch_bytes={:?}",
+            "mosaic gpu 3; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
+             pipeline_stages={:?}; copy_depth={}; maximum_scratch_bytes={:?}",
             LOWERING_SHA256,
             ryft_xla_sys::XLA_COMMIT,
             ryft_xla_sys::JAX_COMMIT,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
             schedule.pipeline_stages(),
+            if options.tma() { 1 } else { lowering::copy_depth(schedule) },
             schedule.maximum_scratch_bytes(),
         )
         .into_bytes())
@@ -499,7 +673,9 @@ mod tests {
         ArrayIrOperation, ArrayOperation, Context as CoreContext, DataType, DimensionBounds,
         DimensionFromScalarOperation, DimensionVariable, Memory, ReferenceRead, ReferenceWrite, SqrtOperation,
     };
-    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess,
+    };
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
@@ -740,9 +916,18 @@ mod tests {
             )
             .unwrap()
         );
-        // `buffering_depth` is ignored by Mosaic GPU lowering, so schedules differing only in buffering hints share one
-        // configuration key during autotuning, whereas `pipeline_stages` and `maximum_scratch_bytes` change it.
+        // The default serial depth and an explicit depth of one share a key. Partial waits change native code.
         assert_eq!(
+            key,
+            <Compiler as KernelCompiler>::configuration_key(
+                &Compiler,
+                &target,
+                &options,
+                &schedule.with_buffering_depth(NonZeroUsize::new(1).unwrap()),
+            )
+            .unwrap(),
+        );
+        assert_ne!(
             key,
             <Compiler as KernelCompiler>::configuration_key(
                 &Compiler,
@@ -810,8 +995,8 @@ mod tests {
         assert_eq!(
             String::from_utf8(key).unwrap(),
             format!(
-                "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
-                 pipeline_stages={:?}; maximum_scratch_bytes={:?}",
+                "mosaic gpu 3; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
+                 pipeline_stages={:?}; copy_depth=1; maximum_scratch_bytes={:?}",
                 fingerprint,
                 ryft_xla_sys::XLA_COMMIT,
                 ryft_xla_sys::JAX_COMMIT,
@@ -821,6 +1006,82 @@ mod tests {
                 schedule.maximum_scratch_bytes(),
             ),
         );
+    }
+
+    #[test]
+    fn test_compiler_report() {
+        let definition = scalar_definition();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let schedule = KernelSchedule::new()
+            .with_pipeline_stages(NonZeroUsize::new(3).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
+            .with_maximum_scratch_bytes(16);
+        let options = Options::default();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective(), KernelSchedule::new().with_maximum_scratch_bytes(16));
+        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Ignored("3".into()));
+        assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("2".into()));
+        assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
+        let too_small = schedule.with_maximum_scratch_bytes(15);
+        let report = Compiler.report(&kernel, &target, &options, &too_small);
+        assert!(matches!(report.settings()["maximum_scratch_bytes"], KernelSetting::Rejected { .. }));
+        assert!(Compiler.admit(&kernel, &target, &options, &too_small).is_err());
+        let wgmma = options.with_mma(Mma::Wgmma);
+        let report = Compiler.report(&kernel, &target, &wgmma, &schedule);
+        assert!(matches!(report.settings()["mma"], KernelSetting::Rejected { .. }));
+        assert!(matches!(report.settings()["pipeline_stages"], KernelSetting::Rejected { .. }));
+        assert_invalid_wgmma(Compiler.admit(&kernel, &target, &wgmma, &schedule));
+    }
+
+    #[test]
+    fn test_compiler_report_async_copy() {
+        let array = ArrayType::new_static(DataType::F32, [128]);
+        let input = KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(array, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let scratch = context.scratch::<f32>([128], 16)?;
+            let token = context.async_copy(&references[0], &scratch)?;
+            context.wait(&token)?;
+            references[1].write(&scratch.read()?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        let options = Options::default();
+        Compiler.admit(&kernel, &target, &options, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective(), schedule);
+        assert_eq!(report.settings()["instruction[1]"], KernelSetting::Applied("cp.async".into()));
+        assert_ne!(
+            Compiler.effective_configuration_key(&kernel, &target, &options, &schedule).unwrap(),
+            Compiler.effective_configuration_key(&kernel, &target, &options, &KernelSchedule::new()).unwrap(),
+        );
+        let tma = options.with_tma(true);
+        Compiler.admit(&kernel, &target, &tma, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &target, &tma, &schedule);
+        assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("2".into()));
+        assert_eq!(report.settings()["instruction[1]"], KernelSetting::Applied("TMA".into()));
+    }
+
+    #[test]
+    fn test_compiler_effective_configuration_key() {
+        let definition = scalar_definition();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let schedule = KernelSchedule::new()
+            .with_pipeline_stages(NonZeroUsize::new(3).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
+            .with_maximum_scratch_bytes(16);
+        let options = Options::default();
+        let default = KernelSchedule::new();
+        let key = Compiler.effective_configuration_key(&kernel, &target, &options, &default).unwrap();
+        assert_eq!(Compiler.effective_configuration_key(&kernel, &target, &options, &schedule).unwrap(), key);
+        let tma = options.with_tma(true);
+        assert_eq!(Compiler.effective_configuration_key(&kernel, &target, &tma, &schedule).unwrap(), key);
     }
 
     #[test]

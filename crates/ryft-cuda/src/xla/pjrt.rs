@@ -243,7 +243,7 @@ impl<'o> FfiExecutionContextExtension<'o> for FfiExecutionContext<'o> {
     }
 }
 
-/// Parses the `platform_version` of a CUDA PJRT client and checks the driver's supported version encoding.
+/// Parses the CUDA runtime version reported by the PJRT plugin in `platform_version`.
 pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, Error> {
     let trimmed = platform_version.trim();
     let digits = trimmed
@@ -390,7 +390,6 @@ mod tests {
         if let Some((_, client)) = cuda_client()? {
             let device = client.addressable_devices()?.remove(0);
             let capability = device.cuda_compute_capability().unwrap();
-            assert!(capability.major() >= 8);
             assert_eq!(device.attribute("compute_capability")?, &PjrtValue::String(capability.to_string()));
         }
         Ok(())
@@ -546,7 +545,7 @@ mod tests {
 
     #[test]
     fn test_parse_cuda_compute_capability() {
-        for (raw, major, minor) in [("8.0", 8, 0), ("9.0", 9, 0), ("10.0", 10, 0), ("12.1", 12, 1)] {
+        for (raw, major, minor) in [("7.5", 7, 5), ("8.0", 8, 0), ("9.0", 9, 0), ("10.0", 10, 0), ("12.1", 12, 1)] {
             assert_eq!(
                 parse_cuda_compute_capability(Some(&PjrtValue::String(raw.to_owned()))),
                 Ok(CudaComputeCapability::new(major, minor).unwrap()),

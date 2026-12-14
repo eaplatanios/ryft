@@ -39,8 +39,9 @@
 //! A dot lowers to one rank-2 or batched rank-3 matrix multiply-accumulate after permuting its batching, result, and
 //! contracting axes into canonical order and flattening power-of-two axis groups. Narrow floating-point contractions
 //! (e.g., `f8e4m3fn`, `f8e5m2`, `bf16`, and `f16`) accumulate in `f32` by default and round once to the output element
-//! type, while explicit [`DotPrecision`] configurations that execute as one contraction convert their operands and
-//! accumulator to the requested computation types, including `tf32`.
+//! type. Supported [`DotPrecision`] configurations select the operand precision (including `tf32`) and accumulator
+//! type. A request for `bf16` accumulation uses an `f32` accumulator and rounds the completed contraction to `bf16`
+//! before converting it to the output element type.
 //!
 //! # Entry Function
 //!
@@ -294,8 +295,7 @@ pub(super) fn lower(
         for (axis, (start, &extent)) in starts.iter().zip(&shape).enumerate() {
             let limit = Expression::add(start.clone(), Expression::dimension(extent));
             limits.push(if masked {
-                // A verified kernel has parameters with static shapes.
-                let size = declaration.r#type().static_shape().unwrap().dimensions()[axis];
+                let size = parameters[parameter].shape[axis] as usize;
                 Expression::minimum(limit, Expression::dimension(size))
             } else {
                 limit
@@ -1043,8 +1043,8 @@ impl Lowering {
                         &types[1..],
                     )?;
                     let Value::Reference { shape, .. } = &reference else { unreachable!() };
-                    let shape = physical_shape(shape);
                     let (_, _, mask) = self.window(operation.name(), &reference)?;
+                    let shape = physical_shape(shape);
                     vec![Value::computed(if mask == Expression::TRUE {
                         self.function.full(&shape, ScalarType::I1, 1)?
                     } else {
@@ -2221,9 +2221,11 @@ fn validate_tile(operation: &'static str, shape: &[usize]) -> Result<(), Error> 
 fn validate_shape(operation: &'static str, r#type: &ArrayType) -> Result<Vec<usize>, Error> {
     element(operation, r#type.data_type())?;
     validate_local_sharding(r#type).map_err(|_| unsupported(operation, "requires local manual-only sharding"))?;
-    let shape = r#type.static_shape().ok_or_else(|| unsupported(operation, "static array shapes are required"))?;
-    validate_tile(operation, shape.dimensions())?;
-    Ok(shape.dimensions().to_vec())
+    let shape = r#type
+        .static_dimensions()
+        .ok_or_else(|| unsupported(operation, "static array shapes are required"))?;
+    validate_tile(operation, &shape)?;
+    Ok(shape)
 }
 
 /// Validates that the [`Accuracy`] `accuracy` does not request an unqualified error tolerance.
@@ -2489,39 +2491,39 @@ mod tests {
         KernelDefinition::trace(call, |_| Ok(())).unwrap()
     }
 
-    /// Builds the kernel that reads one whole input per type in `types`, applies `operation`, and writes its result of
-    /// type `output`, or returns `None` when the canonical kernel does not admit it.
+    /// Builds a kernel that reads one whole input per type in `types`, applies `operation`, and writes its result of
+    /// type `output`.
     pub(super) fn fragment_definition(
         operation: &ArrayOperation<Array>,
         types: &[ArrayType],
         output: &ArrayType,
-    ) -> Option<KernelDefinition> {
+    ) -> KernelDefinition {
         let mut parameters = Vec::new();
         for r#type in types {
-            parameters.push(KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).ok()?);
+            parameters.push(KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap());
         }
-        parameters.push(KernelParameter::whole_array(output.clone(), KernelParameterAccess::WriteOnly).ok()?);
-        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).ok()?;
+        parameters.push(KernelParameter::whole_array(output.clone(), KernelParameterAccess::WriteOnly).unwrap());
+        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let mut values = Vec::new();
         for input in &inputs[..types.len()] {
-            values.push(builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![*input], None).ok()?[0]);
+            values.push(builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![*input], None).unwrap()[0]);
         }
         let operation = KernelOperation::Portable(ArrayIrOperation::Array(operation.clone()));
-        let result = builder.add_instruction(operation, vec![], values, None).ok()?[0];
+        let result = builder.add_instruction(operation, vec![], values, None).unwrap()[0];
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[types.len()], result], None)
-            .ok()?;
-        let body = builder.build(vec![], vec![Placeholder; types.len() + 1], vec![]).ok()?;
-        KernelDefinition::new(call, body).ok()
+            .unwrap();
+        let body = builder.build(vec![], vec![Placeholder; types.len() + 1], vec![]).unwrap();
+        KernelDefinition::new(call, body).unwrap()
     }
 
     /// Lowers [`fragment_definition`] for `operation` over `types` on `target`, validating target capabilities and
     /// bytecode encoding, and returns the canonicalized operation body without the parameter load/store envelope.
     fn array_body_on(operation: ArrayOperation<Array>, types: &[ArrayType], target: Target) -> Result<String, Error> {
         let output = operation.infer_output_types(types, &[]).unwrap().remove(0);
-        let definition = fragment_definition(&operation, types, &output).unwrap();
+        let definition = fragment_definition(&operation, types, &output);
         let kernel = definition.verify().unwrap();
         let lowered =
             lower(&kernel, target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause)?;
@@ -2532,6 +2534,22 @@ mod tests {
     /// body or the lowering failure.
     pub(super) fn array_body(operation: ArrayOperation<Array>, types: &[ArrayType]) -> Result<String, Error> {
         array_body_on(operation, types, default_target())
+    }
+
+    /// Lowers an operation directly on typed tiles when its result cannot be an external kernel parameter.
+    pub(super) fn lower_array(operation: &ArrayOperation<Array>, types: &[ArrayType]) -> Result<Expression, Error> {
+        let output = operation.infer_output_types(types, &[]).unwrap().remove(0);
+        let inputs = types
+            .iter()
+            .map(|r#type| {
+                let shape = physical_shape(&r#type.static_dimensions().unwrap());
+                tile(&shape, element_type(r#type.data_type()).unwrap())
+            })
+            .collect();
+        let (function, arguments) = Function::new(inputs);
+        let mut lowering = Lowering { function, ..empty_lowering(10) };
+        let inputs = arguments.into_iter().map(Expression::Tile).collect::<Vec<_>>();
+        lowering.array(operation, &inputs.iter().collect::<Vec<_>>(), types, &output)
     }
 
     /// Lowers a single [`DimensionOperation`] over constants `7` and `3`, or zero inputs for `Constant`, on `sm_121`
@@ -3018,8 +3036,8 @@ mod tests {
     #[test]
     fn test_lower_parallel_grid() {
         // The parallel coordinates come from the block index, last axis first, and a sequential axis with one
-        // iteration has the coordinate zero. Each block copies one element of a row that the first and the last
-        // axis select.
+        // iteration has coordinate zero. Each block copies one element. The first parallel axis selects its row
+        // and the last selects its column.
         let axes = vec![GridAxis::parallel(2usize), GridAxis::sequential(1usize), GridAxis::parallel(3usize)];
         let r#type = ArrayType::new_static(DataType::F32, [2, 3]);
         let window = ParameterWindow::BlockIndices {
@@ -4153,8 +4171,8 @@ mod tests {
 
     #[test]
     fn test_lower_dimension_decoding_loop() {
-        // Vary the canonical counted loop independently of its scalar decoding. Only the first carry has
-        // induction bounds. The second initially holds an arbitrary input and receives the decoded scalar.
+        /// Scalar to decode in each iteration. Only the first carry has induction bounds. The second initially
+        /// holds an arbitrary input and receives the decoded scalar.
         enum Index {
             Counter,
             Other,
@@ -5059,6 +5077,7 @@ mod tests {
         let batched_predicate = batched.add_input(ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [2])));
         let then_empty = batched.import_region(empty_branch.entry_region_ref());
         let else_empty = batched.import_region(empty_branch.entry_region_ref());
+        // Core requires a scalar predicate. Build the malformed region explicitly to check the lowering guard.
         batched.add_instruction_unchecked(Instruction::new(
             KernelOperation::Portable(ArrayIrOperation::Condition(ConditionOperation::new())),
             vec![batched_predicate],
@@ -5068,10 +5087,12 @@ mod tests {
         let batched = batched
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
             .unwrap();
+        let (function, arguments) = Function::new(vec![tile(&[2], ScalarType::I1)]);
+        let mut lowering = Lowering { function, ..empty_lowering(10) };
         assert!(matches!(
-            empty_lowering(10).region(
+            lowering.region(
                 ScalarFacts::new(batched.entry_region_ref()),
-                &[Value::Expression(Expression::TRUE)],
+                &[Value::computed(arguments[0])],
                 &empty_kernel,
                 None,
             )
@@ -5743,15 +5764,14 @@ mod tests {
             lowered(&tile_load_definition(BoundaryPolicy::Masked, 2, vec![])).text(),
         );
 
-        // Bounds apply to the selected view of extent 3 rather than to the whole source, so the window at element 2 of
-        // that view is rejected even though it lies inside the source.
-        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
+        // At offset 1 in the slice `1..3`, the load covers `2..4`. It fits the source but crosses the slice boundary.
+        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
         assert_eq!(
-            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 1, slice())).text(),
-            lowered(&tile_load_definition(BoundaryPolicy::Masked, 1, slice())).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 0, slice())).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::Masked, 0, slice())).text(),
         );
         assert_eq!(
-            rejection(&tile_load_definition(BoundaryPolicy::InBounds, 2, slice())),
+            rejection(&tile_load_definition(BoundaryPolicy::InBounds, 1, slice())),
             (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()),
         );
 
@@ -5998,17 +6018,18 @@ mod tests {
             lowered(&tile_store_definition(BoundaryPolicy::InBounds, 2, vec![])).text(),
             lowered(&tile_store_definition(BoundaryPolicy::Masked, 2, vec![])).text(),
         );
-        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
+        // A store covering `2..4` fits the destination but crosses the boundary of the slice `1..3`.
+        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
         assert_eq!(
-            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 1, slice())).text(),
-            lowered(&tile_store_definition(BoundaryPolicy::Masked, 1, slice())).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 0, slice())).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::Masked, 0, slice())).text(),
         );
         assert_eq!(
             rejection(&tile_store_definition(BoundaryPolicy::InBounds, 3, vec![])),
             (TILE_STORE_OPERATION_NAME, in_bounds_reason.to_owned()),
         );
         assert_eq!(
-            rejection(&tile_store_definition(BoundaryPolicy::InBounds, 2, slice())),
+            rejection(&tile_store_definition(BoundaryPolicy::InBounds, 1, slice())),
             (TILE_STORE_OPERATION_NAME, in_bounds_reason.to_owned()),
         );
         assert_eq!(
@@ -7202,9 +7223,9 @@ mod tests {
         }
 
         let fp4_type = ArrayType::new_static(DataType::F4E2M1FN, [4]);
-        let fp4_zero = ArrayOperation::Zero(ZeroOperation::new(fp4_type.clone()));
+        let fp4_zero = ArrayOperation::Zero(ZeroOperation::new(fp4_type));
         assert!(matches!(
-            empty_lowering(10).array(&fp4_zero, &[], &[], &fp4_type),
+            lower_array(&fp4_zero, &[]),
             Err(Error::Unsupported { operation: "zero", reason })
                 if reason
                     == "canonical FP4 uses byte-per-value storage whereas packed cuTile FP4 requires an explicit \
@@ -7212,9 +7233,9 @@ mod tests {
         ));
 
         let complex_type = ArrayType::new_static(DataType::C64, [4]);
-        let complex_zero = ArrayOperation::Zero(ZeroOperation::new(complex_type.clone()));
+        let complex_zero = ArrayOperation::Zero(ZeroOperation::new(complex_type));
         assert!(matches!(
-            empty_lowering(10).array(&complex_zero, &[], &[], &complex_type),
+            lower_array(&complex_zero, &[]),
             Err(Error::Unsupported { operation: "zero", reason })
                 if reason == "element data type is outside the qualified cuTile subset",
         ));
@@ -7222,9 +7243,9 @@ mod tests {
         let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let explicit_sharding = Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
         let explicit_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(explicit_sharding).unwrap();
-        let explicit_zero = ArrayOperation::Zero(ZeroOperation::new(explicit_type.clone()));
+        let explicit_zero = ArrayOperation::Zero(ZeroOperation::new(explicit_type));
         assert!(matches!(
-            empty_lowering(10).array(&explicit_zero, &[], &[], &explicit_type),
+            lower_array(&explicit_zero, &[]),
             Err(Error::Unsupported { operation: "zero", reason }) if reason == "requires local manual-only sharding",
         ));
     }
@@ -7237,8 +7258,8 @@ mod tests {
             let output = ArrayType::new_static(DataType::Boolean, [lanes]);
             let zero = ArrayOperation::Zero(ZeroOperation::new(output.clone()));
             let one = ArrayOperation::One(OneOperation::new(output.clone()));
-            let zeros = lowered(&fragment_definition(&zero, &[], &output).unwrap());
-            let ones = lowered(&fragment_definition(&one, &[], &output).unwrap());
+            let zeros = lowered(&fragment_definition(&zero, &[], &output));
+            let ones = lowered(&fragment_definition(&one, &[], &output));
             assert_eq!(zeros.bytecode().len(), ones.bytecode().len());
             let changed = zeros
                 .bytecode()
@@ -7256,7 +7277,7 @@ mod tests {
         // The parameter and store survive optimization, but the zero must never cost eight MiB of bytecode.
         let output = ArrayType::new_static(DataType::F64, [1024, 1024]);
         let zero = ArrayOperation::Zero(ZeroOperation::new(output.clone()));
-        let definition = fragment_definition(&zero, &[], &output).unwrap();
+        let definition = fragment_definition(&zero, &[], &output);
         let options = Options::default().with_maximum_instructions(16).unwrap();
         let module =
             lower(&definition.verify().unwrap(), default_target(), &options, &KernelSchedule::default()).unwrap();
@@ -7292,6 +7313,14 @@ mod tests {
                     %1 = bitcast %0 : tile<i32> -> tile<f32>
                     %2 = reshape %1 : tile<f32> -> tile<1x1xf32>
                     %3 = broadcast %2 : tile<1x1xf32> -> tile<2x4xf32>
+                "},
+            ),
+            (
+                Array::scalar(-0.0f32).unwrap(),
+                vec![],
+                indoc! {"
+                    %0 = constant <i32: -2147483648> : tile<i32>
+                    %1 = bitcast %0 : tile<i32> -> tile<f32>
                 "},
             ),
             (
@@ -7376,10 +7405,8 @@ mod tests {
 
         let iota_fp4 = ArrayOperation::IotaLike(IotaLikeOperation::new(0, DataType::F4E2M1FN).unwrap());
         let fp4_exemplar = ArrayType::new_static(DataType::F32, [4]);
-        let fp4_output = ArrayType::new_static(DataType::F4E2M1FN, [4]);
-        let dummy = Expression::dimension(0);
         assert!(matches!(
-            empty_lowering(10).array(&iota_fp4, &[&dummy], &[fp4_exemplar], &fp4_output),
+            lower_array(&iota_fp4, &[fp4_exemplar]),
             Err(Error::Unsupported { operation: "iota_like", reason })
                 if reason
                     == "canonical FP4 uses byte-per-value storage whereas packed cuTile FP4 requires an explicit \
@@ -7919,7 +7946,7 @@ mod tests {
         // Bitwise complement broadcasts a scalar mask, even for the largest physical tile.
         let large = ArrayType::new_static(DataType::I64, [1024, 1024]);
         let operation = ArrayOperation::Not(NotOperation::new());
-        let definition = fragment_definition(&operation, std::slice::from_ref(&large), &large).unwrap();
+        let definition = fragment_definition(&operation, std::slice::from_ref(&large), &large);
         let options = Options::default().with_maximum_instructions(16).unwrap();
         let module =
             lower(&definition.verify().unwrap(), default_target(), &options, &KernelSchedule::default()).unwrap();
@@ -8485,12 +8512,8 @@ mod tests {
         let placement = Sharding::replicated(mesh, 2);
         let sharded = matrix.with_sharding(placement.clone()).unwrap();
         let requested = ArrayOperation::Dot(DotOperation::matmul().with_output_sharding(placement));
-        let types = [sharded.clone(), sharded];
-        let output = requested.infer_output_types(&types, &[]).unwrap().remove(0);
-        // A sharded intermediate cannot be an external parameter, so exercise the operation directly.
-        let dummy = Expression::dimension(0);
         assert!(matches!(
-            empty_lowering(10).array(&requested, &[&dummy, &dummy], &types, &output),
+            lower_array(&requested, &[sharded.clone(), sharded]),
             Err(Error::Unsupported { operation: "dot", reason }) if reason == "output shardings are unsupported",
         ));
 
@@ -8643,12 +8666,8 @@ mod tests {
             ReshapeOperation::new(matrix.shape().clone(), flat.shape().clone())
                 .with_output_sharding(Sharding::replicated(mesh, 1)),
         );
-        let sharded_output =
-            requested.infer_output_types(std::slice::from_ref(&sharded_matrix), &[]).unwrap().remove(0);
-        assert!(fragment_definition(&requested, std::slice::from_ref(&sharded_matrix), &sharded_output).is_none());
-        let dummy = Expression::dimension(0);
         assert!(matches!(
-            empty_lowering(10).array(&requested, &[&dummy], &[sharded_matrix], &sharded_output),
+            lower_array(&requested, &[sharded_matrix]),
             Err(Error::Unsupported { operation: "reshape", reason }) if reason == "output shardings are unsupported",
         ));
 
@@ -8728,13 +8747,14 @@ mod tests {
             .unwrap(),
             "%1 = bitcast %0 : tile<f8e4m3fn> -> tile<i8>\n",
         );
-        for (source, target) in [(DataType::Boolean, DataType::U8), (DataType::I16, DataType::I32)] {
-            let invalid_bitcast = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, true));
-            let source_type = ArrayType::scalar(source);
-            let target_type = ArrayType::scalar(target);
-            let dummy = Expression::dimension(0);
+        // Widening consumes a trailing axis of size two and narrowing introduces one.
+        for (source, target) in [
+            (ArrayType::new_static(DataType::I16, [2]), DataType::I32),
+            (ArrayType::scalar(DataType::I32), DataType::I16),
+        ] {
+            let bitcast = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, true));
             assert!(matches!(
-                empty_lowering(10).array(&invalid_bitcast, &[&dummy], &[source_type], &target_type),
+                array_body(bitcast, &[source]),
                 Err(Error::Unsupported { operation: "convert_element_type", reason })
                     if reason == "bitcasts require equal-width non-Boolean element types",
             ));

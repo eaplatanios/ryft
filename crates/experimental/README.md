@@ -217,6 +217,44 @@ Use a separate Nsight Systems run to inspect kernel durations, registers and sha
 seven waits with one group remaining, the final drain and the assembler's spill counts. These prove the
 schedule was emitted. They do not measure the number of cycles during which a transfer overlapped arithmetic.
 
+### Scaling a matrix reduction
+
+The [matrix experiment](src/kernels/matrix.rs) holds the grid at 1,024 independent products of shape
+`[8, K] × [K, 16]`. The BF16 inputs have 2, 4, 8, 16, 24 or 32 contracting tiles of width 16. F32 accumulation
+uses ordinary dot products. Only the left operand is prefetched. The scalar oracle uses small integers so that
+all sums are exact. A second sample changes both inputs and pads five contracting positions with zeros.
+
+Use the release test binary built with `cuda-13,cutile,mosaic-gpu,triton`. Run both orders without profiling
+for host latency and compilation, then with Nsight Systems for GPU timings. Start in the repository root and
+use fresh output paths. The separate tail test covers shorter final windows and an F32 weighted sum
+with 7 and 1,025 rows.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1
+timeout 600 "$test_binary" --exact kernels::matrix::test_product_tail_on_cuda --nocapture
+for order in forward reverse; do
+  export RYFT_KERNEL_MATRIX_SCALE=$order
+  timeout 600 "$test_binary" --exact kernels::matrix::test_scaling_on_cuda --nocapture > "$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_matrix.py "$order.log" > "$order.csv"
+  mkdir "$order-ptx"
+  MOSAIC_GPU_DUMP_PTX=1 MOSAIC_GPU_DUMP_TO="$PWD/$order-ptx" timeout 600 nsys profile --trace=cuda \
+    --cuda-graph-trace=node --sample=none --cpuctxsw=none --export=sqlite -o "$order" \
+    "$test_binary" --exact kernels::matrix::test_scaling_on_cuda --nocapture > "$order-trace.log" 2>&1
+  python3 crates/experimental/tools/megakernel_matrix.py "$order-trace.log" --trace "$order.sqlite" \
+    --export "$order-reduced.sqlite" > "$order-trace.csv"
+done
+```
+
+Compare the fully unrolled schedules to `window` and `window_pair`, which use four and two tiles per
+sequential grid step and store the running result between steps. The `loop` variants carry the accumulator
+inside the program. Compare `loop_pair` with `loop_pair_drained` for the effect of partial waits and with
+`loop_single` for the effect of a second buffer. Compare `loop_unit` with `loop_direct` to isolate the cost of
+copying one tile through scratch per iteration. The [analyzer](tools/megakernel_matrix.py) checks
+launch counts, resource use and the rotating order of calls. It excludes three validation calls and four
+warmups from the median and nearest-rank p95 of 32 calls per variant. An explicit `matrix_limit` records the
+first allocation that exceeded the target's shared memory budget. Rejected variants have no timing rows.
+
 ### Comparing Schedules
 
 Set `RYFT_KERNEL_COMPARE_SCHEDULES=1` together with at least one adapter flag. For example, use the following

@@ -52,6 +52,9 @@ impl Plan {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Self, Error> {
+        if !options.tma() && super::copy_depth(schedule) > 8 {
+            return Err(Error::Invalid { message: "copy buffering depth must be in [1, 8]".to_owned() });
+        }
         if options.mma().is_some()
             || kernel.definition().body().entry_region_ref().instructions_in_closure().any(|(_, instruction)| {
                 matches!(instruction.operation(), KernelOperation::Extension(extension)

@@ -133,7 +133,9 @@ pub struct CudaKernelCustomCallAdapter {
 }
 
 impl CudaKernelCustomCallAdapter {
-    /// Creates a mapping of pointer arguments for an explicitly selected registered target.
+    /// Creates a mapping of pointer arguments for the registered `target_name`. Each entry in `parameter_order`
+    /// is a zero-based index into [`KernelCallOperation::parameters`](ryft_kernels::KernelCallOperation::parameters).
+    /// List each logical array exactly once in the order the CUDA kernel expects its pointers.
     pub fn new(target_name: impl Into<String>, parameter_order: impl Into<Vec<usize>>) -> Self {
         Self::from_parameters(
             target_name,
@@ -158,11 +160,20 @@ impl CudaKernelCustomCallAdapter {
     /// Reconstructs the [`CudaKernelArtifact`] and physical argument mapping from a [`CustomCallOperation`] without
     /// loading native code.
     ///
-    /// A raw call is checked against the [`VerifiedKernel`] array signature, effective input and output layouts,
-    /// aliases, runtime requirements, effects, and batching policy. When the call carries compiler identity
-    /// annotations, its semantic digest must also identify this exact definition and its configuration digest must be
-    /// well-formed. Use [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original binding
-    /// components to compare the configuration digest. These checks do not authenticate the executable.
+    /// Pass the canonical operation returned by [`KernelCustomCallAdapter::custom_call`] or
+    /// [`KernelCustomCall::operation`](ryft_xla::KernelCustomCall::operation). Reconstruction uses the input types
+    /// declared by the [`VerifiedKernel`]. [`KernelCustomCall::bind`](ryft_xla::KernelCustomCall::bind) can adapt an
+    /// aliased result to the placement of its input. If that changes the declared placement, reconstruction rejects
+    /// the adapted operation.
+    ///
+    /// The call must match the verified array signature, effective input and output layouts, aliases, effects, and
+    /// batching policy. The built-in [CUDA target](CUDA_KERNEL_CUSTOM_CALL_TARGET) also requires matching runtime
+    /// requirements. Other targets can declare their own.
+    ///
+    /// When the call carries compiler identity annotations, its semantic digest must identify this exact definition
+    /// and its configuration digest must be well-formed. Use
+    /// [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original binding components to compare
+    /// the configuration digest. These checks do not authenticate the executable.
     ///
     /// # Errors
     ///
@@ -245,10 +256,11 @@ impl CudaKernelCustomCallAdapter {
 
     /// Declares whether the native artifact implements ordered assertions. Set `enabled` exactly when the verified
     /// body or its mappings have an [`EffectClass::OrderedAssertion`] effect.
-    /// XLA supplies trailing input and result tokens, and the CUDA handler enqueues the kernel asynchronously on the
-    /// invocation stream without passing tokens as kernel arguments or blocking the host thread. Triggering a device
+    ///
+    /// XLA supplies trailing input and result tokens. The CUDA handler enqueues the kernel on the invocation stream
+    /// without passing those tokens as kernel arguments. Module loading can block the host. Triggering a device
     /// assertion or trap (e.g., PTX `trap` or `__assert_fail`) raises a sticky asynchronous CUDA error observed on the
-    /// session execution fence that permanently poisons the shared PJRT primary context until process teardown.
+    /// session execution fence that poisons the shared PJRT primary context until process teardown.
     pub fn with_assertions(mut self, enabled: bool) -> Self {
         self.assertions = enabled;
         self
@@ -320,7 +332,7 @@ impl CudaKernelCustomCallAdapter {
         }
         for effect in effects.classes() {
             match effect {
-                EffectClass::OrderedState | EffectClass::OrderedAssertion => {}
+                EffectClass::OrderedAssertion | EffectClass::OrderedState => {}
                 EffectClass::OrderedIo | EffectClass::DeviceOrderedIo | EffectClass::UnorderedIo => {
                     return Err(KernelCallError::Invalid {
                         message: format!("CUDA custom call adapter does not support `{effect}` effects"),
@@ -355,14 +367,6 @@ impl CudaKernelCustomCallAdapter {
                         message: "CUDA pointer arguments require stored device arrays".into(),
                     });
                 }
-                if matches!(array.data_type(), DataType::I1 | DataType::U1) {
-                    return Err(KernelCallError::Invalid {
-                        message: format!(
-                            "CUDA custom call adapter does not support `{}` array buffers",
-                            array.data_type(),
-                        ),
-                    });
-                }
                 let data_type = array.data_type().to_pjrt();
                 let buffer_type = FfiBufferType::from_proto(data_type.proto());
                 if buffer_type == FfiBufferType::Invalid {
@@ -370,6 +374,7 @@ impl CudaKernelCustomCallAdapter {
                         message: format!("CUDA FFI cannot represent element type `{}`", array.data_type()),
                     });
                 }
+                validate_stored_buffer_type(buffer_type)?;
                 let shape = array.static_shape().ok_or_else(|| KernelCallError::Invalid {
                     message: "CUDA pointer arguments require static logical array shapes".into(),
                 })?;
@@ -384,12 +389,7 @@ impl CudaKernelCustomCallAdapter {
         let launch = output.launch_dimensions();
         let envelope = CudaEnvelope {
             version: 1,
-            format: match output.format() {
-                CudaArtifactFormat::Cubin => "cubin",
-                CudaArtifactFormat::Ptx => "ptx",
-                CudaArtifactFormat::Fatbin => "fatbin",
-            }
-            .to_owned(),
+            format: output.format().to_string(),
             symbol: output.symbol().to_owned(),
             architecture: output.target_architecture().to_owned(),
             abi_schema: output.abi().schema().to_owned(),
@@ -448,9 +448,9 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<CudaKernelArtifa
     }
 }
 
-/// Returns the [`RuntimeProvider`] of the CUDA kernel runtime (i.e., `ryft.kernel.cuda`) with default module cache
-/// limits, which calls with the [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] target require. Creating it loads neither a driver
-/// nor a PJRT plugin.
+/// Returns the CUDA kernel [`RuntimeProvider`] with default module cache limits. Custom calls targeting
+/// [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] require this runtime (i.e., `ryft.kernel.cuda`). Creating the provider loads
+/// neither a driver nor a PJRT plugin.
 ///
 /// Sessions do not install this provider by default. Add it to their runtime extensions with
 /// [`RuntimeExtensions::with_provider`](ryft_xla::RuntimeExtensions::with_provider), starting from
@@ -530,6 +530,7 @@ type CudaCallSiteState = Result<CudaCallSite, FfiError>;
 
 /// Custom call buffer slot or aliased slot pair supplying one logical CUDA array parameter.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum CudaKernelBufferBinding {
     /// Read-only custom call operand at the specified index.
     Input(usize),
@@ -653,6 +654,7 @@ impl CudaEnvelope {
                         message: "CUDA parameters require stored FFI buffers with non-zero extents".to_owned(),
                     });
                 }
+                validate_stored_buffer_type(element_type)?;
                 Ok(element_type)
             })
             .collect::<Result<_, _>>()?;
@@ -1143,6 +1145,17 @@ fn validate_parameter_mapping(
     Ok(())
 }
 
+/// Checks stored FFI buffer types during custom call construction and decoding. Ryft lowers signed and unsigned
+/// one-bit integers to signless StableHLO `i1`, so XLA supplies predicate buffers and loses the integer distinction.
+fn validate_stored_buffer_type(element_type: FfiBufferType) -> Result<(), KernelCallError> {
+    if matches!(element_type, FfiBufferType::I1 | FfiBufferType::U1) {
+        return Err(KernelCallError::Invalid {
+            message: format!("CUDA custom call adapter does not support `{element_type}` array buffers"),
+        });
+    }
+    Ok(())
+}
+
 /// Releases the allocation transferred to XLA when a call site was instantiated.
 ///
 /// # Safety
@@ -1225,7 +1238,7 @@ mod tests {
     use std::env;
     use std::sync::{OnceLock, Weak};
 
-    use indoc::formatdoc;
+    use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_core::{Add, CompilationCacheDomain, CompilationTracer, OneLike, ProjectedValue};
@@ -1259,7 +1272,10 @@ mod tests {
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelTarget};
+    use serde_json::Value as JsonValue;
 
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use crate::CudaComputeCapability;
     use crate::launchers::tests::test_launcher_for_version;
     use crate::launches::tests::test_device_pointer;
     use crate::tests::{test_artifact, test_fatbin};
@@ -1375,10 +1391,15 @@ mod tests {
 
     /// Returns a ready PTX artifact fixture constructed from the platform runtime's public types.
     fn artifact(parameters: impl Into<Vec<CudaKernelParameterType>>) -> CudaKernelArtifact {
+        let ptx = indoc! {b"
+            .version 8.0
+            .target sm_90
+            .address_size 64
+            .visible .entry identity(.param .u64 data) { ret; }
+        "};
         CudaKernelArtifact::new(
             CudaArtifactFormat::Ptx,
-            b".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry identity(.param .u64 data) { ret; }\n"
-                .to_vec(),
+            ptx.to_vec(),
             "identity",
             "compute_90",
             CudaKernelLaunchDimensions::new([1, 1, 1], [1, 1, 1], 0).unwrap(),
@@ -1690,9 +1711,9 @@ mod tests {
             let (decoded, decoded_artifact) =
                 CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap();
             assert_eq!(decoded, adapter);
-            assert_eq!(decoded_artifact.format(), output.format());
+            assert_eq!(decoded_artifact, output);
+            // Artifact equality normalizes PTX terminators. The wire format must preserve the original bytes.
             assert_eq!(decoded_artifact.bytes(), output.bytes());
-            assert_eq!(decoded_artifact.abi(), output.abi());
             assert_eq!(
                 decoded.argument_bindings(&verified).unwrap(),
                 vec![CudaKernelBufferBinding::ReadWrite { input: 0, output: 0 }],
@@ -1745,11 +1766,7 @@ mod tests {
             adapter.argument_bindings(&verified).unwrap(),
             vec![CudaKernelBufferBinding::ReadWrite { input: 0, output: 0 }],
         );
-        assert_eq!(decoded.bytes(), artifact.bytes());
-        assert_eq!(decoded.abi(), artifact.abi());
-        assert_eq!(decoded.launch_dimensions(), artifact.launch_dimensions());
-        assert_eq!(decoded.target_architecture(), artifact.target_architecture());
-        assert_eq!(decoded.symbol(), artifact.symbol());
+        assert_eq!(decoded, artifact);
         let roundtrip =
             KernelCustomCall::from_output(&verified, b"ready configuration", &decoded, &decoded_adapter).unwrap();
         assert_eq!(roundtrip.operation().to_string(), custom_call.operation().to_string());
@@ -2588,11 +2605,9 @@ mod tests {
             fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
                 let supported_devices = !facts.devices().is_empty()
                     && facts.devices().iter().all(|device| match device.attributes().get("compute_capability") {
-                        Some(PjrtValue::String(capability)) => capability
-                            .split('.')
-                            .next()
-                            .and_then(|major| major.parse::<usize>().ok())
-                            .is_some_and(|major| major >= 8),
+                        Some(PjrtValue::String(capability)) => {
+                            capability.parse::<CudaComputeCapability>().is_ok_and(|value| value.major() >= 8)
+                        }
                         _ => false,
                     });
                 if !facts.platform_name().eq_ignore_ascii_case("cuda")
@@ -2685,12 +2700,23 @@ mod tests {
 
         // The observable scalar increment must execute through the handler. Keeping inputs live verifies that XLA
         // preserves functional array semantics while supplying an initialized aliased writable result.
+        let ptx = indoc! {b"
+            .version 7.0
+            .target sm_80
+            .address_size 64
+            .visible .entry increment(.param .u64 data) {
+                .reg .b64 pointer;
+                .reg .b32 value;
+                ld.param.u64 pointer, [data];
+                ld.global.u32 value, [pointer];
+                add.u32 value, value, 1;
+                st.global.u32 [pointer], value;
+                ret;
+            }
+        "};
         let artifact = CudaKernelArtifact::new(
             CudaArtifactFormat::Ptx,
-            b".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry increment(.param .u64 data) {\n\
-              .reg .b64 pointer;\n.reg .b32 value;\nld.param.u64 pointer, [data];\nld.global.u32 value, [pointer];\n\
-              add.u32 value, value, 1;\nst.global.u32 [pointer], value;\nret;\n}\n"
-                .to_vec(),
+            ptx.to_vec(),
             "increment",
             "compute_80",
             CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap(),
@@ -2721,12 +2747,8 @@ mod tests {
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
         let invocation = lowered.lowered_program().invocation();
-        assert!(
-            invocation
-                .runtime_requirements()
-                .iter()
-                .any(|requirement| requirement.identifier() == "ryft.kernel.cuda"),
-        );
+        let requirements = [RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)];
+        assert_eq!(invocation.runtime_requirements(), &requirements);
         assert!(!invocation.boundary_mapping().has_effects());
 
         let compiled = lowered.compile(&producer).unwrap();
@@ -2770,13 +2792,7 @@ mod tests {
 
         let restored_session = session();
         let restored = restored_session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
-        assert!(
-            restored
-                .invocation()
-                .runtime_requirements()
-                .iter()
-                .any(|requirement| requirement.identifier() == "ryft.kernel.cuda"),
-        );
+        assert_eq!(restored.invocation().runtime_requirements(), &requirements);
         let restored = compiled.executable().with_compiled_program(Arc::new(restored));
 
         let restored_outputs = restored.execute(&restored_session, vec![outputs[0].clone()]).unwrap();
@@ -2799,37 +2815,31 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_envelope_decode_rejects_mismatched_image_before_and_after_valid_image() {
+    fn test_cuda_envelope_decode_rejects_invalid_buffer_metadata() {
         let definition = definition();
         let verified = definition.verify().unwrap();
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         let artifact = artifact([CudaKernelParameterType::DevicePointer]);
         let operation = adapter.custom_call(&verified, &artifact).unwrap();
-        let metadata = serde_json::to_string(&envelope(&operation)).unwrap();
-        let image = artifact.bytes();
-        let digest = CudaEnvelope::digest(metadata.as_bytes(), image);
-        let changed = [image, b" "].concat();
-        for bytes in [changed.as_slice(), image, changed.as_slice()] {
-            let fields = [
-                ("ryft.cuda.metadata", metadata.as_bytes()),
-                ("ryft.cuda.image", bytes),
-                ("ryft.cuda.sha256", digest.as_bytes()),
-            ];
-            with_cuda_test_frame(&fields, &mut [], &mut [], |frame| {
-                assert_eq!(instantiate_cuda_kernel(frame), Ok(()));
-                let context = frame.context().unwrap();
-                if bytes == image {
-                    let site = CudaCallSite::instantiated(&context).unwrap().unwrap();
-                    assert_eq!(site.artifact.bytes(), image);
-                    assert!(ptr::eq(site, CudaCallSite::instantiated(&context).unwrap().unwrap()));
-                } else {
-                    assert!(matches!(
-                        CudaCallSite::instantiated(&context),
-                        Err(FfiError::InvalidArgument { message, .. })
-                            if message == "invalid kernel custom call: CUDA payload digest mismatch",
-                    ));
-                }
-            });
+        let mut metadata = serde_json::to_value(envelope(&operation)).unwrap();
+        let decode = |metadata: &JsonValue| {
+            let metadata = serde_json::to_vec(metadata).unwrap();
+            let digest = CudaEnvelope::digest(&metadata, artifact.bytes());
+            CudaEnvelope::decode(&metadata, artifact.bytes(), digest.as_bytes())
+        };
+        assert_eq!(decode(&metadata).unwrap().artifact, artifact);
+
+        let mut extra = metadata.clone();
+        extra["argument_bindings"][0]["ReadWrite"]["unexpected"] = true.into();
+        assert!(matches!(decode(&extra), Err(KernelCallError::Payload(error)) if error.is_data()));
+
+        for name in ["i1", "u1"] {
+            metadata["parameter_types"][0][0] = name.into();
+            assert!(matches!(
+                decode(&metadata),
+                Err(KernelCallError::Invalid { message })
+                    if message == format!("CUDA custom call adapter does not support `{name}` array buffers"),
+            ));
         }
     }
 
@@ -3148,6 +3158,41 @@ mod tests {
                     && reason == "runtime was initialized for another PJRT client",
         ));
         Ok(())
+    }
+
+    #[test]
+    fn test_instantiate_cuda_kernel() {
+        let definition = definition();
+        let verified = definition.verify().unwrap();
+        let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
+        let artifact = artifact([CudaKernelParameterType::DevicePointer]);
+        let operation = adapter.custom_call(&verified, &artifact).unwrap();
+        let metadata = serde_json::to_string(&envelope(&operation)).unwrap();
+        let image = artifact.bytes();
+        let digest = CudaEnvelope::digest(metadata.as_bytes(), image);
+        let changed = [image, b" "].concat();
+        for bytes in [changed.as_slice(), image, changed.as_slice()] {
+            let fields = [
+                ("ryft.cuda.metadata", metadata.as_bytes()),
+                ("ryft.cuda.image", bytes),
+                ("ryft.cuda.sha256", digest.as_bytes()),
+            ];
+            with_cuda_test_frame(&fields, &mut [], &mut [], |frame| {
+                assert_eq!(instantiate_cuda_kernel(frame), Ok(()));
+                let context = frame.context().unwrap();
+                if bytes == image {
+                    let site = CudaCallSite::instantiated(&context).unwrap().unwrap();
+                    assert_eq!(site.artifact.bytes(), image);
+                    assert!(ptr::eq(site, CudaCallSite::instantiated(&context).unwrap().unwrap()));
+                } else {
+                    assert!(matches!(
+                        CudaCallSite::instantiated(&context),
+                        Err(FfiError::InvalidArgument { message, .. })
+                            if message == "invalid kernel custom call: CUDA payload digest mismatch",
+                    ));
+                }
+            });
+        }
     }
 
     #[test]

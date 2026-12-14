@@ -37,7 +37,12 @@
 //! influence performance and resource use but never kernel results. An adapter may ignore a performance hint or reject
 //! an unavailable resource budget. A schedule cannot change execution agent membership, synchronization, atomics, or
 //! numerical precision, which remain semantic operations of the body, and schedules take no part in the semantic key.
+//!
+//! Inspect [`KernelCompiler::report`] before selecting a candidate. For example, a kernel requiring native copy groups
+//! can check `report.require_applied("buffering_depth")?` after requesting a depth. The effective schedule records what
+//! the adapter uses. It does not measure how many transfers the hardware executes concurrently.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
@@ -45,8 +50,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, EffectClass, EffectClasses,
-    Effects, EffectsSummary, InstructionId, Operation, Provenance,
+    ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, EffectClass,
+    EffectClasses, Effects, EffectsSummary, InstructionId, Operation, ProgramError, Provenance,
 };
 use ryft_macros::sources_sha256;
 
@@ -239,6 +244,184 @@ impl KernelSchedule {
     /// Returns the optional scratch budget in bytes.
     pub const fn maximum_scratch_bytes(&self) -> Option<usize> {
         self.maximum_scratch_bytes
+    }
+}
+
+/// How an adapter handles one requested setting, conditional on successful [admission](KernelCompiler::admit).
+/// Values describe compiler choices. They do not certify a particular machine instruction or measured overlap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KernelSetting {
+    /// Uses the specified value, including an adapter default if the caller omitted it.
+    Applied(String),
+
+    /// The request has no effect on this body or target.
+    Ignored(String),
+
+    /// Preserves the semantics through a different implementation.
+    Emulated {
+        /// Requested operation or value.
+        requested: String,
+
+        /// Implementation selected by the adapter.
+        effective: String,
+    },
+
+    /// The adapter cannot satisfy this requirement.
+    Rejected {
+        /// Requested operation or value.
+        requested: String,
+
+        /// Unsupported constraint.
+        reason: String,
+    },
+
+    /// The adapter does not report how it handles this request.
+    Unreported(String),
+}
+
+/// Adapter decisions for one verified body, target, options and schedule. Consult [admission](KernelCompiler::admit)
+/// separately for target availability, resource checks and support for the full body. A report alone never authorizes
+/// compilation or artifact reuse.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelAdapterReport {
+    /// Original schedule, including hints that have no effect on this body.
+    requested: KernelSchedule,
+
+    /// Settings used by the adapter, including defaults it selects.
+    effective: KernelSchedule,
+
+    /// Decisions keyed by setting name in deterministic order.
+    settings: BTreeMap<String, KernelSetting>,
+}
+
+impl KernelAdapterReport {
+    /// Compares the caller's schedule with the one the adapter uses. A missing effective hint is ignored.
+    /// Adapters use [`Self::with_setting`] to record unsupported requirements and additional settings.
+    pub fn new(requested: KernelSchedule, effective: KernelSchedule) -> Self {
+        let mut settings = BTreeMap::new();
+        for (name, request, value) in [
+            (
+                "pipeline_stages",
+                requested.pipeline_stages().map(NonZeroUsize::get),
+                effective.pipeline_stages().map(NonZeroUsize::get),
+            ),
+            (
+                "buffering_depth",
+                requested.buffering_depth().map(NonZeroUsize::get),
+                effective.buffering_depth().map(NonZeroUsize::get),
+            ),
+            ("maximum_scratch_bytes", requested.maximum_scratch_bytes(), effective.maximum_scratch_bytes()),
+        ] {
+            let setting = match (request, value) {
+                (None, None) => continue,
+                (Some(requested), None) => KernelSetting::Ignored(requested.to_string()),
+                (Some(requested), Some(effective)) if requested != effective => {
+                    KernelSetting::Emulated { requested: requested.to_string(), effective: effective.to_string() }
+                }
+                (_, Some(value)) => KernelSetting::Applied(value.to_string()),
+            };
+            settings.insert(name.to_owned(), setting);
+        }
+        Self { requested, effective, settings }
+    }
+
+    /// Returns this report with the decision for `name` inserted or replaced.
+    #[inline]
+    pub fn with_setting(mut self, name: impl Into<String>, setting: KernelSetting) -> Self {
+        self.settings.insert(name.into(), setting);
+        self
+    }
+
+    /// Records the Application Binary Interface (ABI) layout and element precision for each input and result of an
+    /// adapter requiring contiguous row-major buffers. Records dot precision, accumulation type and adapter-specific
+    /// instruction decisions in body traversal order, including nested regions. The adapter can omit operations with
+    /// no special handling.
+    pub fn with_dense_body<Extension: KernelExtension>(
+        mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        mut instruction: impl FnMut(InstructionId, &KernelOperation<Extension>) -> Option<KernelSetting>,
+    ) -> Self {
+        let call = kernel.definition().operation();
+        for (index, array) in call.parameter_input_types().chain(call.parameter_output_types()).enumerate() {
+            let layout = array.layout().map_or_else(|| "row-major".to_owned(), ToString::to_string);
+            let decision = if array.has_contiguous_row_major_layout() {
+                KernelSetting::Applied(layout)
+            } else {
+                KernelSetting::Rejected { requested: layout, reason: "requires contiguous row-major layout".into() }
+            };
+            self.settings.insert(format!("layout[{index}]"), decision);
+            self.settings
+                .insert(format!("element_type[{index}]"), KernelSetting::Applied(array.data_type().to_string()));
+        }
+
+        let body = kernel.definition().body().entry_region_ref();
+        for (index, (id, operation)) in body.instructions_in_closure().enumerate() {
+            let operation = operation.operation();
+            let choice = instruction(id, operation);
+            if let Some(choice) = &choice {
+                self.settings.insert(format!("instruction[{index}]"), choice.clone());
+            }
+
+            let precision = match operation {
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
+                    let accumulator =
+                        dot.accumulation_type().map_or_else(|| "default".into(), |value| value.to_string());
+                    format!("{}, accumulator {}", dot.precision(), accumulator)
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ScaledDot(dot))) => {
+                    format!("scaled dot, accumulator {}", dot.accumulation_type())
+                }
+                _ => continue,
+            };
+
+            let setting = match choice {
+                Some(KernelSetting::Rejected { reason, .. }) => {
+                    KernelSetting::Rejected { requested: precision, reason }
+                }
+                _ => KernelSetting::Applied(precision),
+            };
+
+            self.settings.insert(format!("precision[{index}]"), setting);
+        }
+
+        self
+    }
+
+    /// Returns the original schedule.
+    #[inline]
+    pub fn requested(&self) -> KernelSchedule {
+        self.requested
+    }
+
+    /// Returns the effective schedule, omitting ignored, rejected or unreported hints.
+    #[inline]
+    pub fn effective(&self) -> KernelSchedule {
+        self.effective
+    }
+
+    /// Returns decisions by name. Schedule names match the [`KernelSchedule`] accessors. Other names belong to
+    /// the adapter. [`Self::with_dense_body`] uses `layout[i]` and `element_type[i]` for ABI slots and
+    /// `precision[i]` and `instruction[i]` for body instructions.
+    #[inline]
+    pub fn settings(&self) -> &BTreeMap<String, KernelSetting> {
+        &self.settings
+    }
+
+    /// Requires the adapter to apply a named setting before accepting a candidate for admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] for a missing, unreported, ignored, emulated or rejected setting.
+    pub fn require_applied(&self, name: &str) -> Result<(), ProgramError> {
+        let reason = match self.settings.get(name) {
+            Some(KernelSetting::Applied(_)) => return Ok(()),
+            Some(KernelSetting::Ignored(_)) => "the adapter ignored it".to_owned(),
+            Some(KernelSetting::Emulated { effective, .. }) => format!("the adapter used {effective}"),
+            Some(KernelSetting::Rejected { reason, .. }) => reason.clone(),
+            Some(KernelSetting::Unreported(_)) | None => "the adapter did not report it".to_owned(),
+        };
+        Err(ProgramError::UnsupportedOperation { message: format!("kernel requires `{name}` but {reason}") })
     }
 }
 
@@ -477,6 +660,26 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     /// Concrete error of a tool, a compiler, or artifact validation.
     type Error: std::error::Error;
 
+    /// Describes how this adapter handles requested settings without emitting code. The default reports no
+    /// guarantees. Call [`KernelAdapterReport::require_applied`] for mandatory settings and [`Self::admit`] for
+    /// semantic, target and installation checks.
+    fn report(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> KernelAdapterReport {
+        let _ = (kernel, target, options);
+        let mut report = KernelAdapterReport::new(*schedule, KernelSchedule::new());
+        for setting in report.settings.values_mut() {
+            if let KernelSetting::Ignored(requested) = setting {
+                *setting = KernelSetting::Unreported(std::mem::take(requested));
+            }
+        }
+        report
+    }
+
     /// Returns deterministic bytes covering every choice that depends on the compiler, target, options, or schedule.
     /// Implementations must include the adapter and schema versions and the native compiler versions, even when
     /// defaults choose them implicitly. Execution integrations combine this key with the core semantic key and their
@@ -492,6 +695,25 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         options: &Self::Options,
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>>;
+
+    /// Identifies equivalent code generation choices for tuning the same verified body. Adapters may remove settings
+    /// proven inert for this body. Before admission, compare only schedules with the same mandatory constraints and
+    /// known, supported decisions. Retain [`Self::configuration_key`] for artifact compatibility.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::configuration_key`].
+    #[inline]
+    fn effective_configuration_key(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+        let _ = kernel;
+        self.configuration_key(target, options, schedule)
+    }
 
     /// Checks semantic support, target compatibility, installation, and the requested options and schedule.
     /// Use this before a cache lookup or to check support without compiling.
@@ -857,6 +1079,58 @@ mod tests {
         const BUDGET: Option<usize> = SCHEDULE.maximum_scratch_bytes();
         assert_eq!(KernelSchedule::new().maximum_scratch_bytes(), None);
         assert_eq!(BUDGET, Some(0));
+    }
+
+    #[test]
+    fn test_kernel_adapter_report_new() {
+        let effective = SCHEDULE.without_buffering_depth();
+        let report = KernelAdapterReport::new(SCHEDULE, effective);
+        assert_eq!(report.requested(), SCHEDULE);
+        assert_eq!(report.effective(), effective);
+        assert_eq!(
+            report.settings(),
+            &BTreeMap::from([
+                ("pipeline_stages".into(), KernelSetting::Applied("2".into())),
+                ("buffering_depth".into(), KernelSetting::Ignored("3".into())),
+                ("maximum_scratch_bytes".into(), KernelSetting::Applied("0".into())),
+            ]),
+        );
+        let bytes = serde_json::to_vec(&report).unwrap();
+        assert_eq!(serde_json::from_slice::<KernelAdapterReport>(&bytes).unwrap(), report);
+        assert_eq!(
+            KernelAdapterReport::default(),
+            KernelAdapterReport::new(KernelSchedule::new(), KernelSchedule::new())
+        );
+    }
+
+    #[test]
+    fn test_kernel_adapter_report_require_applied() {
+        let report = KernelAdapterReport::new(SCHEDULE, SCHEDULE.without_buffering_depth())
+            .with_setting("copy", KernelSetting::Emulated { requested: "async".into(), effective: "snapshot".into() })
+            .with_setting("mma", KernelSetting::Rejected { requested: "native".into(), reason: "target".into() })
+            .with_setting("warp_count", KernelSetting::Unreported("4".into()));
+        assert_eq!(report.require_applied("pipeline_stages"), Ok(()));
+        for name in ["buffering_depth", "copy", "mma", "warp_count", "missing"] {
+            assert!(matches!(report.require_applied(name),
+                Err(ProgramError::UnsupportedOperation { message }) if message.contains(name)));
+        }
+    }
+
+    #[test]
+    fn test_kernel_compiler_report() {
+        let definition = copy_definition();
+        let kernel = definition.verify().unwrap();
+        let compiler = Compiler::default();
+        let report = compiler.report(&kernel, &true, &1, &SCHEDULE);
+        assert_eq!(report.requested(), SCHEDULE);
+        assert_eq!(report.effective(), KernelSchedule::new());
+        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));
+        assert!(report.require_applied("pipeline_stages").is_err());
+        assert_eq!(
+            compiler.effective_configuration_key(&kernel, &true, &1, &SCHEDULE),
+            compiler.configuration_key(&true, &1, &SCHEDULE),
+        );
+        assert!(compiler.events.borrow().is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Adapts a single-use transfer event to a kernel submission. The backend owns the host destination while the copy is
 //! pending. After completion the caller can recover the buffer and use it again.
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError, Weak};
 
 use ryft_core::{Execution, ReferenceCompletion, ReferenceCompletionBackend};
 
@@ -9,7 +9,8 @@ use ryft_core::{Execution, ReferenceCompletion, ReferenceCompletionBackend};
 ///
 /// Use [`Self::pending`] in [`KernelSubmission::then`](crate::KernelSubmission::then) or
 /// [`KernelPageSubmission::then`](crate::KernelPageSubmission::then) when the transport hands back the destination by
-/// consuming an event. Recover the buffer after awaiting the submission.
+/// consuming an event. Recover the buffer after awaiting the submission. If the caller discards the readback, keeping
+/// its completion status alive does not retain a completed destination.
 ///
 /// # Example
 ///
@@ -56,7 +57,7 @@ impl<B: 'static + Send> KernelReadback<B> {
             is_ready,
             wait,
             terminal: OnceLock::new(),
-            buffer: Arc::clone(&buffer),
+            buffer: Arc::downgrade(&buffer),
         };
         Execution::pending(Ok(Self { buffer }), ReferenceCompletion::new(completion), error)
     }
@@ -76,7 +77,7 @@ struct CopyCompletion<T, B> {
     is_ready: fn(&T) -> bool,
     wait: fn(T) -> Result<B, Arc<str>>,
     terminal: OnceLock<Result<(), Arc<str>>>,
-    buffer: Arc<Mutex<Option<B>>>,
+    buffer: Weak<Mutex<Option<B>>>,
 }
 
 impl<T, B> CopyCompletion<T, B> {
@@ -84,7 +85,10 @@ impl<T, B> CopyCompletion<T, B> {
     fn finish(&self, event: T) -> Result<(), Arc<str>> {
         let _guard = CopyWait(&self.terminal);
         let result = (self.wait)(event).map(|buffer| {
-            *self.buffer.lock().expect("readback buffer mutex poisoned") = Some(buffer);
+            // Only a live caller can recover the destination. Never release it before the transport has drained.
+            if let Some(destination) = self.buffer.upgrade() {
+                *destination.lock().expect("readback buffer mutex poisoned") = Some(buffer);
+            }
         });
         self.terminal.set(result.clone()).unwrap();
         result
@@ -125,7 +129,7 @@ impl<T: 'static + Send, B: 'static + Send> ReferenceCompletionBackend for CopyCo
 
 /// Once an observer takes the event there is no second chance to wait on it. Wake other observers even if the backend
 /// unwinds, including a submission draining itself during that same unwind.
-struct CopyWait<'a>(&'a OnceLock<Result<(), Arc<str>>>);
+struct CopyWait<'o>(&'o OnceLock<Result<(), Arc<str>>>);
 
 impl Drop for CopyWait<'_> {
     fn drop(&mut self) {
@@ -164,6 +168,19 @@ mod tests {
         let bytes = copy.r#await().unwrap().into_buffer().unwrap();
         assert_eq!(bytes.as_ptr(), destination);
         assert_eq!(bytes, [4, 7, 9]);
+    }
+
+    #[test]
+    fn test_kernel_readback_pending_dropped_destination() {
+        // The transfer must retain the destination while pending. After a caller discards its output, retaining
+        // the terminal status for later error checks must not silently hold the destination too.
+        let bytes = Arc::new([3u8, 5]);
+        let held = Arc::downgrade(&bytes);
+        let copy = KernelReadback::pending(bytes, |_| true, Ok, |reason| reason).and_then(|_| Ok(()));
+        assert!(held.upgrade().is_some());
+        assert_eq!(copy.is_ready(), Ok(true));
+        assert_eq!(held.upgrade(), None);
+        assert_eq!(copy.r#await(), Ok(()));
     }
 
     #[test]
