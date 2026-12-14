@@ -1,18 +1,18 @@
 //! Kernel staging, program transformation rules, and compiler selection for XLA.
 //!
-//! This module carries portable and adapter-extended kernels inside XLA's [`Operation`] family until lowering selects a
-//! concrete compiler and custom call adapter.
+//! This module carries portable and adapter-extended kernels inside XLA's [`Operation`] family until lowering selects
+//! a concrete compiler and custom call adapter.
 //!
-//! - [`KernelExtension`] erases adapter-specific extension families while forwarding every core, reference access, and
-//!   kernel extension contract and preserving family identity for [`KernelExtension::downcast`].
-//! - [`KernelOperation`] wraps canonical kernel operations so attached kernel bodies stay visible to effect, reference,
-//!   partial evaluation, and batching passes, including per-device `shard_map` batching when a batch axis is sharded
-//!   outside enclosing manual regions.
-//! - [`stage_kernel`], [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], [`stage_kernel_with_rules`], and
-//!   [`stage_kernel_with_fallback`] bind kernel calls with optional explicit derivative contracts.
-//! - [`KernelDeviceFacts`], [`KernelExecutionFacts`], [`KernelTarget`], and [`KernelCompilerBinding`] join live PJRT
-//!   device and plugin facts with an explicitly chosen compiler and [`KernelCustomCallAdapter`], and `select_kernels`
-//!   replaces reachable kernel calls with verified XLA custom calls before lowering.
+//!   - [`KernelExtension`] erases adapter-specific extension families while forwarding every core, reference access,
+//!     and kernel extension contract and preserving family identity for [`KernelExtension::downcast`].
+//!   - [`KernelOperation`] wraps canonical kernel operations so attached kernel bodies stay visible to effect,
+//!     reference, partial evaluation, and batching passes, including per-device `shard_map` batching when a batch axis
+//!     is sharded outside enclosing manual regions.
+//!   - [`stage_kernel`], [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], [`stage_kernel_with_rules`], and
+//!     [`stage_kernel_with_fallback`] bind kernel calls with optional explicit derivative contracts.
+//!   - [`KernelDeviceFacts`], [`KernelExecutionFacts`], [`KernelTarget`], and [`KernelCompilerBinding`] join live PJRT
+//!     device and plugin facts with an explicitly chosen compiler and [`KernelCustomCallAdapter`]. Before lowering,
+//!     Ryft uses this binding to replace reachable kernel calls with verified XLA custom calls.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+use serde_json::{Value as JsonValue, json};
 
 use ryft_core::macros::check_count;
 use ryft_core::{
@@ -47,7 +49,6 @@ use ryft_kernels::{
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
-use serde_json::{Value as JsonValue, json};
 
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
@@ -60,15 +61,13 @@ use crate::{
     ProgramLoweringOperation, Session, Target, Type, Value as XlaValue,
 };
 
-// TODO(eaplatanios): Review this module.
-
 /// Kernel extension operation of any adapter family, carried by XLA staging until explicit compiler selection.
 ///
-/// Portable operations remain ordinary [`ryft_kernels::KernelOperation`] variants. This carrier erases the family of
-/// an extension operation (i.e., the type that implements [`ryft_kernels::KernelExtension`] for an adapter), so the
-/// XLA operation family can hold extensions from any adapter. It forwards the operation's contracts, and two
-/// carriers compare equal only when they hold equal operations of the same family. A [`KernelCompilerBinding`]
-/// recovers the family of its compiler with [`Self::downcast`] and rejects every other one.
+/// Portable operations remain ordinary [`ryft_kernels::KernelOperation`] variants. This carrier erases the family of an
+/// extension operation (i.e., the type that implements [`ryft_kernels::KernelExtension`] for an adapter), so the XLA
+/// operation family can hold extensions from any adapter. It forwards the operation's contracts, and two carriers
+/// compare equal only when they hold equal operations of the same family. A [`KernelCompilerBinding`] recovers the
+/// family of its compiler with [`Self::downcast`] and rejects every other one.
 ///
 /// An adapter makes its family usable with [`stage_kernel`] and [`KernelCompilerBinding::new_with_extensions`] by
 /// implementing `From<Family> for KernelExtension` with [`Self::new`] and `TryFrom<KernelExtension> for Family` with
@@ -78,6 +77,7 @@ pub struct KernelExtension(Arc<dyn ErasedKernelExtension>);
 
 impl KernelExtension {
     /// Creates a new [`KernelExtension`] that holds the provided extension `operation` of an adapter family.
+    #[inline]
     pub fn new<Extension>(operation: Extension) -> Self
     where
         Extension: Debug + Eq + Hash + Send + Sync + PortableKernelExtension,
@@ -91,6 +91,7 @@ impl KernelExtension {
     ///
     /// Returns [`ProgramError::UnsupportedOperation`] naming the held operation when its family differs from
     /// `Extension`.
+    #[inline]
     pub fn downcast<Extension: 'static + Clone>(&self) -> Result<Extension, ProgramError> {
         self.0
             .as_any()
@@ -106,6 +107,7 @@ impl KernelExtension {
 }
 
 impl PartialEq for KernelExtension {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.0.erased_eq(other.0.as_any())
     }
@@ -114,8 +116,183 @@ impl PartialEq for KernelExtension {
 impl Eq for KernelExtension {}
 
 impl Hash for KernelExtension {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.erased_hash(state);
+    }
+}
+
+impl Display for KernelExtension {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        self.render(formatter, 0)
+    }
+}
+
+impl ReferenceAccessOperation for KernelExtension {
+    type Transform = ArrayReferenceTransform;
+
+    #[inline]
+    fn base_input_count(&self) -> usize {
+        self.0.erased_base_input_count()
+    }
+
+    #[inline]
+    fn reference_access_descriptor(
+        &self,
+        input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
+        self.0.erased_reference_access_descriptor(input_index)
+    }
+
+    #[inline]
+    fn with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        transforms: Vec<Self::Transform>,
+    ) -> Result<Self, ProgramError> {
+        self.0.erased_with_reference_access_transforms(input_index, transforms)
+    }
+}
+
+impl PortableKernelExtension for KernelExtension {
+    #[inline]
+    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+        self.0.erased_semantic_key(identity)
+    }
+
+    #[inline]
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+        self.0.erased_memory_semantics()
+    }
+
+    #[inline]
+    fn replay_cost(&self) -> Option<usize> {
+        self.0.erased_replay_cost()
+    }
+}
+
+impl CoreOperation for KernelExtension {
+    type Type = Type;
+
+    #[inline]
+    fn name(&self) -> &'static str {
+        self.0.erased_name()
+    }
+
+    #[inline]
+    fn defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
+        self.0.erased_defined_type_identities()
+    }
+
+    #[inline]
+    fn region_slots(&self) -> &'static [RegionSlot] {
+        self.0.erased_region_slots()
+    }
+
+    #[inline]
+    fn validate_region_interfaces(&self, region_interfaces: &[RegionInterface<Type>]) -> Result<(), ProgramError> {
+        self.0.erased_validate_region_interfaces(region_interfaces)
+    }
+
+    #[inline]
+    fn infer_region_input_types(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Vec<Option<Vec<Type>>>, TypeError> {
+        self.0.erased_infer_region_input_types(input_types, region_interfaces)
+    }
+
+    #[inline]
+    fn infer_output_types(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Vec<Type>, TypeError> {
+        self.0.erased_infer_output_types(input_types, region_interfaces)
+    }
+
+    #[inline]
+    fn fold(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Option<Vec<OperationFoldOutput>>, TypeError> {
+        self.0.erased_fold(input_types, region_interfaces)
+    }
+
+    #[inline]
+    fn input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
+        self.0.erased_input_region_provenance(region_index, input_index)
+    }
+
+    #[inline]
+    fn output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
+        self.0.erased_output_region_provenance(output_index)
+    }
+
+    #[inline]
+    fn region_data_flow(&self) -> RegionDataFlow<'_> {
+        self.0.erased_region_data_flow()
+    }
+
+    #[inline]
+    fn prune_boundary(
+        &self,
+        input_types: &[Self::Type],
+        used_outputs: &[bool],
+        regions: &mut dyn RegionLiveness,
+    ) -> Result<Option<OperationBoundaryPruning<Self>>, ProgramError> {
+        self.0.erased_prune_boundary(input_types, used_outputs, regions)
+    }
+
+    #[inline]
+    fn is_zero(&self, output_index: usize) -> bool {
+        self.0.erased_is_zero(output_index)
+    }
+
+    #[inline]
+    fn region_capture_input_count(&self, region_index: usize) -> Option<usize> {
+        self.0.erased_region_capture_input_count(region_index)
+    }
+
+    #[inline]
+    fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
+        self.0.erased_reference_output_identity_input(output_index)
+    }
+
+    #[inline]
+    fn allows_reference_access_through_region_input(&self, region_index: usize, mode: ReferenceAccessMode) -> bool {
+        self.0.erased_allows_reference_access_through_region_input(region_index, mode)
+    }
+
+    #[inline]
+    fn defers_reference_discharge(&self) -> bool {
+        self.0.erased_defers_reference_discharge()
+    }
+
+    #[inline]
+    fn requires_fresh_storage(&self) -> bool {
+        self.0.erased_requires_fresh_storage()
+    }
+
+    #[inline]
+    fn effects(&self) -> Cow<'_, Effects> {
+        self.0.erased_effects()
+    }
+
+    #[inline]
+    fn rename_type_identities(
+        &self,
+        renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
+    ) -> Result<Self, TypeError> {
+        self.0.erased_rename_type_identities(renaming)
+    }
+
+    #[inline]
+    fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        self.0.erased_render(formatter, indentation)
     }
 }
 
@@ -138,160 +315,13 @@ impl TryFrom<KernelExtension> for NoKernelExtension {
     }
 }
 
-impl Display for KernelExtension {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        self.render(formatter, 0)
-    }
-}
-
-impl ReferenceAccessOperation for KernelExtension {
-    type Transform = ArrayReferenceTransform;
-
-    fn base_input_count(&self) -> usize {
-        self.0.erased_base_input_count()
-    }
-
-    fn reference_access_descriptor(
-        &self,
-        input_index: usize,
-    ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
-        self.0.erased_reference_access_descriptor(input_index)
-    }
-
-    fn with_reference_access_transforms(
-        &self,
-        input_index: usize,
-        transforms: Vec<Self::Transform>,
-    ) -> Result<Self, ProgramError> {
-        self.0.erased_with_reference_access_transforms(input_index, transforms)
-    }
-}
-
-impl PortableKernelExtension for KernelExtension {
-    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
-        self.0.erased_semantic_key(identity)
-    }
-
-    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
-        self.0.erased_memory_semantics()
-    }
-
-    fn replay_cost(&self) -> Option<usize> {
-        self.0.erased_replay_cost()
-    }
-}
-
-impl CoreOperation for KernelExtension {
-    type Type = Type;
-
-    fn name(&self) -> &'static str {
-        self.0.erased_name()
-    }
-
-    fn defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
-        self.0.erased_defined_type_identities()
-    }
-
-    fn region_slots(&self) -> &'static [RegionSlot] {
-        self.0.erased_region_slots()
-    }
-
-    fn validate_region_interfaces(&self, region_interfaces: &[RegionInterface<Type>]) -> Result<(), ProgramError> {
-        self.0.erased_validate_region_interfaces(region_interfaces)
-    }
-
-    fn infer_region_input_types(
-        &self,
-        input_types: &[Type],
-        region_interfaces: &[RegionInterface<Type>],
-    ) -> Result<Vec<Option<Vec<Type>>>, TypeError> {
-        self.0.erased_infer_region_input_types(input_types, region_interfaces)
-    }
-
-    fn infer_output_types(
-        &self,
-        input_types: &[Type],
-        region_interfaces: &[RegionInterface<Type>],
-    ) -> Result<Vec<Type>, TypeError> {
-        self.0.erased_infer_output_types(input_types, region_interfaces)
-    }
-
-    fn fold(
-        &self,
-        input_types: &[Type],
-        region_interfaces: &[RegionInterface<Type>],
-    ) -> Result<Option<Vec<OperationFoldOutput>>, TypeError> {
-        self.0.erased_fold(input_types, region_interfaces)
-    }
-
-    fn input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
-        self.0.erased_input_region_provenance(region_index, input_index)
-    }
-
-    fn output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
-        self.0.erased_output_region_provenance(output_index)
-    }
-
-    fn region_data_flow(&self) -> RegionDataFlow<'_> {
-        self.0.erased_region_data_flow()
-    }
-
-    fn prune_boundary(
-        &self,
-        input_types: &[Self::Type],
-        used_outputs: &[bool],
-        regions: &mut dyn RegionLiveness,
-    ) -> Result<Option<OperationBoundaryPruning<Self>>, ProgramError> {
-        self.0.erased_prune_boundary(input_types, used_outputs, regions)
-    }
-
-    fn is_zero(&self, output_index: usize) -> bool {
-        self.0.erased_is_zero(output_index)
-    }
-
-    fn region_capture_input_count(&self, region_index: usize) -> Option<usize> {
-        self.0.erased_region_capture_input_count(region_index)
-    }
-
-    fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
-        self.0.erased_reference_output_identity_input(output_index)
-    }
-
-    fn allows_reference_access_through_region_input(&self, region_index: usize, mode: ReferenceAccessMode) -> bool {
-        self.0.erased_allows_reference_access_through_region_input(region_index, mode)
-    }
-
-    fn defers_reference_discharge(&self) -> bool {
-        self.0.erased_defers_reference_discharge()
-    }
-
-    fn requires_fresh_storage(&self) -> bool {
-        self.0.erased_requires_fresh_storage()
-    }
-
-    fn effects(&self) -> Cow<'_, Effects> {
-        self.0.erased_effects()
-    }
-
-    fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        self.0.erased_render(formatter, indentation)
-    }
-
-    fn rename_type_identities(
-        &self,
-        renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
-    ) -> Result<Self, TypeError> {
-        self.0.erased_rename_type_identities(renaming)
-    }
-}
-
-/// Canonical kernel instruction retained inside the XLA operation family until explicit compiler selection.
+/// Canonical kernel operation retained inside the XLA operation family until explicit compiler selection.
 ///
-/// The payload contains only operation metadata. Its computations remain ordinary attached regions of the XLA
-/// program, so effect, reference, identity, and structural validation continue to inspect the actual current body.
-/// Generic differentiation requires a kernel rule supported by the owner and rejects this carrier. Reference
-/// discharge replays a kernel call over value inputs with its local body region intact, so unselected calls in
-/// dormant custom rules survive outer reference discharge, while rejecting individual kernel body instructions.
+/// The payload contains only operation metadata. Its computations remain ordinary attached regions of the XLA program,
+/// so effect, reference, identity, and structural validation continue to inspect the actual current body. Generic
+/// differentiation requires a kernel rule supported by the owner and rejects this carrier. Reference discharge replays
+/// a kernel call over value inputs with its local body region intact, so unselected calls in dormant custom rules
+/// survive outer reference discharge, while rejecting individual kernel body instructions.
 /// [`Operation::region_data_flow`](CoreOperation::region_data_flow) forwards the payload's declaration unchanged,
 /// including custom rules and opaque carriers that publish references.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -299,6 +329,7 @@ pub struct KernelOperation(PortableKernelOperation<KernelExtension>);
 
 impl KernelOperation {
     /// Wraps a canonical kernel instruction without changing its semantic contract.
+    #[inline]
     pub fn new<Extension>(operation: PortableKernelOperation<Extension>) -> Self
     where
         Extension: CoreOperation<Type = Type> + Into<KernelExtension>,
@@ -307,6 +338,7 @@ impl KernelOperation {
     }
 
     /// Wraps a [`KernelCallOperation`] in a [`KernelOperation`].
+    #[inline]
     fn call(operation: KernelCallOperation) -> Self {
         Self(PortableKernelOperation::Call(operation))
     }
@@ -318,40 +350,47 @@ impl KernelOperation {
     }
 }
 
+impl Display for KernelOperation {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.0, formatter)
+    }
+}
+
 impl<Extension: CoreOperation<Type = Type> + Into<KernelExtension>> From<PortableKernelOperation<Extension>>
     for KernelOperation
 {
+    #[inline]
     fn from(operation: PortableKernelOperation<Extension>) -> Self {
         // Widening an extension family into `KernelExtension` is infallible.
         Self(operation.map_extension(|extension| Ok(extension.into())).unwrap())
     }
 }
 
-impl Display for KernelOperation {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.0, formatter)
-    }
-}
-
 impl CoreOperation for KernelOperation {
     type Type = Type;
 
+    #[inline]
     fn name(&self) -> &'static str {
         self.0.name()
     }
 
+    #[inline]
     fn defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
         self.0.defined_type_identities()
     }
 
+    #[inline]
     fn region_slots(&self) -> &'static [RegionSlot] {
         self.0.region_slots()
     }
 
+    #[inline]
     fn validate_region_interfaces(&self, region_interfaces: &[RegionInterface<Type>]) -> Result<(), ProgramError> {
         self.0.validate_region_interfaces(region_interfaces)
     }
 
+    #[inline]
     fn infer_region_input_types(
         &self,
         input_types: &[Type],
@@ -360,6 +399,7 @@ impl CoreOperation for KernelOperation {
         self.0.infer_region_input_types(input_types, region_interfaces)
     }
 
+    #[inline]
     fn infer_output_types(
         &self,
         input_types: &[Type],
@@ -368,6 +408,7 @@ impl CoreOperation for KernelOperation {
         self.0.infer_output_types(input_types, region_interfaces)
     }
 
+    #[inline]
     fn fold(
         &self,
         input_types: &[Type],
@@ -376,18 +417,22 @@ impl CoreOperation for KernelOperation {
         self.0.fold(input_types, region_interfaces)
     }
 
+    #[inline]
     fn input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
         self.0.input_region_provenance(region_index, input_index)
     }
 
+    #[inline]
     fn output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
         self.0.output_region_provenance(output_index)
     }
 
+    #[inline]
     fn region_data_flow(&self) -> RegionDataFlow<'_> {
         self.0.region_data_flow()
     }
 
+    #[inline]
     fn prune_boundary(
         &self,
         input_types: &[Self::Type],
@@ -400,43 +445,52 @@ impl CoreOperation for KernelOperation {
             .map(|pruning| pruning.map_operation(Self)))
     }
 
+    #[inline]
     fn is_zero(&self, output_index: usize) -> bool {
         self.0.is_zero(output_index)
     }
 
+    #[inline]
     fn region_capture_input_count(&self, region_index: usize) -> Option<usize> {
         self.0.region_capture_input_count(region_index)
     }
 
+    #[inline]
     fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
         self.0.reference_output_identity_input(output_index)
     }
 
+    #[inline]
     fn allows_reference_access_through_region_input(&self, region_index: usize, mode: ReferenceAccessMode) -> bool {
         self.0.allows_reference_access_through_region_input(region_index, mode)
     }
 
+    #[inline]
     fn defers_reference_discharge(&self) -> bool {
         self.0.defers_reference_discharge()
     }
 
+    #[inline]
     fn requires_fresh_storage(&self) -> bool {
         self.0.requires_fresh_storage()
     }
 
+    #[inline]
     fn effects(&self) -> Cow<'_, Effects> {
         self.0.effects()
     }
 
-    fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        self.0.render(formatter, indentation)
-    }
-
+    #[inline]
     fn rename_type_identities(
         &self,
         renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
     ) -> Result<Self, TypeError> {
         Ok(Self(self.0.rename_type_identities(renaming)?))
+    }
+
+    #[inline]
+    fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        self.0.render(formatter, indentation)
     }
 }
 
@@ -456,7 +510,9 @@ where
                 self.name(),
             )));
         };
+
         self.validate_region_count(driver.region_count())?;
+
         let value_inputs = inputs
             .iter()
             .enumerate()
@@ -464,8 +520,10 @@ where
                 input.try_as_value(&format!("a value input {} of `{}`", input_index, self.name())).cloned()
             })
             .collect::<Result<Vec<_>, _>>()?;
+
         let body = driver.region(0)?.to_program();
         let outputs = context.parent().bind(self.clone(), vec![body], &value_inputs)?;
+
         Ok(outputs.into_iter().map(ReferenceDischargeValue::Value).collect())
     }
 }
@@ -499,15 +557,18 @@ where
             // The inputs are validated against the original call signature first, because the trailing scalar prefetch
             // values are split off by position.
             let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+
             call.infer_output_types(&input_types, &driver.region_interfaces())?;
+
             let prefetch_count = call.prefetch_types().len();
             if prefetch_count != 0 && inputs[inputs.len() - prefetch_count..].iter().all(|input| input.is_known()) {
                 return Err(ProgramError::UnsupportedOperation {
-                    message: "scalar prefetched inputs of XLA kernels must be specialized on the host before partial \
-                              evaluation"
+                    message: "scalar prefetched inputs of XLA kernels must be specialized on the host \
+                              before partial evaluation"
                         .to_owned(),
                 });
             }
+
             context.residualize(self.clone(), driver.region_programs(), inputs)
         } else {
             context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
@@ -530,7 +591,9 @@ where
                 message: format!("kernel operation `{}` must be batched through its complete kernel call", self.name()),
             });
         };
+
         call.validate_region_count(driver.region_count())?;
+
         let definition = definition_from_body(call, driver.region(0)?).map_err(|error| match error {
             KernelError::Program(error) => error,
             error => ProgramError::custom(error),
@@ -539,8 +602,8 @@ where
         // One kernel call runs on one device, so a batch that is placed on mesh axes outside of every manual region
         // is batched per device inside a `shard_map` over those axes. Scalar prefetched inputs are not parameters and
         // must be specialized before batching, which the ordinary path reports. The placement is the batch axis
-        // sharding that preparing the inputs reconciles. The batching context may place the batch explicitly while a
-        // mapped input is unplaced. A copy broadcast from a placed replicated input then carries that placement.
+        // sharding that preparing the inputs reconciles. The batching context may place the batch explicitly while
+        // a mapped input is unplaced. A copy broadcast from a placed replicated input then carries that placement.
         let bound_axes = context.parent().manual_axes();
         let batch = KernelBatch::new(context, &definition, inputs.to_vec())?;
         let placement = match (batch.mesh(), batch.axis_sharding()) {
@@ -552,6 +615,7 @@ where
             }
             _ => None,
         };
+
         if let Some((mesh, axes)) = placement {
             return batch_in_shard_map(context.parent(), &definition, batch.inputs(), &mesh, axes, &bound_axes);
         }
@@ -566,11 +630,13 @@ where
                 KernelTransformError::Batching(error) => error,
                 error @ KernelTransformError::Unsupported { .. } => ProgramError::custom(error).into(),
             })?;
+
         let values = stage_kernel(
             context.parent(),
             &definition,
             &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
+
         batch.wrap_outputs(context.parent(), definition.operation(), &axes, values)
     }
 }
@@ -631,6 +697,7 @@ impl LowerableOperation for KernelOperation {
 }
 
 impl KernelCallOperationFamily<Constant> for Operation {
+    #[inline]
     fn stage_kernel_call(
         definition: &KernelDefinition,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError> {
@@ -655,6 +722,8 @@ impl KernelCall for XlaArray {
             .collect()
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Binds an unselected kernel with its real body attached to the surrounding XLA program.
 ///
