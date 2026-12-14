@@ -2302,8 +2302,8 @@ fn definition_from_body(
     KernelDefinition::new(operation.clone(), body)
 }
 
-/// Encodes a pair of binary key components with little-endian 64-bit length prefixes so distinct partitions never
-/// collide.
+/// Encodes a pair of binary key components with little-endian 64-bit length prefixes so that distinct partitions
+/// never collide.
 fn encode_length_prefixed_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 * size_of::<u64>() + first.len() + second.len());
     for component in [first, second] {
