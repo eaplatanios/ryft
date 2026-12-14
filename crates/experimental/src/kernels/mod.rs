@@ -40,6 +40,8 @@ mod attention_xla;
 mod benchmarks;
 mod cache;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod comparison;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod execution;
 mod leases;
 mod megakernel;
@@ -51,6 +53,8 @@ mod page_kernel;
 mod page_program;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod pages;
+#[cfg(feature = "triton")]
+mod precision;
 mod projections;
 mod qualification;
 mod queue;
@@ -58,7 +62,10 @@ mod queue;
 mod readback;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod replay;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod selection;
 mod sweep;
+mod tiles;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod timeline;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
@@ -1012,8 +1019,8 @@ fn test_nonpositive_exp_sum() {
     assert_eq!(nonpositive_exp_sum(&input), Ok(Array::scalar(2.0f32).unwrap()));
 }
 
-/// Returns a session over `client` whose runtime extensions also include the CUDA kernel runtime of `ryft_cuda` when a
-/// CUDA kernel integration (i.e., cuTile or Triton) is enabled, because sessions do not install it by default.
+/// Returns a session over `client` with the matching CUDA or ROCm kernel runtime when cuTile or Triton is enabled.
+/// Sessions do not install either runtime by default.
 ///
 /// # Safety
 ///
@@ -1025,7 +1032,16 @@ unsafe fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft
     #[cfg(any(feature = "cutile", feature = "triton"))]
     let builder = {
         // SAFETY: The caller vouches for all native code, its buffer ABI, and capture exclusion through teardown.
-        let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+        let provider = unsafe {
+            #[cfg(feature = "triton")]
+            if client.platform_name()?.eq_ignore_ascii_case("rocm") {
+                ryft_rocm::xla::runtime_provider()
+            } else {
+                ryft_cuda::xla::runtime_provider()
+            }
+            #[cfg(not(feature = "triton"))]
+            ryft_cuda::xla::runtime_provider()
+        };
         builder.runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(provider)?)
     };
     builder.build()
@@ -1245,7 +1261,7 @@ mod gpu {
         KernelCallContext, KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule,
     };
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
-    use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target};
+    use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target, tmem_matmul};
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
@@ -1850,6 +1866,100 @@ mod gpu {
         });
         assert_eq!(matrix_instructions, 5);
         assert_eq!(exponentials, 1);
+    }
+
+    #[kernel(extension = GpuOperation)]
+    fn tensor_memory(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(tmem_matmul(left.load(), right.load()));
+    }
+
+    #[kernel(extension = GpuOperation)]
+    fn warp_group(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<f32>(right.load()));
+    }
+
+    /// Use the actual CUDA target when available. The two instruction families require different devices.
+    fn check_native_products(target: Target, client: Option<&'static crate::Client<'static>>) {
+        let capability = target.compute_capability();
+        let target = target.with_threads_per_block(128).unwrap();
+        for (tensor, m, k, n) in [(true, 128, 16, 32), (false, 64, 32, 8)] {
+            let left = ArrayType::new_static(DataType::BF16, [m, k]);
+            let right = ArrayType::new_static(DataType::BF16, [k, n]);
+            let (definition, options, supported, reason) = if tensor {
+                (
+                    tensor_memory::definition(&left, &right).unwrap(),
+                    MosaicOptions::default(),
+                    matches!(capability, (10, 0 | 1) | (11, 0)),
+                    "tcgen05 requires compute capability",
+                )
+            } else {
+                (
+                    warp_group::definition(&left, &right).unwrap(),
+                    MosaicOptions::default().with_mma(Mma::Wgmma),
+                    capability == (9, 0),
+                    "wgmma requires compute capability",
+                )
+            };
+            let kernel = definition.verify().unwrap();
+            let compiled = kernel.compile(&Compiler, &target, &options, &KernelSchedule::default());
+            if !supported {
+                let error = compiled.unwrap_err().to_string();
+                assert!(error.contains(reason), "{error}");
+                eprintln!("{capability:?} rejected {error}");
+                continue;
+            }
+            compiled.unwrap();
+            let Some(client) = client else { continue };
+            let a = (0..m * k).map(|i| (i % 13) as f32 - 6.0).collect::<Vec<_>>();
+            let b = (0..k * n).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>();
+            let bytes = |values: &[f32]| {
+                values.iter().flat_map(|&value| ryft_core::bf16::from_f32(value).to_ne_bytes()).collect()
+            };
+            let output = execute_definition(
+                client,
+                &definition,
+                vec![left, right],
+                vec![bytes(&a), bytes(&b)],
+                target.clone(),
+                options,
+                1,
+            )
+            .unwrap();
+            let expected = (0..m * n)
+                .map(|i| (0..k).map(|j| a[i / n * k + j] * b[j * n + i % n]).sum::<f32>())
+                .collect::<Vec<_>>();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn test_native_products() {
+        for major in [9, 10, 11, 12] {
+            check_native_products(Target::new(major, u32::from(major == 12)).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn test_native_products_on_cuda() {
+        if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").as_deref() != Ok("1") {
+            return;
+        }
+        let mut checked = false;
+        test_for_each_platform!(|_plugin, client, platform| {
+            if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
+                check_native_products(device_target(client), Some(client));
+                checked = true;
+            }
+        });
+        assert!(checked, "expected a CUDA device for Mosaic native product qualification");
     }
 
     #[test]
@@ -2845,7 +2955,7 @@ mod tuning {
 
     use super::*;
 
-    /// Measures two explicit schedule choices through [`SessionKernelTuningRunner`] and verifies the winning schedule.
+    /// Requests two schedules, checks how many have distinct effects, and verifies the winning schedule.
     fn measure<Compiler, Adapter>(
         client: &'static crate::Client<'static>,
         compiler: Compiler,
@@ -2853,6 +2963,7 @@ mod tuning {
         options: Compiler::Options,
         adapter: Adapter,
         cancellation: &AtomicBool,
+        effective_candidates: usize,
     ) where
         Compiler: 'static + Clone + Send + Sync + KernelCompiler<Error: 'static + Send + Sync>,
         Compiler::Target: 'static + Clone + Send + Sync + KernelTarget,
@@ -2906,7 +3017,8 @@ mod tuning {
         .unwrap();
         let tuner = KernelTuner::for_session(&session);
         let result = runner.tune(&tuner, cancellation).unwrap();
-        assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
+        assert_eq!(runner.request().candidates().len(), effective_candidates);
+        assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2; effective_candidates]);
         assert!(result.best_candidate() < runner.request().candidates().len());
 
         let winning_schedule = runner.request().candidates()[result.best_candidate()].clone();
@@ -2978,6 +3090,7 @@ mod tuning {
                     ryft_triton::kernels::Options::default(),
                     ryft_triton::xla::TritonCustomCallAdapter,
                     &AtomicBool::new(false),
+                    2,
                 );
                 executed = true;
             }
@@ -3006,6 +3119,7 @@ mod tuning {
                     ryft_mosaic::kernels::gpu::Options::default(),
                     ryft_mosaic::xla::MosaicGpuCustomCallAdapter,
                     &AtomicBool::new(false),
+                    1,
                 );
                 executed = true;
             }
@@ -3039,6 +3153,7 @@ mod tuning {
                     ryft_cuda::kernels::cutile::Options::default(),
                     ryft_cuda::xla::CuTileCustomCallAdapter,
                     &cancellation,
+                    1,
                 );
                 executed = true;
             }
@@ -3399,12 +3514,15 @@ mod triton {
         ));
     }
 
-    /// Reads the actual CUDA architecture for explicit compiler selection.
-    fn device_target(client: &crate::Client<'_>) -> Target {
+    /// Reads the actual device architecture for explicit compiler selection.
+    pub(super) fn device_target(client: &crate::Client<'_>) -> Target {
         let device = client.addressable_devices().unwrap().remove(0);
         let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-            panic!("missing CUDA compute capability")
+            panic!("missing GPU compute capability")
         };
+        if client.platform_name().unwrap().eq_ignore_ascii_case("rocm") {
+            return Target::Rocm { architecture: capability.clone() };
+        }
         let (major, minor) = capability.split_once('.').unwrap();
         Target::Cuda { major: major.parse().unwrap(), minor: minor.parse().unwrap() }
     }
@@ -3854,14 +3972,14 @@ mod adapters {
         let eight = schedule(NonZeroUsize::new(8).unwrap());
         let buffered = one.with_buffering_depth(NonZeroUsize::new(2).unwrap());
 
-        // Mosaic records the stage count and ignores a buffering hint.
+        // Mosaic records both the stage count and the depth used for pending copy groups.
         let target = MosaicTarget::new(12, 1).unwrap();
         let options = MosaicOptions::default();
         let configuration = |schedule| {
             <MosaicCompiler as KernelCompiler>::configuration_key(&MosaicCompiler, &target, &options, schedule).unwrap()
         };
         assert_ne!(configuration(&one), configuration(&eight));
-        assert_eq!(configuration(&one), configuration(&buffered));
+        assert_ne!(configuration(&one), configuration(&buffered));
         for schedule in [&one, &eight] {
             let compiled = MosaicCompiler.compile(&kernel, &target, &options, schedule).unwrap();
             assert!(compiled.shared_memory_bytes() <= schedule.maximum_scratch_bytes().unwrap());

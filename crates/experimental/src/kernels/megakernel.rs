@@ -5,10 +5,14 @@
 use std::env;
 
 use pretty_assertions::assert_eq;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use ryft_core::{CompilationTracer, ProgramError};
 use ryft_core::{Operation, TypeIdentityRenaming, Typed};
 use ryft_kernels::{Grid, GridExecution, KernelCallOperation, KernelDefinition};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_kernels::{KernelCallContext, KernelSchedule};
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use ryft_xla::Session;
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
@@ -23,10 +27,15 @@ use super::qualification::{Case, Sample, attention, pages};
 
 /// Builds the original two-split comparison with one extra sample whose first split is empty.
 pub(super) fn implementations(size: usize) -> [Case; 3] {
+    schedules(parallel(size))
+}
+
+/// The split and merge pair shares its page tables and expected final outputs with the fused worker.
+pub(super) fn parallel(size: usize) -> Case {
     let mut parallel = attention::<1>(size);
     parallel.name = "parallel";
     parallel.samples.push(pages(size, [0, size]));
-    schedules(parallel)
+    parallel
 }
 
 /// The sequential control changes only the order of the split axis. It still writes the three intermediate
@@ -49,25 +58,31 @@ pub(super) fn schedules(parallel: Case) -> [Case; 3] {
         merge: parallel.merge.clone(),
         samples: parallel.samples.clone(),
     };
-    let [query, keys, values, table, lengths] = &parallel.samples[0].inputs[..] else { unreachable!() };
+    let (fused, _) = fused("fused", &parallel.samples);
+    [parallel, sequential, fused]
+}
+
+/// Bind the fused signature once for both direct calls and whole-region comparisons.
+pub(super) fn fused(name: &'static str, samples: &[Sample]) -> (Case, fused_paged_decode::Binder) {
+    let [query, keys, values, table, lengths] = &samples[0].inputs[..] else { unreachable!() };
+    let (definition, binder) = fused_paged_decode::specialize(
+        &query.r#type(),
+        &keys.r#type(),
+        &values.r#type(),
+        &table.r#type(),
+        &lengths.r#type(),
+    )
+    .unwrap();
     let fused = Case {
-        name: "fused",
-        definition: fused_paged_decode::definition(
-            &query.r#type(),
-            &keys.r#type(),
-            &values.r#type(),
-            &table.r#type(),
-            &lengths.r#type(),
-        )
-        .unwrap(),
+        name,
+        definition,
         merge: None,
-        samples: parallel
-            .samples
+        samples: samples
             .iter()
             .map(|sample| Sample { inputs: sample.inputs.clone(), expected: vec![sample.expected[3].clone()] })
             .collect(),
     };
-    [parallel, sequential, fused]
+    (fused, binder)
 }
 
 #[test]
@@ -99,24 +114,28 @@ fn test_adapter_admission() {
     }
 }
 
+/// Expose only normalized attention as the public result. Returning the partial arrays would bias measurements
+/// against the two-kernel implementation. The separate qualification suite checks those values.
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+pub(super) fn decode(
+    case: &Case,
+    inputs: Vec<CompilationTracer<Session>>,
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    let context = inputs[0].context();
+    let outputs = context.call_kernel(&case.definition, &inputs)?;
+    match &case.merge {
+        Some(merge) => context.call_kernel(merge, &outputs),
+        None => Ok(outputs),
+    }
+}
+
 /// Compile the same final-output-only programs for numerical qualification and host timeline measurements.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 pub(super) fn compile(runner: &DeviceRunner, cases: &[Case; 3]) -> Vec<(&'static str, Program)> {
     let mut programs = vec![("xla", runner.compile_program("xla", &cases[0], None, attention_xla::decode).unwrap())];
     for case in cases {
         let binding = runner.binding(case, KernelSchedule::default(), false).unwrap();
-        // Exposing the partial arrays as extra outputs here would bias the comparison against
-        // the two-kernel implementations. The separate qualification suite checks those values.
-        let program = runner
-            .compile_program(case.name, case, Some(binding), |inputs| {
-                let context = inputs[0].context();
-                let outputs = context.call_kernel(&case.definition, &inputs)?;
-                match &case.merge {
-                    Some(merge) => context.call_kernel(merge, &outputs),
-                    None => Ok(outputs),
-                }
-            })
-            .unwrap();
+        let program = runner.compile_program(case.name, case, Some(binding), |inputs| decode(case, inputs)).unwrap();
         programs.push((case.name, program));
     }
     programs

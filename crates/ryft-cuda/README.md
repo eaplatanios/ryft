@@ -14,7 +14,7 @@
 
 `ryft-cuda` loads CUDA kernels from any producer that supplies the code, signature and launch dimensions. The
 framework calling the kernel owns the CUDA context, stream and device allocations. You can prepare artifacts on a
-host without CUDA. Execution requires a CUDA 12.0 or newer driver on a 64-bit host.
+host without CUDA. Execution requires a CUDA 12.0 or newer driver on 64-bit Linux or Windows.
 
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
@@ -101,10 +101,11 @@ recognizes Thor devices that report compute capability 10.1. Refer to [NVIDIA's 
 https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html) for more information.
 
 Framework integrations must provide an accurate ABI, valid memory extents, access permissions and aliasing, and correct
-stream ordering. A successful launch means work was enqueued and allocations and external resources must remain valid
-until GPU completion. Supported arguments are non-null device pointers and the scalar types in `CudaScalarType`. Default
-streams, optional null pointers, by-value aggregates, cooperative launches, and runtime cluster configuration are not
-supported.
+stream ordering. Keep allocations and external resources alive until GPU completion. This includes a launch that
+returns `Error::Submission`, since the driver may have enqueued the kernel before reporting a failure. Retrying it
+could repeat its writes. Supported arguments are non-null device pointers and the scalar types in `CudaScalarType`.
+Default streams, optional null pointers, by-value aggregates, cooperative launches, and runtime cluster configuration
+are outside this API.
 
 A launch rejects a capturing stream before changing the cache. Callers must exclude capture on other streams in the
 context during module loading and unloading, including cleanup from a destructor. Graphs must never reference
@@ -124,8 +125,9 @@ storage. Call `Error::take_cleanup_errors()` after teardown to inspect destructo
 
 Use `CudaKernelGraph` when a sequence of kernel launches repeats on one explicit stream. For example,
 `unsafe { CudaKernelGraph::capture(version, &[(&gather, &read), (&update, &write)]) }?` records a gather
-followed by an update. Both launch frames must use that stream and device memory from its current context.
-Each kernel must satisfy the ordinary launcher's image, ABI, memory access and ordering contracts.
+followed by an update. Take exclusive control of that stream for capture. Both launch frames must use device memory
+from its current context. Managed, peer and host-mapped memory are unsupported. Each kernel must satisfy the
+ordinary launcher's image, ABI, memory access and ordering contracts.
 
 Capture prepares a private set of modules and all argument storage before starting stream capture. It records
 only the kernel launches, checks the node count, instantiates the graph, uploads it and waits on the stream.
@@ -140,16 +142,17 @@ addresses, scalar arguments or weights. Keep both generations alive until the ol
 Call `graph.shutdown()?` with the owning context current before releasing the stream or any allocations.
 This waits for pending work, destroys the executable and source graph, then unloads their modules. A failed
 wait leaves that work outstanding and disables replay. Retry the wait or shutdown without resubmitting the
-commands. A failed destroy or unload leaves reclamation to the context owner. If shutdown or drop cannot
-confirm completion, retain the resources through context teardown. Check `Error::take_cleanup_errors()` for
-failures during drop.
+commands. A failed destroy or unload leaves reclamation to the context owner. If rollback, shutdown or drop cannot
+confirm completion or destroy the graph, retain the affected resources through context teardown. Check
+`Error::take_cleanup_errors()` for failures during drop.
 
 ### XLA Integration
 
 The `xla` feature adds `ryft_cuda::xla`. Use `CudaKernelCustomCallAdapter` to describe an artifact as an XLA custom
-call. A Ryft session installs the handler through `RuntimeExtensions` with `unsafe { ryft_cuda::xla::runtime_provider() }`
-or `runtime_provider_with_cache_limits`. The `cuda-12` and `cuda-13` features include `xla` and select the corresponding
-PJRT plugin. The [cuTile example][example] shows how to compile and execute a kernel in a session.
+call. Install the handler in a Ryft session through `RuntimeExtensions` using
+`unsafe { ryft_cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`.
+The `cuda-12` and `cuda-13` features include `xla` and select the corresponding PJRT plugin. The
+[cuTile example][example] shows how to compile and execute a kernel in a session.
 
 The installer must vouch for the actual code, declared ABI, buffer accesses and CUDA capture requirements of every
 program submitted through the session, including hand-built calls and restored executables. Sharing the provider or
@@ -224,9 +227,10 @@ followed by the array length and element stride. Changing the vector length to e
 eight and leaves both strides at one.
 
 The lowering follows the pass order of the cuTile Python frontend 1.5.0 because `tileiras` can generate different
-machine code even for modules that differ only in what it later removes or merges. In the December 9, 2026 DGX
-Spark comparison, the code sections of 84 cubins were byte-identical to those compiled through that frontend.
-That comparison predates the compact uniform constants and the changes to floating-point scans and reductions.
+machine code even for modules that differ only in what it later removes or merges. In the December 13, 2026 DGX
+Spark comparison, 80 of 84 fixtures produced identical code and constant sections with both frontends. The other
+four were floating-point minimum and maximum reductions. Propagating NaNs in the reduction itself saved 128 bytes
+of machine code in each case. Both implementations passed the same device checks for all four reductions.
 
 ### Installation and Identity
 
@@ -249,8 +253,8 @@ requiring an installed compiler. Ignored pipeline stage and buffering depth hint
 do not change the key. Each tool runs with an environment containing only a search path with its own directory and
 a private temporary directory. The bytecode has version `13.3`, and compilation files stay in an isolated directory.
 
-The [schedule comparison][schedules] skips candidates that have the same configuration key. To change a cuTile
-setting, it also tries `Options::with_optimization_level(2)` with the default schedule.
+When [choosing a schedule][schedules], skip candidates with the same configuration key. For example, changing an
+ignored pipeline hint leaves the key unchanged, while `Options::with_optimization_level(2)` changes it.
 
 The adapter admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
 and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
@@ -300,6 +304,10 @@ Intermediate values may carry local manual sharding. Default `f32` dot precision
 the core contract. An addition or subtraction can fuse with a floating-point product when no other live operation
 uses that product. A fused result rounds once, so an intermediate product can avoid overflow or loss of precision.
 
+The adapter accepts tiles with up to four axes and 1,048,576 elements after padding. Compiling a large tile can
+still exceed the timeout. For example, to compute the bitwise complement of each `i64` in a
+`[1024, 1024]` array, use a `[32, 32]` grid of `[32, 32]` tiles to distribute the work across blocks.
+
 | Area       | Operations and limits                                                                                   |
 |------------|---------------------------------------------------------------------------------------------------------|
 | Values     | Boolean, I8/U8, I16/U16, I32/U32, I64/U64, F8E4M3FN/F8E5M2 on `sm_90`+, F16/BF16, F32/F64.              |
@@ -328,8 +336,8 @@ part of the original window.
 
 The adapter promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts
 whole reads and writes of dense row-major `f32` device arrays without sharding, with alignment up to 16 bytes and
-the usual limit of four axes and 1,048,576 physical elements after padding. A copy from a whole, in-bounds,
-read-only parameter window takes its snapshot at issue and makes the destination available at the matching wait.
+the same tile limits as other arrays. A copy from a whole, in-bounds, read-only parameter window takes its
+snapshot at issue and makes the destination available at the matching wait.
 Selecting index zero along one or more singleton axes of a mapped source window preserves the whole window and its
 strides. The adapter masks padding and makes no guarantee of hardware overlap. It declines promotion for scratch
 views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets because
@@ -344,20 +352,12 @@ assertion tokens even for proved conversions. These tokens do not consume CUDA k
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
 
-The November 17, 2026 DGX Spark run covered partial vector tiles, scalar reduction, partial matrix multiplication,
-independent batches, read-write aliases, repeated inputs, and execution inside a local manual shard map. Its
-persistence tests reloaded serialized kernels in a fresh session. The expanded suite checks mixed numeric conversions,
-NaN propagation and narrow accumulation. Its 23 experimental cases compiled to `sm_121` cubins with the pinned
-toolchain.
-
-The December 10, 2026 DGX Spark run repeated the whole suite with kernels lowered to Tile IR, on the CUDA 13.4.3
-runtime libraries. Every typed case of that suite executed on the device and matched its host interpretation, and the
-three F32 precision probes kept the FP32 product at every position. The typed cases added after that run (i.e., the
-FP8 overflow conversions from F32, F16, and BF16, the special values of `Pow`, `Logistic`, the I32 to Boolean
-conversion, and the atomic F32 parallel sum) have no recorded run of the suite yet. The `sm_121` target of the DGX
-Spark is the only one with a device run, so every other admitted architecture still needs its own device
-qualification. The [GPU adapter results][results] distinguish verification of Tile IR, assembly with `tileiras` and
-device execution for the portable suite.
+On December 13, 2026, the DGX Spark (`sm_121`) ran the experimental cuTile suite with `tileiras` 13.3.36 and
+the CUDA 13 PJRT plugin. Device readback matched the host oracles, including the FP8 overflow conversions, special
+values of `Pow`, `Logistic`, I32 to Boolean conversion and atomic F32 parallel sum. The three F32 dot probes retained
+the FP32 product at every position. The suite also covered partial tiles, read-write aliases, repeated inputs,
+a local manual shard map and execution after reloading a serialized program. Other admitted targets still need
+device qualification.
 
 The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
@@ -365,12 +365,12 @@ The physical ABI and indexing follow NVIDIA's [compilation and export documentat
 [cutile-ir]: https://crates.io/crates/cutile-ir
 [data]: https://docs.nvidia.com/cuda/cutile-python/data.html
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
-[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
 [example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [launch]: https://github.com/NVIDIA/cuda-tile
-[results]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
-[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#choosing-a-schedule
 [targets]: https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#ptx-module-directives-target
 
 ## Verification

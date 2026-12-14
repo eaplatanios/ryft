@@ -246,8 +246,16 @@ The list sets the packing order. Ordinary calls still take separate arguments. T
 receives the packed bytes and returns a pending submission. Match completed results by key. For concurrent host
 dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope` and call
 `binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
-[overlapping independent requests](https://crates.io/crates/ryft-kernels#overlapping-independent-requests)
-for callback lifetimes and cancellation.
+[overlapping independent requests][overlap] for callback lifetimes and cancellation.
+
+When two independent requests can share an invocation, specialize once with `let group = binder.group::<2>(1)?;`.
+The argument sets the byte alignment of each field offset. Use `1` for dense packing or the device kernel's
+required alignment when it can read slices directly. Use the same layout on the host and in the staged program.
+Allocate `KernelInputBuffers` for `group.batch()`. For each arrival, `binder.prepare_inputs(&samples, &offsets)?`
+checks the arrays and borrows their bytes. When both are available, `group.try_pack(&mut buffers, &[first, second])?`
+copies them into one slot or returns `None` if all slots are busy. In the staged program,
+`let [first, second] = group.unpack(&packed)?;` recovers two vectors of fields, each in the declared batch order.
+The caller chooses when to group work and which results to publish.
 
 ### Calling a Rust Helper
 
@@ -531,19 +539,21 @@ Comments and whitespace in the production code count toward the digest.
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
-[grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
+[grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
-[kernel-families]: https://crates.io/crates/ryft-kernels#checking-alternative-implementations
-[kernels]: https://crates.io/crates/ryft-kernels#example
+[kernel-families]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#checking-alternative-implementations
+[kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
 [operation]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Operation.html
+[overlap]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#overlapping-independent-requests
 [parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
 [parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
-[pipeline]: https://crates.io/crates/ryft-kernels#pipelining-a-few-tiles
-[rules]: https://crates.io/crates/ryft-xla#kernel-rules
-[ryft]: https://crates.io/crates/ryft
+[pipeline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#pipelining-a-few-tiles
+[rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [scratch]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
 

@@ -353,6 +353,42 @@ validated bytes. Pass it to `pipeline.try_prepare` with the request key and hand
 abandons the attempt without running a callback. Worker callbacks still allocate a box. Device buffer ownership and
 placement remain the responsibility of the backend.
 
+### Submitting Requests Together
+
+When several requests are ready for the same program and weight generation, you can share one invocation.
+Choose the number of requests when staging the program. For two requests, create the layout and upload
+buffers once. Here the device reads slices directly and requires 256-byte alignment. Use `1` for dense packing.
+
+```rust
+use ryft::kernels::KernelInputBuffers;
+
+let group = binder.group::<2>(256)?;
+let mut buffers = KernelInputBuffers::new(group.batch(), 1)?;
+```
+
+Use `group.batch().packed_type()` for the staged input. In the program, `let [a, b] = group.unpack(&packed)?;`
+recovers the two sets of arguments in the declared batch order. Stage a call for each, with separate outputs.
+On the host, keep the request keys in the same order. If only one request is ready, you can still use the
+single-request program immediately.
+
+```rust
+let first = binder.prepare_inputs(&a.key, &a.value, &a.queries, &a.lengths)?;
+let second = binder.prepare_inputs(&b.key, &b.value, &b.queries, &b.lengths)?;
+if let Some(bytes) = group.try_pack(&mut buffers, &[first, second])? {
+    let packet = upload(bytes)?;
+    let call = pool.submit_group(selection, [&a.pages, &b.pages], [packet, weights], launch)?;
+    let (results, [update_a, update_b]) = call.await_group()?;
+    // Each request can accept or reject its own replacements.
+    publish(a.id, update_a, results[0].clone())?;
+    publish(b.id, update_b, results[1].clone())?;
+}
+```
+
+The application supplies `upload`, `launch` and `publish`. Retain the bytes until the transfer finishes.
+If the buffer is busy, `try_pack` returns `None` and both requests remain with the caller. A stale or conflicting
+page prevents the whole launch. Once submitted, wait for all work, including any dependent readback, before
+using either result. Drop the update of a cancelled request. A failed execution releases both reservations.
+
 ### Publishing Independent Pages
 
 Use [`KernelPagePool`][pages] to own state in independently replaceable groups of arrays. Create `pool` with
@@ -772,36 +808,37 @@ independent calculation after the launch completes.
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
-[cutile]: https://crates.io/crates/ryft-cuda#optional-cutile-compiler
+[cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#optional-cutile-compiler
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
-[helper]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
+[helper]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
-[inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
+[inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
 [inputs]: https://docs.rs/crate/ryft-kernels/latest/source/src/inputs.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
-[loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
+[loop]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
-[mosaic]: https://crates.io/crates/ryft-mosaic
-[mosaic-helpers]: https://crates.io/crates/ryft-mosaic#staging-gpu-operations
+[mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
+[mosaic-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
 [paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
 [profiles]: https://docs.rs/crate/ryft-kernels/latest/source/src/profiles.rs
 [readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
-[rules]: https://crates.io/crates/ryft-xla#kernel-rules
-[ryft]: https://crates.io/crates/ryft
-[ryft-core]: https://crates.io/crates/ryft-core
+[rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
 [transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
-[triton]: https://crates.io/crates/ryft-triton#supported-contract
+[triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract
 [xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
 [xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

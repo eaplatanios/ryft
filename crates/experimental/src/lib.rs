@@ -44,13 +44,13 @@ pub(crate) mod tests {
         Cpu,
         Cuda12,
         Cuda13,
-        Rocm7,
+        Rocm10,
         Tpu,
         Neuron,
         Metal,
     }
 
-    /// Executes a prototype test once for CPU and once for each enabled CUDA backend.
+    /// Executes a prototype test once for CPU and once for each enabled GPU backend.
     macro_rules! test_for_each_platform {
         (|$plugin:ident, $client:ident, $platform:ident| $body:block) => {{
             {
@@ -100,6 +100,22 @@ pub(crate) mod tests {
                     .expect("failed to create a PJRT CUDA 13 client")
                     .client();
                 let $platform = $crate::tests::TestPlatform::Cuda13;
+                $body
+            }
+
+            #[cfg(feature = "rocm-10")]
+            {
+                let $plugin = $crate::load_rocm_10_plugin().expect("failed to load the PJRT ROCm 10 plugin");
+                let $client = ryft_xla::Session::builder()
+                    .plugin($plugin.clone())
+                    .client_options($crate::ClientOptions::GPU($crate::GpuClientOptions {
+                        allocator: $crate::GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                        ..Default::default()
+                    }))
+                    .build()
+                    .expect("failed to create a PJRT ROCm 10 client")
+                    .client();
+                let $platform = $crate::tests::TestPlatform::Rocm10;
                 $body
             }
         }};

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pretty_assertions::assert_eq;
 use ryft_core::{
-    CompilationCacheDomain, CompilationTracer, ExecutableFunction, Execution, ProgramError, StagedFunction,
+    CompilationCacheDomain, CompilationTracer, DiskCache, ExecutableFunction, Execution, ProgramError, StagedFunction,
 };
 use ryft_cuda::kernels::cutile;
 use ryft_kernels::{KernelCallContext, KernelCompiler, KernelDefinition, KernelInputBatch, KernelSchedule};
@@ -93,6 +93,29 @@ where
 }
 
 impl DeviceRunner {
+    /// Opens a session on this adapter's device. Only explicit Triton and cuTile programs need the Ryft CUDA
+    /// launcher. Families keep ordinary and explicit candidates together in the same execution context.
+    pub(super) fn session(&self, explicit: bool, cache: Option<DiskCache>) -> Result<Session, ryft_xla::Error> {
+        let mut builder = Session::builder().client(self.client);
+        if let Some(cache) = cache {
+            builder = builder.disk_cache(cache);
+        }
+        if explicit && matches!(self.backend, Backend::Triton | Backend::CuTile) {
+            // SAFETY: These sessions execute verified local images with a matching buffer ABI. The serial replay
+            // test allows only ordinary XLA fusions in command buffers around these calls. No capture overlaps
+            // launcher execution or module cleanup, and no graph can reference these modules. Other tests run
+            // uncaptured. The shared client and its context outlive every session.
+            let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+            builder = builder.runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(provider)?);
+        }
+        builder.build()
+    }
+
+    /// Returns the same one-device mesh used for validation and compilation.
+    pub(super) fn mesh(&self) -> &DeviceMesh {
+        &self.mesh
+    }
+
     /// Changes one adapter option at a time, without modifying the kernel definition or input layout.
     pub(super) fn binding(
         &self,
@@ -184,21 +207,8 @@ impl DeviceRunner {
         donation_flags: Option<Vec<bool>>,
         function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
     ) -> Result<Program, ryft_xla::Error> {
-        // Ordinary XLA and the native Mosaic handler never need the Ryft CUDA launcher.
-        let needs_launcher = binding.is_some() && matches!(self.backend, Backend::Triton | Backend::CuTile);
-        let session = || {
-            let builder = Session::builder().client(self.client);
-            if !needs_launcher {
-                return builder.build();
-            }
-            // SAFETY: Both sessions use the same verified local images and matching buffer ABI. The serial replay
-            // test allows only ordinary XLA fusions in command buffers around these calls. No capture overlaps
-            // launcher execution or module cleanup, and no graph can reference these modules. Other tests run
-            // uncaptured. The shared client and its context outlive both sessions.
-            let provider = unsafe { ryft_cuda::xla::runtime_provider() };
-            builder.runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(provider)?).build()
-        };
-        let producer = session()?;
+        let explicit = binding.is_some();
+        let producer = self.session(explicit, None)?;
         let mut options = CompilationOptions::new(self.mesh.clone());
         if let Some(binding) = binding {
             options = options.with_kernel_compiler_binding(binding);
@@ -222,7 +232,7 @@ impl DeviceRunner {
         let compilation = start.elapsed();
         let start = Instant::now();
         let bytes = producer.serialize_program(compiled.program()).unwrap().expect("PJRT executable serialization");
-        let session = session()?;
+        let session = self.session(explicit, None)?;
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
         let reload = start.elapsed();
         let statistics = restored.executable().executable().and_then(|executable| executable.memory_statistics());
@@ -235,15 +245,30 @@ impl DeviceRunner {
             name,
             bytes.len(),
         );
-        Ok(Program { session, mesh: self.mesh.clone(), executable })
+        Ok(Program {
+            session,
+            mesh: self.mesh.clone(),
+            executable,
+            artifact_bytes: bytes.len() as u64,
+            compilation_duration: tracing + lowering + compilation,
+            reload_duration: reload,
+        })
     }
 }
 
 /// An executable reloaded from the producer's bytes, with its own submission context.
 pub(super) struct Program {
     session: Session,
+
     mesh: DeviceMesh,
+
     executable: ExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>,
+
+    artifact_bytes: u64,
+
+    compilation_duration: Duration,
+
+    reload_duration: Duration,
 }
 
 /// Reserve the next group of device inputs together. Allocating each input separately on the Spark
@@ -302,6 +327,21 @@ pub(super) struct Timings {
 }
 
 impl Program {
+    /// Size of the serialized executable including invocation metadata.
+    pub(super) fn artifact_bytes(&self) -> u64 {
+        self.artifact_bytes
+    }
+
+    /// Total time spent tracing, lowering and compiling in the producer session.
+    pub(super) fn compilation_duration(&self) -> Duration {
+        self.compilation_duration
+    }
+
+    /// Time spent serializing, opening a fresh session and loading the executable.
+    pub(super) fn reload_duration(&self) -> Duration {
+        self.reload_duration
+    }
+
     /// Temporary device storage reported for the whole reloaded executable.
     pub(super) fn scratch_bytes(&self) -> u64 {
         let executable = self.executable.compiled_program().executable().executable().unwrap();

@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pretty_assertions::assert_eq;
 use ryft::bf16;
@@ -18,6 +18,7 @@ use ryft_core::{
 };
 use ryft_kernels::{KernelCallContext, KernelDefinition, KernelSchedule};
 use ryft_xla::{Array as XlaArray, Session, Value as XlaValue};
+use serde_json::json;
 
 use super::attention_xla;
 use super::cache::{self, STEPS, Step, TABLE};
@@ -176,7 +177,8 @@ fn check(outputs: &[XlaArray], sample: &Sample) {
 }
 
 /// Distinct readback lengths separate first use, warmup and steady execution in the CUDA trace.
-fn exercise(name: &str, program: Program, samples: &[Sample]) {
+fn exercise(name: &str, program: Program, samples: &[Sample], compile: Duration, policy: &str, flags: &str) {
+    let placement = Instant::now();
     let resident = samples
         .iter()
         .enumerate()
@@ -186,6 +188,10 @@ fn exercise(name: &str, program: Program, samples: &[Sample]) {
         })
         .collect::<Vec<_>>();
     let session = resident[0][0].session();
+    let placement = placement.elapsed();
+    let mut arguments = Vec::with_capacity(40);
+    let mut invocations = Vec::with_capacity(40);
+    let mut retained_bytes = 0;
     eprintln!("replay_scratch {name} {}", program.scratch_bytes());
     cache::report_memory("replay inputs", session);
     let first = &resident[0];
@@ -201,12 +207,14 @@ fn exercise(name: &str, program: Program, samples: &[Sample]) {
         eprintln!("replay_begin {name} {phase} {bytes} {calls}");
         mark();
         for index in 0..calls {
+            let binding = Instant::now();
             let step = (index + offset) % samples.len();
             let mut inputs = Vec::with_capacity(10);
             if !step.is_multiple_of(STEPS.len()) {
                 inputs.extend_from_slice(&results[index - 1][..2]);
             }
             inputs.extend_from_slice(&resident[step]);
+            arguments.push(binding.elapsed().as_nanos());
             let (outputs, elapsed) = program.invoke(&inputs);
             times.push(elapsed.as_nanos());
             if phase == "validation" {
@@ -217,6 +225,7 @@ fn exercise(name: &str, program: Program, samples: &[Sample]) {
         mark();
         eprintln!("replay_end {name} {phase}");
         eprintln!("replay_ns {name} {phase} {times:?}");
+        invocations.extend(times);
         // Keep every result live until its check. This forces address changes without adding any transfers
         // to the warmup or measured windows. Report the corresponding retention separately from graph memory.
         cache::report_memory(&format!("replay {phase} retained"), session);
@@ -232,6 +241,9 @@ fn exercise(name: &str, program: Program, samples: &[Sample]) {
             }
         }
         eprintln!("replay_retained {name} {phase} {retained} bytes {} addresses", addresses.len());
+        if phase == "measured" {
+            retained_bytes = retained;
+        }
         drop(results);
         cache::report_memory(&format!("replay {phase} released"), session);
     }
@@ -244,7 +256,8 @@ fn exercise(name: &str, program: Program, samples: &[Sample]) {
     let pending = program.submit(first.clone());
     drop(program);
     let outputs = pending.r#await().unwrap();
-    eprintln!("replay_drain_ns {name} {}", start.elapsed().as_nanos());
+    let drain = start.elapsed();
+    eprintln!("replay_drain_ns {name} {}", drain.as_nanos());
     let outputs = outputs
         .into_iter()
         .map(|output| {
@@ -261,6 +274,21 @@ fn exercise(name: &str, program: Program, samples: &[Sample]) {
     }
     drop(outputs);
     cache::report_memory("replay after executable release", session);
+    // Binding measures the host argument list. Graph creation and any address patching inside PJRT
+    // are included in the observed calls. The trace determines which commands actually replayed.
+    let cost = json!({
+        "policy": policy,
+        "flags": flags,
+        "compile_ns": compile.as_nanos(),
+        "placement_ns": placement.as_nanos(),
+        "argument_ns": arguments,
+        "first_ns": &invocations[..4],
+        "warmup_ns": &invocations[4..8],
+        "steady_ns": &invocations[8..],
+        "retained_bytes": retained_bytes,
+        "drain_ns": drain.as_nanos(),
+    });
+    eprintln!("replay_cost {name} {cost}");
 }
 
 #[test]
@@ -304,8 +332,15 @@ fn test_replay_on_cuda() {
     let mut launched = false;
     run(region.backend(), |runner| {
         let samples = samples();
+        let start = Instant::now();
         let program = region.compile(runner, input_types(&samples[0]));
-        exercise(&name, program, &samples);
+        let compile = start.elapsed();
+        let policy = match (mode, region) {
+            ("control", _) => "uncaptured",
+            (_, Region::Triton | Region::CuTile) => "segmented",
+            (_, Region::Xla | Region::Mosaic) => "eligible",
+        };
+        exercise(&name, program, &samples, compile, policy, &flags);
         launched = true;
     });
     assert!(launched, "enable the selected CUDA 13 adapter switch");

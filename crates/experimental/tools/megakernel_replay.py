@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one CUDA replay trial against an Nsight Systems SQLite export collected with --cuda-graph-trace=node.
+"""Analyze one CUDA replay trial, optionally with an Nsight Systems trace collected with --cuda-graph-trace=node.
 
 A graph launch needs both a successful CUDA call and linked kernel nodes. Readbacks bracket each phase
 without relying on synchronized host and profiler clocks. The process row includes initialization and
@@ -8,6 +8,7 @@ Other GPU work can occur during those gaps. API durations measure host work and 
 The launch order uses x for ordinary XLA kernels and r for explicit Ryft kernels. Uppercase X and R mark
 graph nodes. The device free-memory difference includes concurrent activity on the GPU and retained modules.
 The native trial reports timings for calls 1 through 16. Phase totals also include warmup and queued calls.
+Without a trace the requested policy is reported separately from the unobserved CUDA execution.
 """
 
 import argparse
@@ -100,7 +101,7 @@ def category(name: str) -> str:
     return ""
 
 
-def extract(db: sqlite3.Connection, source: Path) -> None:
+def extract(db: sqlite3.Connection, source: Path, *, requests=False) -> None:
     """Build a minimal re-readable trace. Exclude process information, addresses and unrelated strings."""
     db.execute("ATTACH DATABASE ? AS raw", (source.resolve().as_uri() + "?mode=ro",))
     tables = {r[0] for r in db.execute("SELECT name FROM raw.sqlite_master WHERE type='table'")}
@@ -134,6 +135,21 @@ def extract(db: sqlite3.Connection, source: Path) -> None:
     db.execute("CREATE UNIQUE INDEX symbols ON StringIds(id)")
     if "ENUM_CUDA_MEMCPY_OPER" in tables:
         db.execute("CREATE TABLE ENUM_CUDA_MEMCPY_OPER AS SELECT id,name FROM raw.ENUM_CUDA_MEMCPY_OPER")
+    if requests:
+        # Match the submitting thread in an instrumented request log. Keep only the local TID and
+        # API intervals linked to device activities, discarding the other fields packed into globalTid.
+        if "RequestAPI" in tables:
+            links = ["SELECT start,end,correlation,tid FROM raw.RequestAPI"]
+        else:
+            links = [f"""
+                SELECT start,end,correlationId AS correlation,globalTid & 0xffffff AS tid FROM raw.{table}
+                WHERE returnValue=0 AND correlationId IN (
+                    SELECT correlationId FROM CUPTI_ACTIVITY_KIND_KERNEL
+                    UNION SELECT correlationId FROM CUPTI_ACTIVITY_KIND_MEMCPY
+                    UNION SELECT correlationId FROM CUPTI_ACTIVITY_KIND_MEMSET
+                )
+            """ for table in API_TABLES if table in tables]
+        db.execute("CREATE TABLE RequestAPI AS " + " UNION ".join(links))
     db.execute("DETACH DATABASE raw")
 
 
@@ -171,8 +187,9 @@ def activities(db: sqlite3.Connection) -> tuple[list[dict], list[dict], list[dic
         FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName = s.id ORDER BY k.start
     """)]
     moves = [dict(row) for row in db.execute("""
-        SELECT start, end, deviceId AS device, copyKind AS kind, bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY
-        UNION ALL SELECT start, end, deviceId, -1, bytes FROM CUPTI_ACTIVITY_KIND_MEMSET ORDER BY start
+        SELECT start, end, deviceId AS device, copyKind AS kind, bytes, correlationId AS correlation
+        FROM CUPTI_ACTIVITY_KIND_MEMCPY
+        UNION ALL SELECT start, end, deviceId, -1, bytes, correlationId FROM CUPTI_ACTIVITY_KIND_MEMSET ORDER BY start
     """)]
     return api, kernels, moves
 
@@ -288,9 +305,63 @@ def host_costs(text: str, row: dict) -> None:
     )
 
 
-def analyze(db: sqlite3.Connection, text: str) -> tuple[list[dict], list[dict], list[dict]]:
+def preparation(text, rows, ranges):
+    """Charge argument binding separately, then combine it with the corresponding invocation duration."""
+    records = re.findall(r"^replay_cost (\w+) (.*)$", text, re.MULTILINE)
+    if not records:
+        return
+    mode = rows[0]["mode"]
+    if len(records) != 1 or records[0][0] != mode or mode == "native":
+        raise ValueError("unexpected replay costs")
+    costs = json.loads(records[0][1])
+    policy = "uncaptured" if rows[0]["request"] == "control" else (
+        "segmented" if mode in ("triton", "cutile") else "eligible"
+    )
+    flags = "--xla_gpu_enable_command_buffer="
+    if policy != "uncaptured":
+        flags += ("FUSION,CUSTOM_CALL" if mode == "mosaic" else "FUSION") + " --xla_gpu_graph_min_graph_size=1"
+    if not isinstance(costs, dict) or costs.get("policy") != policy or costs.get("flags") != flags:
+        raise ValueError("inconsistent replay policy")
+    for field in ("compile_ns", "placement_ns", "drain_ns", "retained_bytes"):
+        if type(costs.get(field)) is not int or costs[field] < 0:
+            raise ValueError(f"invalid replay {field}")
+    if costs["drain_ns"] != rows[-1]["drain_ns"] or costs["retained_bytes"] != rows[-1]["retained_bytes"]:
+        raise ValueError("inconsistent replay retention or drain")
+    arguments = costs.get("argument_ns")
+    if (not isinstance(arguments, list) or len(arguments) != sum(p.calls for p in ranges)
+            or any(type(t) is not int or t < 0 for t in arguments)):
+        raise ValueError("invalid replay argument timings")
+    for row in rows:
+        row.update(policy=policy, flags=flags, compile_ns=costs["compile_ns"], placement_ns=costs["placement_ns"],
+                   argument_ns=None,
+                   invocation_ns=None, bound_p50_ns=None, bound_p95_ns=None, bound_p99_ns=None)
+    for row, phase, key in zip(rows[1:], ranges, ("first_ns", "warmup_ns", "steady_ns"), strict=True):
+        if costs.get(key) != phase.samples:
+            raise ValueError(f"inconsistent replay {key}")
+        bind, arguments = arguments[:phase.calls], arguments[phase.calls:]
+        bound = sorted(a + t for a, t in zip(bind, phase.samples))
+        row.update(argument_ns=sum(bind), invocation_ns=sum(phase.samples))
+        for rank in (50, 95, 99):
+            row[f"bound_p{rank}_ns"] = bound[(rank * len(bound) - 1) // 100]
+
+
+def analyze(db: sqlite3.Connection | None, text: str) -> tuple[list[dict], list[dict], list[dict]]:
     """Associate activities with readback windows, preserving setup and destruction outside the windows."""
     mode, request, ranges = phases(text)
+    if db is None:
+        if not ranges:
+            raise ValueError("expected a completed unprofiled replay trial")
+        rows = []
+        for phase in [None, *ranges]:
+            times = sorted(phase.samples) if phase else []
+            row = dict(mode=mode, request=request, phase=phase.name if phase else "process", observed="unprofiled",
+                       calls=phase.calls if phase else None, samples=len(times),
+                       host_p50_ns=median(times) if times else None,
+                       host_p95_ns=times[-1 - len(times) // 20] if times else None)
+            host_costs(text, row)
+            rows.append(row)
+        preparation(text, rows, ranges)
+        return rows, [], []
     api, kernels, moves = activities(db)
     kinds = dict(htod=1, dtoh=2, dtod=8, memset=-1)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='ENUM_CUDA_MEMCPY_OPER'").fetchone():
@@ -340,6 +411,7 @@ def analyze(db: sqlite3.Connection, text: str) -> tuple[list[dict], list[dict], 
         row = summarize(mode, request, phase, calls, launches, copies, kinds, upper - lower)
         host_costs(text, row)
         rows.append(row)
+    preparation(text, rows, ranges)
     return rows, api, kernels
 
 
@@ -355,11 +427,16 @@ def main() -> None:
     """Summarize one process and optionally retain its reduced trace and activity records."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--trace", type=Path, required=True, help="matching Nsight Systems SQLite export")
+    parser.add_argument("--trace", type=Path, help="matching Nsight Systems SQLite export")
     parser.add_argument("--export", type=Path, help="save only the tables and columns used for analysis")
     parser.add_argument("--kernels", type=Path, help="write per-kernel graph node IDs and launch order")
     parser.add_argument("--api", type=Path, help="write graph and allocation calls including failure codes")
     args = parser.parse_args()
+    if not args.trace:
+        if args.api or args.kernels or args.export:
+            parser.error("--api, --kernels and --export require --trace")
+        write_csv(sys.stdout, analyze(None, args.log.read_text())[0])
+        return
     with closing(sqlite3.connect(":memory:", uri=True)) as db:
         extract(db, args.trace)
         if args.export:

@@ -335,37 +335,39 @@ An execution error ends the search without retrying a write. A numerical mismatc
 [arrays]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/mod.rs
 [cache-keys]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/keys.rs
 [compilation]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/mod.rs
-[core-example]: https://crates.io/crates/ryft-core#example
+[core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [core-programs]: https://docs.rs/crate/ryft-core/latest/source/src/programs/mod.rs
 [cuda-xla]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mod.rs
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [devices]: https://docs.rs/crate/ryft-xla/latest/source/src/devices.rs
-[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [dispatcher]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/functions.rs
 [example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
-[kernel-definition]: https://crates.io/crates/ryft-macros#choosing-what-to-specialize
-[kernel-example]: https://crates.io/crates/ryft-kernels#example
+[kernel-definition]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#choosing-what-to-specialize
+[kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/projections.rs
 [kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
-[mlir-example]: https://crates.io/crates/ryft-mlir#example
+[mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
-[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [placement]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/placement.rs
 [platforms]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/platforms.rs
 [rocm-xla]: https://docs.rs/crate/ryft-rocm/latest/source/src/xla.rs
 [runtimes]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/runtimes.rs
-[ryft]: https://crates.io/crates/ryft
-[ryft-core]: https://crates.io/crates/ryft-core
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
-[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
 [selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_selection.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
-[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

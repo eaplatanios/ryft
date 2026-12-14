@@ -16,9 +16,9 @@
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
 
 `ryft-experiments` puts the pieces of Ryft together into runnable experiments. It combines the models of
-[`ryft-models`](../ryft-models) and the optimizers of [`ryft-optimizers`](../ryft-optimizers) with the XLA backend of
-[`ryft-xla`](../ryft-xla) to compile and run training and decode steps on the selected PJRT plugin, and saves
-and loads training state with [`ryft-checkpoints`](../ryft-checkpoints).
+[`ryft-models`][ryft-models] and the optimizers of [`ryft-optimizers`][ryft-optimizers] with the XLA backend of
+[`ryft-xla`][ryft-xla] to compile and run training and decode steps on the selected PJRT plugin, and saves
+and loads training state with [`ryft-checkpoints`][ryft-checkpoints].
 
 These features change what it includes:
 
@@ -58,7 +58,7 @@ use a device trace to measure kernel execution and launch gaps. The warmup and f
 the measured calls in the trace. Both downloads transfer `final_logits_bytes` bytes.
 
 Pass `--configuration <config.json> --checkpoint <file.safetensors>` for a custom decoder. For the pinned
-[Inkling 2 Mini release](../ryft-models), pass `--mini <directory>`. The binary verifies the release configuration
+[Inkling 2 Mini release][ryft-models], pass `--mini <directory>`. The binary verifies the release configuration
 and file digest, then streams one leaf at a time. The floating projector rounds its expert weights to the
 compute type before contraction. This experiment performs that conversion during upload and retains the other
 parameters in `f32`. Use `--estimate-only` to check weight and cache storage without opening the checkpoint or
@@ -168,6 +168,11 @@ run. In a fresh process on the same device and software stack, replace that flag
 `--xla_gpu_load_autotune_results_from=/absolute/path/to/profile.textproto` and
 `--xla_gpu_require_complete_aot_autotune_results=true`. Use a separate file for each workload. Keep
 command buffers disabled in both processes. A failed equality check disqualifies that profile.
+
+[ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
+[ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md
+[ryft-optimizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 
 #### License
 

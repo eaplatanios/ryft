@@ -1,4 +1,4 @@
-//! Read back a kernel result through a single owned PJRT transfer. The enclosing submission joins this copy
+//! Read back each kernel result through one owned PJRT transfer. The enclosing submission joins this copy
 //! with its producer, including on cancellation. A shard copy alone cannot report every producer failure.
 
 use std::sync::Arc;
@@ -24,11 +24,19 @@ pub(super) fn readback_with_layout(
     bytes: Vec<u8>,
     direct: bool,
 ) -> Execution<(Vec<Value>, Readback, bool), Error> {
-    let (event, raw) = match copy(&values, bytes, direct) {
+    let (event, raw) = match copy(&values, bytes, 2, direct) {
         Ok(event) => event,
         Err(error) => return Execution::ready(Err(error)),
     };
     transfer(event).and_then(|readback| Ok((values, readback, raw)))
+}
+
+/// Copy a single live row. The caller keeps the dense assembly and inactive zeros on the host.
+pub(super) fn readback_row(value: &Value, bytes: Vec<u8>) -> Execution<Readback, Error> {
+    match copy(std::slice::from_ref(value), bytes, 1, false) {
+        Ok((event, _)) => transfer(event),
+        Err(error) => Execution::ready(Err(error)),
+    }
 }
 
 /// A failed readiness query cannot establish completion. Retain the event for a subsequent wait.
@@ -42,21 +50,22 @@ pub(super) fn transfer(event: Event<Vec<u8>>) -> Execution<Readback, Error> {
 }
 
 /// A single local shard must cover the entire result. Request row-major bytes independently of its layout.
-fn copy(values: &[Value], bytes: Vec<u8>, direct: bool) -> Result<(Event<Vec<u8>>, bool), Error> {
+fn copy(values: &[Value], bytes: Vec<u8>, rows: usize, direct: bool) -> Result<(Event<Vec<u8>>, bool), Error> {
     let Some(Value::Array(attention)) = values.last() else {
         return Err(TypeError::invalid("expected an attention array as the last page result").into());
     };
-    if attention.data_type() != DataType::BF16 || attention.shape().as_slice() != [2, 32, 128] {
-        return Err(TypeError::invalid("expected a `bf16[2, 32, 128]` attention result").into());
+    if attention.data_type() != DataType::BF16 || attention.shape().as_slice() != [rows, 32, 128] {
+        return Err(TypeError::invalid(format!("expected a `bf16[{rows}, 32, 128]` attention result")).into());
     }
-    if bytes.len() != BYTE_COUNT {
-        return Err(TypeError::invalid(format!("expected {BYTE_COUNT} attention readback bytes")).into());
+    let expected = rows * BYTE_COUNT / 2;
+    if bytes.len() != expected {
+        return Err(TypeError::invalid(format!("expected {expected} attention readback bytes")).into());
     }
     let [shard] = attention.shards() else {
         return Err(TypeError::invalid("expected one attention shard").into());
     };
     let buffer = shard.buffer().ok_or_else(|| TypeError::invalid("expected a local attention buffer"))?;
-    if buffer.dimensions()? != [2, 32, 128] || !buffer.dynamic_dimensions()?.is_empty() {
+    if buffer.dimensions()? != [rows as u64, 32, 128] || !buffer.dynamic_dimensions()?.is_empty() {
         return Err(TypeError::invalid("expected one full static attention buffer").into());
     }
     let layout = Layout::dense_major_to_minor(3);
@@ -81,7 +90,7 @@ mod tests {
 
     use crate::tests::test_for_each_platform;
 
-    use super::{BYTE_COUNT, readback, readback_with_layout, transfer};
+    use super::{BYTE_COUNT, readback, readback_row, readback_with_layout, transfer};
 
     #[test]
     fn test_readback() {
@@ -105,6 +114,25 @@ mod tests {
                 assert_eq!(bytes.as_ptr(), destination);
                 assert_eq!(bytes, expected);
             }
+        });
+    }
+
+    #[test]
+    fn test_readback_row() {
+        test_for_each_platform!(|_plugin, client, _platform| {
+            let session = Session::builder().client(client).build().unwrap();
+            let expected = (0..4096u16).flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
+            let r#type = ArrayType::new_static(DataType::BF16, [1, 32, 128]);
+            let row = Value::Array(Array::from_host_buffer(&session, r#type, None, None, &expected).unwrap());
+            assert_eq!(
+                readback_row(&row, vec![0; BYTE_COUNT]).r#await().err(),
+                Some(Error::from(TypeError::invalid("expected 8192 attention readback bytes"))),
+            );
+            let bytes = vec![0; BYTE_COUNT / 2];
+            let destination = bytes.as_ptr();
+            let result = readback_row(&row, bytes).r#await().unwrap().into_buffer().unwrap();
+            assert_eq!(result.as_ptr(), destination);
+            assert_eq!(result, expected);
         });
     }
 

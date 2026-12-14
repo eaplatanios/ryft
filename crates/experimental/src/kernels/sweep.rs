@@ -7,8 +7,7 @@
 use pretty_assertions::assert_eq;
 use ryft_core::Typed;
 
-use super::attention::fused_paged_decode;
-use super::megakernel::schedules;
+use super::megakernel::{fused, schedules};
 use super::qualification::{Case, Sample, compare_attention, decoder};
 use super::workloads::{Pattern, Workload};
 
@@ -31,16 +30,7 @@ pub(super) fn label(shape: Workload) -> String {
 
 /// Builds a one-worker-per-group control and four split implementations with the same page arithmetic.
 fn implementations(sample: &Sample, single: &Sample) -> [Case; 5] {
-    let [query, keys, values, table, lengths] = &single.inputs[..] else { unreachable!() };
-    let definition = fused_paged_decode::definition(
-        &query.r#type(),
-        &keys.r#type(),
-        &values.r#type(),
-        &table.r#type(),
-        &lengths.r#type(),
-    )
-    .unwrap();
-    let single = Case::new("single", definition, single.inputs.clone(), single.expected[3].clone());
+    let (single, _) = fused("single", std::slice::from_ref(single));
     let guarded = decoder::<0>("guarded", vec![sample.clone()]);
     let [bounded, sequential, fused] = schedules(decoder::<1>("bounded", vec![sample.clone()]));
     [single, guarded, bounded, sequential, fused]
@@ -180,10 +170,10 @@ mod device {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, Typed};
-    use ryft_kernels::{KernelCallContext, KernelSchedule};
+    use ryft_kernels::KernelSchedule;
 
-    use super::super::attention_xla;
     use super::super::execution::{Backend, DeviceRunner, Program, run};
+    use super::super::{attention_xla, megakernel};
     use super::{Case, Pattern, SHAPES, Sample, Workload, compare_attention, implementations, label, orders};
 
     /// A reloaded program returning only the final normalized values.
@@ -298,14 +288,7 @@ mod device {
                     continue;
                 }
                 let program = runner
-                    .compile_program(&name, case, Some(binding), |inputs| {
-                        let context = inputs[0].context();
-                        let outputs = context.call_kernel(&case.definition, &inputs)?;
-                        match &case.merge {
-                            Some(merge) => context.call_kernel(merge, &outputs),
-                            None => Ok(outputs),
-                        }
-                    })
+                    .compile_program(&name, case, Some(binding), |inputs| megakernel::decode(case, inputs))
                     .unwrap_or_else(|error| panic!("{backend:?} {shape} {name} compilation failed, {error}"));
                 programs.push(Candidate {
                     name,

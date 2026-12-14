@@ -65,13 +65,13 @@ The admission probes verify and serialize Mosaic GPU modules. They deliberately 
 test cuTile lowering without running the assembler. On CPU archives a missing Triton target is reported after
 module verification. A missing TritonGPU barrier prevents lowering `extract_negatives` altogether. These probes
 cover 18 original definitions and eight additional source cases on each adapter. Keep the reported stages
-separate when [recording results](../ryft-kernels/README.md#gpu-adapter-results).
+separate when [checking GPU results](#checking-gpu-results).
 
 ### Checking GPU Results
 
 Use a CUDA 13 build of the native archive with a matching plugin and set `RYFT_CUTILE_TILEIRAS` to the real
-[assembler](../ryft-cuda/README.md#installation-and-identity). Set the environment variable for the adapter you
-want to exercise. For example, run the Triton tests with the following command.
+[assembler][tileiras]. Set the environment variable for the adapter you want to exercise. For example, run the
+Triton tests with the following command.
 
 ```sh
 RYFT_PJRT_RUN_TRITON_KERNELS=1 timeout 600 cargo test -p ryft-experimental --lib \
@@ -109,9 +109,9 @@ the update test.
 The attention fixture uses BF16 queries of shape `[1, 32, 128]`, keys and values of shape `[8, 3, 16, 128]`, a U32
 page table of shape `[1, 2, 2]` and lengths of shape `[1, 2]`. The relative error limits are 0.00002 for F32 and
 0.0078125 for BF16. Zero and `f32::MIN` must match exactly. Additional runs vary the loop form and page size.
-Count a call to the executable separately from the individual kernels it launches. The
-[numerical results](../ryft-kernels/README.md#numerical-results) report the largest observed absolute error
-for each output across the 37 attention calls per adapter on the DGX Spark.
+Count a call to the executable separately from the individual kernels it launches. On the DGX Spark, the
+[attention check](src/kernels/qualification.rs) reported the largest absolute error for each output across
+37 attention calls per adapter.
 
 A separate set of variations checks observable predicate effects, `argmax` on the first axis and a singleton
 axis, interior and nested batch axes, copies from a shared input, updates to two independent caches and attention
@@ -194,9 +194,9 @@ previously allocated pools. It cannot be attributed exclusively to one kernel.
   Pallas report serialized executable and temporary bytes. Missing metrics are left blank.
 - The separate [Triton autotuning](https://triton-lang.org/main/python-api/generated/triton.autotune.html)
   run keys the two launch configurations by product dimensions. It checks both shapes twice. The timed
-  comparison explicitly enumerates both configurations so
-  each has identical checks and a held-out series. Ryft's selection API also compares different definitions
-  and multi-launch regions and validates their output and state contracts.
+  comparison enumerates both configurations so each has identical checks and a held-out series. Ryft's
+  selection API also compares different definitions and multi-launch regions and validates their output
+  and state contracts.
 
 ### Checking finite tile pipelines
 
@@ -248,8 +248,7 @@ and the whole call. Execution includes host dispatch and waiting for all results
 The whole call includes fresh buffer allocation and transfers. Output comparisons and checks on the original
 inputs happen outside the measured intervals. The runner separately times staging, lowering, compilation and the
 combined serialization and reload step. The lowest observed median refers to synchronized execution for these
-inputs on this device. The [DGX Spark comparison](../ryft-kernels/README.md#comparing-schedules) reports the
-observed ranges for both attention loops.
+inputs on this device. The DGX Spark comparison reported the observed ranges for both attention loops.
 
 ### Comparing Single-GPU Decode Regions
 
@@ -433,7 +432,7 @@ and reports compiled memory and cumulative allocator counters. Address reuse alo
 copies. The [page ledger](src/kernels/leases.rs) drains cancelled work and quarantines uncertain generations.
 Dropping the only donated results retires the allocation. Overlapping submissions use separate KV allocations.
 
-The [Inkling 2 benchmark](../ryft-experiments/README.md) measures the corresponding dense cache update
+The [Inkling 2 benchmark][inkling] measures the corresponding dense cache update
 inside a complete decoder step. It keeps immutable prefixes for timing and does not use this paged pool.
 
 See the [megakernel plan](../../plan-megakernels.md) for the measured envelope, limitations and next experiments.
@@ -631,6 +630,36 @@ thread and callback when possible. PJRT can issue copies on a different thread. 
 tick, the analyzer uses clock bounds, dependencies and copy counts to enumerate possible owners. It counts
 a copy as inferred only when every feasible assignment agrees. Unattributed work stays in the window total.
 
+### Sharing a submission across requests
+
+The [submission test](src/kernels/pages.rs) uses four new streams with the same arrival and cancellation
+schedule. It compares four inline calls, four workers and one invocation for all four requests. Each tick
+already has four independent requests with the same active rows and weight generation. The group has
+no admission delay. It uses one upload, the same explicit calls per active row, a single dense readback
+unless cancelled and separate page updates. Each field starts at a multiple of 256 bytes for Mosaic.
+This adds 720 bytes to the packet. Validation checks page contents and addresses, speculative results,
+generation retirement and exact agreement across policies before timing delivery.
+
+Build the release test binary as above, set `test_binary` to its path and run both orders.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1
+for order in forward reverse; do
+  RYFT_KERNEL_SUBMISSION=$order timeout 600 "$test_binary" --exact kernels::overlap::test_submission_on_cuda \
+    --nocapture --test-threads=1 > "submission-$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_submission.py "submission-$order.log" > "submission-$order.csv"
+done
+```
+
+Repeat with fixed CPU placement. On the Spark, put `taskset -c 5-9,15-19` before `"$test_binary"`.
+Use the [profiling command](#dispatching-short-kernels-concurrently) in a separate run with
+`RYFT_KERNEL_SUBMISSION=forward` and the test name above. Pass `--trace submission.sqlite --export reduced.sqlite`
+to the [analyzer](tools/megakernel_submission.py) for that run. Check launch and transfer counts. Keep its
+timings separate from the unprofiled results. The submission timer covers page binding and dispatch, ending
+before the dependent copy. The per-request figure divides the median invocation time by the number of
+requests in it. Worker submissions can overlap. Compare whole-request latency and throughput independently.
+
 ### Checking graph replay
 
 The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,
@@ -658,7 +687,7 @@ python3 crates/experimental/tools/megakernel_replay.py replay.log --trace replay
 Repeat without the profiler to time completion. The [analyzer](tools/megakernel_replay.py) uses readback
 markers and associates CUDA graph launches with actual kernel nodes. Check the `observed` and `order` fields.
 Uppercase letters mean graph nodes and lowercase letters mean ordinary launches. The letters X and R denote XLA
-and explicit Ryft kernels, respectively. Use the same analyzer on the [direct CUDA test](../ryft-cuda/README.md).
+and explicit Ryft kernels, respectively. Use the same analyzer on the [direct CUDA test][cuda-test].
 That test owns private modules and fixed bindings. It does not enable capture in either PJRT launcher.
 
 For physical traffic on an authorized device, first produce `kernels.csv` for the **uncaptured** control.
@@ -774,3 +803,8 @@ standalone assertions before launching a compiler process because the device can
 Verify the conversion and precision checks with
 `cargo test -p ryft-experimental --features cutile kernels::cutile::test_checked_dimension_admission -- --exact` and
 `cargo test -p ryft-experimental --features cutile kernels::cutile::test_highest_precision_admission -- --exact`.
+
+[cuda-test]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#verification
+[inkling]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step
+[tileiras]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#installation-and-identity

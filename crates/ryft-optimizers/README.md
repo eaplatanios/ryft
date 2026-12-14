@@ -46,7 +46,7 @@ for _ in 0..200 {
 }
 ```
 
-[ryft-core]: https://crates.io/crates/ryft-core
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 
 #### License
 

@@ -23,8 +23,8 @@ This crate depends on `ryft-core` and [`ryft-checkpoints`][ryft-checkpoints] onl
 XLA, PJRT, or accelerator dependency, so its models run on any backend whose values implement the array capabilities
 of `ryft-core`.
 
-[ryft-checkpoints]: https://crates.io/crates/ryft-checkpoints
-[ryft-core]: https://crates.io/crates/ryft-core
+[ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 
 #### License
 

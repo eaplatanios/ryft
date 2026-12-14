@@ -529,6 +529,56 @@ fn test_adapter_admission() {
     eprintln!("{lowered}/24 additional verified lowerings for CUDA compute capability 12.1");
 }
 
+/// Execute exactly the definitions in the lowering matrix, including every inout result. Small integers
+/// keep the sums exact across reduction orders. The exponential fixture emits only zero and one.
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+#[test]
+fn test_matrix_on_cuda() {
+    use super::execution::{Backend, run};
+
+    if std::env::var("RYFT_KERNEL_MATRIX").as_deref() != Ok("1") {
+        return;
+    }
+    let mut launched = false;
+    for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
+        run(backend, |runner| {
+            let mut count = 0;
+            for (name, definition) in super::macro_definitions() {
+                let inputs = definition
+                    .operation()
+                    .input_types()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, ty)| {
+                        let ArrayIrType::Array(ty) = ty else { unreachable!() };
+                        assert_eq!(ty.data_type(), DataType::F32);
+                        let values = (0..ty.element_count().unwrap().unwrap())
+                            .map(|i| match name {
+                                "nonpositive_exp_sum" => (i % 3) as f32,
+                                _ => ((i * 7 + index * 11) % 23) as f32 - 11.0,
+                            })
+                            .collect::<Vec<_>>();
+                        Array::from_elements(ty, &values).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let expected = definition.interpret(inputs.clone(), 1024).unwrap();
+                let case = Case { name, definition, merge: None, samples: vec![Sample { inputs, expected }] };
+                let binding = runner.binding(&case, ryft_kernels::KernelSchedule::default(), false).unwrap();
+                let program =
+                    runner.compile(&case, binding).unwrap_or_else(|error| panic!("{backend:?} {name} {error}"));
+                for _ in 0..2 {
+                    program.execute(&case, &case.samples[0]);
+                }
+                count += 1;
+                eprintln!("matrix {backend:?} {name} reloaded and executed twice");
+            }
+            assert_eq!(count, 18);
+            launched = true;
+        });
+    }
+    assert!(launched, "enable a CUDA adapter to qualify the matrix");
+}
+
 /// Runs the three source-equivalent cases through one reloaded executable per adapter. The cache is local
 /// to this device and test. It includes compiler configuration and both semantic keys.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]

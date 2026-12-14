@@ -1,5 +1,6 @@
 """Check CUDA graph evidence independently of the replay mode requested by the test driver."""
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -106,6 +107,54 @@ class ReplayTest(unittest.TestCase):
             self.assertNotIn("virtualAddress", copy_fields)
             self.assertEqual(len(activities(db)[0]), 82)
             self.assertEqual(analyze(db, text)[0][-1]["verified_launches"], 32)
+
+    def test_extract_submission_threads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "trace.sqlite"
+            with closing(sqlite3.connect(path)) as source:
+                fixture(source)
+                source.execute("UPDATE CUPTI_ACTIVITY_KIND_RUNTIME SET globalTid=0x34000029")
+                source.commit()
+            for name in ("reduced", "reread"):
+                with closing(sqlite3.connect(":memory:", uri=True)) as db:
+                    extract(db, path, requests=True)
+                    links = list(db.execute("SELECT correlation,tid FROM RequestAPI ORDER BY start"))
+                    self.assertEqual(len(links), 40)
+                    self.assertEqual(links[0], (10, 41))
+                    self.assertEqual(links[-1], (127, 41))
+                    path = Path(temporary) / name
+                    path.write_bytes(db.serialize())
+
+    def test_preparation(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            text = fixture(db) + "\nreplay_retained triton measured 256 bytes 16 addresses\nreplay_drain_ns triton 7"
+            first = list(range(100, 104))
+            flags = "--xla_gpu_enable_command_buffer=FUSION --xla_gpu_graph_min_graph_size=1"
+            costs = dict(policy="segmented", flags=flags, compile_ns=200, placement_ns=50,
+                         argument_ns=list(range(40)), first_ns=first, warmup_ns=first,
+                         steady_ns=list(range(100, 132)), drain_ns=7, retained_bytes=256)
+            log = text + "\nreplay_cost triton " + json.dumps(costs)
+            profiled = analyze(db, log)[0]
+            host = analyze(None, log)[0]
+        self.assertEqual([r["observed"] for r in host], ["unprofiled"] * 4)
+        self.assertEqual(profiled[-1]["observed"], "segmented")
+        for rows in (host, profiled):
+            self.assertEqual(rows[0]["compile_ns"], 200)
+            self.assertEqual(rows[0]["placement_ns"], 50)
+            self.assertEqual(rows[1]["argument_ns"], 6)
+            self.assertEqual(rows[2]["argument_ns"], 22)
+            self.assertEqual(rows[-1]["argument_ns"], sum(range(8, 40)))
+            self.assertEqual([rows[-1][f"bound_p{p}_ns"] for p in (50, 95, 99)], [138, 168, 170])
+        for field, change, error in [
+            ("compile_ns", -1, "invalid replay compile_ns"),
+            ("flags", "--xla_gpu_enable_command_buffer=", "inconsistent replay policy"),
+            ("policy", "uncaptured", "inconsistent replay policy"),
+            ("argument_ns", [1] * 39, "argument timings"),
+            ("drain_ns", 3, "retention or drain"),
+            ("steady_ns", [3] * 32, "inconsistent replay steady_ns"),
+        ]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                analyze(None, text + "\nreplay_cost triton " + json.dumps({**costs, field: change}))
 
     def test_analyze(self):
         with closing(sqlite3.connect(":memory:")) as db:

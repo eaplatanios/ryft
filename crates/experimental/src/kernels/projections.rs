@@ -200,9 +200,9 @@ mod device {
     use ryft_core::{Array, Typed};
     use ryft_kernels::{KernelCallContext, KernelSchedule};
 
-    use super::super::attention_xla;
     use super::super::execution::{Backend, DeviceRunner, Program, run};
     use super::super::sweep::{label, orders};
+    use super::super::{attention_xla, megakernel};
     use super::{Pattern, SHAPES, Workload, compare_attention, decoder, definitions, reference, schedules, weights};
 
     /// One complete attention and output projection, including any partials and their consumer.
@@ -234,11 +234,7 @@ mod device {
             let program = runner
                 .compile_inputs(case.name, inputs.clone(), Some(binding), None, |mut inputs| {
                     let weights = inputs.pop().unwrap();
-                    let context = inputs[0].context();
-                    let mut outputs = context.call_kernel(&case.definition, &inputs)?;
-                    if let Some(merge) = &case.merge {
-                        outputs = context.call_kernel(merge, &outputs)?;
-                    }
+                    let mut outputs = megakernel::decode(&case, inputs)?;
                     outputs.push(weights);
                     attention_xla::project(outputs)
                 })

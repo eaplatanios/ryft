@@ -19,7 +19,7 @@ NVIDIA artifacts use the existing `ryft-cuda` launcher; AMD artifacts use the co
 
 ## Supported contract
 
-The table records earlier compiler and hardware qualification. The [GPU adapter results][results] distinguish
+The table records earlier compiler and hardware qualification. The [GPU adapter checks][results] distinguish
 verification of the generated IR from native compilation and numerical execution for the portable kernel suite.
 ROCm compilation depends on [which targets the archive supports](#verification-and-examples).
 
@@ -182,7 +182,7 @@ and six native ownership tests. `cargo test -p ryft-rocm --lib` checks actual HS
 failures. These compiler and ownership checks do not establish AMD hardware execution correctness.
 
 The following tests exercise native compilation on Linux without an AMD device. They require a GPU archive with
-ROCm compilation available. With the CUDA 13 archive used for the [DGX Spark run][results], both tests produced
+ROCm compilation available. With the CUDA 13 archive used for the DGX Spark run, both tests produced
 `gfx942` artifacts for kernels that exercise scratch, arithmetic and memory ordering.
 
 ```sh
@@ -205,8 +205,10 @@ The separate `kernels::tuning::test_triton_on_cuda` test uses the existing tuner
 stages and completed numerical samples. Its timings include host readback and cannot rank different backends.
 
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
-[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
-[loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
-[results]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
-[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
-[xla-sys-triton]: https://crates.io/crates/ryft-xla-sys#native-triton-compiler
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
+[loop]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
+[results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
+[xla-sys-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#native-triton-compiler

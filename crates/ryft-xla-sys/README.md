@@ -382,27 +382,27 @@ gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref "$branch" 
 [lib]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/lib.rs
 [manifest]: https://docs.rs/crate/ryft-xla-sys/latest/source/Cargo.toml.orig
 [mlir-context]: https://docs.rs/crate/ryft-mlir/latest/source/src/context.rs
-[mlir-example]: https://crates.io/crates/ryft-mlir#example
+[mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [mlir-stablehlo]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/mod.rs
 [mosaic-gpu]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/mlir/dialects/mosaic/gpu.rs
 [patches]: https://docs.rs/crate/ryft-xla-sys/latest/source/patches/
 [pjrt-distributed]: https://docs.rs/crate/ryft-pjrt/latest/source/src/distributed.rs
-[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [pjrt-extensions]: https://docs.rs/crate/ryft-pjrt/latest/source/src/extensions/
 [pjrt-lib]: https://docs.rs/crate/ryft-pjrt/latest/source/src/lib.rs
 [pjrt-plugins]: https://docs.rs/crate/ryft-pjrt/latest/source/src/plugins.rs
-[pjrt-plugins-example]: https://crates.io/crates/ryft-pjrt#using-another-plugin
+[pjrt-plugins-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#using-another-plugin
 [pjrt-source]: https://docs.rs/crate/ryft-pjrt/latest/source/src/
 [protos]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/protos.rs
-[ryft]: https://crates.io/crates/ryft
-[ryft-mlir]: https://crates.io/crates/ryft-mlir
-[ryft-pjrt]: https://crates.io/crates/ryft-pjrt
-[ryft-xla]: https://crates.io/crates/ryft-xla
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
+[ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [symbol-tests]: https://docs.rs/crate/ryft-xla-sys/latest/source/tests/symbol_contract_test.py
 [triton]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/triton.rs
 [triton-compiler]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/c%2B%2B/triton_compiler.h
 [xla-cache-keys]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/keys.rs
-[xla-example]: https://crates.io/crates/ryft-xla#example
+[xla-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#example
 
 #### License
 

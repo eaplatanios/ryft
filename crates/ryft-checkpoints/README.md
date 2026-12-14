@@ -112,8 +112,8 @@ leaves in an `Importer`. Checkpoints that are not tied to training steps are sav
 parameters.
 
 [hugging-face]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-checkpoints/examples/hugging_face.rs
-[ryft-core]: https://crates.io/crates/ryft-core
-[ryft-xla]: https://crates.io/crates/ryft-xla
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 
 #### License
 

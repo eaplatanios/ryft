@@ -364,10 +364,21 @@ pub(super) fn profile(
     inputs: &[DeviceArray],
     outputs: &[DeviceArray],
 ) -> KernelProfile {
+    attention_profile(runner, name, inputs, outputs, 1)
+}
+
+/// The direct row control exposes a distinct attention array for every active row.
+pub(super) fn attention_profile(
+    runner: &DeviceRunner,
+    name: impl Into<String>,
+    inputs: &[DeviceArray],
+    outputs: &[DeviceArray],
+    attention_results: usize,
+) -> KernelProfile {
     let target = target(runner, &inputs[0]);
     let mut policies = vec![KernelNumerics::Exact; outputs.len()];
     let tolerance = Tolerance::new(0.0, f64::from(BF16_ATTENTION_RELATIVE_TOLERANCE), 0).unwrap();
-    *policies.last_mut().unwrap() = KernelNumerics::Approximate(tolerance);
+    policies[outputs.len() - attention_results..].fill(KernelNumerics::Approximate(tolerance));
     KernelProfile::new(name, target, KernelNumerics::PerOutput(policies.into()), types(inputs), types(outputs)).unwrap()
 }
 

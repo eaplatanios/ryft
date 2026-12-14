@@ -188,19 +188,29 @@ fn check_vector(key: usize, output: &[u8], answers: &[f32]) {
 #[test]
 fn test_overlap_on_cuda() {
     if let Ok(order) = env::var("RYFT_KERNEL_OVERLAP") {
-        compare(&order, false);
+        compare(&order, |runner, reverse| {
+            pages::independent(runner, reverse, false);
+            vectors(runner, reverse);
+        });
     }
 }
 
 #[test]
 fn test_short_on_cuda() {
     if let Ok(order) = env::var("RYFT_KERNEL_SHORT") {
-        compare(&order, true);
+        compare(&order, |runner, reverse| pages::independent(runner, reverse, true));
+    }
+}
+
+#[test]
+fn test_phase2_on_cuda() {
+    if let Ok(order) = env::var("RYFT_KERNEL_PHASE2") {
+        compare(&order, pages::phase2);
     }
 }
 
 /// Require each enabled adapter to launch the same workloads in one process.
-fn compare(order: &str, short: bool) {
+fn compare(order: &str, benchmark: impl Fn(&DeviceRunner, bool)) {
     let reverse = match order {
         "forward" => false,
         "reverse" => true,
@@ -210,10 +220,7 @@ fn compare(order: &str, short: bool) {
     let mut launched = false;
     for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
         run(backend, |runner| {
-            pages::independent(runner, reverse, short);
-            if !short {
-                vectors(runner, reverse);
-            }
+            benchmark(runner, reverse);
             launched = true;
         });
     }

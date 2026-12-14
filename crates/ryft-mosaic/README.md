@@ -82,7 +82,7 @@ verified MLIR, or compile it to obtain binary source and its exact hash. XLA exe
 through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla` feature enables together with the
 `GpuOperation` conversions for `ryft_xla` staging. In a Ryft checkout, `crates/experimental/src/kernels/mod.rs`
 contains shared vector, reduction, matrix multiplication and copy examples. The earlier
-[examples][experimental-kernels] cover vectors, reductions and products. The [GPU results][results] separate
+[examples][experimental-kernels] cover vectors, reductions and products. The [GPU checks][results] separate
 verified serialization from native compilation and device execution. An [unsupported operation][diagnostics] can
 identify the instruction and the source locations of enclosing inline helper calls.
 
@@ -181,11 +181,12 @@ describes the native runtime requirements. The upstream ABI remains experimental
 
 [authoring]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/authoring.rs
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
-[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [experimental-kernels]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
-[results]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
-[ryft-kernels]: https://crates.io/crates/ryft-kernels
-[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
+[results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
+[ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [tools]: https://docs.rs/crate/ryft-mosaic/latest/source/tools/README.md
-[xla-sys-mosaic]: https://crates.io/crates/ryft-xla-sys#mosaic-gpu-contract
+[xla-sys-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract

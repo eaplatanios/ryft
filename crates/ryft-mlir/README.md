@@ -160,15 +160,15 @@ operations again after a pass that can replace or remove them.
 [modules]: https://docs.rs/crate/ryft-mlir/latest/source/src/modules.rs
 [operations]: https://docs.rs/crate/ryft-mlir/latest/source/src/operations/operation.rs
 [pass-manager]: https://docs.rs/crate/ryft-mlir/latest/source/src/passes/pass_manager.rs
-[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [regions]: https://docs.rs/crate/ryft-mlir/latest/source/src/regions.rs
-[ryft]: https://crates.io/crates/ryft
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [stablehlo]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/
 [stablehlo-arithmetic]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/arithmetic.rs
 [stablehlo-dot]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/linear_algebra.rs
 [values]: https://docs.rs/crate/ryft-mlir/latest/source/src/values.rs
 [xla-lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

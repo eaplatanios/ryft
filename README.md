@@ -91,9 +91,9 @@ individual crates directly or add libraries for [models and training](#models-an
 - <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
     alt="" width="20" height="20" align="absmiddle">
   [`ryft-core`][ryft-core] provides CPU arrays, tracing, automatic differentiation, and batching.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-macros`][ryft-macros]
-  generates Rust code for parameter traversal, operation dispatch, and kernels.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-macros`][ryft-macros] generates Rust code for parameter traversal, operation dispatch, and kernels.
 
 ### Compilation and Execution
 
@@ -189,42 +189,43 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 **`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
 
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
-[core-example]: https://crates.io/crates/ryft-core#example
+[core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
-[experiments]: https://github.com/eaplatanios/ryft/tree/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/ryft-experiments
-[kernel-example]: https://crates.io/crates/ryft-kernels#example
-[kernel-grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
-[kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
-[kernel-inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
-[kernel-loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
+[experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
+[kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
+[kernel-grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
+[kernel-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
+[kernel-inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
+[kernel-loop]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
-[macros-parameters]: https://crates.io/crates/ryft-macros#parameters
+[macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
-[optimizer-example]: https://crates.io/crates/ryft-optimizers#example
+[optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
-[ryft-checkpoints]: https://crates.io/crates/ryft-checkpoints
-[ryft-core]: https://crates.io/crates/ryft-core
-[ryft-cuda]: https://crates.io/crates/ryft-cuda
-[ryft-kernels]: https://crates.io/crates/ryft-kernels
-[ryft-macros]: https://crates.io/crates/ryft-macros
-[ryft-mlir]: https://crates.io/crates/ryft-mlir
-[ryft-models]: https://crates.io/crates/ryft-models
-[ryft-mosaic]: https://crates.io/crates/ryft-mosaic
-[ryft-optimizers]: https://crates.io/crates/ryft-optimizers
-[ryft-pjrt]: https://crates.io/crates/ryft-pjrt
-[ryft-rocm]: https://crates.io/crates/ryft-rocm
-[ryft-triton]: https://crates.io/crates/ryft-triton
-[ryft-xla]: https://crates.io/crates/ryft-xla
-[ryft-xla-sys]: https://crates.io/crates/ryft-xla-sys
+[ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
+[ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md
+[ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[ryft-macros]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
+[ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
+[ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md
+[ryft-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
+[ryft-optimizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md
+[ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
+[ryft-rocm]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md
+[ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+[ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
-[xla-accelerators]: https://crates.io/crates/ryft-xla#running-on-an-accelerator
-[xla-example]: https://crates.io/crates/ryft-xla#example
+[xla-accelerators]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#running-on-an-accelerator
+[xla-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#example
 [xla-lowering-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/rules.rs
-[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

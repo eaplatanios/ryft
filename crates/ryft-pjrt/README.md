@@ -164,13 +164,13 @@ accept the call and report `Error::Unimplemented`.
 [events]: https://docs.rs/crate/ryft-pjrt/latest/source/src/events.rs
 [extensions]: https://docs.rs/crate/ryft-pjrt/latest/source/src/extensions/
 [memories]: https://docs.rs/crate/ryft-pjrt/latest/source/src/memories.rs
-[mlir-example]: https://crates.io/crates/ryft-mlir#example
+[mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [plugins]: https://docs.rs/crate/ryft-pjrt/latest/source/src/plugins.rs
 [programs]: https://docs.rs/crate/ryft-pjrt/latest/source/src/programs.rs
-[ryft]: https://crates.io/crates/ryft
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
-[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 
