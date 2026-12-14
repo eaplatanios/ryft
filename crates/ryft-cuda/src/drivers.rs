@@ -3,27 +3,29 @@
 //! [`CudaDriver`] validates a borrowed stream against the current context and loads a [`CudaLoadedKernel`] for the
 //! [launcher](crate::CudaKernelLauncher) or a [graph](crate::CudaKernelGraph). The launcher records one completion
 //! event per kernel and stream. A cache entry can retire once its host borrows end and all recorded events complete.
-//! If recording fails, explicit cleanup synchronizes the context before unloading. Graphs retain their own modules
-//! and wait on their capture stream instead.
+//! A stream that repeatedly snapshots ordered sections can reuse a private graph until its event retires.
+//! If recording fails, explicit cleanup synchronizes the context before unloading. Explicitly captured graphs
+//! retain their own modules and wait on their capture stream.
 
 // TODO(eaplatanios): Review this.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_void};
+use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::artifacts::CudaInputSnapshots;
+use crate::launches::CudaLaunchParameters;
 use crate::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi,
 };
 
 // TODO(eaplatanios): Review this module.
 
-/// Failure classification when unloading an idle module in its current context, distinguishing an uncertain
-/// `cuModuleUnload` call whose handle CUDA forbids using again from event cleanup failures paired with a confirmed
-/// `cuModuleUnload`.
+/// Failure classification when retiring an idle module and its stream resources in the owning context.
 #[derive(Debug)]
 pub(super) enum CudaUnloadError {
-    /// `cuModuleUnload` failed and driver ownership of the module handle is uncertain.
+    /// A graph may still reference the module or `cuModuleUnload` failed. Leave reclamation to context teardown.
     Uncertain(Error),
 
     /// Completion event destruction failed, while `cuModuleUnload` succeeded and released the module.
@@ -48,7 +50,7 @@ pub(super) struct CudaBatchUnloadOutcome {
     /// every module in the batch retained for a later retry.
     retained: bool,
 
-    /// Number of `cuModuleUnload` calls that failed with uncertain driver ownership.
+    /// Number of retired modules whose release the driver did not confirm.
     uncertain_unloads: u64,
 
     /// Combined error across context activation, event queries, synchronization, module unloads, and restoration.
@@ -66,7 +68,7 @@ impl CudaBatchUnloadOutcome {
         self.retained
     }
 
-    /// Returns the number of `cuModuleUnload` calls whose effect on device memory was uncertain.
+    /// Returns the number of retired modules whose release the driver did not confirm.
     pub(super) fn uncertain_unloads(&self) -> u64 {
         self.uncertain_unloads
     }
@@ -220,12 +222,12 @@ pub(super) trait CudaDriverApi: Send + Sync {
     ///
     /// The kernel signature must match the arguments behind `parameters`, and the stream and its context must remain
     /// live. The caller must retain argument storage through submission and device buffers through GPU completion.
-    unsafe fn launch_kernel(
+    unsafe fn launch(
         &self,
         kernel: &CudaLoadedKernel,
         dimensions: CudaKernelLaunchDimensions,
         stream: *mut ffi::CUstream_st,
-        parameters: *mut *mut c_void,
+        parameters: &mut CudaLaunchParameters<'_>,
     ) -> Result<(), Error>;
 
     /// Returns whether every stream has completed this module's submissions in its current context. A subsequent host
@@ -250,6 +252,25 @@ pub(super) trait CudaDriverApi: Send + Sync {
     /// use of those modules and exclude stream capture across `context` when `kernels` is non-empty. Submissions
     /// using unrelated modules may extend the synchronization wait but cannot reuse these private handles.
     unsafe fn unload_kernels(&self, context: CudaContext, kernels: &[&CudaLoadedKernel]) -> CudaBatchUnloadOutcome;
+}
+
+/// A driver failure whose diagnostics must wait until stream capture has ended.
+pub(super) struct SubmissionError {
+    /// CUDA entry point that returned the error.
+    operation: &'static str,
+
+    /// Nonzero driver result.
+    status: i32,
+
+    /// Whether any section of this launch might have written to the output.
+    submitted: bool,
+}
+
+impl SubmissionError {
+    /// Resolves the raw failure after submission or capture.
+    pub(super) fn into_error(self, api: &ffi::Api) -> Error {
+        api.validate_status(self.status, self.operation).unwrap_err()
+    }
 }
 
 /// Typed adapter for a retained CUDA Driver API table.
@@ -282,37 +303,217 @@ impl CudaDriver {
         Ok(stream_id)
     }
 
-    /// Submits exactly one prepared command. Leave diagnostics and completion tracking to the caller so the
-    /// same primitive can run between the beginning and end of stream capture without allocating an event.
+    /// Returns the allocation identity for ordinary device memory owned by this context. CUDA can
+    /// report zeroed attributes for an unrecognized address. Such bindings cannot use graph updates.
+    pub(super) fn allocation_id(
+        &self,
+        graph: &ffi::GraphApi,
+        owner: CudaContext,
+        address: u64,
+    ) -> Result<Option<u64>, Error> {
+        let mut context: *mut ffi::CUctx_st = ptr::null_mut();
+        let mut memory_type = 0u32;
+        let mut managed = 0u32;
+        let mut device = -1i32;
+        let mut id = 0u64;
+        let mut attributes = [
+            ffi::POINTER_ATTRIBUTE_CONTEXT,
+            ffi::POINTER_ATTRIBUTE_MEMORY_TYPE,
+            ffi::POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+            ffi::POINTER_ATTRIBUTE_BUFFER_ID,
+            ffi::POINTER_ATTRIBUTE_IS_MANAGED,
+        ];
+        let mut outputs = [
+            ptr::from_mut(&mut context).cast::<c_void>(),
+            ptr::from_mut(&mut memory_type).cast(),
+            ptr::from_mut(&mut device).cast(),
+            ptr::from_mut(&mut id).cast(),
+            ptr::from_mut(&mut managed).cast(),
+        ];
+        // SAFETY: The caller retains the address and context. Each attribute has an output slot with the
+        // matching CUDA type and both arrays outlive the driver call.
+        let result = unsafe {
+            (graph.pointer_get_attributes())(
+                attributes.len() as u32,
+                attributes.as_mut_ptr(),
+                outputs.as_mut_ptr(),
+                address,
+            )
+        };
+        self.api.validate_status(result, "cuPointerGetAttributes")?;
+        if context != owner.handle()
+            || device != owner.device()
+            || memory_type != ffi::MEMORY_TYPE_DEVICE
+            || managed != 0
+        {
+            return Ok(None);
+        }
+        Ok(Some(id))
+    }
+
+    /// Reserves temporary device storage in stream order.
+    ///
+    /// # Safety
+    ///
+    /// Use a live, non-capturing stream in the current context. Release the allocation after its last use.
+    pub(super) unsafe fn allocate_scratch(&self, stream: *mut ffi::CUstream_st, bytes: usize) -> Result<u64, Error> {
+        let mut pointer = 0;
+        // SAFETY: The caller retains the stream and the output slot is a CUDA device pointer.
+        let status = unsafe { (self.api.memory_allocate_async())(&mut pointer, bytes, stream) };
+        self.api.validate_status(status, "cuMemAllocAsync")?;
+        if pointer == 0 {
+            return Err(Error::internal("CUDA driver returned a null allocation for input snapshots"));
+        }
+        Ok(pointer)
+    }
+
+    /// Releases a private allocation after the commands that use it.
+    ///
+    /// # Safety
+    ///
+    /// The live stream must order every use of this allocation before the release. Never retry a failed release.
+    pub(super) unsafe fn free_scratch(&self, stream: *mut ffi::CUstream_st, pointer: u64) -> Result<(), Error> {
+        // SAFETY: The caller transfers the sole live allocation to CUDA for stream-ordered release.
+        let status = unsafe { (self.api.memory_free_async())(pointer, stream) };
+        self.api.validate_status(status, "cuMemFreeAsync")
+    }
+
+    /// Enqueues all sections of one launch and records a single completion event for module reclamation.
+    ///
+    /// # Safety
+    ///
+    /// Uphold [`CudaDriverApi::launch`]'s stream and kernel contracts and retain the native argument storage
+    /// through submission. Supply private scratch covering the frame's requested bytes through completion.
+    unsafe fn launch_kernel(
+        &self,
+        kernel: &CudaLoadedKernel,
+        dimensions: CudaKernelLaunchDimensions,
+        stream: *mut ffi::CUstream_st,
+        parameters: &mut CudaLaunchParameters<'_>,
+        scratch: u64,
+    ) -> Result<(), Error> {
+        if dimensions.dynamic_shared_memory_bytes() > kernel.configured_dynamic_shared_memory_bytes {
+            return Err(Error::invalid_argument(format!(
+                "CUDA kernel requests {} bytes of dynamic shared memory, exceeding its configured limit of {} bytes",
+                dimensions.dynamic_shared_memory_bytes(),
+                kernel.configured_dynamic_shared_memory_bytes,
+            )));
+        }
+        // SAFETY: The caller guarantees `stream` is live in the current context.
+        let stream_id = unsafe { self.stream_id(stream)? };
+        let event = kernel.state.lock().unwrap_or_else(PoisonError::into_inner).event(&self.api, stream_id)?;
+
+        // Hold this stream's lock across enqueue and record. Another stream can submit to the same kernel while
+        // a driver call blocks. Our event borrow excludes reclamation even before the first record.
+        let mut event = event.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // Only small shifts need a copy per section. Other launches never resolve node functions or query
+        // allocation attributes. Managed and peer memory keep the ordinary stream commands.
+        let launch = if scratch != 0
+            && let Some((source, destination)) = parameters.section_addresses()
+            && let Some(functions @ (graph, nodes)) = self.api.section_graph_api()?
+            && self.allocation_id(graph, kernel.context, source)?.is_some()
+            && self.allocation_id(graph, kernel.context, destination)?.is_some()
+        {
+            if event.graph.is_none() {
+                event.graph = Some(Box::new(CudaSectionGraph::new(&self.api, nodes)?));
+            }
+            let sections = event.graph.as_mut().unwrap();
+            // SAFETY: The stream lock excludes other updates. The module owns this graph, and the frame
+            // and scratch allocation satisfy the same contracts as ordinary submission.
+            let result = unsafe { sections.bind(&self.api, functions, kernel, dimensions, parameters, scratch) };
+            if let Err(error) = result {
+                // An incomplete construction owns only a source graph. After a failed update, the next call
+                // replaces every binding before launch, including any that were only partially updated.
+                if sections.executable.is_none() {
+                    let graph = event.graph.take().unwrap();
+                    let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(cleanup) = state.destroy_graph(&self.api, *graph) {
+                        return Err(Error::Multiple { errors: vec![error, cleanup] });
+                    }
+                }
+                return Err(error);
+            }
+
+            // SAFETY: Every node now refers to this launch. The event keeps the executable and module alive
+            // until completion. All uses of scratch precede its release on the same stream.
+            let status = unsafe { (graph.graph_launch())(sections.executable.unwrap().as_ptr(), stream) };
+            self.api.validate_status(status, "cuGraphLaunch")
+        } else {
+            // SAFETY: The caller supplies a validated frame and a live module on this non-capturing stream.
+            match unsafe { self.submit(kernel, dimensions, stream, parameters, scratch) } {
+                Ok(_) => Ok(()),
+                Err(error) if !error.submitted => return Err(error.into_error(&self.api)),
+                Err(error) => Err(error.into_error(&self.api)),
+            }
+        };
+
+        // Either launch function can report an earlier asynchronous error. Record the stream even on failure
+        // so the event covers any work this call may have enqueued as well as previous submissions.
+        // SAFETY: The event belongs to the stream's current context and cannot be reclaimed while borrowed.
+        let status = unsafe { (self.api.event_record())(event.handle, stream) };
+        if let Err(error) = self.api.validate_status(status, "cuEventRecord") {
+            // Reclamation skips borrowed events without taking their locks.
+            kernel.state.lock().unwrap_or_else(PoisonError::into_inner).completion_unknown = true;
+            return Err(Error::submission(match launch {
+                Ok(()) => error,
+                Err(launch_error) => Error::Multiple { errors: vec![launch_error, error] },
+            }));
+        }
+        launch.map_err(Error::submission)
+    }
+
+    /// Enqueues one logical launch and returns its physical node count. Defer diagnostics and completion
+    /// tracking so the same sequence can run inside stream capture.
     ///
     /// # Safety
     ///
     /// The kernel and stream must belong to the current context. The caller must validate launch resources,
-    /// uphold the parameter ABI, and retain the host parameter storage through this call. Keep the module and
-    /// device allocations alive through GPU completion or, during capture, until the graph is destroyed.
+    /// uphold the parameter ABI and provide private storage of at least [`CudaLaunchParameters::scratch_bytes`]
+    /// bytes. Keep the module and device allocations alive through GPU completion or graph destruction.
     pub(super) unsafe fn submit(
         &self,
         kernel: &CudaLoadedKernel,
         dimensions: CudaKernelLaunchDimensions,
         stream: *mut ffi::CUstream_st,
-        parameters: *mut *mut c_void,
-    ) -> i32 {
-        // SAFETY: The caller guarantees the kernel, stream, dimensions and argument storage contracts above.
-        unsafe {
-            (self.api.launch_kernel())(
-                kernel.function,
-                dimensions.grid()[0],
-                dimensions.grid()[1],
-                dimensions.grid()[2],
-                dimensions.block()[0],
-                dimensions.block()[1],
-                dimensions.block()[2],
-                dimensions.dynamic_shared_memory_bytes(),
-                stream,
-                parameters,
-                std::ptr::null_mut(),
-            )
+        parameters: &mut CudaLaunchParameters<'_>,
+        scratch: u64,
+    ) -> Result<usize, SubmissionError> {
+        let sections = parameters.section_count();
+        let [x, y, z] = dimensions.grid();
+        let mut nodes = sections as usize;
+        for section in 0..sections {
+            for (destination, source, bytes) in parameters.bind(scratch, section as usize) {
+                // SAFETY: The frame supplies dense input spans. Stream order protects each reuse of scratch.
+                let status = unsafe { (self.api.memory_copy_async())(destination, source, bytes, stream) };
+                if status != ffi::SUCCESS {
+                    return Err(SubmissionError { operation: "cuMemcpyDtoDAsync", status, submitted: section != 0 });
+                }
+                nodes += 1;
+            }
+
+            // SAFETY: Only full, contiguous sections of the original grid can restart at block zero. All
+            // parameter storage stays live until CUDA has copied the arguments for this section.
+            let status = unsafe {
+                (self.api.launch_kernel())(
+                    kernel.function,
+                    x / sections,
+                    y,
+                    z,
+                    dimensions.block()[0],
+                    dimensions.block()[1],
+                    dimensions.block()[2],
+                    dimensions.dynamic_shared_memory_bytes(),
+                    stream,
+                    parameters.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status != ffi::SUCCESS {
+                return Err(SubmissionError { operation: "cuLaunchKernel", status, submitted: true });
+            }
         }
+        Ok(nodes)
     }
 
     /// Queries the process-unique identity and device ordinal of a validated current context handle.
@@ -563,44 +764,33 @@ impl CudaDriverApi for CudaDriver {
         ))
     }
 
-    unsafe fn launch_kernel(
+    unsafe fn launch(
         &self,
         kernel: &CudaLoadedKernel,
         dimensions: CudaKernelLaunchDimensions,
         stream: *mut ffi::CUstream_st,
-        parameters: *mut *mut c_void,
+        parameters: &mut CudaLaunchParameters<'_>,
     ) -> Result<(), Error> {
-        if dimensions.dynamic_shared_memory_bytes() > kernel.configured_dynamic_shared_memory_bytes {
-            return Err(Error::invalid_argument(format!(
-                "CUDA kernel requests {} bytes of dynamic shared memory, exceeding its configured limit of {} bytes",
-                dimensions.dynamic_shared_memory_bytes(),
-                kernel.configured_dynamic_shared_memory_bytes,
-            )));
+        if parameters.scratch_bytes() == 0 {
+            // SAFETY: The caller supplies the validated frame, stream and module through submission.
+            return unsafe { self.launch_kernel(kernel, dimensions, stream, parameters, 0) };
         }
-        // SAFETY: The caller guarantees `stream` is live in the current context.
-        let stream_id = unsafe { self.stream_id(stream)? };
-        let event = kernel.state.lock().unwrap_or_else(PoisonError::into_inner).event(&self.api, stream_id)?;
-        // Hold this stream's lock across enqueue and record. Another stream can submit to the same kernel while
-        // a driver call blocks. Our event borrow excludes reclamation even before the first record.
-        let event = event.lock().unwrap_or_else(PoisonError::into_inner);
-        // SAFETY: `kernel.function` belongs to the current context, `stream` is validated and non-capturing, and the
-        // caller upholds the kernel ABI and parameter buffer validity contracts through launch submission.
-        let status = unsafe { self.submit(kernel, dimensions, stream, parameters) };
-        let launch = self.api.validate_status(status, "cuLaunchKernel");
 
-        // `cuLaunchKernel` can report an earlier asynchronous error. Record the stream even on failure so the event
-        // covers any work this call may have enqueued as well as previous launches of this module on the stream.
-        // SAFETY: The event belongs to the stream's current context and cannot be reclaimed while borrowed.
-        let status = unsafe { (self.api.event_record())(event.handle, stream) };
-        if let Err(error) = self.api.validate_status(status, "cuEventRecord") {
-            // Reclamation skips borrowed events without taking their locks.
-            kernel.state.lock().unwrap_or_else(PoisonError::into_inner).completion_unknown = true;
-            return Err(Error::submission(match launch {
-                Ok(()) => error,
-                Err(launch_error) => Error::Multiple { errors: vec![launch_error, error] },
-            }));
+        // SAFETY: The stream is live and outside capture. All copies, the kernel and the release use that stream.
+        let scratch = unsafe { self.allocate_scratch(stream, parameters.scratch_bytes())? };
+        // SAFETY: The allocation covers every copy and the caller retains all inputs through completion.
+        let result = unsafe { self.launch_kernel(kernel, dimensions, stream, parameters, scratch) };
+
+        // Release even on copy or enqueue failure. A cleanup error after a successful launch must prevent retry.
+        // SAFETY: All possible uses of the temporary allocation precede its release on this stream.
+        match (result, unsafe { self.free_scratch(stream, scratch) }) {
+            (result, Ok(())) => result,
+            (Ok(()), Err(error)) => Err(Error::submission(error)),
+            (Err(Error::Submission { cause }), Err(error)) => {
+                Err(Error::submission(Error::Multiple { errors: vec![*cause, error] }))
+            }
+            (Err(error), Err(cleanup)) => Err(Error::Multiple { errors: vec![error, cleanup] }),
         }
-        launch.map_err(Error::submission)
     }
 
     fn is_idle(&self, kernel: &CudaLoadedKernel) -> Result<bool, Error> {
@@ -617,12 +807,12 @@ impl CudaDriverApi for CudaDriver {
         let mut failures = Vec::new();
         let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.streams.clear();
-        for (_, event) in state.events.drain() {
-            // Exclusive use of the module also ends every host borrow of its completion events.
-            let event = Arc::into_inner(event).unwrap().into_inner().unwrap_or_else(PoisonError::into_inner);
-            // SAFETY: Each drained event belongs to the current context and is destroyed at most once.
-            let status = unsafe { (self.api.event_destroy())(event.handle) };
-            failures.extend(self.api.validate_status(status, "cuEventDestroy").err());
+        for (_, event) in std::mem::take(&mut state.events) {
+            state.destroy_event(&self.api, event, &mut failures);
+        }
+        if state.graph_destroy_failed {
+            failures.push(Error::unavailable("a CUDA section graph may still reference the module"));
+            return Err(CudaUnloadError::Uncertain(Error::combine(failures).unwrap()));
         }
         // SAFETY: The caller ensures `kernel`'s owning context is current, all launches have completed, and `module` is
         // unloaded at most once.
@@ -703,6 +893,9 @@ struct CudaLoadedKernelState {
 
     /// Whether event recording failed after submission became possible, requiring context synchronization on cleanup.
     completion_unknown: bool,
+
+    /// A failed graph destroy can leave a live reference to the module even after synchronization.
+    graph_destroy_failed: bool,
 }
 
 impl CudaLoadedKernelState {
@@ -711,9 +904,11 @@ impl CudaLoadedKernelState {
         if let Some(event) = self.events.get(&stream_id) {
             return Ok(event.clone());
         }
-        // Check two earlier streams per new one so even a backlog of completed events shrinks as streams turn over.
-        // Only eviction and cleanup require a full sweep.
-        self.reclaim_completed(api, 2)?;
+        // Poll two earlier streams per new one so the backlog shrinks as streams turn over. After a failed
+        // record even a completed event can miss a later launch. Keep those entries until synchronization.
+        if !self.completion_unknown {
+            self.reclaim_completed(api, 2)?;
+        }
         let mut handle = std::ptr::null_mut();
         // SAFETY: The owning context is current and `&mut handle` is a valid output pointer.
         let status = unsafe { (api.event_create())(&mut handle, ffi::EVENT_DISABLE_TIMING) };
@@ -721,7 +916,7 @@ impl CudaLoadedKernelState {
         if handle.is_null() {
             return Err(Error::internal("CUDA driver returned a null completion event"));
         }
-        let event = Arc::new(Mutex::new(CudaCompletionEvent { handle }));
+        let event = Arc::new(Mutex::new(CudaCompletionEvent { handle, graph: None }));
         self.events.insert(stream_id, event.clone());
         self.streams.push_back(stream_id);
         Ok(event)
@@ -739,10 +934,8 @@ impl CudaLoadedKernelState {
                 // SAFETY: The event is live in the current context and no submission can change its record.
                 let status = unsafe { (api.event_query())(handle) };
                 if status == ffi::SUCCESS {
-                    self.events.remove(&stream_id);
-                    // SAFETY: The event is complete and exclusively owned. Retire it even if destruction fails.
-                    let status = unsafe { (api.event_destroy())(handle) };
-                    errors.extend(api.validate_status(status, "cuEventDestroy").err());
+                    let event = self.events.remove(&stream_id).unwrap();
+                    self.destroy_event(api, event, &mut errors);
                     continue;
                 }
                 if status != ffi::NOT_READY {
@@ -753,6 +946,34 @@ impl CudaLoadedKernelState {
         }
         Error::combine(errors).map_or(Ok(()), Err)
     }
+
+    /// Retires a completed stream entry after the last host borrow. Attempt each release at most once.
+    fn destroy_event(&mut self, api: &ffi::Api, event: Arc<Mutex<CudaCompletionEvent>>, errors: &mut Vec<Error>) {
+        let event = Arc::into_inner(event).unwrap().into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(graph) = event.graph {
+            errors.extend(self.destroy_graph(api, *graph).err());
+        }
+        // SAFETY: The event has completed or the owning context has synchronized. No borrower remains.
+        let status = unsafe { (api.event_destroy())(event.handle) };
+        errors.extend(api.validate_status(status, "cuEventDestroy").err());
+    }
+
+    /// Destroys a completed or partially built graph before its module can be unloaded.
+    fn destroy_graph(&mut self, api: &ffi::Api, graph: CudaSectionGraph) -> Result<(), Error> {
+        let (functions, _) = api.section_graph_api()?.unwrap();
+        if let Some(executable) = graph.executable {
+            // SAFETY: The event has retired and the executable is exclusively owned.
+            let status = unsafe { (functions.graph_exec_destroy())(executable.as_ptr()) };
+            if status != ffi::SUCCESS {
+                self.graph_destroy_failed = true;
+                return api.validate_status(status, "cuGraphExecDestroy");
+            }
+        }
+        // SAFETY: The source graph owns the nodes and no executable still needs them.
+        let status = unsafe { (functions.graph_destroy())(graph.source.as_ptr()) };
+        self.graph_destroy_failed |= status != ffi::SUCCESS;
+        api.validate_status(status, "cuGraphDestroy")
+    }
 }
 
 /// An event owned by one loaded kernel and recorded only on its associated stream.
@@ -760,11 +981,131 @@ impl CudaLoadedKernelState {
 struct CudaCompletionEvent {
     /// CUDA event released only by the kernel's driver after all host borrows end.
     handle: *mut ffi::CUevent_st,
+
+    /// Allocated only for a map with overlapping sections. Other streams have independent executables.
+    graph: Option<Box<CudaSectionGraph>>,
 }
 
-// SAFETY: CUDA permits event operations from different host threads. The owning context is current on each thread,
-// and a mutex serializes submissions that share this event.
+// SAFETY: CUDA permits event and graph operations from different host threads with the owning context
+// current. The stream mutex serializes graph updates, launch and completion recording.
 unsafe impl Send for CudaCompletionEvent {}
+
+/// The copy and kernel for each section form one chain because the next copy overwrites the same scratch.
+/// CUDA requires the original graph and its node handles for updates to the executable.
+#[derive(Debug)]
+struct CudaSectionGraph {
+    /// Owns all nodes, including during rollback of a failed construction.
+    source: NonNull<ffi::CUgraph_st>,
+
+    /// Present once all nodes have been added and instantiated.
+    executable: Option<NonNull<ffi::CUgraphExec_st>>,
+
+    /// Copy and kernel node handles in execution order, independent of the direction of the shift.
+    nodes: [(*mut ffi::CUgraphNode_st, *mut ffi::CUgraphNode_st); CudaInputSnapshots::SECTIONS as usize],
+}
+
+impl CudaSectionGraph {
+    /// Creates an empty graph for a single loaded kernel and stream.
+    fn new(api: &ffi::Api, nodes: &ffi::GraphNodeApi) -> Result<Self, Error> {
+        let mut source = ptr::null_mut();
+        // SAFETY: The output slot is writable and CUDA requires zero flags.
+        let status = unsafe { (nodes.graph_create())(&mut source, 0) };
+        api.validate_status(status, "cuGraphCreate")?;
+        let source =
+            NonNull::new(source).ok_or_else(|| Error::internal("CUDA driver returned a null section graph"))?;
+        Ok(Self { source, executable: None, nodes: Default::default() })
+    }
+
+    /// Adds the chain on first use and replaces all copy and kernel parameters on subsequent launches.
+    /// Updates affect only future launches. No device allocation is borrowed beyond its launch's completion.
+    ///
+    /// # Safety
+    ///
+    /// Hold the stream lock and supply a validated sectioned frame, same-context device allocations and
+    /// private scratch as required by [`CudaDriver::launch_kernel`]. Discard a failed initial construction.
+    unsafe fn bind(
+        &mut self,
+        api: &ffi::Api,
+        (graph, nodes): &(ffi::GraphApi, ffi::GraphNodeApi),
+        kernel: &CudaLoadedKernel,
+        dimensions: CudaKernelLaunchDimensions,
+        parameters: &mut CudaLaunchParameters<'_>,
+        scratch: u64,
+    ) -> Result<(), Error> {
+        let context = kernel.context.handle();
+        let mut previous = ptr::null_mut();
+        let mut grid = dimensions.grid();
+        grid[0] /= CudaInputSnapshots::SECTIONS;
+
+        for (section, (copy_node, kernel_node)) in self.nodes.iter_mut().enumerate() {
+            let (destination, source, bytes) = parameters.bind(scratch, section).next().unwrap();
+            let copy = ffi::CudaMemoryCopy {
+                source_memory_type: ffi::MEMORY_TYPE_DEVICE,
+                source_device: source,
+                destination_memory_type: ffi::MEMORY_TYPE_DEVICE,
+                destination_device: destination,
+                width_in_bytes: bytes,
+                height: 1,
+                depth: 1,
+                ..Default::default()
+            };
+            let launch = ffi::CudaKernelNodeParameters {
+                function: kernel.function,
+                grid,
+                block: dimensions.block(),
+                shared_memory_bytes: dimensions.dynamic_shared_memory_bytes(),
+                parameters: parameters.as_mut_ptr(),
+                ..Default::default()
+            };
+
+            if let Some(executable) = self.executable {
+                // SAFETY: These nodes belong to the retained source graph. Both addresses are in the original
+                // context and the copy remains one-dimensional. CUDA copies the argument values during update.
+                unsafe {
+                    let status = (nodes.graph_update_copy())(executable.as_ptr(), *copy_node, &copy, context);
+                    api.validate_status(status, "cuGraphExecMemcpyNodeSetParams")?;
+                    let status = (nodes.graph_update_kernel())(executable.as_ptr(), *kernel_node, &launch);
+                    api.validate_status(status, "cuGraphExecKernelNodeSetParams")?;
+                }
+            } else {
+                // SAFETY: All dependencies precede their consumers in this graph. Both output slots and
+                // the native argument values are live until CUDA has copied them.
+                unsafe {
+                    let status = (nodes.graph_add_copy())(
+                        copy_node,
+                        self.source.as_ptr(),
+                        &previous,
+                        usize::from(section != 0),
+                        &copy,
+                        context,
+                    );
+                    api.validate_status(status, "cuGraphAddMemcpyNode")?;
+                    if copy_node.is_null() {
+                        return Err(Error::internal("CUDA driver returned a null copy node"));
+                    }
+                    let status = (nodes.graph_add_kernel())(kernel_node, self.source.as_ptr(), copy_node, 1, &launch);
+                    api.validate_status(status, "cuGraphAddKernelNode")?;
+                    if kernel_node.is_null() {
+                        return Err(Error::internal("CUDA driver returned a null kernel node"));
+                    }
+                }
+                previous = *kernel_node;
+            }
+        }
+
+        if self.executable.is_none() {
+            let mut executable = ptr::null_mut();
+            // SAFETY: The chain is complete. The source graph remains live for future updates.
+            let status = unsafe { (graph.graph_instantiate())(&mut executable, self.source.as_ptr(), 0) };
+            api.validate_status(status, "cuGraphInstantiateWithFlags")?;
+            self.executable = Some(
+                NonNull::new(executable)
+                    .ok_or_else(|| Error::internal("CUDA driver returned a null executable graph"))?,
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Restores the caller's current context after temporarily selecting a module's context.
 struct CudaCurrentContextGuard<'o> {
@@ -831,8 +1172,13 @@ pub(super) mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::CudaKernelAbi;
+    #[cfg(feature = "cutile")]
+    use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
+    #[cfg(feature = "cutile")]
+    use crate::launches::tests::shifted_copy;
+    use crate::launches::tests::test_stream;
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
+    use crate::{CudaKernelAbi, CudaKernelLaunch};
 
     use super::*;
 
@@ -840,6 +1186,12 @@ pub(super) mod tests {
     struct TestDriverState {
         /// Entry points called in order.
         calls: Vec<&'static str>,
+
+        /// Simulates a driver without the optional node update functions.
+        missing_node_updates: bool,
+
+        /// Section copy sources and kernel outputs in node order.
+        node_addresses: Vec<(usize, u64)>,
 
         /// Injected return codes consumed in order for individual entry points.
         results: HashMap<&'static str, VecDeque<i32>>,
@@ -933,6 +1285,8 @@ pub(super) mod tests {
         fn default() -> Self {
             Self {
                 calls: Vec::new(),
+                missing_node_updates: false,
+                node_addresses: Vec::new(),
                 results: HashMap::new(),
                 handles: [11, 11, 22, 33],
                 identity: (123, 2),
@@ -992,12 +1346,13 @@ pub(super) mod tests {
         CudaDriver { api: ffi::tests::stub_api(get_error_name, get_error_string) }
     }
 
-    /// Configures the graph fixture for the shared synthetic SM 100 cubin with a device pointer and a `u32` scalar.
-    pub(crate) fn graph_driver(image_length: usize) -> CudaDriver {
+    /// Configures the graph fixture for a synthetic cubin with a pointer followed by a 32-bit scalar.
+    pub(crate) fn graph_driver(artifact: &CudaKernelArtifact) -> CudaDriver {
         let driver = test_driver();
+        let architecture = artifact.cubin_architecture().unwrap() as i32;
         STATE.with_borrow_mut(|state| {
-            state.image_length = Some(image_length);
-            state.capability = [10, 0];
+            state.image_length = Some(artifact.image().len());
+            state.capability = [architecture / 10, architecture % 10];
             state.captured_scalars = Some(Vec::new());
         });
         driver
@@ -1052,7 +1407,22 @@ pub(super) mod tests {
             b"cuModuleLoadDataEx" => module_load_data_ex as ffi::CuModuleLoadDataEx as *mut c_void,
             b"cuModuleUnload" => module_unload as ffi::CuModuleUnload as *mut c_void,
             b"cuModuleGetFunction" => module_get_function as ffi::CuModuleGetFunction as *mut c_void,
+            b"cuMemAllocAsync" => memory_allocate_async as ffi::CuMemAllocAsync as *mut c_void,
+            b"cuMemcpyDtoDAsync" => memory_copy_async as ffi::CuMemcpyDtoDAsync as *mut c_void,
+            b"cuMemFreeAsync" => memory_free_async as ffi::CuMemFreeAsync as *mut c_void,
             b"cuLaunchKernel" => launch_kernel as ffi::CuLaunchKernel as *mut c_void,
+            b"cuGraphCreate" => graph_create as ffi::CuGraphCreate as *mut c_void,
+            b"cuGraphAddMemcpyNode" => graph_add_copy as ffi::CuGraphAddMemcpyNode as *mut c_void,
+            b"cuGraphAddKernelNode" => graph_add_kernel as ffi::CuGraphAddKernelNode as *mut c_void,
+            b"cuGraphExecMemcpyNodeSetParams" if STATE.with_borrow(|state| state.missing_node_updates) => {
+                ptr::null_mut()
+            }
+            b"cuGraphExecMemcpyNodeSetParams" => {
+                graph_update_copy as ffi::CuGraphExecMemcpyNodeSetParams as *mut c_void
+            }
+            b"cuGraphExecKernelNodeSetParams" => {
+                graph_update_kernel as ffi::CuGraphExecKernelNodeSetParams as *mut c_void
+            }
             name => match crate::graphs::tests::resolve(name) {
                 Some(pointer) => pointer,
                 None => return 1,
@@ -1289,6 +1659,122 @@ pub(super) mod tests {
         result
     }
 
+    /// Supplies a deterministic address outside the mock input and output ranges.
+    unsafe extern "C" fn memory_allocate_async(pointer: *mut u64, _: usize, _: *mut ffi::CUstream_st) -> i32 {
+        // SAFETY: The driver supplies a writable device pointer slot.
+        unsafe { *pointer = 0x100000 };
+        record("cuMemAllocAsync")
+    }
+
+    /// Records a copy without dereferencing either device pointer.
+    unsafe extern "C" fn memory_copy_async(_: u64, _: u64, _: usize, _: *mut ffi::CUstream_st) -> i32 {
+        record("cuMemcpyDtoDAsync")
+    }
+
+    /// Records the release of the synthetic allocation.
+    unsafe extern "C" fn memory_free_async(_: u64, _: *mut ffi::CUstream_st) -> i32 {
+        record("cuMemFreeAsync")
+    }
+
+    /// Creates a graph compatible with the shared capture and replay fixture.
+    unsafe extern "C" fn graph_create(graph: *mut *mut ffi::CUgraph_st, flags: u32) -> i32 {
+        if flags != 0 {
+            return 1;
+        }
+        // SAFETY: The driver supplies writable storage for the graph handle.
+        unsafe { *graph = 81usize as *mut _ };
+        record("cuGraphCreate")
+    }
+
+    /// Checks the chain and assigns consecutive handles so that updates must target the original nodes.
+    unsafe extern "C" fn graph_add_copy(
+        node: *mut *mut ffi::CUgraphNode_st,
+        graph: *mut ffi::CUgraph_st,
+        dependencies: *const *mut ffi::CUgraphNode_st,
+        count: usize,
+        copy: *const ffi::CudaMemoryCopy,
+        context: *mut ffi::CUctx_st,
+    ) -> i32 {
+        // SAFETY: The driver supplies one predecessor after the first copy and writable node storage.
+        unsafe {
+            if graph.addr() != 81 || count > 1 {
+                return 1;
+            }
+            let index = if count == 0 { 1 } else { (*dependencies).addr() + 1 };
+            *node = index as *mut _;
+            if context.addr() != 11 || !is_valid_copy(*node, &*copy) {
+                return 1;
+            }
+        }
+        record("cuGraphAddMemcpyNode")
+    }
+
+    /// Checks the dependency on the section's copy before recording its kernel arguments.
+    unsafe extern "C" fn graph_add_kernel(
+        node: *mut *mut ffi::CUgraphNode_st,
+        graph: *mut ffi::CUgraph_st,
+        dependencies: *const *mut ffi::CUgraphNode_st,
+        count: usize,
+        parameters: *const ffi::CudaKernelNodeParameters,
+    ) -> i32 {
+        if graph.addr() != 81 || count != 1 {
+            return 1;
+        }
+        // SAFETY: The caller supplies a single dependency, writable output slot and live split-copy arguments.
+        unsafe {
+            *node = ((*dependencies).addr() + 1) as *mut _;
+            if !is_valid_kernel(*node, &*parameters) {
+                return 1;
+            }
+        }
+        record("cuGraphAddKernelNode")
+    }
+
+    /// Records a replacement source address for a live copy node.
+    unsafe extern "C" fn graph_update_copy(
+        executable: *mut ffi::CUgraphExec_st,
+        node: *mut ffi::CUgraphNode_st,
+        copy: *const ffi::CudaMemoryCopy,
+        context: *mut ffi::CUctx_st,
+    ) -> i32 {
+        // SAFETY: The caller supplies a live copy descriptor through this call.
+        if executable.addr() != 82 || context.addr() != 11 || !is_valid_copy(node, unsafe { &*copy }) {
+            return 1;
+        }
+        record("cuGraphExecMemcpyNodeSetParams")
+    }
+
+    /// Records a replacement output address for a live kernel node.
+    unsafe extern "C" fn graph_update_kernel(
+        executable: *mut ffi::CUgraphExec_st,
+        node: *mut ffi::CUgraphNode_st,
+        parameters: *const ffi::CudaKernelNodeParameters,
+    ) -> i32 {
+        // SAFETY: The caller keeps the synthetic split-copy arguments live through update.
+        if executable.addr() != 82 || !unsafe { is_valid_kernel(node, &*parameters) } {
+            return 1;
+        }
+        record("cuGraphExecKernelNodeSetParams")
+    }
+
+    /// Checks a linear 2 MiB copy into the fixture's scratch allocation.
+    fn is_valid_copy(node: *mut ffi::CUgraphNode_st, copy: &ffi::CudaMemoryCopy) -> bool {
+        STATE.with_borrow_mut(|state| state.node_addresses.push((node.addr(), copy.source_device)));
+        copy.source_memory_type == ffi::MEMORY_TYPE_DEVICE
+            && copy.destination_memory_type == ffi::MEMORY_TYPE_DEVICE
+            && copy.destination_device == 0x100000
+            && (copy.width_in_bytes, copy.height, copy.depth) == (2 << 20, 1, 1)
+    }
+
+    /// Checks the split-copy grid and reads the two live device pointer slots supplied by the fixture.
+    unsafe fn is_valid_kernel(node: *mut ffi::CUgraphNode_st, launch: &ffi::CudaKernelNodeParameters) -> bool {
+        // SAFETY: The split-copy fixture has 64-bit addresses in slots zero and three.
+        let (input, output) =
+            unsafe { (*(*launch.parameters).cast::<u64>(), *(*launch.parameters.add(3)).cast::<u64>()) };
+        STATE.with_borrow_mut(|state| state.node_addresses.push((node.addr(), output)));
+        launch.function.addr() == 33 && launch.grid == [256, 1, 1] && launch.block == [1; 3] && input == 0x100000
+    }
+
     /// Records every launch field without submitting GPU work.
     unsafe extern "C" fn launch_kernel(
         function: *mut ffi::CUfunc_st,
@@ -1314,7 +1800,7 @@ pub(super) mod tests {
         }
         STATE.with_borrow_mut(|state| {
             if let Some(scalars) = &mut state.captured_scalars {
-                // SAFETY: The graph fixture submits two parameters and keeps the second `u32` alive through enqueue.
+                // SAFETY: The graph fixture keeps its second argument, a 32-bit scalar, live through enqueue.
                 scalars.push(unsafe { *(*parameters.add(1)).cast::<u32>() });
             }
             state.launch = Some((
@@ -1340,6 +1826,24 @@ pub(super) mod tests {
     unsafe extern "C" fn get_error_string(_error: i32, message: *mut *const c_char) -> i32 {
         unsafe { *message = c"injected test error".as_ptr() };
         ffi::SUCCESS
+    }
+
+    /// Submits a sectioned copy on the fixture stream without ever dereferencing its device addresses.
+    #[cfg(feature = "cutile")]
+    fn launch_copy(
+        driver: &CudaDriver,
+        kernel: &CudaLoadedKernel,
+        artifact: &CudaKernelArtifact,
+        input: usize,
+        output: usize,
+    ) -> Result<(), Error> {
+        let launch = shifted_copy(1 << 20, input, output);
+        launch.validate(artifact)?;
+        let mut parameters = CudaLaunchParameters::new(artifact, &launch)?;
+        // SAFETY: All handles are synthetic and the mock driver only reads the validated host arguments.
+        unsafe {
+            driver.launch(kernel, artifact.launch_dimensions(), launch.stream().to_c_api().cast(), &mut parameters)
+        }
     }
 
     #[test]
@@ -1767,22 +2271,188 @@ pub(super) mod tests {
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
     }
 
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_driver_launch_shifted_copy() {
+        let output = fixture_output_for(&split_copy(4097).verify().unwrap());
+        let artifact = output.artifact();
+        let launch = shifted_copy(4097, 100, 108);
+        launch.validate(artifact).unwrap();
+        let stream = unsafe { launch.stream().to_c_api() }.cast();
+        let kernel = test_kernel();
+        let driver = test_driver();
+        let submit = || -> Result<_, Error> {
+            let mut parameters = CudaLaunchParameters::new(artifact, &launch)?;
+            assert_eq!(parameters.scratch_bytes(), 4097 * size_of::<i64>());
+            // SAFETY: The synthetic function table only records the mock device and stream addresses.
+            unsafe { driver.launch(&kernel, artifact.launch_dimensions(), stream, &mut parameters)? };
+            Ok(parameters)
+        };
+
+        // A failed allocation owns nothing. A failed copy must release scratch without starting the kernel.
+        fail("cuMemAllocAsync", [2]);
+        assert!(matches!(submit(), Err(Error::Driver { operation, code: 2, .. }) if operation == "cuMemAllocAsync"));
+        fail("cuMemcpyDtoDAsync", [701]);
+        assert!(
+            matches!(submit(), Err(Error::Driver { operation, code: 701, .. }) if operation == "cuMemcpyDtoDAsync")
+        );
+        assert_eq!(
+            calls(),
+            [
+                "cuMemAllocAsync",
+                "cuMemAllocAsync",
+                "cuStreamGetId",
+                "cuEventCreate",
+                "cuMemcpyDtoDAsync",
+                "cuMemFreeAsync"
+            ]
+        );
+
+        // CUDA must see the snapshot in place of the input and the caller's original output address.
+        let mut parameters = submit().unwrap();
+        // SAFETY: Both pointer slots are live host storage in the validated frame or the prepared copies.
+        unsafe {
+            let slots = parameters.as_mut_ptr();
+            assert_eq!(*(*slots).cast::<u64>(), 0x100000);
+            assert_eq!(*slots.add(3), launch.arguments()[3].parameter_pointer());
+        }
+
+        // Once the kernel has run, a release failure must retain the uncertain submission classification.
+        fail("cuMemFreeAsync", [702]);
+        assert!(matches!(submit(), Err(Error::Submission { cause })
+            if matches!(*cause, Error::Driver { ref operation, code: 702, .. } if operation == "cuMemFreeAsync")));
+        assert!(calls().ends_with(&["cuLaunchKernel", "cuEventRecord", "cuMemFreeAsync"]));
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_driver_launch_section_graph() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let artifact = output.artifact();
+        let kernel = test_kernel();
+        let driver = test_driver();
+
+        // Reversing direction must replace all eight bindings, even with the first launch still pending.
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
+        let addresses = STATE.with_borrow(|state| state.node_addresses.clone());
+        assert_eq!(
+            addresses,
+            [
+                (1, 0x1600000),
+                (2, 0x1600008),
+                (3, 0x1400000),
+                (4, 0x1400008),
+                (5, 0x1200000),
+                (6, 0x1200008),
+                (7, 0x1000000),
+                (8, 0x1000008),
+                (1, 0x1000008),
+                (2, 0x1000000),
+                (3, 0x1200008),
+                (4, 0x1200000),
+                (5, 0x1400008),
+                (6, 0x1400000),
+                (7, 0x1600008),
+                (8, 0x1600000),
+            ]
+        );
+        let trace = calls();
+        assert_eq!(trace.iter().filter(|&&call| call == "cuGraphCreate").count(), 1);
+        assert_eq!(trace.iter().filter(|&&call| call == "cuGraphLaunch").count(), 2);
+        assert!(trace.ends_with(&[
+            "cuGraphExecKernelNodeSetParams",
+            "cuGraphLaunch",
+            "cuEventRecord",
+            "cuMemFreeAsync"
+        ]));
+
+        // A recycled stream handle gets a separate executable while the old submission remains outstanding.
+        set_stream(0, 1);
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
+        assert_eq!(calls().iter().filter(|&&call| call == "cuGraphCreate").count(), 2);
+        STATE.with_borrow_mut(|state| state.completed.push(1));
+        assert_eq!(driver.is_idle(&kernel), Ok(false));
+        assert!(calls().ends_with(&["cuGraphExecDestroy", "cuGraphDestroy", "cuEventDestroy", "cuEventQuery"]));
+        STATE.with_borrow_mut(|state| state.completed.push(2));
+        assert_eq!(driver.is_idle(&kernel), Ok(true));
+        assert!(calls().ends_with(&["cuGraphExecDestroy", "cuGraphDestroy", "cuEventDestroy"]));
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_driver_launch_section_graph_failures() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let kernel = test_kernel();
+        let driver = test_driver();
+        let launch = || launch_copy(&driver, &kernel, output.artifact(), 0x1000000, 0x1000008);
+
+        // A failed attribute query can report an earlier asynchronous error. Never mask it by launching directly.
+        fail("cuPointerGetAttributes", [700]);
+        assert!(matches!(launch(), Err(Error::Driver { operation, code: 700, .. })
+            if operation == "cuPointerGetAttributes"));
+        assert!(calls().ends_with(&["cuPointerGetAttributes", "cuMemFreeAsync"]));
+
+        // Failed construction leaves no executable. The next call builds the graph again.
+        fail("cuGraphAddKernelNode", [ffi::SUCCESS, 701]);
+        assert!(
+            matches!(launch(), Err(Error::Driver { operation, code: 701, .. }) if operation == "cuGraphAddKernelNode")
+        );
+        assert!(calls().ends_with(&["cuGraphAddKernelNode", "cuGraphDestroy", "cuMemFreeAsync"]));
+        assert_eq!(launch(), Ok(()));
+
+        // Do not launch a partially updated graph or retry a launch that may have modified device memory.
+        fail("cuGraphExecMemcpyNodeSetParams", [ffi::SUCCESS, 702]);
+        assert!(matches!(launch(), Err(Error::Driver { operation, code: 702, .. })
+            if operation == "cuGraphExecMemcpyNodeSetParams"));
+        assert!(calls().ends_with(&["cuGraphExecMemcpyNodeSetParams", "cuMemFreeAsync"]));
+        fail("cuGraphLaunch", [703]);
+        assert!(matches!(launch(), Err(Error::Submission { cause })
+            if matches!(*cause, Error::Driver { ref operation, code: 703, .. } if operation == "cuGraphLaunch")));
+        let mut expected = ["cuGraphExecMemcpyNodeSetParams", "cuGraphExecKernelNodeSetParams"].repeat(4);
+        expected.extend(["cuGraphLaunch", "cuEventRecord", "cuMemFreeAsync"]);
+        assert!(calls().ends_with(&expected));
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_driver_launch_partial_submission() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let artifact = output.artifact();
+        let kernel = test_kernel();
+        let driver = test_driver();
+
+        // Without node updates, the first section may have written its result when the second copy fails.
+        STATE.with_borrow_mut(|state| state.missing_node_updates = true);
+        fail("cuMemcpyDtoDAsync", [ffi::SUCCESS, 701]);
+        let result = launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008);
+        assert!(matches!(result, Err(Error::Submission { cause })
+            if matches!(*cause, Error::Driver { ref operation, code: 701, .. } if operation == "cuMemcpyDtoDAsync")));
+        assert_eq!(STATE.with_borrow(|state| state.launch.unwrap().1), [256, 1, 1]);
+        assert!(calls().ends_with(&[
+            "cuMemcpyDtoDAsync",
+            "cuLaunchKernel",
+            "cuMemcpyDtoDAsync",
+            "cuEventRecord",
+            "cuMemFreeAsync",
+        ]));
+    }
+
     #[test]
     fn test_cuda_driver_launch_kernel() {
         let driver = test_driver();
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([2, 3, 4], [8, 4, 2], 65_536).unwrap();
-        let mut value = 7u32;
-        let mut parameters = [(&mut value as *mut u32).cast::<c_void>()];
+        let launch = CudaKernelLaunch::new(test_stream(44), [7u32.into()]);
+        let artifact = test_artifact(vec![launch.arguments()[0].r#type()]);
+        let mut parameters = CudaLaunchParameters::new(&artifact, &launch).unwrap();
         assert_eq!(
-            unsafe {
-                driver.launch_kernel(&kernel, dimensions, 44usize as *mut ffi::CUstream_st, parameters.as_mut_ptr())
-            },
+            unsafe { driver.launch(&kernel, dimensions, 44usize as *mut ffi::CUstream_st, &mut parameters) },
             Ok(()),
         );
         assert_eq!(
             STATE.with_borrow(|state| state.launch),
-            Some((33, [2, 3, 4], [8, 4, 2], 65_536, 44, parameters.as_ptr() as usize, 0)),
+            Some((33, [2, 3, 4], [8, 4, 2], 65_536, 44, parameters.as_mut_ptr() as usize, 0)),
         );
         assert_eq!(
             STATE.with_borrow(|state| state.calls.clone()),
@@ -1793,7 +2463,12 @@ pub(super) mod tests {
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
         assert_eq!(
             unsafe {
-                driver.launch_kernel(&kernel, dimensions, 44usize as *mut ffi::CUstream_st, std::ptr::null_mut())
+                driver.launch(
+                    &kernel,
+                    dimensions,
+                    44usize as *mut ffi::CUstream_st,
+                    &mut CudaLaunchParameters::default(),
+                )
             },
             Ok(()),
         );
@@ -1813,7 +2488,8 @@ pub(super) mod tests {
             let first = scope.spawn(move || {
                 STATE.with_borrow_mut(|state| state.pause_launch = Some((started, wait_for_resume)));
                 // SAFETY: Both threads use the same synthetic context and a kernel with no parameters.
-                unsafe { driver.launch_kernel(kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+                unsafe { driver.launch(kernel, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }
+                    .unwrap();
                 assert_eq!(STATE.with_borrow(|state| state.recordings.clone()), [(1, 44)]);
             });
             wait_for_start.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1830,7 +2506,8 @@ pub(super) mod tests {
             STATE.with_borrow_mut(|state| state.next_event = 1);
             assert_eq!(driver.is_idle(kernel), Ok(false));
             // SAFETY: Only the current thread uses this second stream in the synthetic context.
-            unsafe { driver.launch_kernel(kernel, dimensions, 55usize as *mut _, std::ptr::null_mut()) }.unwrap();
+            unsafe { driver.launch(kernel, dimensions, 55usize as *mut _, &mut CudaLaunchParameters::default()) }
+                .unwrap();
             assert_eq!(calls(), ["cuStreamGetId", "cuEventCreate", "cuLaunchKernel", "cuEventRecord"]);
             assert_eq!(STATE.with_borrow(|state| state.recordings.clone()), [(2, 55)]);
             resume.send(()).unwrap();
@@ -1849,7 +2526,8 @@ pub(super) mod tests {
         // Every new stream contributes one busy event. The first two launches find zero and one prior events.
         for stream in 10usize..22 {
             // SAFETY: Each stream belongs to the synthetic context. The kernel has no parameters.
-            unsafe { driver.launch_kernel(&kernel, dimensions, stream as *mut _, std::ptr::null_mut()) }.unwrap();
+            unsafe { driver.launch(&kernel, dimensions, stream as *mut _, &mut CudaLaunchParameters::default()) }
+                .unwrap();
         }
         assert_eq!(calls().iter().filter(|&&call| call == "cuEventQuery").count(), 1 + 10 * 2);
         assert!(STATE.with_borrow(|state| state.destroyed.is_empty()));
@@ -1858,7 +2536,8 @@ pub(super) mod tests {
         STATE.with_borrow_mut(|state| state.completed.extend(1..=12));
         for stream in 22usize..28 {
             // SAFETY: As above, these are distinct streams in the same synthetic context.
-            unsafe { driver.launch_kernel(&kernel, dimensions, stream as *mut _, std::ptr::null_mut()) }.unwrap();
+            unsafe { driver.launch(&kernel, dimensions, stream as *mut _, &mut CudaLaunchParameters::default()) }
+                .unwrap();
         }
         let mut destroyed = STATE.with_borrow(|state| state.destroyed.clone());
         destroyed.sort_unstable();
@@ -1875,7 +2554,7 @@ pub(super) mod tests {
         let stream = 44usize as *mut ffi::CUstream_st;
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 97_281).unwrap();
         assert!(matches!(
-            unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) },
+            unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) },
             Err(Error::InvalidArgument { message, .. })
                 if message ==
                     "CUDA kernel requests 97281 bytes of dynamic shared memory, exceeding its configured limit of \
@@ -1886,17 +2565,20 @@ pub(super) mod tests {
         // Stream identity and event creation failures precede kernel enqueue and leave the module idle.
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
         fail("cuStreamGetId", [700]);
-        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        let error =
+            unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) }.unwrap_err();
         assert!(matches!(error, Error::Driver { operation, code: 700, .. } if operation == "cuStreamGetId"));
         assert_eq!(driver.is_idle(&kernel), Ok(true));
 
         fail("cuEventCreate", [701]);
-        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        let error =
+            unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) }.unwrap_err();
         assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuEventCreate"));
         assert_eq!(driver.is_idle(&kernel), Ok(true));
 
         STATE.with_borrow_mut(|state| state.null_event = true);
-        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        let error =
+            unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) }.unwrap_err();
         assert!(matches!(
             error,
             Error::Internal { message, .. } if message == "CUDA driver returned a null completion event",
@@ -1905,7 +2587,8 @@ pub(super) mod tests {
 
         // A failed `cuLaunchKernel` still records its stream event so completion remains observable.
         fail("cuLaunchKernel", [701]);
-        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        let error =
+            unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) }.unwrap_err();
         let Error::Submission { cause } = error else { panic!("missing submission failure") };
         assert!(matches!(*cause, Error::Driver { operation, code: 701, .. } if operation == "cuLaunchKernel"));
         assert_eq!(STATE.with_borrow(|state| state.recordings.clone()), [(1, 44)]);
@@ -1924,16 +2607,23 @@ pub(super) mod tests {
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
         fail("cuEventRecord", [701]);
         let error =
-            unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap_err();
+            unsafe { driver.launch(&kernel, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }
+                .unwrap_err();
         let Error::Submission { cause } = error else { panic!("missing submission failure") };
         assert!(matches!(*cause, Error::Driver { operation, code: 701, .. } if operation == "cuEventRecord"));
         STATE.with_borrow_mut(|state| state.completed.push(1));
         assert_eq!(driver.is_idle(&kernel), Ok(false));
+
+        // Admission on another stream must not reclaim an event that missed the latest submission.
+        unsafe { driver.launch(&kernel, dimensions, 55usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
+        assert!(!calls().contains(&"cuEventQuery"));
         let outcome = unsafe { driver.unload_kernels(kernel.context(), &[&kernel]) };
         assert!(!outcome.retained());
         assert_eq!(outcome.uncertain_unloads(), 0);
         assert_eq!(outcome.into_error(), None);
-        assert_eq!(STATE.with_borrow(|state| state.destroyed.clone()), [1]);
+        let mut destroyed = STATE.with_borrow(|state| state.destroyed.clone());
+        destroyed.sort_unstable();
+        assert_eq!(destroyed, [1, 2]);
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
         assert!(STATE.with_borrow(|state| state.calls.contains(&"cuCtxSynchronize")));
     }
@@ -1946,7 +2636,8 @@ pub(super) mod tests {
         fail("cuLaunchKernel", [701]);
         fail("cuEventRecord", [700]);
         let error =
-            unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap_err();
+            unsafe { driver.launch(&kernel, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }
+                .unwrap_err();
         let Error::Submission { cause } = error else { panic!("missing submission failure") };
         let Error::Multiple { errors } = *cause else { panic!("missing driver errors") };
         assert!(matches!(
@@ -1967,7 +2658,8 @@ pub(super) mod tests {
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
         for stream in [44usize, 55, 44] {
-            unsafe { driver.launch_kernel(&kernel, dimensions, stream as *mut _, std::ptr::null_mut()) }.unwrap();
+            unsafe { driver.launch(&kernel, dimensions, stream as *mut _, &mut CudaLaunchParameters::default()) }
+                .unwrap();
         }
         assert_eq!(STATE.with_borrow(|state| state.recordings.clone()), [(1, 44), (2, 55), (1, 44)]);
         STATE.with_borrow_mut(|state| state.completed.push(2));
@@ -1986,9 +2678,9 @@ pub(super) mod tests {
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
         let stream = 44usize as *mut ffi::CUstream_st;
-        unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) }.unwrap();
         STATE.with_borrow_mut(|state| state.stream_generation += 1);
-        unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&kernel, dimensions, stream, &mut CudaLaunchParameters::default()) }.unwrap();
         assert_eq!(STATE.with_borrow(|state| state.recordings.clone()), [(1, 44), (2, 44)]);
         STATE.with_borrow_mut(|state| state.completed.push(2));
         assert_eq!(driver.is_idle(&kernel), Ok(false));
@@ -2001,7 +2693,7 @@ pub(super) mod tests {
         let driver = test_driver();
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&kernel, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
 
         fail("cuEventQuery", [705]);
         assert!(matches!(
@@ -2026,7 +2718,7 @@ pub(super) mod tests {
         STATE.with_borrow_mut(|state| state.live_modules.push(22));
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&kernel, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
         // Complete the work, leaving its event for the unload path to destroy.
         STATE.with_borrow_mut(|state| state.completed.push(1));
         fail("cuEventDestroy", [704]);
@@ -2041,6 +2733,27 @@ pub(super) mod tests {
             panic!("expected Uncertain")
         };
         assert!(matches!(error, Error::Driver { operation, code: 702, .. } if operation == "cuModuleUnload"));
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_driver_unload_kernel_section_graph_failure() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let kernel = test_kernel();
+        let driver = test_driver();
+        assert_eq!(launch_copy(&driver, &kernel, output.artifact(), 0x1000000, 0x1000008), Ok(()));
+        STATE.with_borrow_mut(|state| state.completed.push(1));
+
+        // Losing the executable handle to a failed destroy precludes unloading its module, even after a wait.
+        fail("cuGraphExecDestroy", [700]);
+        assert!(matches!(driver.is_idle(&kernel), Err(Error::Driver { operation, code: 700, .. })
+            if operation == "cuGraphExecDestroy"));
+        assert!(calls().ends_with(&["cuGraphExecDestroy", "cuEventDestroy"]));
+        // SAFETY: The mock has completed its only submission and the test owns the kernel exclusively.
+        assert!(matches!(unsafe { driver.unload_kernel(&kernel) },
+            Err(CudaUnloadError::Uncertain(Error::Unavailable { message, .. }))
+                if message == "a CUDA section graph may still reference the module"));
+        assert!(!calls().contains(&"cuModuleUnload"));
     }
 
     #[test]
@@ -2058,7 +2771,7 @@ pub(super) mod tests {
 
         // When every module in the batch is proven idle, `cuCtxSynchronize` is skipped.
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        unsafe { driver.launch_kernel(&first, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&first, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
         STATE.with_borrow_mut(|state| {
             state.completed.push(1);
             state.calls.clear();
@@ -2092,8 +2805,8 @@ pub(super) mod tests {
         let first = test_kernel_with_module(22);
         let second = test_kernel_with_module(23);
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        unsafe { driver.launch_kernel(&first, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
-        unsafe { driver.launch_kernel(&second, dimensions, 55usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&first, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
+        unsafe { driver.launch(&second, dimensions, 55usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
         STATE.with_borrow_mut(|state| {
             state.calls.clear();
             state.handles[0] = 77;
@@ -2129,7 +2842,7 @@ pub(super) mod tests {
         let driver = test_driver();
         let busy = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        unsafe { driver.launch_kernel(&busy, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&busy, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
         STATE.with_borrow_mut(|state| {
             state.calls.clear();
             state.handles[0] = 77;
@@ -2161,7 +2874,7 @@ pub(super) mod tests {
         // An `is_idle` query error stops polling remaining modules, synchronizes once, and unloads the batch.
         let second = test_kernel_with_module(23);
         let current = driver.make_context_current(second.context().handle()).unwrap();
-        unsafe { driver.launch_kernel(&second, dimensions, 55usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&second, dimensions, 55usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
         current.finish().unwrap();
         STATE.with_borrow_mut(|state| state.calls.clear());
         fail("cuEventQuery", [705]);
@@ -2181,7 +2894,7 @@ pub(super) mod tests {
         });
         let third = test_kernel();
         let current = driver.make_context_current(third.context().handle()).unwrap();
-        unsafe { driver.launch_kernel(&third, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch(&third, dimensions, 44usize as *mut _, &mut CudaLaunchParameters::default()) }.unwrap();
         current.finish().unwrap();
         STATE.with_borrow_mut(|state| state.selected_contexts.clear());
         fail("cuModuleUnload", [702]);

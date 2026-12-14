@@ -187,6 +187,14 @@ impl CudaKernelCustomCallAdapter {
         let adapter = Self::from_parameters(operation.target_name(), envelope.parameters.clone())
             .with_row_major_layouts(envelope.row_major_layouts)
             .with_assertions(envelope.assertions);
+
+        // XLA owns functional buffer aliasing at execution. Only an artifact exported for direct use needs
+        // overlap checks. Rebuild the spans from the verified kernel so the wire format needs only a flag.
+        let artifact = if envelope.snapshot_inputs {
+            artifact.with_input_snapshots(kernel, adapter.parameters())?
+        } else {
+            artifact
+        };
         let (expected_envelope, expected) = adapter.signature(kernel, &artifact)?;
         let inputs = kernel.definition().operation().parameter_input_types().cloned().collect::<Vec<_>>();
         if !operation.input_layouts().is_empty() && operation.input_layouts().len() != inputs.len() {
@@ -394,6 +402,7 @@ impl CudaKernelCustomCallAdapter {
             architecture: output.target_architecture().to_owned(),
             abi_schema: output.abi().schema().to_owned(),
             abi_version: output.abi().version(),
+            snapshot_inputs: output.input_snapshots().is_some(),
             grid: launch.grid(),
             block: launch.block(),
             shared_memory_bytes: launch.dynamic_shared_memory_bytes(),
@@ -570,6 +579,9 @@ struct CudaEnvelope {
 
     /// Canonical ABI version.
     abi_version: u32,
+
+    /// Restore overlap handling when the caller extracts an artifact for direct execution.
+    snapshot_inputs: bool,
 
     /// Grid launch dimensions.
     grid: [u32; 3],
@@ -2828,6 +2840,10 @@ mod tests {
             CudaEnvelope::decode(&metadata, artifact.bytes(), digest.as_bytes())
         };
         assert_eq!(decode(&metadata).unwrap().artifact, artifact);
+
+        let mut missing = metadata.clone();
+        assert_eq!(missing.as_object_mut().unwrap().remove("snapshot_inputs"), Some(JsonValue::Bool(false)));
+        assert!(matches!(decode(&missing), Err(KernelCallError::Payload(error)) if error.is_data()));
 
         let mut extra = metadata.clone();
         extra["argument_bindings"][0]["ReadWrite"]["unexpected"] = true.into();

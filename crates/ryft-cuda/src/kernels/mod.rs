@@ -1,4 +1,4 @@
-//! CUDA kernel compiler adapters over canonical Ryft kernels.
+//! CUDA kernel compilers over canonical Ryft kernels.
 //!
 //! Each submodule implements a [`KernelCompiler`](ryft_kernels::KernelCompiler) that lowers a portable
 //! [`VerifiedKernel`](ryft_kernels::VerifiedKernel) into a producer-independent

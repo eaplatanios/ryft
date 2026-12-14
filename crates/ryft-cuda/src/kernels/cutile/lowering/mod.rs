@@ -55,8 +55,12 @@
 //! The launch grid has one physical axis that enumerates the parallel grid coordinates in row-major order. The
 //! decoding takes the block index as a signed `i64` and peels the coordinates off from the last axis to the first with
 //! a floor division and a remainder that has the sign of the divisor. A sequential axis with more than one iteration
-//! becomes a loop inside the kernel. An empty logical grid launches one physical block. A guard requiring a negative
-//! block index keeps that block from executing the body.
+//! becomes a loop inside the kernel. A grid with a zero extent launches one physical block. A guard requiring a
+//! negative block index keeps that block from executing the body.
+//!
+//! When there are no logical grid axes, [`Lowering::split_elementwise`] can distribute large whole-array maps
+//! across multiple physical blocks. Each block applies the same instructions to disjoint windows. The parameter
+//! shapes, strides and reference identities stay unchanged.
 //!
 //! An access to a window computes one pointer per element from the global element indices and the strides, and loads,
 //! stores, or atomically accumulates under the intersection of the validity mask with the elements whose indices lie
@@ -121,7 +125,7 @@ pub(super) struct TileIr {
     /// Tile IR bytecode of that module, which is the input of `tileiras`.
     bytecode: Vec<u8>,
 
-    /// Flattened parallel launch grid. Sequential axes remain inside the kernel.
+    /// Physical launch grid, including any subdivision of a whole-array map. Sequential axes stay in the kernel.
     grid: [u32; 3],
 
     /// Array constraints in canonical body reference order.
@@ -200,7 +204,7 @@ pub(super) fn lower(
         inputs.extend(repeat_n(tile(&[], ScalarType::I32), 2 * parameter.shape.len()));
         parameters.push(parameter);
     }
-    let grid = launch_grid(kernel)?;
+    let mut grid = launch_grid(kernel)?;
     // A verified kernel has a grid with static extents.
     let extents = call.grid().static_extents().unwrap();
 
@@ -233,7 +237,7 @@ pub(super) fn lower(
     }
 
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
-    // An empty logical grid launches one block. Validate the body under an always-false guard and omit empty loops.
+    // A zero extent still launches one block. Validate the body under an always-false guard and omit empty loops.
     let guard = if extents.contains(&0) {
         let [index, _, _] = lowering.function.block_index();
         let zero = lowering.function.scalar(ScalarType::I32, 0)?;
@@ -305,9 +309,14 @@ pub(super) fn lower(
         let fixed = vec![None; shape.len()];
         inputs.push(Value::Reference { parameter, starts, shape, limits, axes, fixed, validity: vec![] });
     }
+
+    // An explicit grid fixes the partition, even when it specifies just one invocation.
+    let entry = kernel.definition().body().entry_region_ref();
+    if extents.is_empty() {
+        grid[0] = lowering.split_elementwise(entry, &parameters, &mut inputs)?;
+    }
     inputs.extend(coordinates.into_iter().map(Value::Expression));
-    let entry = ScalarFacts::new(kernel.definition().body().entry_region_ref());
-    lowering.region(entry, &inputs, kernel, None)?;
+    lowering.region(ScalarFacts::new(entry), &inputs, kernel, None)?;
     for [start, end, step] in loops.into_iter().rev() {
         lowering.function.continue_with(&[]);
         let body = lowering.function.end();
@@ -729,6 +738,100 @@ impl Lowering {
             DimensionOperation::Rem(_) => self.function.remainder(left, right),
             DimensionOperation::Pow(_) => unreachable!(),
         }
+    }
+
+    /// Splits a whole-array map with no logical grid axes into independent blocks and returns the block count.
+    /// Returns one and leaves the windows unchanged when the body needs the ordinary lowering.
+    fn split_elementwise(
+        &mut self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        parameters: &[Parameter],
+        inputs: &mut [Value],
+    ) -> Result<u32, Error> {
+        // Large tiles can exhaust the register budget during assembly. On `sm_121`, a 4096-element `i64` complement
+        // still fits without spills. Leave invalid tiles to the original instruction so it retains its diagnostic.
+        let Some(Value::Reference { shape, .. }) = inputs.first() else { return Ok(1) };
+        if tile_size(shape).is_none_or(|size| size <= 4096) {
+            return Ok(1);
+        }
+
+        // Identical coordinates preserve exact in-place updates. The launcher snapshots shifted inputs using
+        // the full array bounds, so these windows must cover the same indices in every parameter.
+        for (input, parameter) in inputs.iter().zip(parameters) {
+            let Value::Reference { shape: window, starts, .. } = input else { unreachable!() };
+            if window != shape
+                || window.iter().copied().ne(parameter.shape.iter().map(|&extent| extent as usize))
+                || starts.iter().any(|start| *start != Expression::dimension(0))
+            {
+                return Ok(1);
+            }
+        }
+
+        if region.instructions().len() > self.remaining
+            || region.atoms().iter().any(|atom| matches!(atom, Atom::Constant(_)))
+        {
+            return Ok(1);
+        }
+
+        // A snapshot at kernel entry preserves reads only before the first write. Multiple stores could also
+        // overlap each other, so require a single final store even if the declared parameters are distinct.
+        let Some((last, instructions)) = region.instructions().split_last() else { return Ok(1) };
+        if !matches!(last.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write))
+            if write.transforms().is_empty())
+        {
+            return Ok(1);
+        }
+
+        // A scan mixes elements and an iota depends on the original coordinates even though both preserve shape.
+        // Only accept operations that act on corresponding elements and derive their tile shape from their inputs.
+        for instruction in instructions {
+            let KernelOperation::Portable(operation) = instruction.operation() else { return Ok(1) };
+            match operation {
+                ArrayIrOperation::Array(
+                    ArrayOperation::Neg(_)
+                    | ArrayOperation::Abs(_)
+                    | ArrayOperation::Add(_)
+                    | ArrayOperation::Sub(_)
+                    | ArrayOperation::Mul(_)
+                    | ArrayOperation::Not(_)
+                    | ArrayOperation::And(_)
+                    | ArrayOperation::Or(_)
+                    | ArrayOperation::Xor(_),
+                ) => {}
+                ArrayIrOperation::ReferenceRead(read) if read.transforms().is_empty() => {}
+                _ => return Ok(1),
+            }
+        }
+
+        // Spend the 1024-element budget on the contiguous axes first. Decode each block index just once for
+        // all parameters. Keep the original limits so the usual window mask clips the final block on each axis.
+        let mut remaining = 1024;
+        let mut blocks = 1;
+        let mut index = self.block_index(None)?;
+        for (axis, &extent) in parameters[0].shape.iter().enumerate().rev() {
+            let extent = extent as usize;
+            let width = extent.next_power_of_two().min(remaining);
+            remaining /= width;
+            let count = extent.div_ceil(width);
+            if count == 1 {
+                continue;
+            }
+
+            // The original padded tile bounds the block count.
+            blocks *= count as u32;
+            let count = self.function.scalar(ScalarType::I64, count as u64)?;
+            let coordinate = self.function.remainder(index, count)?;
+            index = self.function.floor_divide(index, count)?;
+            let stride = self.function.scalar(ScalarType::I64, width as u64)?;
+            let start = self.function.multiply(coordinate, stride)?;
+
+            for input in inputs.iter_mut() {
+                let Value::Reference { shape, starts, .. } = input else { unreachable!() };
+                shape[axis] = width;
+                starts[axis] = Expression::Tile(start);
+            }
+        }
+        Ok(blocks)
     }
 
     /// Replays a canonical [`RegionRef`] as Tile IR without executing or unrolling dynamic control flow.
@@ -2204,17 +2307,20 @@ fn physical_shape(shape: &[usize]) -> Vec<i64> {
     shape.iter().map(|extent| (*extent).max(1).next_power_of_two() as i64).collect()
 }
 
-/// Rejects unbounded expansion and unsupported physical tiles before code generation.
-fn validate_tile(operation: &'static str, shape: &[usize]) -> Result<(), Error> {
-    if shape.len() > 4
-        || shape
-            .iter()
-            .try_fold(1usize, |size, extent| size.checked_mul((*extent).max(1).checked_next_power_of_two()?))
-            .is_none_or(|count| count > 1_048_576)
-    {
-        return Err(unsupported(operation, "tile exceeds rank 4 or 1048576 physical elements"));
+/// Returns the padded element count when the tile fits the supported rank and size limits.
+fn tile_size(shape: &[usize]) -> Option<usize> {
+    if shape.len() > 4 {
+        return None;
     }
-    Ok(())
+    shape
+        .iter()
+        .try_fold(1usize, |size, extent| size.checked_mul((*extent).max(1).checked_next_power_of_two()?))
+        .filter(|&size| size <= 1_048_576)
+}
+
+/// Returns the physical tile size or reports the admission failure at the operation that uses the tile.
+fn validate_tile(operation: &'static str, shape: &[usize]) -> Result<usize, Error> {
+    tile_size(shape).ok_or_else(|| unsupported(operation, "tile exceeds rank 4 or 1048576 physical elements"))
 }
 
 /// Checks the local sharding, element type, and static physical tile bounds of an intermediate [`ArrayType`].
@@ -2280,12 +2386,12 @@ mod tests {
         IotaLikeOperation, IotaOperation, Ln1pOperation, LogOperation, LogicalMesh, LogisticOperation,
         MAX_DIMENSION_EXTENT, MaxOperation, MeshAxis, MeshAxisType, MinOperation, MulOperation, Neg, NegOperation,
         NestedTracingContext, NotOperation, OneLikeOperation, OneOperation, OrOperation, Placeholder, PowOperation,
-        ProgramBuilder, Provenance, ProvenanceScope, ReduceOperation, ReductionKind, ReferenceAtomicAddUpdateOperation,
-        ReferenceRead, ReferenceReadOperation, ReferenceSwap, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
-        RemOperation, ReshapeOperation, RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, SelectOperation,
-        Shape, Sharding, ShardingDimension, SignOperation, SinOperation, SqrtOperation, SubOperation, TanOperation,
-        TanhOperation, Tolerance, Tracer, TracingContext, TransposeOperation, WhileOperation, XorOperation,
-        ZeroLikeOperation, ZeroOperation, f8e4m3fn,
+        ProgramBuilder, Provenance, ProvenanceScope, REFERENCE_READ_OPERATION_NAME, ReduceOperation, ReductionKind,
+        ReferenceAtomicAddUpdateOperation, ReferenceRead, ReferenceReadOperation, ReferenceSwap, ReferenceType,
+        ReferenceWrite, ReferenceWriteOperation, RemOperation, ReshapeOperation, RsqrtOperation,
+        SaturatingSubOperation, ScaledDotOperation, SelectOperation, Shape, Sharding, ShardingDimension, SignOperation,
+        SinOperation, SqrtOperation, SubOperation, TanOperation, TanhOperation, Tolerance, Tracer, TracingContext,
+        TransposeOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, f8e4m3fn,
     };
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
@@ -2987,6 +3093,79 @@ mod tests {
                 }
             "},
         );
+    }
+
+    #[test]
+    fn test_lower_whole_array_map() {
+        let operation = ArrayOperation::Not(NotOperation::new());
+        let vector = ArrayType::new_static(DataType::I64, [4096]);
+        let small = fragment_definition(&operation, std::slice::from_ref(&vector), &vector);
+        assert_eq!(lowered(&small).grid(), [1, 1, 1]);
+
+        // One block spans 1024 columns. Both rows need a third block for their final column.
+        let matrix = ArrayType::new_static(DataType::I64, [2, 2049]);
+        let large = fragment_definition(&operation, std::slice::from_ref(&matrix), &matrix);
+        let module = lowered(&large);
+        let parameter = Parameter::from_type(&matrix).unwrap();
+        assert_eq!(module.grid(), [6, 1, 1]);
+        assert_eq!(module.parameters(), &[parameter.clone(), parameter]);
+
+        // Padding both axes exceeds the physical limit even though the logical size fits. Subdivision must not
+        // bypass the original read's admission check.
+        let oversized = ArrayType::new_static(DataType::I64, [513, 1025]);
+        let invalid = fragment_definition(&operation, std::slice::from_ref(&oversized), &oversized);
+        assert_eq!(
+            rejection(&invalid),
+            (REFERENCE_READ_OPERATION_NAME, "tile exceeds rank 4 or 1048576 physical elements".to_owned()),
+        );
+
+        // Transposing this square tile preserves the shape but reads elements from different rows.
+        let square = ArrayType::new_static(DataType::I64, [128, 128]);
+        let transpose = ArrayOperation::Transpose(TransposeOperation::new(vec![1, 0]));
+        let transposed = fragment_definition(&transpose, std::slice::from_ref(&square), &square);
+        assert_eq!(lowered(&transposed).grid(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn test_lower_whole_array_copy() {
+        let vector = ArrayType::new_static(DataType::I64, [4097]);
+        let copy = |grid, input| {
+            let output = whole(&vector, KernelParameterAccess::WriteOnly);
+            let call = KernelCallOperation::from_windows(grid, vec![input, output], vec![]).unwrap();
+            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap()
+        };
+        let input = whole(&vector, KernelParameterAccess::ReadOnly);
+        assert_eq!(lowered(&copy(Grid::empty(), input.clone())).grid(), [5, 1, 1]);
+
+        // Every explicit grid fixes the partition, even when it has just one point.
+        let grid = Grid::new(vec![GridAxis::parallel(1usize)]).unwrap();
+        assert_eq!(lowered(&copy(grid, input)).grid(), [1, 1, 1]);
+
+        // Equal window shapes alone do not suffice. The input skips the first element of a larger array.
+        let source = ArrayType::new_static(DataType::I64, [4098]);
+        let window = ParameterWindow::ElementStarts {
+            block_shape: vec![4097],
+            boundary: BoundaryPolicy::InBounds,
+            starts: vec![MappingExpression::Constant(1)],
+        };
+        let shifted = copy(Grid::empty(), (source, KernelParameterAccess::ReadOnly, window));
+        assert_eq!(lowered(&shifted).grid(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn test_lower_whole_array_map_preserves_write_order() {
+        let vector = ArrayType::new_static(DataType::I64, [4097]);
+        let parameter = whole(&vector, KernelParameterAccess::ReadWrite);
+        let call =
+            KernelCallOperation::from_windows(Grid::empty(), vec![parameter.clone(), parameter], vec![]).unwrap();
+
+        // The second read must observe the first store, including when the two buffers partially overlap.
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            references[1].write(&references[0].read()?)?;
+            references[0].write(&references[1].read()?)
+        })
+        .unwrap();
+        assert_eq!(lowered(&definition).grid(), [1, 1, 1]);
     }
 
     #[test]
@@ -7943,14 +8122,26 @@ mod tests {
                 %4 = xori %0, %3 : tile<4xi32>
             "},
         );
-        // Bitwise complement broadcasts a scalar mask, even for the largest physical tile.
+
+        // The largest admitted map uses one block per row and keeps its scalar mask compact.
         let large = ArrayType::new_static(DataType::I64, [1024, 1024]);
         let operation = ArrayOperation::Not(NotOperation::new());
         let definition = fragment_definition(&operation, std::slice::from_ref(&large), &large);
         let options = Options::default().with_maximum_instructions(16).unwrap();
         let module =
             lower(&definition.verify().unwrap(), default_target(), &options, &KernelSchedule::default()).unwrap();
+        assert_eq!(module.grid(), [1024, 1, 1]);
         assert!(module.bytecode().len() < 4096);
+        assert_eq!(
+            slice_body(module.text(), 2),
+            indoc! {"
+                %1 = constant <i64: -1> : tile<i64>
+                %2 = reshape %1 : tile<i64> -> tile<1x1xi64>
+                %3 = broadcast %2 : tile<1x1xi64> -> tile<1x1024xi64>
+                %4 = xori %0, %3 : tile<1x1024xi64>
+            "},
+        );
+
         let boolean_scalar = ArrayType::scalar(DataType::Boolean);
         let u16_scalar = ArrayType::scalar(DataType::U16);
         for (operation, boolean_expected, integer_expected) in [
@@ -9038,7 +9229,7 @@ mod tests {
 
     #[test]
     fn test_validate_tile() {
-        validate_tile("reshape", &[0, 3, 5]).unwrap();
+        assert_eq!(validate_tile("reshape", &[0, 3, 5]).unwrap(), 32);
         assert_eq!(physical_shape(&[0, 3, 5]), vec![1, 4, 8]);
         assert!(matches!(
             validate_tile("reshape", &[1024, 2048]),

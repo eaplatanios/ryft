@@ -20,8 +20,8 @@
 //!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
 //!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.
 //!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens. A
-//!      caller therefore states no ordering. All parameters may alias one another, so one pair of tokens orders every
-//!      access. A load waits for the last store and is then joined into the token of the last operation, and a store or
+//!      caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively treating
+//!      all parameters as potentially aliased. A load waits for the last store and joins the last operation. A store or
 //!      atomic read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses
 //!      memory carries the token of the last operation after its other values, followed by the token of the last store
 //!      when it writes memory.

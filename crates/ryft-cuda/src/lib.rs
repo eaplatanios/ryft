@@ -30,8 +30,9 @@
 //!   [`CudaKernelLauncher::launch`], caches loaded modules per context and device, and exposes cumulative
 //!   [`CudaKernelCacheStatistics`]. It never owns external CUDA contexts, streams, or device allocations.
 //! - [`CudaKernelGraph`] records a sequence of commands on one stream. It privately owns the loaded modules,
-//!   source graph and uploaded executable. Device addresses and scalar values are fixed for its lifetime.
-//!   The integration owns the context, stream and device allocations through graph teardown.
+//!   source graph, uploaded executable and any temporary storage used to preserve overlapping inputs.
+//!   Device addresses and scalar values are fixed for its lifetime. The integration retains the context,
+//!   stream and original device allocations through graph teardown.
 //!
 //! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll` on
 //! 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
@@ -53,7 +54,7 @@
 //! Launches accept explicitly owned non-default streams, non-null device pointers, and the listed scalar types. Null
 //! and default stream handles, optional null pointer arguments, by-value aggregates, cooperative launches, and runtime
 //! cluster configuration are outside this API. The launcher rejects a capturing stream before cache mutation. Callers
-//! must exclude graph references to launcher-managed modules and prevent stream capture throughout a context while
+//! must keep launcher-managed modules out of their own graphs and prevent stream capture throughout a context while
 //! loading or unloading modules, including during explicit cleanup and destruction.
 //!
 //! For direct CUDA graph replay, use [`CudaKernelGraph::capture`] with a non-capturing stream. It validates
@@ -99,9 +100,9 @@
 //!
 //! Explicit cleanup via [`CudaKernelLauncher::clear`], [`CudaKernelLauncher::clear_context`],
 //! [`CudaKernelLauncher::clear_current_context`], or [`CudaKernelLauncher::shutdown`] returns every failure to its
-//! caller. A failure before module unload can be retried while the context remains live. Once the driver has been
-//! asked to unload a module, the launcher retires its handle even on error, and the external context owner releases
-//! any remaining driver resources when destroying the context. Call [`Error::take_cleanup_errors`] to observe
+//! caller. Context activation and synchronization failures allow a retry while the context remains live. If the
+//! driver fails to destroy a private section graph or unload its module, the launcher retires the module and
+//! leaves remaining resources for context teardown. Call [`Error::take_cleanup_errors`] to observe
 //! destructor failures.
 
 // TODO(eaplatanios): Review this.

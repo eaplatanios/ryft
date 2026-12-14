@@ -1,6 +1,6 @@
 //! XLA custom calls for cuTile [`CompiledKernel`] output through the shared CUDA artifact handler.
 //!
-//! The cuTile compiler adapter in [`crate::kernels::cutile`] owns compilation, its manifest, and physical argument
+//! The cuTile compiler in [`crate::kernels::cutile`] owns compilation, its manifest, and physical argument
 //! expansion. [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the
 //! [`VerifiedKernel`] boundary and delegates custom call construction and payload persistence to
 //! [`CudaKernelCustomCallAdapter`]. A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the
@@ -121,7 +121,8 @@ mod tests {
     use ryft_pjrt::Version;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts, RUNTIME_REQUIREMENTS_ATTRIBUTE};
 
-    use crate::kernels::cutile::tests::{cache_update, fixture_output, fixture_output_for, partial_matmul};
+    use crate::kernels::cutile::tests::{cache_update, fixture_output, fixture_output_for, partial_matmul, split_copy};
+    use crate::xla::CudaEnvelope;
 
     use super::*;
 
@@ -179,6 +180,31 @@ mod tests {
             CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             decoded,
         );
+    }
+
+    #[test]
+    fn test_cu_tile_custom_call_adapter_custom_call_split_copy() {
+        let definition = split_copy(1 << 20);
+        let verified = definition.verify().unwrap();
+        let output = fixture_output_for(&verified);
+        let call = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
+
+        // XLA provides functional buffers. Reconstructing the same call for direct use restores the span checks.
+        let (_, executable) = CudaEnvelope::from_operation(&call).unwrap();
+        assert!(executable.input_snapshots().is_none());
+        let (_, direct) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &call).unwrap();
+        assert!(direct.input_snapshots().is_some());
+        assert_eq!(&direct, output.artifact());
+
+        // A custom grid must still use the full snapshot after recovering an artifact from the envelope.
+        let dimensions = direct.launch_dimensions().with_grid([512, 1, 1]).unwrap();
+        let variant = direct.with_launch_dimensions(dimensions);
+        let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, output.arguments())
+            .with_row_major_layouts(true);
+        let call = adapter.custom_call(&verified, &variant).unwrap();
+        let (_, restored) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &call).unwrap();
+        assert_eq!(restored.input_snapshots().unwrap().section_output(dimensions), None);
+        assert_eq!(restored, variant);
     }
 
     #[test]

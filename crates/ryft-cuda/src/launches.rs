@@ -19,6 +19,7 @@ use ryft_core::{
 #[cfg(any(feature = "cutile", feature = "xla"))]
 use serde::{Deserialize, Serialize};
 
+use crate::artifacts::CudaInputSnapshots;
 use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, ffi};
 
 // TODO(eaplatanios): Review this module.
@@ -546,6 +547,144 @@ impl<'o> CudaKernelLaunch<'o> {
     }
 }
 
+/// Native parameter pointers borrowing one validated launch frame. Only overlapping inputs need additional
+/// storage. The driver copies each pointer value during submission, including any rebased pointers.
+#[derive(Default)]
+pub(crate) struct CudaLaunchParameters<'o> {
+    /// Addresses of the host values passed to `cuLaunchKernel`.
+    pointers: Vec<*mut c_void>,
+
+    /// Overlapping inputs in argument order, or one binding per section in execution order.
+    bindings: Vec<InputBinding>,
+
+    /// Total storage needed by this launch, including alignment between inputs.
+    scratch_bytes: usize,
+
+    /// Keeps the borrowed host argument values live through submission.
+    owner: PhantomData<&'o CudaKernelLaunch<'o>>,
+}
+
+impl<'o> CudaLaunchParameters<'o> {
+    /// Packs a validated frame and reserves space only for inputs at risk of being overwritten by another block.
+    pub(crate) fn new(artifact: &CudaKernelArtifact, launch: &'o CudaKernelLaunch<'_>) -> Result<Self, Error> {
+        let pointers = launch.arguments().iter().map(CudaKernelArgument::parameter_pointer).collect();
+        let mut bindings = Vec::new();
+        let mut scratch_bytes = 0usize;
+        if let Some(snapshots) = artifact.input_snapshots() {
+            let address = |slot: usize| {
+                let CudaKernelArgument::DevicePointer(pointer) = launch.arguments()[slot] else { unreachable!() };
+                pointer.pointer.addr().get()
+            };
+            for (slot, source, bytes) in snapshots.conflicts(address) {
+                if let Some(output) = snapshots.section_output(artifact.launch_dimensions()) {
+                    let destination = address(output);
+                    let count = CudaInputSnapshots::SECTIONS as usize;
+                    let size = bytes / count;
+                    if source.abs_diff(destination) < size {
+                        scratch_bytes = size;
+                    }
+
+                    // As in memmove, start at the end when shifting right. Each store then misses every
+                    // unread section. Within a section blocks can run in any order, so snapshot it if needed.
+                    for index in 0..count {
+                        let section = if source < destination { count - 1 - index } else { index };
+                        let offset = section * size;
+                        bindings.push(InputBinding {
+                            slot,
+                            source: (source + offset) as u64,
+                            destination: 0,
+                            bytes: scratch_bytes,
+                            output: Some((output, (destination + offset) as u64)),
+                        });
+                    }
+                    break;
+                }
+
+                // Preserve the alignment of CUDA allocations even when the preceding array ends in a partial tile.
+                let offset = scratch_bytes
+                    .checked_next_multiple_of(256)
+                    .ok_or_else(|| Error::invalid_argument("CUDA input snapshots exceed addressable memory"))?;
+                scratch_bytes = offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| Error::invalid_argument("CUDA input snapshots exceed addressable memory"))?;
+                bindings.push(InputBinding {
+                    slot,
+                    source: source as u64,
+                    destination: offset as u64,
+                    bytes,
+                    output: None,
+                });
+            }
+        }
+        Ok(Self { pointers, bindings, scratch_bytes, owner: PhantomData })
+    }
+
+    /// Returns the size of the single temporary allocation required by this launch.
+    pub(crate) fn scratch_bytes(&self) -> usize {
+        self.scratch_bytes
+    }
+
+    /// Returns the number of physical launches for this frame.
+    pub(crate) fn section_count(&self) -> u32 {
+        if self.section_addresses().is_some() { CudaInputSnapshots::SECTIONS } else { 1 }
+    }
+
+    /// Returns the input and output addresses of the first section in execution order. The driver uses
+    /// these to check whether both allocations support CUDA graph updates.
+    pub(crate) fn section_addresses(&self) -> Option<(u64, u64)> {
+        let binding = self.bindings.first()?;
+        Some((binding.source, binding.output?.1))
+    }
+
+    /// Returns the native argument list, passing a null pointer for a parameterless kernel.
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut *mut c_void {
+        if self.pointers.is_empty() { ptr::null_mut() } else { self.pointers.as_mut_ptr() }
+    }
+
+    /// Binds the native arguments for one section and yields the copies that must precede its kernel.
+    /// Call once per section in order with enough scratch for the whole frame. Both ordinary submission
+    /// and graph node updates use the same argument storage and copy offsets.
+    pub(crate) fn bind(&mut self, scratch: u64, section: usize) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
+        let bindings =
+            if self.section_count() == 1 { &mut self.bindings[..] } else { &mut self.bindings[section..=section] };
+        for binding in bindings.iter_mut() {
+            if binding.bytes != 0 {
+                binding.destination += scratch;
+            } else {
+                binding.destination = binding.source;
+            }
+
+            // The vector is complete and stays allocated until CUDA has copied all native parameter values.
+            self.pointers[binding.slot] = ptr::from_ref(&binding.destination).cast_mut().cast();
+            if let Some((slot, address)) = &binding.output {
+                self.pointers[*slot] = ptr::from_ref(address).cast_mut().cast();
+            }
+        }
+        bindings
+            .iter()
+            .filter(|binding| binding.bytes != 0)
+            .map(|binding| (binding.destination, binding.source, binding.bytes))
+    }
+}
+
+/// A dense input and its optional paired output for one physical launch.
+struct InputBinding {
+    /// Pointer argument in the flattened ABI.
+    slot: usize,
+
+    /// Starting device address of the source span.
+    source: u64,
+
+    /// Offset in scratch until submission, then the input address passed to CUDA.
+    destination: u64,
+
+    /// Bytes to snapshot, or zero when the section's source and destination are disjoint.
+    bytes: usize,
+
+    /// Rebased output slot and device address for a section of a larger map.
+    output: Option<(usize, u64)>,
+}
+
 /// Validated `serde` codec rejecting non-zero upper padding bits on 4-bit [`CudaScalarValue::F4E2M1FN`] storage bytes.
 #[cfg(any(feature = "cutile", feature = "xla"))]
 mod f4e2m1fn_bits {
@@ -651,6 +790,8 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    #[cfg(feature = "cutile")]
+    use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
     use crate::tests::test_artifact;
 
     use super::*;
@@ -666,6 +807,22 @@ pub(crate) mod tests {
         assert!(address > 2);
         let handle = NonNull::new(ptr::without_provenance_mut(address)).unwrap();
         CudaStream { handle, owner: PhantomData }
+    }
+
+    /// Binds the dense vectors of [`split_copy`] to two synthetic device addresses.
+    #[cfg(feature = "cutile")]
+    pub(crate) fn shifted_copy(elements: i32, input: usize, output: usize) -> CudaKernelLaunch<'static> {
+        CudaKernelLaunch::new(
+            test_stream(42),
+            [
+                test_device_pointer(input).into(),
+                elements.into(),
+                1i32.into(),
+                test_device_pointer(output).into(),
+                elements.into(),
+                1i32.into(),
+            ],
+        )
     }
 
     #[test]
@@ -1108,5 +1265,47 @@ pub(crate) mod tests {
             format!("{other:?}"),
             format!("CudaKernelLaunch {{ stream: {:?}, arguments: [Scalar(F32(1.0))] }}", test_stream(16)),
         );
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_launch_parameters_new() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let artifact = output.artifact();
+        let size = 2 * 1024 * 1024;
+        let base = 0x1000000;
+
+        // Copy in reverse order for a right shift, and skip the copy at exactly one section of displacement.
+        for (input, destination, order, scratch) in [
+            (base, base + 8, [3, 2, 1, 0], size),
+            (base + size - 8, base, [0, 1, 2, 3], size),
+            (base, base + size, [3, 2, 1, 0], 0),
+        ] {
+            let launch = shifted_copy(1 << 20, input, destination);
+            launch.validate(artifact).unwrap();
+            let mut parameters = CudaLaunchParameters::new(artifact, &launch).unwrap();
+            assert_eq!(parameters.scratch_bytes(), scratch);
+            assert_eq!(parameters.section_count(), 4);
+
+            for (section, index) in order.into_iter().enumerate() {
+                let source = (input + index * size) as u64;
+                let copies = parameters.bind(0x100000, section).collect::<Vec<_>>();
+                assert_eq!(copies, if scratch == 0 { vec![] } else { vec![(0x100000, source, size)] });
+
+                // SAFETY: Both slots point to live host storage in the prepared frame until the next binding.
+                unsafe {
+                    let slots = parameters.as_mut_ptr();
+                    assert_eq!(*(*slots).cast::<u64>(), if scratch == 0 { source } else { 0x100000 });
+                    assert_eq!(*(*slots.add(3)).cast::<u64>(), (destination + index * size) as u64);
+                }
+            }
+        }
+
+        // A caller-supplied grid no longer proves the original correspondence between blocks and addresses.
+        let dimensions = artifact.launch_dimensions().with_grid([512, 1, 1]).unwrap();
+        let launch = shifted_copy(1 << 20, base, base + 8);
+        let parameters = CudaLaunchParameters::new(&artifact.with_launch_dimensions(dimensions), &launch).unwrap();
+        assert_eq!(parameters.section_count(), 1);
+        assert_eq!(parameters.scratch_bytes(), 4 * size);
     }
 }

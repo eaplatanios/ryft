@@ -12,7 +12,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
-use ryft_core::DataType;
+use ryft_core::{ArrayAddressing, ArrayIrType, DataType, Operation, Typed};
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use ryft_kernels::{KernelParameterAccess, VerifiedKernel};
 #[cfg(any(feature = "cutile", feature = "xla"))]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -480,7 +482,8 @@ impl CudaKernelAbi {
 /// Immutable CUDA artifact and its backend-neutral launch metadata.
 ///
 /// Equality compares [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and unterminated PTX text
-/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], and [`Self::abi`].
+/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`] and
+/// any input snapshot requirements supplied by the compiler.
 /// Hashing uses a precomputed digest of the format, canonical image and symbol alongside the other metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelArtifact {
@@ -489,6 +492,9 @@ pub struct CudaKernelArtifact {
 
     /// Per-variant execution defaults, independent of the shared compiled image.
     launch_dimensions: CudaKernelLaunchDimensions,
+
+    /// Dense array spans for maps that require a snapshot when an input partially overlaps the output.
+    snapshots: Option<Arc<CudaInputSnapshots>>,
 }
 
 impl CudaKernelArtifact {
@@ -586,6 +592,7 @@ impl CudaKernelArtifact {
         };
         Ok(Self {
             launch_dimensions,
+            snapshots: None,
             payload: Arc::new(CudaKernelArtifactPayload {
                 image_digest: image_digest(format, image, &symbol),
                 image_length: image.len(),
@@ -606,7 +613,68 @@ impl CudaKernelArtifact {
     /// address so each dynamic shared memory configuration owns its own configured CUDA function. Device resource
     /// limits are checked when the variant is loaded and launched.
     pub fn with_launch_dimensions(&self, launch_dimensions: CudaKernelLaunchDimensions) -> Self {
-        Self { payload: self.payload.clone(), launch_dimensions }
+        Self { launch_dimensions, ..self.clone() }
+    }
+
+    /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single
+    /// final write can read its own parameter in place. Only reads through other parameters can need snapshots.
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    pub(crate) fn with_input_snapshots<Extension: Operation<Type = ArrayIrType>>(
+        mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        bindings: &[CudaKernelParameterBinding],
+    ) -> Result<Self, Error> {
+        let definition = kernel.definition();
+        let mut output = None;
+        let mut inputs = Vec::new();
+        let mut has_read_write_parameter = false;
+        for (slot, binding) in bindings.iter().enumerate() {
+            let CudaKernelParameterBinding::Array(index) = *binding else { continue };
+            let reference = definition
+                .references()
+                .parameter(index)
+                .ok_or_else(|| Error::invalid_argument("CUDA snapshot binding must identify a kernel parameter"))?;
+            if reference.modes().is_empty() {
+                continue;
+            }
+
+            let array = definition.operation().parameters()[index].r#type();
+            let addressing =
+                ArrayAddressing::new(array.into_owned()).map_err(|error| Error::invalid_argument(error.to_string()))?;
+            let bytes = addressing.logical_byte_len();
+
+            has_read_write_parameter |= reference.access() == KernelParameterAccess::ReadWrite;
+            if reference.is_mutated() {
+                if output.replace((slot, bytes, addressing.element_count())).is_some() {
+                    return Err(Error::invalid_argument("CUDA snapshots require a single written parameter"));
+                }
+            } else {
+                inputs.push((slot, bytes));
+            }
+        }
+
+        if let Some((slot, bytes, elements)) = output
+            && !inputs.is_empty()
+        {
+            // Automatic subdivision uses identical shapes and fills the innermost axes first. A power-of-two
+            // element count implies every extent is a power of two, so there are no masked tails. Keep small
+            // maps on one launch because extra submissions cost more than the shorter copies save.
+            let sections = !has_read_write_parameter
+                && bytes >= 8 * 1024 * 1024
+                && elements.is_power_of_two()
+                && matches!(inputs.as_slice(), [(_, length)] if *length == bytes);
+            self.snapshots = Some(Arc::new(CudaInputSnapshots {
+                output: (slot, bytes),
+                inputs,
+                section_elements: sections.then_some(elements),
+            }));
+        }
+        Ok(self)
+    }
+
+    /// Returns the spans to compare when binding this artifact to concrete device addresses.
+    pub(crate) fn input_snapshots(&self) -> Option<&CudaInputSnapshots> {
+        self.snapshots.as_deref()
     }
 
     /// Returns the artifact binary format.
@@ -768,6 +836,49 @@ impl CudaTargetArchitecture {
             _ => return None,
         };
         Some(Self { number, restriction })
+    }
+}
+
+/// Pointer slots and dense byte lengths for a whole-array map with one final store.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CudaInputSnapshots {
+    /// Physical pointer slot and byte length of the sole destination.
+    output: (usize, usize),
+
+    /// Physical pointer slot and byte length of each other parameter the kernel reads.
+    inputs: Vec<(usize, usize)>,
+
+    /// Full element count for a map that can restart at a section boundary.
+    section_elements: Option<usize>,
+}
+
+impl CudaInputSnapshots {
+    /// Bound the number of submissions and reuse one quarter of the input's storage as scratch.
+    pub(crate) const SECTIONS: u32 = 4;
+
+    /// Returns the output slot only for the unmodified launch of an eligible map.
+    pub(crate) fn section_output(&self, dimensions: CudaKernelLaunchDimensions) -> Option<usize> {
+        // An XLA envelope can carry a grid override. Check the 1024-element blocks of cuTile's
+        // `split_elementwise` against the verified shape independently of the supplied launch dimensions.
+        let elements = self.section_elements?;
+        let [blocks, 1, 1] = dimensions.grid() else { return None };
+        (dimensions.block() == [1; 3]
+            && dimensions.dynamic_shared_memory_bytes() == 0
+            && blocks.is_multiple_of(Self::SECTIONS)
+            && (blocks as usize).checked_mul(1024) == Some(elements))
+        .then_some(self.output.0)
+    }
+
+    /// Yields only inputs whose original contents another block could overwrite. Equal starts are safe only
+    /// when corresponding elements have the same width. Subtract addresses to avoid overflowing an end address.
+    pub(crate) fn conflicts(&self, address: impl Fn(usize) -> usize) -> impl Iterator<Item = (usize, usize, usize)> {
+        let (slot, bytes) = self.output;
+        let output = address(slot);
+        self.inputs.iter().filter_map(move |&(slot, length)| {
+            let input = address(slot);
+            let overlaps = if input < output { output - input < length } else { input - output < bytes };
+            (overlaps && (input != output || length != bytes)).then_some((slot, input, length))
+        })
     }
 }
 
@@ -1970,6 +2081,22 @@ mod tests {
         for target in ["sm_", "compute_", "sm_90A", "sm_9_0", "gfx942", "sm_99999999999999"] {
             assert_eq!(CudaTargetArchitecture::parse(target), None);
         }
+    }
+
+    #[test]
+    fn test_cuda_input_snapshots_conflicts() {
+        // Exact aliases and adjacent ranges are safe. One byte of overlap on either side requires a snapshot,
+        // as does an input with the same start but a different element width.
+        let snapshots = CudaInputSnapshots {
+            output: (0, 16),
+            inputs: vec![(1, 16), (2, 16), (3, 16), (4, 16), (5, 16), (6, 8)],
+            section_elements: None,
+        };
+        let addresses = [100, 100, 84, 116, 85, 115, 100];
+        assert_eq!(
+            snapshots.conflicts(|slot| addresses[slot]).collect::<Vec<_>>(),
+            [(4, 85, 16), (5, 115, 16), (6, 100, 8)],
+        );
     }
 
     #[test]

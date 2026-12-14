@@ -26,7 +26,7 @@ use crate::{
 const PERSISTENT_EXECUTABLE_MAGIC: &[u8; 8] = b"RYFTXL01";
 
 /// Metadata schema version emitted by executable serialization.
-const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 1;
+const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 2;
 
 /// Program input and output types with a shared table of dimension variables. Decoding recreates each variable once
 /// and preserves its diagnostic name.
@@ -232,8 +232,7 @@ pub(super) struct PersistentInvocationMetadata {
     /// Array input shardings in executable order.
     executable_input_shardings: Vec<Sharding>,
 
-    /// Execution key for selected kernels. The original field name is part of the persistent compilation key.
-    #[serde(rename = "kernel_execution_facts")]
+    /// Execution key recorded during lowering, or [`None`] for programs without embedded kernels.
     kernel_execution_key: Option<KernelExecutionKey>,
 }
 
@@ -1403,8 +1402,7 @@ mod tests {
         assert_eq!(concrete.kernel_execution_key.as_ref(), invocation.kernel_execution_key());
 
         let encoded_json = serde_json::to_value(&concrete).unwrap();
-        assert_eq!(encoded_json["kernel_execution_facts"], serde_json::json!(b"facts"));
-        assert_eq!(encoded_json.get("kernel_execution_key"), None);
+        assert_eq!(encoded_json["kernel_execution_key"], serde_json::json!(b"facts"));
         assert_eq!(encoded_json.get("automatic_input_layouts"), None);
         assert_eq!(encoded_json.get("automatic_output_layouts"), None);
 
@@ -2420,7 +2418,7 @@ mod tests {
             })),
         );
 
-        // Envelope framing and JSON record errors fail, while foreign formats, future schemas, and target or option
+        // Envelope framing and JSON record errors fail, while foreign formats, other schemas, and target or option
         // mismatches return `None`.
         let bytes = session.serialize_program(restored_function.program()).unwrap().unwrap();
         assert!(matches!(
@@ -2447,6 +2445,10 @@ mod tests {
 
         let (_, executable) = decode_envelope(&bytes);
         let encode = |metadata: PersistentExecutableMetadata| encode_envelope(&metadata, executable);
+
+        let mut previous_schema = decode_envelope(&bytes).0;
+        previous_schema.schema_version = 1;
+        assert!(session.restore_compiled_program(lowered, &encode(previous_schema)).unwrap().is_none());
 
         let mut future_schema = decode_envelope(&bytes).0;
         future_schema.schema_version = PERSISTENT_EXECUTABLE_SCHEMA_VERSION + 1;

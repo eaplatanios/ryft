@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::{PhantomData, PhantomPinned};
+use std::sync::OnceLock;
 
 use libloading::Library;
 
@@ -171,6 +172,17 @@ pub(crate) type CuEventQuery = unsafe extern "C" fn(event: *mut CUevent_st) -> i
 /// Signature of `cuEventDestroy` at the selected CUDA ABI version.
 pub(crate) type CuEventDestroy = unsafe extern "C" fn(event: *mut CUevent_st) -> i32;
 
+/// Signature of `cuMemAllocAsync` at the selected CUDA ABI version.
+pub(crate) type CuMemAllocAsync =
+    unsafe extern "C" fn(pointer: *mut u64, bytes: usize, stream: *mut CUstream_st) -> i32;
+
+/// Signature of `cuMemcpyDtoDAsync` at the selected CUDA ABI version.
+pub(crate) type CuMemcpyDtoDAsync =
+    unsafe extern "C" fn(destination: u64, source: u64, bytes: usize, stream: *mut CUstream_st) -> i32;
+
+/// Signature of `cuMemFreeAsync` at the selected CUDA ABI version.
+pub(crate) type CuMemFreeAsync = unsafe extern "C" fn(pointer: u64, stream: *mut CUstream_st) -> i32;
+
 /// Signature of `cuFuncGetAttribute` at the selected CUDA ABI version.
 pub(crate) type CuFuncGetAttribute =
     unsafe extern "C" fn(value: *mut i32, attribute: i32, function: *mut CUfunc_st) -> i32;
@@ -219,6 +231,83 @@ pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstrea
 /// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
 pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
 
+/// `CUDA_MEMCPY3D_v2`. Each endpoint starts with the byte offset, row, slice and mip level.
+/// A linear device copy leaves the offsets, pitches, array handles and host pointers zeroed.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct CudaMemoryCopy {
+    pub(crate) source_offsets: [usize; 4],
+    pub(crate) source_memory_type: u32,
+    pub(crate) source_host: *const c_void,
+    pub(crate) source_device: u64,
+    pub(crate) source_array: *mut c_void,
+    pub(crate) reserved_source: *mut c_void,
+    pub(crate) source_pitch: usize,
+    pub(crate) source_height: usize,
+    pub(crate) destination_offsets: [usize; 4],
+    pub(crate) destination_memory_type: u32,
+    pub(crate) destination_host: *mut c_void,
+    pub(crate) destination_device: u64,
+    pub(crate) destination_array: *mut c_void,
+    pub(crate) reserved_destination: *mut c_void,
+    pub(crate) destination_pitch: usize,
+    pub(crate) destination_height: usize,
+    pub(crate) width_in_bytes: usize,
+    pub(crate) height: usize,
+    pub(crate) depth: usize,
+}
+
+/// `CUDA_KERNEL_NODE_PARAMS_v2`. The driver ignores the library kernel and context when a function is supplied.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct CudaKernelNodeParameters {
+    pub(crate) function: *mut CUfunc_st,
+    pub(crate) grid: [u32; 3],
+    pub(crate) block: [u32; 3],
+    pub(crate) shared_memory_bytes: u32,
+    pub(crate) parameters: *mut *mut c_void,
+    pub(crate) extra: *mut *mut c_void,
+    pub(crate) kernel: *mut c_void,
+    pub(crate) context: *mut CUctx_st,
+}
+
+/// Signature of `cuGraphCreate` at the selected CUDA ABI version.
+pub(crate) type CuGraphCreate = unsafe extern "C" fn(graph: *mut *mut CUgraph_st, flags: u32) -> i32;
+
+/// Signature of `cuGraphAddMemcpyNode` at the selected CUDA ABI version.
+pub(crate) type CuGraphAddMemcpyNode = unsafe extern "C" fn(
+    node: *mut *mut CUgraphNode_st,
+    graph: *mut CUgraph_st,
+    dependencies: *const *mut CUgraphNode_st,
+    count: usize,
+    copy: *const CudaMemoryCopy,
+    context: *mut CUctx_st,
+) -> i32;
+
+/// Signature of `cuGraphAddKernelNode` at the selected CUDA ABI version.
+pub(crate) type CuGraphAddKernelNode = unsafe extern "C" fn(
+    node: *mut *mut CUgraphNode_st,
+    graph: *mut CUgraph_st,
+    dependencies: *const *mut CUgraphNode_st,
+    count: usize,
+    parameters: *const CudaKernelNodeParameters,
+) -> i32;
+
+/// Signature of `cuGraphExecMemcpyNodeSetParams` at the selected CUDA ABI version.
+pub(crate) type CuGraphExecMemcpyNodeSetParams = unsafe extern "C" fn(
+    executable: *mut CUgraphExec_st,
+    node: *mut CUgraphNode_st,
+    copy: *const CudaMemoryCopy,
+    context: *mut CUctx_st,
+) -> i32;
+
+/// Signature of `cuGraphExecKernelNodeSetParams` at the selected CUDA ABI version.
+pub(crate) type CuGraphExecKernelNodeSetParams = unsafe extern "C" fn(
+    executable: *mut CUgraphExec_st,
+    node: *mut CUgraphNode_st,
+    parameters: *const CudaKernelNodeParameters,
+) -> i32;
+
 /// Signature of `cuGraphGetNodes` at the selected CUDA ABI version.
 pub(crate) type CuGraphGetNodes =
     unsafe extern "C" fn(graph: *mut CUgraph_st, nodes: *mut *mut CUgraphNode_st, count: *mut usize) -> i32;
@@ -250,17 +339,19 @@ pub(crate) type CuGetErrorString = unsafe extern "C" fn(error: i32, message: *mu
 
 /// Declares typed CUDA driver tables and their version-pinned resolution from lists of entry points.
 macro_rules! driver_api {
-    // Graph capture resolves these additional entry points on demand from the same library.
-    (@graph $(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?) => {
+    // Resolve an optional group of graph functions on demand from the same library.
+    (@optional $table:ident, $load:ident,
+        $(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?
+    ) => {
         /// Additional CUDA functions for direct graph execution. The owning [`Api`] keeps the driver loaded.
-        pub(crate) struct GraphApi {
+        pub(crate) struct $table {
             $(
                 #[doc = $description]
                 $field: $signature,
             )+
         }
 
-        impl GraphApi {
+        impl $table {
             $(
                 #[doc = $description]
                 pub(crate) fn $field(&self) -> $signature {
@@ -271,8 +362,8 @@ macro_rules! driver_api {
 
         impl Api {
             /// Resolves the graph functions. Ordinary launches and the XLA provider do not require these symbols.
-            pub(crate) fn graph_api(&self) -> Result<GraphApi, Error> {
-                Ok(GraphApi {
+            pub(crate) fn $load(&self) -> Result<$table, Error> {
+                Ok($table {
                     $(
                         // SAFETY: Each signature matches its CUDA 12.0 symbol. The graph retains this API and library.
                         $field: unsafe { self.bootstrap.resolve($name)? },
@@ -291,6 +382,9 @@ macro_rules! driver_api {
 
             /// Bootstrap functions that resolve entry points and interpret error codes.
             bootstrap: BootstrapApi,
+
+            /// Only direct launches with a copy per section need graph node updates.
+            section_graphs: OnceLock<Option<Box<(GraphApi, GraphNodeApi)>>>,
 
             $(
                 #[doc = $description]
@@ -340,6 +434,7 @@ macro_rules! driver_api {
                     )+
                     bootstrap,
                     _library: library,
+                    section_graphs: OnceLock::new(),
                 })
             }
 
@@ -398,6 +493,15 @@ driver_api! {
     /// Inspects stream capture without changing its state.
     stream_is_capturing: CuStreamIsCapturing = "cuStreamIsCapturing",
 
+    /// Reserves stream-ordered device storage for overlapping inputs.
+    memory_allocate_async: CuMemAllocAsync = "cuMemAllocAsync",
+
+    /// Copies device bytes on the launch stream.
+    memory_copy_async: CuMemcpyDtoDAsync = "cuMemcpyDtoDAsync",
+
+    /// Releases storage after its last use on the stream.
+    memory_free_async: CuMemFreeAsync = "cuMemFreeAsync",
+
     /// Queries a loaded function's resource requirements.
     function_get_attribute: CuFuncGetAttribute = "cuFuncGetAttribute",
 
@@ -418,7 +522,7 @@ driver_api! {
 }
 
 driver_api! {
-    @graph
+    @optional GraphApi, graph_api,
     /// Queries the attributes of a single device pointer.
     pointer_get_attributes: CuPointerGetAttributes = "cuPointerGetAttributes",
 
@@ -448,6 +552,40 @@ driver_api! {
 
     /// Releases a captured source graph.
     graph_destroy: CuGraphDestroy = "cuGraphDestroy",
+}
+
+driver_api! {
+    @optional GraphNodeApi, graph_node_api,
+    /// Creates an empty source graph.
+    graph_create: CuGraphCreate = "cuGraphCreate",
+
+    /// Adds a device copy and its dependencies.
+    graph_add_copy: CuGraphAddMemcpyNode = "cuGraphAddMemcpyNode",
+
+    /// Adds a kernel and its dependencies.
+    graph_add_kernel: CuGraphAddKernelNode = "cuGraphAddKernelNode",
+
+    /// Rebinds a copy for subsequent launches.
+    graph_update_copy: CuGraphExecMemcpyNodeSetParams = "cuGraphExecMemcpyNodeSetParams",
+
+    /// Rebinds a kernel for subsequent launches.
+    graph_update_kernel: CuGraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams",
+}
+
+impl Api {
+    /// Caches optional graph support per driver. Missing symbols select ordinary submission. A CUDA failure
+    /// during lookup can report earlier asynchronous work and must reach the caller.
+    pub(crate) fn section_graph_api(&self) -> Result<Option<&(GraphApi, GraphNodeApi)>, Error> {
+        if let Some(api) = self.section_graphs.get() {
+            return Ok(api.as_deref());
+        }
+        let api = match self.graph_api().and_then(|graph| self.graph_node_api().map(|nodes| (graph, nodes))) {
+            Ok(api) => Some(Box::new(api)),
+            Err(Error::Unavailable { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(self.section_graphs.get_or_init(|| api).as_deref())
+    }
 }
 
 /// Resolves entry points with legacy default stream behavior while explicit streams retain their own semantics.

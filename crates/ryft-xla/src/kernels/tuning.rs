@@ -18,12 +18,13 @@
 //! auxiliary disk cache of a session's compilation cache when configured. Errors are reported through
 //! [`KernelTuningError`].
 
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -36,8 +37,8 @@ use ryft_core::{
     ReferenceCompletionBackend, Typed, Zero,
 };
 use ryft_kernels::{
-    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelCompilationError, KernelCompiler,
-    KernelExtension as PortableKernelExtension, KernelSchedule, VerifiedKernel,
+    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelCompilationError, KernelCompiler, KernelCompilerReport,
+    KernelExtension as PortableKernelExtension, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_pjrt::ExecutionFence;
 
@@ -91,7 +92,7 @@ impl KernelTuningError {
     /// Preserves the [`KernelCallError`] from lowering or candidate compilation. Other failures at this stage are
     /// reported as [`Self::Compiler`].
     #[inline]
-    fn from_compilation_error(error: Error) -> Self {
+    pub(super) fn from_compilation_error(error: Error) -> Self {
         match error.kernel_call_error() {
             Some(error) => Self::KernelCall(error.clone()),
             None => Self::Compiler { message: error.to_string() },
@@ -101,7 +102,7 @@ impl KernelTuningError {
     /// Classifies failures during target queries, seed preparation and trial execution. A compiler error reported
     /// at this stage counts as an execution failure. Other kernel call errors retain their identity.
     #[inline]
-    fn from_execution_error(error: Error) -> Self {
+    pub(super) fn from_execution_error(error: Error) -> Self {
         match error.kernel_call_error() {
             Some(KernelCallError::Compiler(_)) | None => Self::Execution { message: error.to_string() },
             Some(error) => Self::KernelCall(error.clone()),
@@ -175,17 +176,17 @@ impl Error {
 
 /// Maximum decoded measurement payload size in bytes, before JSON allocation. [`DiskCache`] separately bounds
 /// decompression.
-const MAXIMUM_RECORD_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAXIMUM_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum total measured samples (i.e., `maximum_candidates * repeats`) allowed in one [`KernelTuningBudget`].
 /// Each serialized [`Duration`] sample requires fewer than 64 bytes of JSON, so capping total samples at 100,000
 /// ensures that every valid budget's measurement record fits within [`MAXIMUM_RECORD_BYTES`].
-const MAXIMUM_TOTAL_SAMPLES: usize = 100_000;
+pub(super) const MAXIMUM_TOTAL_SAMPLES: usize = 100_000;
 
 /// Maximum encoded [`KernelTuningRequest`] identity size in bytes. Persisted measurement records store the 64-character
 /// SHA-256 hexadecimal digest of the request identity rather than the raw identity bytes, while this bound keeps
 /// environment payloads and auxiliary cache keys bounded in memory and on disk.
-const MAXIMUM_IDENTITY_BYTES: usize = 1024 * 1024;
+pub(super) const MAXIMUM_IDENTITY_BYTES: usize = 1024 * 1024;
 
 /// Explicit limits shared by admission, execution, and validation of persisted results.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -255,9 +256,32 @@ impl KernelTuningBudget {
         self.maximum_time
     }
 
+    /// Times a prepared schedule or region. The invocation returns only after all submitted work drains.
+    /// Restart the seed sequence for measurement so the warmup count cannot shift the measured workload.
+    pub(super) fn measure(
+        &self,
+        started: Instant,
+        cancelled: &AtomicBool,
+        mut invoke: impl FnMut(usize) -> Result<(), KernelTuningError>,
+    ) -> Result<Vec<Duration>, KernelTuningError> {
+        for index in 0..self.warmups {
+            self.validate_progress(cancelled, started)?;
+            invoke(index)?;
+        }
+        let mut samples = Vec::with_capacity(self.repeats);
+        for index in 0..self.repeats {
+            self.validate_progress(cancelled, started)?;
+            let submitted = Instant::now();
+            invoke(index)?;
+            samples.push(submitted.elapsed());
+        }
+        self.validate_progress(cancelled, started)?;
+        Ok(samples)
+    }
+
     /// Returns [`KernelTuningError::Cancelled`] if `cancelled` is set. Otherwise, returns
     /// [`KernelTuningError::Timeout`] if [`Self::maximum_time`] has elapsed since `started`.
-    fn validate_progress(&self, cancelled: &AtomicBool, started: Instant) -> Result<(), KernelTuningError> {
+    pub(super) fn validate_progress(&self, cancelled: &AtomicBool, started: Instant) -> Result<(), KernelTuningError> {
         if cancelled.load(Ordering::Acquire) {
             Err(KernelTuningError::Cancelled)
         } else if started.elapsed() >= self.maximum_time {
@@ -271,12 +295,12 @@ impl KernelTuningBudget {
 /// Immutable, fingerprinted search request with exact semantic, compiler, adapter, device, and workload identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelTuningRequest {
-    /// Finite schedules in stable caller order, with duplicates rejected.
+    /// First representative of each effective schedule in caller order.
     candidates: Vec<KernelSchedule>,
 
-    /// Compiler configuration key of each candidate, in candidate order, captured from the single
-    /// set of queries in [`Self::new`]. Together with `adapter_configuration`, it determines the exact
-    /// [`KernelCompilerBinding::configuration`] that a binding for the candidate must have.
+    /// Compiler configuration key of each retained candidate, in candidate order, captured in [`Self::new`]. Together
+    /// with `adapter_configuration`, it determines the exact [`KernelCompilerBinding::configuration`] that a binding
+    /// for the candidate must have.
     compiler_configurations: Vec<Vec<u8>>,
 
     /// Custom call adapter configuration key, which every candidate shares, so the request stores it only once.
@@ -294,6 +318,11 @@ impl KernelTuningRequest {
     /// is deliberately deferred to the runner's budgeted preparation, because it may invoke external tools. Target
     /// validation must inspect only the supplied immutable execution facts, and configuration queries must not launch
     /// compiler processes. Existing adapter configuration queries satisfy this contract.
+    ///
+    /// The search keeps the first schedule for each combination of [`KernelCompiler::code_generation_key`] and
+    /// effective schedule with the same mandatory constraints. Each request counts against the budget before
+    /// deduplication. Different scratch limits require independent admission. Rejected or unreported choices
+    /// also remain separate, even if they share a compiler key.
     ///
     /// # Parameters
     ///
@@ -350,17 +379,37 @@ impl KernelTuningRequest {
         target.admit_execution(facts)?;
 
         let adapter_configuration = adapter.configuration_key()?;
-        let mut compiler_configurations = Vec::with_capacity(candidates.len());
-        for (index, schedule) in candidates.iter().enumerate() {
-            if candidates[..index].contains(schedule) {
+        let requested = candidates;
+        let mut candidates = Vec::with_capacity(requested.len());
+        let mut compiler_configurations = Vec::with_capacity(requested.len());
+        let mut seen = HashSet::new();
+        for (index, schedule) in requested.iter().enumerate() {
+            if requested[..index].contains(schedule) {
                 return Err(KernelTuningError::Invalid { message: "duplicate candidate schedule".into() });
             }
 
-            compiler_configurations.push(
-                compiler
-                    .configuration_key(target, options, schedule)
-                    .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?,
-            );
+            let configuration = compiler
+                .configuration_key(target, options, schedule)
+                .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+
+            if requested.len() > 1 {
+                let report = compiler.report(kernel, target, options, schedule);
+                let known = report
+                    .settings()
+                    .values()
+                    .all(|decision| !matches!(decision, KernelSetting::Rejected { .. } | KernelSetting::Unreported(_)));
+                if known {
+                    let key = compiler
+                        .code_generation_key(kernel, target, options, schedule)
+                        .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+                    if !seen.insert((key, report.effective(), schedule.maximum_scratch_bytes())) {
+                        continue;
+                    }
+                }
+            }
+
+            candidates.push(*schedule);
+            compiler_configurations.push(configuration);
         }
 
         let keys = candidates
@@ -386,7 +435,7 @@ impl KernelTuningRequest {
             "host-submit-completion-upper-median-v1",
             semantic,
             &adapter_configuration,
-            facts.configuration_key()?,
+            facts.execution_key()?,
             environment,
             &budget,
             keys,
@@ -566,6 +615,12 @@ impl KernelTuner {
         Self::new(session.compilation_cache().shared_disk_cache())
     }
 
+    /// Shares the same atomic auxiliary store with whole-family measurements under a separate namespace.
+    #[inline]
+    pub(super) fn cache(&self) -> Option<&DiskCache> {
+        self.cache.as_deref()
+    }
+
     /// Loads only a complete compatible measurement record. Corruption remains an explicit error.
     ///
     /// # Errors
@@ -615,6 +670,17 @@ impl KernelTuner {
         self.run_from(Instant::now(), request, runner, cancelled)
     }
 
+    /// Shares a single non-blocking device gate between schedule tuning and whole-family selection.
+    pub(super) fn enter(&self) -> Result<MutexGuard<'_, ()>, KernelTuningError> {
+        // The gate mutex protects no shared mutable state. It only enforces exclusive device measurement access while
+        // held, so recovering from a poisoned lock left by an earlier panicking runner is safe.
+        match self.gate.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(KernelTuningError::Busy),
+            Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        }
+    }
+
     /// Measures every candidate using `started` as the single cooperative wall time origin shared with the runner.
     fn run_from(
         &self,
@@ -625,14 +691,7 @@ impl KernelTuner {
     ) -> Result<KernelTuningResult, KernelTuningError> {
         request.budget.validate_progress(cancelled, started)?;
 
-        // The gate mutex protects no shared mutable state. It only enforces exclusive device measurement access while
-        // held, so recovering from a poisoned lock left by an earlier panicking runner is safe.
-        let _guard = match self.gate.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Err(KernelTuningError::Busy),
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-        };
-
+        let _guard = self.enter()?;
         let mut samples = Vec::with_capacity(request.candidates.len());
 
         for schedule in &request.candidates {
@@ -640,22 +699,7 @@ impl KernelTuner {
             runner.prepare(schedule)?;
             request.budget.validate_progress(cancelled, started)?;
 
-            for _ in 0..request.budget.warmups {
-                runner.execute().r#await()?;
-                request.budget.validate_progress(cancelled, started)?;
-            }
-
-            let mut candidate = Vec::with_capacity(request.budget.repeats);
-            for _ in 0..request.budget.repeats {
-                request.budget.validate_progress(cancelled, started)?;
-                let submitted = Instant::now();
-                runner.execute().r#await()?;
-                let elapsed = submitted.elapsed();
-                request.budget.validate_progress(cancelled, started)?;
-                candidate.push(elapsed);
-            }
-
-            samples.push(candidate);
+            samples.push(request.budget.measure(started, cancelled, |_| runner.execute().r#await())?);
         }
 
         let result = KernelTuningResult {
@@ -988,7 +1032,7 @@ impl Session {
     ///
     /// The encoding uses serialized wire representations, JSON, and length-prefixed fields fed to SHA-256.
     /// Using [`std::hash::Hash`] could silently invalidate persisted measurements across compiler versions.
-    fn compute_kernel_tuning_environment(
+    pub(super) fn compute_kernel_tuning_environment(
         &self,
         compilation_options: &CompilationOptions,
         sharded_input_types: &[ArrayType],
@@ -1326,6 +1370,17 @@ where
     type Error = Compiler::Error;
 
     #[inline]
+    fn report(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> KernelCompilerReport {
+        self.0.report(kernel, target, options, schedule)
+    }
+
+    #[inline]
     fn configuration_key(
         &self,
         target: &Self::Target,
@@ -1333,6 +1388,17 @@ where
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
         self.0.configuration_key(target, options, schedule)
+    }
+
+    #[inline]
+    fn code_generation_key(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+        self.0.code_generation_key(kernel, target, options, schedule)
     }
 
     #[inline]
@@ -1359,7 +1425,7 @@ where
 }
 
 /// Returns the upper median of a non-empty wall time sample slice.
-fn upper_median(samples: &[Duration]) -> Duration {
+pub(super) fn upper_median(samples: &[Duration]) -> Duration {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
@@ -1644,6 +1710,25 @@ mod tests {
         type Options = u8;
         type Output = ();
         type Error = io::Error;
+
+        fn report(
+            &self,
+            _kernel: &VerifiedKernel<'_>,
+            _target: &Target,
+            _options: &u8,
+            schedule: &KernelSchedule,
+        ) -> KernelCompilerReport {
+            let report = KernelCompilerReport::new(*schedule, schedule.without_buffering_depth());
+            if let Some(depth) = schedule.buffering_depth()
+                && depth.get() > 8
+            {
+                return report.with_setting(
+                    "buffering_depth",
+                    KernelSetting::Rejected { requested: depth.to_string(), reason: "fixture depth limit".into() },
+                );
+            }
+            report
+        }
 
         fn configuration_key(
             &self,
@@ -2000,8 +2085,52 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_tuning_request_new_code_generation_keys() {
+        let definition: KernelDefinition =
+            KernelDefinition::trace(KernelCallOperation::new(Grid::empty(), vec![]).unwrap(), |_| Ok(())).unwrap();
+        let compiler = CountingCompiler {
+            dynamic_tag: Arc::new(AtomicU8::new(1)),
+            compiled_schedules: Arc::new(Mutex::new(Vec::new())),
+        };
+        let facts = KernelExecutionFacts::new(
+            "fixture",
+            "1",
+            Version { major: 0, minor: 115 },
+            false,
+            Default::default(),
+            vec![],
+        );
+        let [first, second]: [KernelSchedule; 2] = session_candidates().try_into().unwrap();
+        let alias = first.with_buffering_depth(NonZeroUsize::MIN);
+        let rejected = first.with_buffering_depth(NonZeroUsize::new(9).unwrap());
+        let limited = first.with_maximum_scratch_bytes(0);
+        let request = KernelTuningRequest::new(
+            &definition.verify().unwrap(),
+            &compiler,
+            &Target::Accepted,
+            &1,
+            &Adapter(2),
+            &facts,
+            b"workload",
+            vec![alias, first, rejected, second, limited],
+            KernelTuningBudget::new(5, 1, 2, Duration::from_secs(10)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request.candidates(), &[alias, rejected, second, limited]);
+        assert_eq!(request.compiler_configurations.len(), 4);
+        assert!(compiler.compiled_schedules.lock().unwrap().is_empty());
+        // A compiler that does not report its treatment of this hint cannot authorize deduplication.
+        let unknown = request_with(1, 2, "1", b"workload", vec![alias, first]).unwrap();
+        assert_eq!(unknown.candidates(), &[alias, first]);
+    }
+
+    #[test]
     fn test_kernel_tuning_request_new_identity() {
         let baseline = request();
+        let identity: serde_json::Value = serde_json::from_slice(&baseline.identity).unwrap();
+        let execution = br#"[1,"fixture","1",0,115,false,[],[]]"#;
+        assert_eq!(identity[4], serde_json::json!(execution.as_slice()));
+
         for (options, adapter, platform, environment) in [
             (3, 2, "1", b"empty-workload".as_slice()),
             (1, 3, "1", b"empty-workload".as_slice()),

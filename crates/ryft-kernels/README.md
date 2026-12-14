@@ -173,8 +173,9 @@ to build a `KernelEnvironment::Device`. The mesh records placement and process o
 identifies the runtime and the capabilities of the devices in mesh order. Changing either prevents a catalog match.
 Implementations built by different compilers can compete under the same contract. Give each variant a distinct name.
 
-For another backend, pair the mesh with `KernelExecutionKey::new(bytes)?`. Supply a stable, nonempty encoding
-that distinguishes incompatible runtimes and devices. Use `key.as_bytes()` to borrow the original encoding.
+For another backend, pair the mesh with `KernelExecutionKey::new(bytes)?`. Supply a stable, nonempty encoding that
+distinguishes incompatible runtimes and devices. Use `key.as_bytes()` to borrow the original encoding. Serde writes the
+key as a sequence of bytes and rejects empty sequences when reading it.
 
 Choose `KernelNumerics::Exact` for bitwise agreement or `KernelNumerics::Approximate` with a checked
 `ryft::Tolerance`. When a kernel writes a cache and returns attention, use `KernelNumerics::PerOutput` to require

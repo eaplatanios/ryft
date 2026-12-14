@@ -263,7 +263,7 @@ lifted rule source. Retain the registration to reuse cached specializations.
 
 For a [definition without a callable][kernel-definition], import [`ryft::kernels::KernelCallContext`][kernel-calls]
 and call `context.call_kernel(&definition, &inputs)`. For projected arrays, use `context.call_projected_kernel`. Both
-methods accept portable kernels and adapter-specific definitions. A kernel with no inputs needs an explicit context,
+methods accept portable kernels and compiler-specific definitions. A kernel with no inputs needs an explicit context,
 as in `context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs,
 use the fresh context supplied by `context.trace_projected` and attach the program explicitly.
 
@@ -279,12 +279,22 @@ Verify that the selected compiler supports the kernel, including any operations 
 operation can identify the failing instruction and its source, including enclosing inline calls. Target or schedule
 checks can fail before the compiler has selected an instruction. During compilation or tuning,
 `KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the
-source to the adapter's concrete `KernelCompilationError` to inspect the request and missing capability.
+source to the compiler's concrete `KernelCompilationError` to inspect the request and missing capability.
 
-`KernelCompilerBinding::report` explains which settings the adapter will apply to a portable definition.
+`KernelCompilerBinding::report` returns a `KernelCompilerReport` describing which settings the compiler will apply.
 `KernelCompilerBinding::admit` checks the live target and compiler without emitting a custom call. After standalone
-compilation, `compiled.report().adapter()` retains the decisions for inspection after reload. These decisions describe
-compiler choices. Measuring overlap or instruction throughput requires a device trace.
+compilation, `compiled.report().compiler_report()` retains the decisions for inspection after reload. For a region,
+`KernelCandidateReport::compiler_reports` exposes the reports for its kernels. Measuring overlap or instruction
+throughput requires a device trace.
+
+`KernelCompilerBinding::code_generation_key` combines the compiler's key for a particular kernel with the custom
+call adapter's configuration to identify equivalent tuning candidates. Use `KernelCompilerBinding::configuration`
+for artifact compatibility checks. It retains the full compiler and custom call adapter configurations.
+
+`KernelExecutionFacts::execution_key` identifies the runtime, plugin and device capabilities in mesh order.
+When a program embeds kernels, `program.invocation().kernel_execution_key()` returns a reference to the
+`KernelExecutionKey` recorded during lowering. It returns `None` for ordinary programs. Loading a stored
+executable and replacing a running program's executable both require a matching execution key.
 
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
 The runner keeps the first equivalent schedule. Rejected choices, unknown settings and distinct scratch limits retain
@@ -295,34 +305,75 @@ transfers and readback.
 
 ### Selecting an Implementation
 
-The [CPU example][selection-example] uses a generated binder to give two kernel definitions and an ordinary
-implementation one public contract. Run it from the workspace with `cargo run -p ryft --example kernel_selection`.
+The [CPU example][selection-example] uses `binder.contract(...)` to give two kernel definitions and an ordinary
+implementation one `KernelContract`. Run it from the workspace with `cargo run -p ryft --example kernel_selection`.
 It shows the reason each native kernel was excluded on a session without a compiler binding. Both subsequent
 submissions use the warmed ordinary executable.
 
-For a device search, create a [`KernelRegion`][selection] for the ordinary computation and one for each alternative.
+For a device search, pass `session.kernel_environment(&mesh)?` to `binder.contract(...)`. The ordinary
+computation and all alternatives share this `KernelEnvironment`. It pairs the supplied mesh with a
+`KernelExecutionKey` that identifies the runtime and device capabilities in mesh order. The tuner checks
+both against the session before qualification. Each native kernel's compiler target implements `KernelTarget`
+to check whether the devices and plugin support it.
+
+Create a [`KernelRegion`][selection] for the ordinary computation and one for each alternative.
 Supply each kernel's verified compiler configuration through its `CompilationOptions`. A region can call several
 kernels and expose only the final results. Declare every public state change as an output-to-input pair. Supply
 concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes.
-Use `KernelSelectionOptions::with_expected` for an independent check of the reference. The family compares exact
-state and each result's numerical policy. Passing this finite check is evidence for the supplied cases only.
+Use `KernelSelectionOptions::with_expected` for an independent check of the reference. The tuner checks updated
+state bit for bit and compares other results using the contract's numerical policy. It rejects custom policies
+before measurement. Passing this finite check is evidence for the supplied cases only.
 
-Call `KernelTuner::prepare_family` once for the entire search. Qualification copies every output to the host.
+Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host.
 Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
 includes a fresh upload of every mutable input. One cooperative deadline covers admission, preparation and timing.
 Set the combined compilation and artifact budgets, the per-executable scratch and tail limits, and the intended
 call count for short deployments. The report records all measured samples and the reason for each exclusion.
 It distinguishes reuse of measurements from executable reuse through the session compilation cache.
 
-Share one tuner per device. Identify the workload, driver and compiler choices that the runtime cannot infer in
-the environment bytes. The record also binds seed contents, versioned reference, ordered lowerings, target,
+Share one tuner per device. The `environment` argument to `KernelSelectionOptions::new` supplements the execution
+key. Use it to identify the workload and any driver or runtime settings the session cannot infer. The tuning key
+includes the ordered lowerings and each candidate's compiler configuration, so changing a binding can require new
+measurements under the same contract. The key also covers seed contents, reference version, execution environment,
 aliases, precision, bounds and timing policy. Reuse still stages and admits the candidates and rechecks the
-ordinary and selected results. Use `with_refresh(true)` to measure again. Store artifacts only in a trusted cache.
+ordinary and selected results.
+Use `with_refresh(true)` to measure again. Store artifacts only in a trusted cache.
 
-The coordinator supports one device and uncaptured, fixed-membership execution. It publishes a new generation of
-one family's catalog only after preparation succeeds. Repeated selection by profile and generation does no
-compilation or search. An outstanding submission retains the prior executable until all dependent work drains.
+The coordinator supports one device and uncaptured, fixed-membership execution. Successful preparation replaces
+the catalog with a new generation for that contract. Use `catalog.select(&contract, request)?` to select a warmed
+program without compilation or tuning. An outstanding submission keeps its executable until dependent work finishes.
 An execution error ends the search without retrying a write. A numerical mismatch excludes that alternative.
+
+### Uploading Inputs for a Prepared Kernel
+
+For a request with fresh host arrays, pass `PreparedKernel::submit_host` to the selection. These snippets use the
+catalog, contract, input and expected output from the [CPU example][selection-example].
+
+```rust
+let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
+let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?.r#await()?;
+assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
+```
+
+XLA queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
+starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the
+first error in argument order.
+
+If several calls use the same read-only inputs, upload them once. Keep the selection and submit the device arrays
+directly to its program. Cloning these handles reuses the buffers without another host transfer.
+
+```rust
+let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
+let program = selected.program();
+let resident = program.upload(&[input])?;
+for _ in 0..2 {
+    let outputs = program.submit(resident.clone()).r#await()?;
+    assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
+}
+```
+
+The uploaded arrays carry the program's device placement. Passing them back through `selected.submit` can fail its type
+check when the contract describes unplaced host inputs.
 
 ## Further Examples
 

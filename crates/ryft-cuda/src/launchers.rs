@@ -14,10 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::artifacts::CudaKernelContentAddress;
 use crate::drivers::{CudaContext, CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
-use crate::{
-    CudaComputeCapability, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error,
-    ffi,
-};
+use crate::launches::CudaLaunchParameters;
+use crate::{CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error, ffi};
 
 // TODO(eaplatanios): Review this module.
 
@@ -99,7 +97,7 @@ pub struct CudaKernelCacheStatistics {
     /// Number of loaded modules successfully removed by least recently used eviction.
     evictions: u64,
 
-    /// Number of failed unload calls whose effect on device memory is uncertain.
+    /// Number of retired modules whose release the driver did not confirm.
     uncertain_unloads: u64,
 }
 
@@ -119,7 +117,8 @@ impl CudaKernelCacheStatistics {
         self.evictions
     }
 
-    /// Returns the number of unload calls for which the driver did not confirm releasing the module.
+    /// Returns the number of retired modules whose release the driver did not confirm. This includes modules
+    /// left for context teardown when a private graph could not be destroyed.
     pub const fn uncertain_unloads(self) -> u64 {
         self.uncertain_unloads
     }
@@ -137,7 +136,7 @@ impl CudaKernelCacheStatistics {
 /// Cleanup failures encountered during drop are recorded for [`Error::take_cleanup_errors`], and any module whose
 /// driver unload fails is retired by the launcher and reclaimed when the external owner later destroys the context.
 ///
-/// CUDA graphs must not retain references to modules owned by this launcher. Passing a capturing stream to
+/// Caller-owned graphs must not reference modules owned by this launcher. Passing a capturing stream to
 /// [`Self::preload`] or [`Self::launch`] returns an error before cache mutation. Other streams' capture state is not
 /// checked. When every module in a partition is already proven idle via completed stream events, cleanup unloads its
 /// modules without calling `cuCtxSynchronize`, otherwise synchronizing that partition's context once. Because
@@ -175,7 +174,7 @@ pub struct CudaKernelLauncher {
     /// Number of modules successfully removed by least recently used eviction.
     cache_evictions: AtomicU64,
 
-    /// Number of failures after passing a module to the driver's unload operation.
+    /// Number of retired modules whose release the driver did not confirm.
     uncertain_unloads: AtomicU64,
 }
 
@@ -275,12 +274,20 @@ impl CudaKernelLauncher {
     /// used a potential victim, returning [`Error::Unavailable`] before enqueueing if every victim is busy. Ryft issues
     /// no fence in this path, though a cold module load or symbol lookup can block inside CUDA.
     ///
+    /// When the cuTile compiler splits a whole-array map across blocks, the launcher checks the input and output
+    /// address ranges. It preserves partially overlapping inputs on the launch stream, using ordered sections
+    /// for large contiguous maps when possible. Each section needs a temporary copy only if its own input and
+    /// output overlap. For repeated copies within a sectioned map, the launcher can reuse a private CUDA graph
+    /// for that kernel and stream. Each submission supplies fresh arguments and temporary storage. Disjoint
+    /// storage and exact in-place aliases keep a single launch without a copy.
+    ///
     /// # Errors
     ///
     /// Returns an error if the launcher has been shut down, the stream in `launch` does not belong to the current
     /// context or is capturing, `artifact` is incompatible with the device, `launch` arguments are invalid, cache
-    /// capacity is unavailable, or the driver reports a failure. [`Error::Submission`] means the driver may have
-    /// enqueued the kernel and replay could repeat its writes.
+    /// capacity is unavailable, or the driver reports a failure. Input snapshots require stream-ordered device
+    /// allocation. A failed copy prevents submission of the corresponding kernel and any remaining sections.
+    /// [`Error::Submission`] means at least one kernel may have been enqueued and retrying could repeat writes.
     ///
     /// # Safety
     ///
@@ -288,8 +295,10 @@ impl CudaKernelLauncher {
     /// actual signature exactly, including parameter count, sizes, and representations. Artifact and launch validation
     /// cannot prove this correspondence or the memory safety of executable device code. Every argument must satisfy the
     /// kernel's requirements for allocation bounds, alignment, access permissions, aliasing, and cross-stream ordering.
-    /// Device allocations and other asynchronously accessed resources must remain valid through GPU completion, even
-    /// after this function returns.
+    /// For automatically split maps, use the compiler's artifact and a single virtual mapping of any shared bytes.
+    /// Distinct addresses for the same physical storage can hide overlap. Prevent concurrent submissions from
+    /// inserting conflicting work on this stream throughout all copies and sections. Keep all asynchronously
+    /// accessed resources valid through GPU completion, even after an error because earlier copies may be pending.
     ///
     /// Every external runtime owning an observed context must remain alive until that context is successfully released
     /// by [`Self::clear_context`] or [`Self::clear_current_context`], until [`Self::clear`] or [`Self::shutdown`]
@@ -297,7 +306,7 @@ impl CudaKernelLauncher {
     ///
     /// The launcher checks the supplied stream for capture. After this check the caller must prevent capture on that
     /// stream and exclude capture on other streams of the launch context, because cold module loading and unloading
-    /// interact with capture. CUDA graphs must not retain references to modules owned by this launcher. During cleanup,
+    /// interact with capture. Caller-owned graphs must not reference modules owned by this launcher. During cleanup,
     /// the caller must exclude capture across every context whose cached modules are unloaded, including when the
     /// launcher is dropped. Cleanup has the corresponding requirements documented on [`Self::clear_context`],
     /// [`Self::clear_current_context`], [`Self::clear`], and [`Self::shutdown`]. This unsafe boundary supports
@@ -312,11 +321,10 @@ impl CudaKernelLauncher {
         // SAFETY: The caller supplies a trusted image, keeps the stream and context live, and excludes capture
         // during module loading and unloading.
         let kernel = unsafe { self.resolve_kernel(artifact, stream)? };
-        let mut pointers = launch.arguments().iter().map(CudaKernelArgument::parameter_pointer).collect::<Vec<_>>();
-        let parameters = if pointers.is_empty() { std::ptr::null_mut() } else { pointers.as_mut_ptr() };
-        // SAFETY: `kernel` remains borrowed through enqueue and event record while `pointers` borrows `launch`, and
+        let mut parameters = CudaLaunchParameters::new(artifact, launch)?;
+        // SAFETY: `kernel` remains borrowed through enqueue and event record while `parameters` borrows `launch`, and
         // the caller upholds the kernel ABI and argument validity contracts.
-        unsafe { self.driver.launch_kernel(&kernel, artifact.launch_dimensions(), stream, parameters) }
+        unsafe { self.driver.launch(&kernel, artifact.launch_dimensions(), stream, &mut parameters) }
     }
 
     /// Unloads every cached module across all partitions while leaving the launcher available for future launches.
@@ -328,8 +336,8 @@ impl CudaKernelLauncher {
     ///
     /// # Errors
     ///
-    /// Returns every failure during cleanup. A failure before an unload leaves that partition's modules available for
-    /// retry.
+    /// Returns every failure during cleanup. If context activation or synchronization fails, the partition remains
+    /// available for retry. If destroying a private graph fails, its module is left for context teardown.
     ///
     /// # Safety
     ///
@@ -385,8 +393,9 @@ impl CudaKernelLauncher {
 
     /// Permanently disables future preloads and launches, then unloads every cached module.
     ///
-    /// Modules whose unload call has not been issued remain owned for a cleanup retry. Call this function before
-    /// destroying the external runtimes that own contexts observed by [`Self::preload`] or [`Self::launch`].
+    /// Partitions that could not be activated or synchronized remain available for a cleanup retry. Call this
+    /// function before destroying the external runtimes that own contexts observed by [`Self::preload`] or
+    /// [`Self::launch`].
     ///
     /// # Errors
     ///
@@ -755,8 +764,8 @@ pub(crate) mod tests {
     use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_artifact_with_bytes, test_cubin};
     use crate::{
-        CudaArtifactFormat, CudaDevicePointer, CudaKernelAbi, CudaKernelLaunchDimensions, CudaKernelParameterType,
-        CudaScalarType,
+        CudaArtifactFormat, CudaDevicePointer, CudaKernelAbi, CudaKernelArgument, CudaKernelLaunchDimensions,
+        CudaKernelParameterType, CudaScalarType,
     };
 
     use super::*;
@@ -965,13 +974,14 @@ pub(crate) mod tests {
             Ok(kernel)
         }
 
-        unsafe fn launch_kernel(
+        unsafe fn launch(
             &self,
             kernel: &CudaLoadedKernel,
             dimensions: CudaKernelLaunchDimensions,
             stream: *mut ffi::CUstream_st,
-            parameters: *mut *mut c_void,
+            parameters: &mut CudaLaunchParameters<'_>,
         ) -> Result<(), Error> {
+            let parameters = parameters.as_mut_ptr();
             TestLaunchGate::pause_once(&self.launch_gate);
             *self.recorded_launch.lock().unwrap() = Some((dimensions, stream as usize));
             if self.fail_launch.load(Ordering::SeqCst) {

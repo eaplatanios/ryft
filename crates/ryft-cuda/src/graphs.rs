@@ -6,20 +6,21 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
 use crate::drivers::{CudaContext, CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
+use crate::launches::CudaLaunchParameters;
 use crate::{
     CudaDevicePointer, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error, ffi,
 };
 
 /// A fixed sequence of CUDA kernel launches captured on one externally owned stream.
 ///
-/// [`Self::capture`] checks the bindings, loads a private set of modules, records one command per launch,
-/// instantiates the graph and waits for its upload. The [ordinary launcher](crate::CudaKernelLauncher)
+/// [`Self::capture`] checks the bindings, loads a private set of modules, records the launches and any input
+/// copies, instantiates the graph and waits for its upload. The [ordinary launcher](crate::CudaKernelLauncher)
 /// cannot evict these modules. Neither the launch frames nor the original artifact bytes need to outlive capture.
-/// The stream and all device allocations are borrowed for `'o`. Keep the owning context current on this thread.
+/// The stream and caller-supplied device allocations are borrowed for `'o`. Keep the owning context current on
+/// this thread. The graph owns any temporary storage needed to preserve partially overlapping inputs.
 ///
 /// Each [`Self::launch`] enqueues the same commands, pointers and scalar arguments. Update live metadata or state
 /// **in place** in stream order. For new addresses, scalars or weights, capture another graph, stop submitting to
@@ -51,7 +52,10 @@ pub struct CudaKernelGraph<'o> {
     /// Functions and their owning modules, deduplicated by the ordinary launcher's content address.
     kernels: Vec<CudaLoadedKernel>,
 
-    /// Number of kernel nodes validated after capture.
+    /// Private storage shared by the stream-ordered input copies of all launches.
+    scratch: Option<u64>,
+
+    /// Number of logical launches supplied to capture.
     kernel_count: usize,
 
     /// Captured description, if recording succeeded and destruction has not yet been attempted.
@@ -71,6 +75,11 @@ impl<'o> CudaKernelGraph<'o> {
     /// Captures the nonempty sequence of `launches` in order without executing their kernels. All launches
     /// must use the same explicit stream. This operation waits for the upload and any earlier work on that
     /// stream. It does not synchronize the entire context.
+    ///
+    /// When an automatically split map needs input snapshots, capture reserves temporary device storage once
+    /// and records each copy immediately before the corresponding kernel. Every replay reads the current input
+    /// values, including updates made by preceding kernels. [`Self::kernel_count`] counts each supplied launch
+    /// once, even if capture records several sections and copies for it.
     ///
     /// # Errors
     ///
@@ -127,6 +136,7 @@ impl<'o> CudaKernelGraph<'o> {
             stream_id,
             bindings: Vec::new(),
             kernels: Vec::new(),
+            scratch: None,
             kernel_count: launches.len(),
             graph: None,
             executable: None,
@@ -157,7 +167,7 @@ impl<'o> CudaKernelGraph<'o> {
         Ok(graph)
     }
 
-    /// Returns the number of captured kernel commands, counting repeated uses of the same module separately.
+    /// Returns the number of launches supplied to capture. A map split into sections counts as one launch.
     pub fn kernel_count(&self) -> usize {
         self.kernel_count
     }
@@ -212,12 +222,12 @@ impl<'o> CudaKernelGraph<'o> {
     }
 
     /// Stops replay, waits for submitted work, destroys the executable and source graph, then releases the
-    /// modules. Repeated calls after successful shutdown are harmless.
+    /// temporary storage and modules. Repeated calls after successful shutdown are harmless.
     ///
     /// # Errors
     ///
     /// A failure before destruction leaves all resources available for a later shutdown attempt. A failed
-    /// destroy or unload is terminal. No uncertain handle is used again, and the external context owner must
+    /// destroy, release or unload is terminal. No uncertain handle is used again, and the external context owner must
     /// reclaim the remaining native resources. Calling shutdown again returns the same terminal error.
     pub fn shutdown(&mut self) -> Result<(), Error> {
         match &self.state {
@@ -230,7 +240,7 @@ impl<'o> CudaKernelGraph<'o> {
             if self.pending {
                 self.drain(stream)?;
             }
-            if let Err(error) = self.destroy() {
+            if let Err(error) = self.destroy(stream) {
                 self.state = State::Uncertain(error.clone());
                 return Err(error);
             }
@@ -257,49 +267,14 @@ impl<'o> CudaKernelGraph<'o> {
     /// Returns the permanent allocation ID after verifying that the address belongs to this graph's device
     /// and context. CUDA can return zeroed attributes for an address it does not recognize.
     fn allocation_id(&self, pointer: CudaDevicePointer<'o>) -> Result<u64, Error> {
-        let mut context: *mut ffi::CUctx_st = ptr::null_mut();
-        let mut memory_type = 0u32;
-        let mut managed = 0u32;
-        let mut device = -1i32;
-        let mut id = 0u64;
-        let mut attributes = [
-            ffi::POINTER_ATTRIBUTE_CONTEXT,
-            ffi::POINTER_ATTRIBUTE_MEMORY_TYPE,
-            ffi::POINTER_ATTRIBUTE_DEVICE_ORDINAL,
-            ffi::POINTER_ATTRIBUTE_BUFFER_ID,
-            ffi::POINTER_ATTRIBUTE_IS_MANAGED,
-        ];
-        let mut outputs = [
-            ptr::from_mut(&mut context).cast::<c_void>(),
-            ptr::from_mut(&mut memory_type).cast(),
-            ptr::from_mut(&mut device).cast(),
-            ptr::from_mut(&mut id).cast(),
-            ptr::from_mut(&mut managed).cast(),
-        ];
-        // SAFETY: The caller retains the address and context. Each attribute has an output slot with the
-        // matching CUDA type and both arrays outlive the driver call.
-        let result = unsafe {
-            (self.api.pointer_get_attributes())(
-                attributes.len() as u32,
-                attributes.as_mut_ptr(),
-                outputs.as_mut_ptr(),
-                pointer.to_c_api().addr() as u64,
-            )
-        };
-        self.driver.api().validate_status(result, "cuPointerGetAttributes")?;
-        if context != self.context.handle()
-            || device != self.context.device()
-            || memory_type != ffi::MEMORY_TYPE_DEVICE
-            || managed != 0
-        {
-            return Err(Error::invalid_argument(
-                "CUDA graph pointer must address device memory in the current context",
-            ));
-        }
-        Ok(id)
+        // SAFETY: The caller keeps every borrowed graph allocation live through shutdown.
+        let address = unsafe { pointer.to_c_api() }.addr() as u64;
+        self.driver.allocation_id(&self.api, self.context, address)?.ok_or_else(|| {
+            Error::invalid_argument("CUDA graph pointer must address device memory in the current context")
+        })
     }
 
-    /// Records only the prepared launches, then instantiates and uploads the graph.
+    /// Records the prepared copies and launches, then instantiates and uploads the graph.
     ///
     /// # Safety
     ///
@@ -308,6 +283,8 @@ impl<'o> CudaKernelGraph<'o> {
     unsafe fn record(&mut self, launches: &[(&CudaKernelArtifact, &CudaKernelLaunch<'o>)]) -> Result<(), Error> {
         let mut modules = HashMap::new();
         let mut prepared = Vec::with_capacity(launches.len());
+        let mut scratch_bytes = 0;
+        let mut nodes = 0;
         for (artifact, launch) in launches {
             let index = match modules.entry(artifact.content_address()) {
                 Entry::Occupied(entry) => *entry.get(),
@@ -322,13 +299,23 @@ impl<'o> CudaKernelGraph<'o> {
                     *entry.insert(self.kernels.len() - 1)
                 }
             };
-            let parameters = launch.arguments().iter().map(CudaKernelArgument::parameter_pointer).collect::<Vec<_>>();
+
+            let parameters = CudaLaunchParameters::new(artifact, launch)?;
+            scratch_bytes = scratch_bytes.max(parameters.scratch_bytes());
             prepared.push((index, artifact.launch_dimensions(), parameters));
         }
 
         let stream = self.checked_stream()?;
+        if scratch_bytes != 0 {
+            // Every kernel finishes before the next one's input copies on this stream. Allocate once before
+            // capture so graph replays only refresh the data and never allocate.
+            // SAFETY: The validated stream stays live through graph destruction and scratch release.
+            self.scratch = Some(unsafe { self.driver.allocate_scratch(stream, scratch_bytes)? });
+        }
+
         let mut captured = ptr::null_mut();
-        let mut result = ffi::SUCCESS;
+        let mut result = Ok(());
+
         // SAFETY: The caller exclusively controls this validated, non-capturing stream on the current thread.
         let begin = unsafe { (self.api.stream_begin_capture())(stream, ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL) };
         self.driver.api().validate_status(begin, "cuStreamBeginCapture")?;
@@ -336,21 +323,28 @@ impl<'o> CudaKernelGraph<'o> {
         // Always end capture, including after the first failed submission. Defer diagnostics, allocation and
         // resource release until the stream has left capture mode.
         for (index, dimensions, parameters) in &mut prepared {
-            let arguments = if parameters.is_empty() { ptr::null_mut() } else { parameters.as_mut_ptr() };
-            // SAFETY: Each index came from the retained module set. Its content address includes the configured
-            // shared memory size. The launch frames own the parameter values throughout this synchronous copy.
-            result = unsafe { self.driver.submit(&self.kernels[*index], *dimensions, stream, arguments) };
-            if result != ffi::SUCCESS {
-                break;
+            // SAFETY: Each module is retained, each frame was validated and this stream orders all uses
+            // of the shared allocation. Every replay refreshes each input after any preceding writes.
+            let submission = unsafe {
+                self.driver
+                    .submit(&self.kernels[*index], *dimensions, stream, parameters, self.scratch.unwrap_or(0))
+            };
+            match submission {
+                Ok(count) => nodes += count,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
             }
         }
+
         // SAFETY: This thread began the capture and supplies a valid output slot, including on invalidation.
         let end = unsafe { (self.api.stream_end_capture())(stream, &mut captured) };
         if end == ffi::SUCCESS {
             self.graph = NonNull::new(captured);
         }
         let api = self.driver.api();
-        let errors = [api.validate_status(result, "cuLaunchKernel"), api.validate_status(end, "cuStreamEndCapture")];
+        let errors = [result.map_err(|error| error.into_error(api)), api.validate_status(end, "cuStreamEndCapture")];
         if let Some(error) = Error::combine(errors.into_iter().filter_map(Result::err).collect()) {
             return Err(error);
         }
@@ -359,11 +353,8 @@ impl<'o> CudaKernelGraph<'o> {
         // SAFETY: Capture produced a live graph. A null node array requests just the node count.
         let status = unsafe { (self.api.graph_get_nodes())(graph.as_ptr(), ptr::null_mut(), &mut count) };
         api.validate_status(status, "cuGraphGetNodes")?;
-        if count != self.kernel_count {
-            return Err(Error::internal(format!(
-                "CUDA graph captured {count} nodes for {} kernel launches",
-                self.kernel_count,
-            )));
+        if count != nodes {
+            return Err(Error::internal(format!("CUDA graph captured {count} nodes but expected {nodes}")));
         }
 
         let mut executable = ptr::null_mut();
@@ -426,7 +417,7 @@ impl<'o> CudaKernelGraph<'o> {
     }
 
     /// Retires each handle once. An uncertain graph may still reference every module, so stop before unloading.
-    fn destroy(&mut self) -> Result<(), Error> {
+    fn destroy(&mut self, stream: *mut ffi::CUstream_st) -> Result<(), Error> {
         if let Some(executable) = self.executable.take() {
             // SAFETY: Upload and all submissions are complete. Only this graph owns the executable.
             let result = unsafe { (self.api.graph_exec_destroy())(executable.as_ptr()) };
@@ -438,6 +429,10 @@ impl<'o> CudaKernelGraph<'o> {
             self.driver.api().validate_status(result, "cuGraphDestroy")?;
         }
         let mut errors = Vec::new();
+        if let Some(scratch) = self.scratch.take() {
+            // SAFETY: The allocation belongs to this stream and no executable can use it again.
+            errors.extend(unsafe { self.driver.free_scratch(stream, scratch) }.err());
+        }
         for kernel in self.kernels.drain(..) {
             // SAFETY: Neither graph handles nor pending work refer to these privately loaded modules.
             if let Err(CudaUnloadError::Uncertain(error) | CudaUnloadError::Unloaded(error)) =
@@ -478,6 +473,7 @@ enum State {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
+    use std::ffi::c_void;
     #[cfg(feature = "cutile-compiler")]
     use std::time::Instant;
 
@@ -493,11 +489,13 @@ pub(super) mod tests {
 
     use crate::drivers::tests::{calls, captured_scalars, fail, graph_driver, record, set_stream};
     #[cfg(feature = "cutile")]
-    use crate::kernels::cutile::tests::fixture_output_for;
+    use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
     #[cfg(feature = "cutile-compiler")]
     use crate::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
     #[cfg(feature = "cutile-compiler")]
     use crate::launchers::tests::TestContext;
+    #[cfg(feature = "cutile")]
+    use crate::launches::tests::shifted_copy;
     use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact};
     #[cfg(feature = "cutile-compiler")]
@@ -555,7 +553,7 @@ pub(super) mod tests {
         })
     }
 
-    /// Returns a synthetic allocation's attributes in the order requested by [`CudaKernelGraph::allocation_id`].
+    /// Returns a synthetic allocation's attributes in the order requested by [`CudaDriver::allocation_id`].
     ///
     /// # Safety
     ///
@@ -567,7 +565,7 @@ pub(super) mod tests {
         outputs: *mut *mut c_void,
         address: u64,
     ) -> i32 {
-        if count != 5 || address != 100 {
+        if count != 5 || !matches!(address, 100 | 0x1000000 | 0x1000008 | 0x1200000 | 0x1600000 | 0x1600008) {
             return 1;
         }
         RESPONSES.with_borrow(|responses| {
@@ -699,7 +697,7 @@ pub(super) mod tests {
             CudaKernelParameterType::DevicePointer,
             CudaKernelParameterType::Scalar(CudaScalarType::U32),
         ]);
-        let driver = graph_driver(artifact.image().len());
+        let driver = graph_driver(&artifact);
         RESPONSES.with_borrow_mut(|responses| {
             *responses = Responses::default();
             inject(responses);
@@ -842,6 +840,48 @@ pub(super) mod tests {
         assert_eq!(graph.shutdown(), Ok(()));
     }
 
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_kernel_graph_capture_shifted_copy() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let artifact = output.artifact();
+        let right = shifted_copy(1 << 20, 0x1000000, 0x1000008);
+        let left = shifted_copy(1 << 20, 0x1000008, 0x1000000);
+        let distant = shifted_copy(1 << 20, 0x1000000, 0x1200000);
+        let launches = [(artifact, &right), (artifact, &left), (artifact, &distant)];
+        let stream = CudaKernelGraph::validate_launches(&launches).unwrap();
+        RESPONSES.with_borrow_mut(|responses| *responses = Responses { nodes: 20, ..Responses::default() });
+
+        let driver = graph_driver(artifact);
+        // SAFETY: Only the mock driver receives these validated synthetic frames.
+        let mut graph = unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) }.unwrap();
+        assert_eq!(graph.kernel_count(), 3);
+        assert_eq!(unsafe { graph.launch() }, Ok(()));
+        assert_eq!(unsafe { graph.launch() }, Ok(()));
+        assert_eq!(graph.shutdown(), Ok(()));
+        let trace = calls();
+        let start = trace.iter().position(|name| *name == "cuMemAllocAsync").unwrap();
+
+        // Both short shifts share the allocation. The final shift can run all four sections without copies.
+        let mut expected = vec!["cuMemAllocAsync", "cuStreamBeginCapture"];
+        expected.extend(["cuMemcpyDtoDAsync", "cuLaunchKernel"].repeat(8));
+        expected.extend(["cuLaunchKernel"; 4]);
+        expected.push("cuStreamEndCapture");
+        assert_eq!(&trace[start..start + expected.len()], expected);
+        assert_eq!(trace.iter().filter(|&&call| call == "cuMemAllocAsync").count(), 1);
+        assert!(trace.ends_with(&["cuGraphExecDestroy", "cuGraphDestroy", "cuMemFreeAsync", "cuModuleUnload"]));
+
+        // A copy error must still end capture and release the shared allocation during rollback.
+        let driver = graph_driver(artifact);
+        fail("cuMemcpyDtoDAsync", [703]);
+        let result = unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) };
+        assert!(matches!(result, Err(Error::Driver { operation, code: 703, .. }) if operation == "cuMemcpyDtoDAsync"));
+        let trace = calls();
+        assert!(trace.contains(&"cuStreamEndCapture"));
+        assert!(!trace.contains(&"cuLaunchKernel"));
+        assert!(trace.ends_with(&["cuMemFreeAsync", "cuModuleUnload"]));
+    }
+
     #[test]
     fn test_cuda_kernel_graph_capture_invalid_frames() {
         let artifact = test_artifact(vec![]);
@@ -901,7 +941,7 @@ pub(super) mod tests {
         for (graph, executable, nodes, expected) in [
             (0, 82, 2, "CUDA driver returned a null captured graph"),
             (81, 0, 2, "CUDA driver returned a null executable graph"),
-            (81, 82, 3, "CUDA graph captured 3 nodes for 2 kernel launches"),
+            (81, 82, 3, "CUDA graph captured 3 nodes but expected 2"),
         ] {
             let result = capture(|responses| {
                 responses.graph = graph;

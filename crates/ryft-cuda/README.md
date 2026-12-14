@@ -108,8 +108,8 @@ Default streams, optional null pointers, by-value aggregates, cooperative launch
 are outside this API.
 
 A launch rejects a capturing stream before changing the cache. Callers must exclude capture on other streams in the
-context during module loading and unloading, including cleanup from a destructor. Graphs must never reference
-modules owned by the ordinary launcher. These requirements apply across host threads.
+context during module loading and unloading, including cleanup from a destructor. Keep modules owned by the
+launcher out of caller-owned graphs. These requirements apply across host threads.
 
 The launcher caches modules by context, device, image, symbol and dynamic shared memory size. It bounds their
 count and total image bytes per context and device. An optional trailing NUL in PTX affects neither cache identity
@@ -118,8 +118,8 @@ space before enqueue. The launcher records a stream event even when CUDA reports
 events complete, the module is eligible for eviction. A failed event record keeps the module until explicit cleanup
 through `clear_context`, `clear_current_context`, `clear`, `shutdown`, or drop. Cold module loading and function lookup
 can synchronize inside the driver. Explicit cleanup can wait for device work and returns cleanup failures to its caller.
-An unload error leaves the amount of memory released unknown, and context destruction releases any remaining module
-storage. Call `Error::take_cleanup_errors()` after teardown to inspect destructor failures.
+If destroying a private graph or unloading a module fails, the launcher leaves remaining module storage for
+context teardown. Call `Error::take_cleanup_errors()` after teardown to inspect destructor failures.
 
 ### Direct CUDA Graphs
 
@@ -129,8 +129,11 @@ followed by an update. Take exclusive control of that stream for capture. Both l
 from its current context. Managed, peer and host-mapped memory are unsupported. Each kernel must satisfy the
 ordinary launcher's image, ABI, memory access and ordering contracts.
 
-Capture prepares a private set of modules and all argument storage before starting stream capture. It records
-only the kernel launches, checks the node count, instantiates the graph, uploads it and waits on the stream.
+Capture prepares private modules and argument storage, records the commands, checks the node count, instantiates
+the graph, uploads it and waits on the stream. When a cuTile map needs [input snapshots](#artifact-and-abi), the
+graph reserves temporary storage once and records each copy immediately before its kernel. Each replay sees the
+latest values, including writes by earlier kernels in the graph. Each supplied launch counts once toward
+`kernel_count()`, even if the graph contains several sections and copies for it.
 The original artifacts and launch frames can then be released. Clearing the ordinary module cache leaves the
 graph intact. The XLA provider continues to use the ordinary launcher and cannot replay this graph.
 
@@ -140,9 +143,9 @@ Wait with `graph.synchronize()?` before reading results on the host. Capture a r
 addresses, scalar arguments or weights. Keep both generations alive until the old graph finishes its work.
 
 Call `graph.shutdown()?` with the owning context current before releasing the stream or any allocations.
-This waits for pending work, destroys the executable and source graph, then unloads their modules. A failed
-wait leaves that work outstanding and disables replay. Retry the wait or shutdown without resubmitting the
-commands. A failed destroy or unload leaves reclamation to the context owner. If rollback, shutdown or drop cannot
+This waits for pending work, destroys the executable and source graph, releases temporary storage and unloads
+the modules. A failed wait leaves that work outstanding and disables replay. Retry the wait or shutdown without
+resubmitting the commands. A failed release leaves reclamation to the context owner. If rollback, shutdown or drop cannot
 confirm completion or destroy the graph, retain the affected resources through context teardown. Check
 `Error::take_cleanup_errors()` for failures during drop.
 
@@ -168,7 +171,7 @@ for destructor failures.
 `ryft_cuda::kernels::cutile` lowers verified portable `ryft_kernels` definitions to Tile IR bytecode and compiles it
 with `tileiras`, the Tile IR assembler of the CUDA toolkit. The lowering is written in Rust on NVIDIA's
 [`cutile-ir`][cutile-ir] crate, so neither Python nor the cuTile Python distribution is involved. This optional
-module owns the lowering, compiler admission, tool isolation, and the adapter-authored manifest. It reuses this
+module owns the lowering, compiler admission, tool isolation, and the Ryft manifest. It reuses this
 crate's producer-neutral artifacts and launcher without depending on XLA, PJRT, or MLIR.
 
 Enable `cutile` for the target, the lowering, compiled output, and manifest decoder. Enable `cutile-compiler` where
@@ -240,8 +243,8 @@ directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras`, `nvidia-cuda-
 installed into one environment, or a CUDA 13.3+ toolkit). `tileiras` finds both companions from its own location.
 Admission and compilation read the versions that `tileiras` and `ptxas` report, reject older installations, and record
 the observed versions in the manifest together with the SHA-256 digest of `libnvvm`, which reports no version. The
-relocatable configuration key includes the schema, the digest of the Rust lowering sources and shared private scratch
-analysis, the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files computed without starting
+relocatable configuration key includes the schema, the digest of the Rust lowering sources and shared kernel
+analyses, the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files computed without starting
 compiler subprocesses, the target, the optimization and launch hint options, and the scratch bound. The key omits
 host file paths. Keep the installation stable while a `Compiler` or any clone is in use. Subsequent probes compare
 the installed files with the metadata recorded when hashing them. Compilation checks again before returning the
@@ -256,7 +259,7 @@ a private temporary directory. The bytecode has version `13.3`, and compilation 
 When [choosing a schedule][schedules], skip candidates with the same configuration key. For example, changing an
 ignored pipeline hint leaves the key unchanged, while `Options::with_optimization_level(2)` changes it.
 
-The adapter admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
+The compiler admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
 and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
 IR dialect requirements before `tileiras` runs. XLA execution requires a CUDA 12.0 or newer PJRT platform with a
 compatible FFI extension. When the compiler binding has device information, it requires an exact match on every
@@ -275,16 +278,41 @@ loads and stores this element and reshapes private scalar values.
 An array argument index refers to the canonical kernel parameter order. The execution integration maps read-only
 parameters to inputs and writable parameters to results, retaining its ordinary input liveness and alias policy.
 Zero-sized external arrays are rejected before compilation because the shared runtime does not admit null CUDA
-pointers. An empty logical grid over non-empty arrays remains a valid no-op. All parameters may alias one another, so
-repeated read-only inputs remain legal, and the lowering orders every load after the last store or atomic update with
-Tile IR tokens. Dense row-major storage has no internal element aliases. The lowering assumes one-byte address alignment
-and uses launch block dimensions `(1,1,1)` as required by CUDA Tile's launch convention. The compiler chooses the
-physical thread allocation, optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
+pointers. A grid with a zero extent over non-empty arrays remains a valid no-op.
+
+Within a block, the lowering treats all parameters as potentially aliased and uses Tile IR tokens to order loads
+after the last store or atomic update. Tokens provide no ordering between blocks. When the compiler splits a
+whole-array map across blocks, the direct launcher and graph capture compare the device address ranges of the
+output and each input. Read-only inputs may overlap freely. Disjoint buffers and exact in-place updates require
+no extra device work. XLA already manages functional buffers and their declared aliases.
+
+For example, if the output starts one element into the input, another block could overwrite a value before it
+is read. Ryft normally copies the full input to temporary storage and launches the kernel against that copy.
+For large maps with one read-only input and one write-only output of equal element width, Ryft can instead
+process four contiguous sections on the same stream. A right shift starts at the end and a left shift starts
+at the beginning, so each section leaves the remaining inputs intact. Sections reuse one temporary buffer.
+When the shift is at least one section wide, each section can read its input directly.
+
+For shorter shifts in device memory owned by the current context, the launcher can submit all four copies
+and kernels in one CUDA graph launch. It creates the graph on first use and updates the nodes for each new
+set of arguments, including a change in shift direction. The graph belongs to the kernel and stream until
+its completion event retires. Device buffers only need to outlive their own asynchronous work. Drivers without
+node update support use the same ordered copies and launches directly.
+
+Temporary copies require stream-ordered allocation. Keep conflicting submissions off the stream until the
+launcher has enqueued all copies and sections. Use the artifact from `CompiledKernel` so the
+runtime has the array bounds. A raw cubin and flattened ABI alone lack that information. Use a single virtual
+mapping of any shared storage because distinct device addresses can conceal physical aliases. For explicit grids,
+the caller still controls the partition and must order conflicting accesses across blocks.
+
+Dense row-major storage has no internal element aliases. The lowering assumes one-byte address alignment and uses
+launch block dimensions `(1,1,1)` as required by CUDA Tile's launch convention. The compiler chooses the physical
+thread allocation, optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
 
 `CompiledKernel::from_manifest` derives logical parameter types from the supplied verified kernel. It reconstructs
 its physical ABI, admission, and emitted bytecode, then checks the semantic identity, bytecode digest, producer
 metadata, launch grid, cubin size and digest, and ELF architecture against the manifest and image. The manifest is
-specific to Ryft's adapter. Its integrity checks require a trusted producer for native execution.
+specific to Ryft's cuTile compiler. Its integrity checks require a trusted producer for native execution.
 
 ### Compiler Process
 
@@ -304,9 +332,16 @@ Intermediate values may carry local manual sharding. Default `f32` dot precision
 the core contract. An addition or subtraction can fuse with a floating-point product when no other live operation
 uses that product. A fused result rounds once, so an intermediate product can avoid overflow or loss of precision.
 
-The adapter accepts tiles with up to four axes and 1,048,576 elements after padding. Compiling a large tile can
-still exceed the timeout. For example, to compute the bitwise complement of each `i64` in a
-`[1024, 1024]` array, use a `[32, 32]` grid of `[32, 32]` tiles to distribute the work across blocks.
+The compiler accepts tiles with up to four axes and 1,048,576 elements after padding. When the grid has no axes,
+the compiler splits eligible maps larger than 4,096 padded elements into blocks of at most 1,024 elements. It
+fills the contiguous dimensions first and masks the last partial block along each axis. All parameters must be
+whole arrays of the same shape. The body must end with its only write. It may contain direct reads, negation,
+absolute value, addition, subtraction, multiplication and bitwise operations. Transformed references, constants
+in the program and operations that mix elements keep the original partition. Large unsplit tiles can exceed
+the compiler timeout.
+
+For example, the bitwise complement of a `[1024, 1024]` array of `i64` values compiles as 1,024 blocks, each processing
+one row. The kernel still takes full arrays. An explicit grid gives the caller control of the partition.
 
 | Area       | Operations and limits                                                                                   |
 |------------|---------------------------------------------------------------------------------------------------------|
@@ -334,16 +369,16 @@ row `-1` of an `inout` cache of shape `[3, 6]` selects the last row. Two width-f
 of that row. The second store skips its last two lanes. A transformed view's `window_mask()` reflects the valid
 part of the original window.
 
-The adapter promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts
+The compiler promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts
 whole reads and writes of dense row-major `f32` device arrays without sharding, with alignment up to 16 bytes and
 the same tile limits as other arrays. A copy from a whole, in-bounds, read-only parameter window takes its
 snapshot at issue and makes the destination available at the matching wait.
 Selecting index zero along one or more singleton axes of a mapped source window preserves the whole window and its
-strides. The adapter masks padding and makes no guarantee of hardware overlap. It declines promotion for scratch
+strides. The compiler masks padding and makes no guarantee of hardware overlap. It declines promotion for scratch
 views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets because
 the compiler cannot certify its physical allocation.
 
-Tile coordinates use checked scalar dimension conversion. The adapter must prove that every input fits the declared
+Tile coordinates use checked scalar dimension conversion. The compiler must prove that every input fits the declared
 bounds. It checks the element type, recognizes a constant or uses a signed `i64` loop counter with constant bounds,
 a strict upper test and a safe unit increment. It can also account for an upper clamp. It rejects unproved
 conversions and standalone assertions because native code cannot reliably propagate failure. XLA preserves ordered

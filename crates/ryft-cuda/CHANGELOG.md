@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added cuTile lowering for F32 `argmax` with I32 results, selecting the first NaN or first maximum.
 - Added dynamic reference indices, clipped tile updates and checked tile coordinates with provable bounds.
 - Extended cuTile copies into private scratch to handle read-only windows projected along singleton batch axes.
+- Split large whole-array elementwise kernels across CUDA blocks automatically when the grid has no axes.
+  Direct launches and CUDA graphs preserve shifted inputs, using ordered sections to reduce temporary storage
+  for large contiguous maps. The launcher reuses CUDA graph nodes for sections that need copies, even when
+  buffer addresses change. CUDA custom calls record `snapshot_inputs` explicitly so extracted artifacts retain
+  their input overlap policy.
 - Preserved the failing instruction and its source scopes in cuTile diagnostics when available.
 - Report ignored cuTile pipeline hints, rejected scratch budgets, layout and precision choices, and copies
   implemented with private snapshots.

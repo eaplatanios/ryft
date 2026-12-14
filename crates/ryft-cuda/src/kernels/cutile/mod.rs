@@ -5,6 +5,8 @@
 //! Python frontend exports, with a device pointer followed by signed `i32` shape extents and element strides encoded
 //! through [`CudaKernelParameterBinding`]. Static constraints do not remove shape or stride arguments. Writable
 //! references bind to the execution integration's result buffers, and repeated read-only arguments may alias.
+//! The lowering can split a whole-array map across blocks even with no logical grid axes. The launcher and graph
+//! capture use the information in [`CompiledKernel::artifact`] to preserve overlapping inputs automatically.
 //!
 //! The `cutile` feature exposes [`Target`], [`Options`], [`CompiledKernel`] validation, [`lowering_sha256`], and
 //! physical argument mappings. Enable `cutile-compiler` to add `Compiler`, which invokes a CUDA toolkit `tileiras`
@@ -20,8 +22,8 @@
 //! Ahead-of-time bundles and persisted tuning measurements carry no kernel to lower again. Their compatibility rests
 //! on the relocatable compiler configuration key, which excludes host paths and records [`lowering_sha256`] together
 //! with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code
-//! generation options. Any edit to the non-test Rust sources of this adapter or its shared private scratch analysis
-//! changes [`lowering_sha256`] and conservatively invalidates such records.
+//! generation options. Any edit to the non-test Rust sources of this compiler or the shared kernel analyses changes
+//! [`lowering_sha256`] and conservatively invalidates such records.
 //!
 //! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma).
@@ -37,7 +39,7 @@ use ryft_core::{
     Typed,
 };
 use ryft_kernels::{
-    KERNEL_CALL_OPERATION_NAME, KernelInstructionLocation, KernelSchedule, NoKernelExtension, PRIVATE_SCRATCH_SHA256,
+    KERNEL_ANALYSIS_SHA256, KERNEL_CALL_OPERATION_NAME, KernelInstructionLocation, KernelSchedule, NoKernelExtension,
     VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
@@ -68,7 +70,7 @@ pub enum Error {
         /// Exact instruction and its recorded source scopes.
         location: KernelInstructionLocation,
 
-        /// Original adapter diagnostic.
+        /// Original compiler diagnostic.
         #[source]
         source: Box<Self>,
     },
@@ -111,7 +113,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Extracts the original adapter error once its location has been recorded separately.
+    /// Extracts the original compiler error once its location has been recorded separately.
     #[cfg(any(test, feature = "cutile-compiler"))]
     fn into_cause(self) -> Self {
         match self {
@@ -138,10 +140,10 @@ pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
 /// Version of the lowering, manifest, and validated output contract.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
-/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources, shared private scratch analysis and Tile IR
-/// contract of this cuTile adapter, as recorded in compiler configurations.
+/// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract and the
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256), as recorded in compiler configurations.
 pub fn lowering_sha256() -> String {
-    lowering_sha256_with_scratch(PRIVATE_SCRATCH_SHA256)
+    lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
 }
 
 /// Exact CUDA target architecture, independent of any runtime device or CUDA context.
@@ -414,12 +416,12 @@ pub struct CompiledKernel {
     /// Exact body identity checked during artifact reconstruction.
     semantic_key: String,
 
-    /// Adapter manifest retained for reload without invoking `tileiras`.
+    /// Ryft manifest retained for reload without invoking `tileiras`.
     manifest: Vec<u8>,
 }
 
 impl CompiledKernel {
-    /// Reconstructs an artifact from an adapter manifest and cubin without invoking any external tool.
+    /// Reconstructs an artifact from a Ryft manifest and cubin without invoking any external tool.
     ///
     /// The caller supplies the verified body whose ABI and exact semantic identity must agree with the manifest.
     /// Restoration lowers that body again with the [`Target`], code generation [`Options`], and [`KernelSchedule`]
@@ -527,6 +529,16 @@ impl CompiledKernel {
                 .map_err(|error| Error::Artifact { message: error.to_string() })?,
         )
         .map_err(|error| Error::Artifact { message: error.to_string() })?;
+
+        // Only automatic subdivision turns a single logical invocation into multiple physical blocks. Both
+        // compilation and manifest restoration have verified the grid and the body before reaching this point.
+        let artifact = if parsed.grid[0] > 1 && kernel.definition().operation().grid().rank() == 0 {
+            artifact
+                .with_input_snapshots(kernel, &arguments)
+                .map_err(|error| Error::Artifact { message: error.to_string() })?
+        } else {
+            artifact
+        };
         Ok(Self {
             artifact,
             arguments,
@@ -538,6 +550,15 @@ impl CompiledKernel {
     }
 
     /// Returns the shared runtime's validated [`CudaKernelArtifact`].
+    ///
+    /// For whole-array maps split automatically across blocks, [`CudaKernelLauncher`](crate::CudaKernelLauncher)
+    /// and [`CudaKernelGraph`](crate::CudaKernelGraph) snapshot an input if another block could overwrite it.
+    /// Disjoint buffers and exact in-place updates need no copy. The check compares device address ranges and
+    /// assumes that overlapping storage uses the same virtual mapping.
+    ///
+    /// Keep this artifact or restore it with [`Self::from_manifest`]. Constructing a new [`CudaKernelArtifact`]
+    /// from the image and flattened ABI alone loses the array spans needed for these checks. An explicit grid
+    /// retains its original partition and the caller remains responsible for ordering accesses across blocks.
     pub fn artifact(&self) -> &CudaKernelArtifact {
         &self.artifact
     }
@@ -562,7 +583,7 @@ impl CompiledKernel {
         &self.semantic_key
     }
 
-    /// Returns the adapter manifest for artifact reload without invoking `tileiras`.
+    /// Returns the Ryft manifest for artifact reload without invoking `tileiras`.
     pub fn manifest(&self) -> &[u8] {
         &self.manifest
     }
@@ -644,7 +665,7 @@ struct Configuration {
     /// Lowering and contract schema.
     schema: u32,
 
-    /// Digest of the non-test Rust sources, shared private scratch analysis and Tile IR contract of this adapter.
+    /// Digest of this compiler's non-test Rust sources, the Tile IR contract and the shared kernel analyses.
     lowering_sha256: String,
 
     /// SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files without host paths.
@@ -699,7 +720,7 @@ impl Configuration {
             && self.maximum_scratch_bytes == schedule.maximum_scratch_bytes()
     }
 
-    /// Validates a deserialized producer configuration against the current adapter schema, lowering digest, toolchain
+    /// Validates a deserialized producer configuration against the current compiler schema, lowering digest, toolchain
     /// digests, and option bounds.
     fn validate(&self) -> Result<(), Error> {
         if self.schema != COMPILER_SCHEMA_VERSION {
@@ -857,11 +878,11 @@ impl Versions {
     }
 }
 
-/// Adapter manifest, distinct from upstream compiler output formats.
+/// Ryft manifest, distinct from upstream compiler output formats.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    /// Adapter manifest schema version.
+    /// Ryft manifest schema version.
     schema: u32,
 
     /// Installed toolchain that compiled the cubin.
@@ -904,8 +925,8 @@ struct Manifest {
     source_sha256: String,
 }
 
-/// Hashes the two fixed-width hexadecimal source digests in adapter and analysis order.
-fn lowering_sha256_with_scratch(scratch: &str) -> String {
+/// Hashes the two fixed-width hexadecimal source digests in compiler and analysis order.
+fn lowering_sha256_with_analysis(analysis: &str) -> String {
     let local = sources_sha256!(
         include_str!("mod.rs"),
         include_str!("lowering/mod.rs"),
@@ -915,7 +936,7 @@ fn lowering_sha256_with_scratch(scratch: &str) -> String {
         include_str!("compiler.rs"),
         "cutile-ir=0.5.1;schema=1",
     );
-    hex::encode(Sha256::new().chain_update(local).chain_update(scratch).finalize())
+    hex::encode(Sha256::new().chain_update(local).chain_update(analysis).finalize())
 }
 
 /// Checks whether all sharding placement is local to the manually partitioned program.
@@ -963,7 +984,8 @@ fn data_type_name(data_type: DataType) -> Option<&'static str> {
     }
 }
 
-/// Computes the physical tile grid shared by lowering and runtime manifest verification.
+/// Flattens the logical parallel axes into a launch grid. Lowering can further subdivide a whole-array map
+/// when the logical grid has no axes.
 fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3], Error> {
     let count = kernel.definition().operation().grid().parallel_count().ok_or_else(|| Error::Unsupported {
         operation: KERNEL_CALL_OPERATION_NAME,
@@ -1011,6 +1033,15 @@ pub(crate) mod tests {
         let bytes = cubin();
         let manifest = serde_json::to_vec(&manifest(verified, &bytes)).unwrap();
         CompiledKernel::from_manifest(verified, &manifest, bytes).unwrap()
+    }
+
+    /// A whole-array copy with separate input and output pointers and automatic subdivision.
+    pub(crate) fn split_copy(elements: usize) -> KernelDefinition {
+        let vector = ArrayType::new_static(DataType::I64, [elements]);
+        let input = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap()
     }
 
     /// The tiled product with partial rows, columns and contraction tiles from the experimental kernel suite.
@@ -1090,7 +1121,7 @@ pub(crate) mod tests {
         crate::tests::test_cubin(121, &[])
     }
 
-    /// Builds adapter metadata independently of the compiler subprocess.
+    /// Builds compiler metadata independently of the compiler subprocess.
     fn manifest(kernel: &VerifiedKernel<'_>, bytes: &[u8]) -> Manifest {
         manifest_with_options(kernel, bytes, &Options::default())
     }
@@ -1113,7 +1144,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Builds adapter metadata with explicit code generation `options`.
+    /// Builds compiler metadata with explicit code generation `options`.
     fn manifest_with_options(kernel: &VerifiedKernel<'_>, bytes: &[u8], options: &Options) -> Manifest {
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::default();
@@ -1263,9 +1294,9 @@ pub(crate) mod tests {
             expected.update(production.as_bytes());
         }
         let local = hex::encode(expected.finalize());
-        let combined = [local.as_str(), PRIVATE_SCRATCH_SHA256].concat();
+        let combined = [local.as_str(), KERNEL_ANALYSIS_SHA256].concat();
         assert_eq!(lowering_sha256(), hex::encode(Sha256::digest(combined)));
-        assert_ne!(lowering_sha256(), lowering_sha256_with_scratch(&"0".repeat(64)));
+        assert_ne!(lowering_sha256(), lowering_sha256_with_analysis(&"0".repeat(64)));
     }
 
     #[test]

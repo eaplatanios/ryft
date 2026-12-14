@@ -1,10 +1,10 @@
-//! Bounded `tileiras` discovery, subprocess invocation, and adapter manifests.
+//! Bounded `tileiras` discovery, subprocess invocation, and compiler manifests.
 //!
 //! [`Compiler`] writes the Tile IR bytecode produced by the lowering into a private temporary directory, assembles it
 //! with the selected `tileiras`, and authors the manifest of the resulting cubin, which records the toolchain, the
 //! ABI, and the SHA-256 digest of the bytecode. [`CompiledKernel::from_manifest`] compares that digest against the
 //! current lowering on every restoration. The relocatable compiler configuration key identifies the non-test Rust
-//! sources of this adapter together with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm`
+//! sources of this compiler together with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm`
 //! files, [`Target`], code generation [`Options`], and [`KernelSchedule`] bounds without launching compiler
 //! subprocesses, while [`Compiler::from_configuration`] restores that key for ahead-of-time and tuning compatibility
 //! checks without a compiler installation.
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, Typed};
 use ryft_kernels::{
-    KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelOperation, KernelSchedule, KernelSetting,
+    KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelOperation, KernelSchedule, KernelSetting,
     NoKernelExtension, VerifiedKernel,
 };
 use sha2::{Digest, Sha256};
@@ -406,9 +406,9 @@ impl KernelCompiler for Compiler {
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
-    ) -> KernelAdapterReport {
+    ) -> KernelCompilerReport {
         let _ = target;
-        let mut report = KernelAdapterReport::new(*schedule, KernelSchedule::new())
+        let mut report = KernelCompilerReport::new(*schedule, KernelSchedule::new())
             .with_setting("optimization_level", KernelSetting::Applied(options.optimization_level().to_string()))
             .with_setting("line_info", KernelSetting::Applied(options.line_info().to_string()))
             .with_dense_body(kernel, |id, operation| match operation {
@@ -1615,7 +1615,7 @@ mod tests {
         assert!(matches!(
             report.require_applied("pipeline_stages"),
             Err(ProgramError::UnsupportedOperation { message })
-                if message == "kernel requires `pipeline_stages` but the adapter ignored it",
+                if message == "kernel requires `pipeline_stages` but the compiler ignored it",
         ));
         assert_eq!(report.require_applied("layout[0]"), Ok(()));
     }

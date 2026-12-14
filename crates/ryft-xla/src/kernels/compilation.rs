@@ -57,7 +57,7 @@ use ryft_core::{
     AnalyzableCompilationDomain, ArrayType, CompilationCacheDomain, DeviceMesh, EffectsSummary, ExecutableFunction,
     Placeholder,
 };
-use ryft_kernels::{KernelDefinition, KernelInitializationError};
+use ryft_kernels::{KernelCompilerReport, KernelDefinition, KernelExecutionKey, KernelInitializationError};
 use ryft_pjrt::Execution;
 
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, kernel_program};
@@ -155,6 +155,9 @@ pub struct KernelCompilationReport {
     /// SHA-256 of the identity of the selected compiler, target, options, and custom call adapter.
     configuration_digest: String,
 
+    /// Requested and effective settings recorded by the kernel compiler.
+    compiler_report: KernelCompilerReport,
+
     /// Deduplicated instruction provenance descriptions, in source order.
     provenance: Vec<String>,
 
@@ -179,6 +182,13 @@ impl KernelCompilationReport {
     #[inline]
     pub fn configuration_digest(&self) -> &str {
         &self.configuration_digest
+    }
+
+    /// Returns the requested and effective compiler settings recorded at compilation. Loading the bundle does
+    /// not query the compiler again.
+    #[inline]
+    pub fn compiler_report(&self) -> &KernelCompilerReport {
+        &self.compiler_report
     }
 
     /// Returns the distinct provenance descriptions of instructions in the kernel body in order of first occurrence.
@@ -428,7 +438,7 @@ impl Session {
     /// `options` must select a kernel compiler or inherit one from this session and cannot enable profile-guided
     /// optimization. Kernels with only write-only parameters need no inputs. Unsupported source codecs or PJRT
     /// serialization return explicit errors without selecting a fallback. `maximum_programs` bounds source
-    /// verification. The adapter's own deadlines still apply to native compilation.
+    /// verification. The compiler's own deadlines still apply to native compilation.
     ///
     /// # Errors
     ///
@@ -465,9 +475,10 @@ impl Session {
             .or_else(|| self.compilation_options().kernel_compiler_binding())
             .ok_or_else(|| CompiledKernelError::Invalid { message: "a compiler binding is required".to_owned() })?;
         let configuration = binding.configuration().to_vec();
+        let compiler_report = binding.report(definition)?;
 
         let facts = KernelExecutionFacts::from_target(self.target()?, options.mesh())?;
-        let execution = facts.configuration_key()?;
+        let execution = facts.execution_key()?;
 
         let sharded_input_types =
             with_input_shardings(definition.operation().input_types(), options.input_shardings())?;
@@ -535,6 +546,7 @@ impl Session {
         let report = KernelCompilationReport {
             semantic_digest: semantic_digest.clone(),
             configuration_digest: hex::encode(Sha256::digest(&configuration)),
+            compiler_report,
             provenance,
             lowering_duration,
             compilation_duration,
@@ -573,7 +585,7 @@ impl Session {
         }
 
         let facts = KernelExecutionFacts::from_target(self.target()?, mesh)?;
-        if facts.configuration_key()? != kernel.manifest.execution {
+        if facts.execution_key()? != kernel.manifest.execution {
             return Err(CompiledKernelError::Invalid { message: "live execution compatibility mismatch".to_owned() });
         }
 
@@ -663,7 +675,7 @@ pub struct LoadedKernel {
     identity: Vec<u8>,
 
     /// Identity of the live plugin and local device topology checked by [`Session::load_kernel`].
-    execution: Vec<u8>,
+    execution: KernelExecutionKey,
 
     /// Verified source effects, checked again before distributed execution.
     effects: EffectsSummary,
@@ -722,7 +734,7 @@ impl LoadedKernel {
 
     /// Borrows the existing session, canonical boundary, and identities for execution coordinated by the host.
     #[inline]
-    pub(super) fn distributed_parts(&self) -> (&Session, &[ArrayType], &DeviceMesh, &[u8], &[u8]) {
+    pub(super) fn distributed_parts(&self) -> (&Session, &[ArrayType], &DeviceMesh, &[u8], &KernelExecutionKey) {
         let invocation = self.program.invocation();
         (&self.session, invocation.logical_input_types(), invocation.mesh(), &self.identity, &self.execution)
     }
@@ -757,8 +769,8 @@ struct Manifest {
     /// Exact compiler binding configuration, without querying its compiler installation.
     configuration: Vec<u8>,
 
-    /// Exact live platform, plugin, and selected device facts.
-    execution: Vec<u8>,
+    /// Execution key for the live platform, plugin and selected devices.
+    execution: KernelExecutionKey,
 
     /// StableHLO emitted by the ordinary lowering, including selected artifacts and source locations.
     stable_hlo: String,
@@ -783,6 +795,7 @@ pub(super) mod tests {
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess,
+        KernelSchedule,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiBufferType, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiOutput, FfiTypeId,
@@ -863,7 +876,7 @@ pub(super) mod tests {
     }
 
     /// Adds one to each of two elements. The repeated, unsorted scopes distinguish first-use order from sorted order.
-    fn add_one_definition() -> KernelDefinition {
+    pub(in crate::kernels) fn add_one_definition() -> KernelDefinition {
         let vector = ArrayType::new_static(DataType::F32, [2]);
         let add_one_call = KernelCallOperation::new(
             Grid::empty(),
@@ -942,6 +955,7 @@ pub(super) mod tests {
         KernelCompilationReport {
             semantic_digest: CompiledKernel::digest(definition).unwrap(),
             configuration_digest: hex::encode(Sha256::digest(configuration)),
+            compiler_report: KernelCompilerReport::default(),
             provenance: Vec::new(),
             lowering_duration: Duration::from_millis(1),
             compilation_duration: Duration::from_millis(2),
@@ -960,7 +974,7 @@ pub(super) mod tests {
             manifest: Manifest {
                 semantic_digest: report.semantic_digest.clone(),
                 configuration,
-                execution: b"fixture execution facts".to_vec(),
+                execution: KernelExecutionKey::new(b"fixture execution facts".as_slice()).unwrap(),
                 stable_hlo: "module {}".to_owned(),
                 report,
             },
@@ -1018,10 +1032,8 @@ pub(super) mod tests {
         kernel.manifest.configuration = compiler.configuration().to_vec();
         kernel.manifest.report.configuration_digest = hex::encode(Sha256::digest(compiler.configuration()));
         kernel.executable = session.serialize_program(compiled.program()).unwrap().unwrap();
-        kernel.manifest.execution = KernelExecutionFacts::from_target(session.target().unwrap(), mesh)
-            .unwrap()
-            .configuration_key()
-            .unwrap();
+        kernel.manifest.execution =
+            KernelExecutionFacts::from_target(session.target().unwrap(), mesh).unwrap().execution_key().unwrap();
         kernel
     }
 
@@ -1132,6 +1144,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_kernel_compilation_report_compiler_report() {
+        let mut kernel = compiled_kernel(definition());
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(1024);
+        let compiler_report = KernelCompilerReport::new(schedule, schedule);
+        kernel.manifest.report.compiler_report = compiler_report.clone();
+        let restored = CompiledKernel::deserialize(&kernel.serialize().unwrap(), 1).unwrap();
+        assert_eq!(restored.report().compiler_report(), &compiler_report);
+        let mut encoded = serde_json::to_value(restored.report()).unwrap();
+        assert_eq!(
+            encoded.as_object_mut().unwrap().remove("compiler_report"),
+            Some(serde_json::to_value(&compiler_report).unwrap()),
+        );
+        assert!(serde_json::from_value::<KernelCompilationReport>(encoded).unwrap_err().is_data());
+    }
+
+    #[test]
     fn test_kernel_compilation_report_provenance() {
         let mut report = report_for(&definition(), binding(1).configuration());
         report.provenance = vec!["storage".to_owned(), "add".to_owned()];
@@ -1175,6 +1203,8 @@ pub(super) mod tests {
         let kernel = compiled_kernel(definition());
         let bytes = kernel.serialize().unwrap();
         let manifest = serde_json::to_vec(&kernel.manifest).unwrap();
+        let encoded: JsonValue = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(encoded["execution"], serde_json::json!(b"fixture execution facts"));
         let section_lengths = bytes[8..32]
             .chunks(8)
             .map(|length| u64::from_le_bytes(length.try_into().unwrap()) as usize)
@@ -1340,6 +1370,15 @@ pub(super) mod tests {
         replace_manifest(&mut bytes, manifest);
         assert!(matches!(
             CompiledKernel::deserialize(&bytes, 1),
+            Err(CompiledKernelError::Serialization(error)) if error.is_data(),
+        ));
+
+        let mut empty_key_bytes = original.serialize().unwrap();
+        let mut empty_key_manifest = serde_json::to_value(&original.manifest).unwrap();
+        empty_key_manifest["execution"] = serde_json::json!([]);
+        replace_manifest(&mut empty_key_bytes, empty_key_manifest);
+        assert!(matches!(
+            CompiledKernel::deserialize(&empty_key_bytes, 1),
             Err(CompiledKernelError::Serialization(error)) if error.is_data(),
         ));
 
@@ -1785,7 +1824,7 @@ pub(super) mod tests {
         kernel.executable = session.serialize_program(&compiled).unwrap().unwrap();
         kernel.manifest.execution = KernelExecutionFacts::from_target(session.target().unwrap(), &mesh)
             .unwrap()
-            .configuration_key()
+            .execution_key()
             .unwrap();
         assert_eq!(
             session.load_kernel(&kernel, &binding(1), &mesh).unwrap_err(),
@@ -1845,7 +1884,7 @@ pub(super) mod tests {
             io_kernel.executable = print_session.serialize_program(&io_compiled).unwrap().unwrap();
             io_kernel.manifest.execution = KernelExecutionFacts::from_target(print_session.target().unwrap(), &mesh)
                 .unwrap()
-                .configuration_key()
+                .execution_key()
                 .unwrap();
             assert!(matches!(
                 print_session.load_kernel(&io_kernel, &binding(1), &mesh),
@@ -1937,7 +1976,7 @@ pub(super) mod tests {
         assert_eq!(input_types, loaded.input_types());
         assert_eq!(mesh, loaded.mesh());
         assert_eq!(identity, loaded.identity.as_slice());
-        assert_eq!(execution, loaded.execution.as_slice());
+        assert_eq!(execution, &loaded.execution);
     }
 
     #[test]
