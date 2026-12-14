@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues
     copies into alternating scratch buffers and waits for each tile before making it available to the body.
 
+## [0.0.3] - 2026-12-14
+
 ### Added
 
 - Added the `#[derive(Operation)]` macro, which implements `Operation` for enums whose variants each wrap one operation

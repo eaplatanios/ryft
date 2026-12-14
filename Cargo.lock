@@ -1862,7 +1862,7 @@ checksum = "8a0d197bd2c9dc6e53b84da9556a69ba4cdfab8619eb41a8bd1cc2027a0f6b1d"
 
 [[package]]
 name = "ryft"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "ryft-core",
  "ryft-cuda",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "approx",
  "convert_case",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-kernels"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "indoc",
  "pretty_assertions",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-macros"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "hex",
  "indoc",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-mlir"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "half",
  "indoc",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-pjrt"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "futures",
  "half",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-xla"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "half",
  "hex",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-xla-sys"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "bindgen",

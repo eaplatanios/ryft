@@ -1,6 +1,6 @@
 [package]
 name = "ryft"
-version = "0.0.3"
+version = "0.0.4"
 readme = "../../README.md"
 description = "A Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation"
 include = [

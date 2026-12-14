@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   offsets. `KernelPagePool::submit_group` reserves their pages for one invocation and
   `KernelPageSubmission::await_group` returns independent updates after completion.
 
+## [0.0.1] - 2026-12-14
+
 ### Added
 
 - Initial release of the portable kernel subsystem (e.g., kernel operations, grids, block mappings, authoring support,
