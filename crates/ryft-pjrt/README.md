@@ -146,8 +146,8 @@ accept the call and report `Error::Unimplemented`.
 
 ## Further Examples
 
-- [StableHLO matrix multiplication][stablehlo-matmul] compiles a module with `client.compile`, passes two buffers to the
-  executable, waits for completion, and checks the output.
+- [`test_loaded_executable_execute`][programs] compiles a StableHLO addition, passes two input buffers to the
+  executable, and checks that a cloned completion fence is ready before copying the result to the host.
 - The [buffer tests][buffers] show how to supply a host destination and how to share a host allocation with a CPU
   buffer.
 - The [distributed runtime examples][distributed] show how processes coordinate through a service and a key-value store.
@@ -165,7 +165,6 @@ accept the call and report `Error::Unimplemented`.
 [programs]: https://docs.rs/crate/ryft-pjrt/latest/source/src/programs.rs
 [ryft]: https://crates.io/crates/ryft
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
-[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
 [xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
 [xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
