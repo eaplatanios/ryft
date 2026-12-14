@@ -1,167 +1,184 @@
-# **Ryft:** A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation
+<h1 align="center">
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft.svg"
+    alt="Ryft" width="288">
+</h1>
 
-> [!WARNING]
-> `ryft` is currently a work in progress and is evolving very actively. APIs and crate boundaries may change.
+<p align="center">
+  A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation
+</p>
 
-`ryft` is a Rust library for building machine learning systems that is inspired by
-[JAX](https://docs.jax.dev/en/latest/index.html). It aims to bring type-safe support for tracing, automatic
-differentiation, and just-in-time compilation for leveraging hardware accelerators to Rust. The top-level `ryft`
-crate is an umbrella crate that re-exports functionality from a few different crates through a single entry point:
+Ryft is a Rust framework for numerical computing and machine learning inspired by
+[JAX](https://docs.jax.dev/en/latest/). Write a function using array operations. Ryft can run it directly,
+trace it into a reusable program, compute its derivatives, or apply it to a batch of inputs.
 
-- **`ryft-core`:** Intended home for core tracing, automatic differentiation, and Just-In-Time (JIT) compilation. This
-  crate is still in an early stage and should not be dependent upon. It is expected to start shaping up in the coming
-  months. Today, the most complete and usable part of `ryft-core` is the
-  [`Parameterized`](https://docs.rs/ryft-core/latest/ryft_core/parameters/trait.Parameterized.html) API.
-- **`ryft-macros`:** Procedural macros used by `ryft` and `ryft-core` (e.g., parameter-related derivation macros).
-- **Backends:**
-  - **`ryft-xla`:** XLA backend for `ryft`.
-- **Bindings:**
-  - **`ryft-mlir`:** High-level, ownership-aware Rust bindings for MLIR and MLIR dialects used by XLA tooling.
-  - **`ryft-pjrt`:** High-level, ownership-aware Rust bindings for PJRT plugins, clients, buffers, and programs.
-  - **`ryft-xla-sys`:** Low-level `-sys` bindings for XLA/MLIR/PJRT APIs, plus native artifact/toolchain wiring.
+**These transformations compose.** Given a loss function for a single input, you can compute a gradient for each
+item in a batch and compile the whole computation for a CPU or accelerator with [XLA](https://openxla.org/xla).
 
-## Feature Flags
+## Example
 
-The `ryft` crate enables the `xla` feature by default which brings in the `ryft-mlir`, `ryft-pjrt`, and `ryft-xla-sys`
-dependencies. Accelerator-specific features (e.g., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`)
-are forwarded through the crate stack (`ryft` -> `ryft-xla` -> `ryft-pjrt` -> `ryft-xla-sys`). For feature semantics,
-platform/runtime requirements, and artifact-loading behavior, refer to:
+The energy of a recording is the sum of its squared samples. Here we define `energy` for one recording, use its
+gradient to see how each sample affects the result, and compile a version that processes many recordings in one call.
 
-- **[`crates/ryft-xla-sys/README.md`](crates/ryft-xla-sys/README.md):** Reference for XLA dependencies
-  and for instructions on how to configure for obtaining pre-built binaries for supported platforms.
-- **[`crates/ryft-pjrt/README.md`](crates/ryft-pjrt/README.md):** Reference for our PJRT bindings.
-- **[`crates/ryft-mlir/README.md`](crates/ryft-mlir/README.md):** Reference for our MLIR bindings.
-
-## **Example:** Low-Level StableHLO Matrix Multiplication
-
-The following example uses the low-level MLIR and PJRT APIs provided by `ryft::mlir` and `ryft::pjrt` to build a toy
-StableHLO matrix multiplication module programmatically, compile it, and execute it on the CPU plugin. Note that this
-is quite low-level and verbose. `ryft::core` will make compiling and executing programs like this a lot more
-ergonomic, similar to what JAX accomplishes in Python. Updates on that crate should be coming in the next few weeks
-or months.
-
-> [!NOTE]
-> If you want to run on CUDA 13 instead, enable `ryft`'s `cuda-13` feature and replace `load_cpu_plugin()`
-> with `load_cuda_13_plugin()` in the example code below.
+Run `cargo add ryft` in a Rust project, put the following in `src/main.rs`, and run `cargo run`. The default `xla`
+feature includes CPU support. The first build may [download native libraries][xla-sys-example].
 
 ```rust
-use std::sync::Arc;
+use ryft::xla::{CompilationOptions, Error, PlacementOptions, Session, jit};
+use ryft::{Array, ArrayType, BatchAxis, Mul, ProgramError, Reduce, ReductionKind, batch, differentiate_at, trace};
 
-use ryft::mlir::*;
-use ryft::pjrt::protos::{CompilationOptions, ExecutableCompilationOptions, Precision};
-use ryft::pjrt::*;
+/// Computes the energy of one recording.
+fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
+    samples.mul(&samples)?.reduce(&[0], ReductionKind::Sum)
+}
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // First, let us construct the StableHLO module that represents this program.
-    let context = Context::new();
-    let location = context.unknown_location();
-    let module = context.module(location);
-    let f32_type = context.float32_type();
-  
-    // Types of the left-hand side, right-hand side, and result tensors in our matrix multiplication.
-    let lhs_type = context.tensor_type(f32_type, &[Size::Static(2), Size::Static(3)], None, location)?;
-    let rhs_type = context.tensor_type(f32_type, &[Size::Static(3), Size::Static(2)], None, location)?;
-    let result_type = context.tensor_type(f32_type, &[Size::Static(2), Size::Static(2)], None, location)?;
+fn main() -> Result<(), Error> {
+    let first = [-2.0f32, 0.0, 3.0];
+    let second = [1.0f32, 2.0, 2.0];
+    let samples = Array::vector(first.to_vec())?;
+    assert_eq!(energy(samples.clone())?, Array::scalar(13.0f32)?);
 
-    // Body of the StableHLO module.
-    module.body().append_operation({
-        let mut block = context.block(&[(lhs_type, location), (rhs_type, location)]);
-        let lhs = block.argument(0)?;
-        let rhs = block.argument(1)?;
-        let matmul = block.append_operation(dialects::stable_hlo::dot_general(
-            lhs,
-            rhs,
-            context.stable_hlo_dot_dimensions(&[], &[], &[1], &[0])?,
-            None,
-            None,
-            result_type,
-            location,
-        )?);
-        block.append_operation(dialects::func::r#return(&[matmul.result(0)?], location)?);
-        dialects::func::func(
-            "main",
-            dialects::func::FuncAttributes {
-                arguments: vec![lhs_type.into(), rhs_type.into()],
-                results: vec![result_type.into()],
-                ..Default::default()
-            },
-            block.into(),
-            location,
-        )?
-    });
-    assert!(module.verify());
-    let program = Program::Mlir { bytecode: module.as_operation().bytecode() };
+    // Trace once, then replay the program on different samples.
+    let (_, program) = trace(energy, samples.clone())?;
+    let next = Array::vector(second.to_vec())?;
+    assert_eq!(program.interpret(next)?, Array::scalar(9.0f32)?);
 
-    // Now that we have the StableHLO program, let us use PJRT to compile it and execute it.
-    let plugin = load_cpu_plugin()?;
-    let client = plugin.client(ClientOptions::default())?;
-    let executable = client.compile(
-        &program,
-        &CompilationOptions {
-            executable_build_options: Some(ExecutableCompilationOptions {
-                device_ordinal: -1,
-                replica_count: 1,
-                partition_count: 1,
-                ..Default::default()
-            }),
-            matrix_unit_operand_precision: Precision::Default as i32,
-            ..Default::default()
-        },
-    )?;
-    let device = executable.addressable_devices()?[0].clone();
+    // Differentiate with respect to every sample in the first recording.
+    let gradient = differentiate_at(samples).gradient(energy)?;
+    assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
 
-    // The left-hand side tensor is set to [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].
-    // The right-hand side tensor is set to [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]].
-    let lhs = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let rhs = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0];
-    let lhs_bytes = lhs.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>();
-    let rhs_bytes = rhs.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>();
-    let lhs_buffer = client.buffer(lhs_bytes.as_slice(), BufferType::F32, &[2, 3], None, device.clone(), None)?;
-    let rhs_buffer = client.buffer(rhs_bytes.as_slice(), BufferType::F32, &[3, 2], None, device, None)?;
-    let inputs = [
-        ExecutionInput { buffer: Arc::new(lhs_buffer), donatable: false },
-        ExecutionInput { buffer: Arc::new(rhs_buffer), donatable: false },
-    ];
-    let inputs = vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }];
+    // Compile a version that computes one energy per row.
+    let session = Session::new()?;
+    let options = CompilationOptions::new(session.mesh([])?);
+    let rows = BatchAxis::new(0);
+    let energies = jit::<_, ArrayType, ArrayType, _>(
+        |(), recordings| Ok(batch(energy, recordings, rows, rows, None)?),
+        &session,
+        options,
+    );
 
-    // The expected output of this matrix multiplication is [[58.0, 64.0], [139.0, 154.0]].
-    let mut outputs = executable.execute(inputs, 0, None, None, None, None)?.remove(0);
-    outputs.done.r#await()?;
-    let output = outputs
-        .outputs
-        .remove(0)
-        .copy_to_host(None)?
-        .r#await()?
-        .chunks_exact(4)
-        .map(|chunk| {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(chunk);
-            f32::from_ne_bytes(bytes)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(output, vec![58.0, 64.0, 139.0, 154.0]);
+    let recordings = Array::matrix(2, 3, [first, second].concat())?;
+    let input = session.place(recordings, PlacementOptions::default())?;
+    let output = energies.execute((), input)?;
+    assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![13.0, 9.0]);
 
     Ok(())
 }
 ```
 
-> [!NOTE]
-> This is quite low-level and verbose. `ryft::core` will make compiling and executing programs like this a lot more
-> ergonomic, similar to what JAX accomplishes in Python. Updates on that crate should be coming in the next few weeks
-> or months.
+The bounds `Mul + Reduce` let `energy` work with both arrays and _tracers_. On an array, the multiplication and sum
+run immediately. During [`trace`][core-example], Ryft passes a tracer that records the operations for a given input
+shape and element type. That's why a program traced with the first recording also works on the second.
+
+`batch` applies `energy` to each row of the matrix. Because we call `batch` inside `jit`, Ryft traces the entire
+batched computation on the first call to `execute` and XLA compiles it as one program. A new batch with the same
+shape and element type on the same device can [reuse the compiled code][xla-example].
+
+## Crates
+
+Start with `ryft` for the array operations, transformations, and XLA integration shown above. You can also use
+the individual crates directly.
+
+### Programs and Transformations
+
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft`](#feature-flags)
+  re-exports the core APIs and macros, with XLA enabled by default.
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-core`][ryft-core]
+  provides CPU arrays, tracing, automatic differentiation, and batching.
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-macros`][ryft-macros]
+  generates Rust code for parameter traversal, operation dispatch, and kernels.
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-kernels`][ryft-kernels]
+  verifies portable kernels and provides a reference interpreter and a compiler interface.
+
+### Compilation and Execution
+
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-xla`][ryft-xla]
+  compiles traced programs with XLA and manages arrays on CPUs and accelerators.
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-mlir`][ryft-mlir]
+  lets you build and transform MLIR programs in dialects such as StableHLO.
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-pjrt`][ryft-pjrt]
+  uses device plugins to compile programs, manage buffers, and run executables.
+- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
+    alt="" width="20" height="20" align="absmiddle"> `ryft-xla-sys`][ryft-xla-sys]
+  provides the native libraries and C API bindings for MLIR and PJRT.
+
+## Feature Flags
+
+The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports
+the core APIs and macros at the crate root. If you only need the built-in arrays and transformations, set
+`default-features = false` to skip building XLA. The [core example][core-example] runs `energy` this way.
+
+- **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
+  [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
+  for device access and execution.
+- **`cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding
+  device plugins. Check the [platform requirements][xla-sys-dependencies] and
+  [device selection rules][xla-accelerators].
+
+## Extending Ryft
+
+- **Define a model.** Derive [`Parameterized`][macros-parameters] on a Rust struct that holds the model's weights
+  and biases. When you differentiate a loss with respect to the model, each gradient appears in the field of the
+  corresponding parameter.
+- **Add an operation.** Start with a [composition of existing operations][core-composites]. To control how an
+  operation translates to compiler instructions, supply an XLA [`LoweringRule`][xla-lowering-rules].
+- **Write a kernel.** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles.
+  Share arithmetic with a [Rust helper][kernel-helpers] or use [`#[kernel(inline)]`][kernel-inline]. You can
+  [specialize the grid][kernel-grid] or use a [bounded loop][kernel-loop] when an input determines how long to run.
+  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler] adapter.
+
+## Further Examples
+
+- The [XLA example][xla-example] adds a silent sample to a recording. The energy stays the same, but the new
+  input shape requires a separate compilation.
+- The [kernel example][kernel-example] squares five samples in tiles of two and handles the last sample with a mask.
+- The [MLIR example][mlir-example] builds a StableHLO function that squares three samples. The
+  [PJRT example][pjrt-example] compiles that function and checks the result on the CPU.
 
 ## Why "Ryft"?
 
-The name for this framework started from the idea of **Rust + Lift**: "lifting" computations through tracing so they can
-be transformed for automatic differentiation and just-in-time compilation. That naturally suggested the name **`rift`**.
-Since that name was already taken, I chose **`ryft`** as a close alternative with the same original inspiration.
-The short, catchy spelling also matches a core goal of the project: fast & efficient execution.
+The name comes from **Rust + Lift**. Tracing “lifts” a computation into a program that Ryft can transform for automatic
+differentiation and just-in-time compilation. That suggested **`rift`**. Since the name was already taken, I chose
+**`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
+
+[core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
+[core-example]: https://crates.io/crates/ryft-core#example
+[kernel-example]: https://crates.io/crates/ryft-kernels#example
+[kernel-grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
+[kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
+[kernel-inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
+[kernel-loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
+[kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
+[macros-parameters]: https://crates.io/crates/ryft-macros#parameters
+[mlir-example]: https://crates.io/crates/ryft-mlir#example
+[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[ryft-core]: https://crates.io/crates/ryft-core
+[ryft-kernels]: https://crates.io/crates/ryft-kernels
+[ryft-macros]: https://crates.io/crates/ryft-macros
+[ryft-mlir]: https://crates.io/crates/ryft-mlir
+[ryft-pjrt]: https://crates.io/crates/ryft-pjrt
+[ryft-xla]: https://crates.io/crates/ryft-xla
+[ryft-xla-sys]: https://crates.io/crates/ryft-xla-sys
+[xla-accelerators]: https://crates.io/crates/ryft-xla#running-on-an-accelerator
+[xla-example]: https://crates.io/crates/ryft-xla#example
+[xla-lowering-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/rules.rs
+[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
+[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
 #### License
 
 <sup>
-Licensed under either <a href="LICENSE-APACHE">Apache License, Version 2.0</a> or <a href="LICENSE-MIT">MIT license</a>
-at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>

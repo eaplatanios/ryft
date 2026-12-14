@@ -7,6 +7,10 @@ code comments. Preserve the documented contract, technical rationale, and links 
   documentation unless their name is self-explanatory. If an enum variant requires a documentation string, then you must
   add documentation for all variants in that enum. Test functions are an exception. Give them descriptive names and use
   ordinary code comments for non-obvious intent rather than adding documentation strings.
+- Do not add documentation strings to the variants of error enums. The `#[error(...)]` message of each variant already
+  describes it, so document the enum itself, and the fields of a variant when their roles are not obvious (e.g., which
+  bound is inclusive). Keep an empty line between adjacent variants. Refer to `ShardingError` and `BroadcastingError` in
+  `ryft-core` for the expected form.
 - When enum variants have documentation strings, keep an empty line between adjacent documented variants even for short
   unit variants or small enums.
 - Keep an empty line between adjacent documented struct fields, including fields of private implementation structs.
@@ -88,6 +92,9 @@ code comments. Preserve the documented contract, technical rationale, and links 
   spelling requires them (e.g., "non-empty") or in established names (e.g., "Jacobian-Vector Product"). When an
   unhyphenated pair would be ambiguous, rephrase the sentence instead (e.g., "a zero constructed from its type alone"
   rather than "a type-only zero").
+- Use American spelling in documentation, comments, diagnostics, and identifiers (e.g., "analyze", "analyzes", and
+  "analyzed" rather than "analyse", "analyses", and "analysed", and likewise "behavior", "color", and "initialize").
+  The plural noun "analyses" (i.e., more than one analysis) is the same in both spellings and stays.
 - When editing rustdoc prose, reflow the surrounding paragraph toward the 120-column limit where the text naturally
   allows it; avoid leaving documentation lines arbitrarily short unless they are lists, code blocks, tables, links, or
   readability-driven sentence breaks.
@@ -99,3 +106,27 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).
+
+## README Files
+
+- Give each README a short subtitle that describes its purpose. Center it below the wordmark when there is one.
+- Give readers a sense of the crate's scope before the first example. When a crate offers several distinct tools,
+  briefly show what each takes and produces. Link each tool to a section with a self-contained example and an
+  explanation of how it works. Group tools that solve one task together, as the
+  [macros README](../crates/ryft-macros/README.md) does with the two parameter derives.
+- Choose an example by looking at how real callers use the crate's defining abstractions. Give the reader a
+  concrete task that exercises them. Follow the same values through the design, explaining what the crate
+  creates, what it owns, and where responsibility passes to another layer. Show a small change whose outcome the
+  reader can predict from that explanation. Keep supporting tasks such as inspection or setup in proportion to their
+  role. Use the [kernel README](../crates/ryft-kernels/README.md) as a model for this progression.
+- Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
+  uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
+  imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.
+- In published READMEs, use absolute links for destinations outside the page. Link to another package's README
+  at `https://crates.io/crates/<package>#<heading>` and to packaged source at
+  `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo archive, including
+  the trailing slash on directory URLs. For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`.
+  Each SVG handles both light and dark themes. Embed a README wordmark with one centered `<img>` and meaningful alt
+  text. For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree`
+  for directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
+  Check the rendered links, especially when a package shares the root README.

@@ -4,6 +4,10 @@
     alt="ryft-xla" width="338">
 </h1>
 
+<p align="center">
+  Device Arrays and Just-In-Time Compilation with XLA
+</p>
+
 `ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla).
 A session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA
 a whole function to optimize and reuse.
@@ -166,12 +170,15 @@ synchronization later fails. Without that entry point the callback reports `Unav
 
 ### Native Kernels
 
-The session starts without a platform kernel runtime. For a custom kernel that needs one, enable the platform crate's
-`xla` feature and add its `xla::runtime_provider()` through [`RuntimeExtensions::with_provider`][runtimes]. The
-[CUDA][cuda-xla] and [ROCm][rocm-xla] providers are unsafe to install. The caller must control every program submitted
-through the provider, including restored executables and programs submitted through session clones. Check each kernel's
-calling convention, buffer bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes.
-Exclude graph capture in shared contexts during launch and module cleanup, including session teardown.
+The session starts without a platform kernel runtime. If a custom kernel needs one, supply a
+[`RuntimeProvider`][runtimes] for the runtime contract required by its custom call. Add the provider with
+`RuntimeExtensions::new().with_provider(provider)?` and pass the result to `Session::builder().runtime_extensions(...)`.
+The session initializes the runtime when a program first needs it.
+
+For a provider that launches native code, check each kernel's calling convention, buffer bounds, alignment, aliasing,
+and ordering. These checks also apply to restored executables and programs submitted through session clones. Keep
+resources alive until the device finishes. If the provider requires exclusive control of graph capture, enforce that
+requirement during launch and module cleanup, including session teardown.
 
 ## Kernel Rules
 
@@ -179,23 +186,44 @@ Calling a [portable kernel][kernel-example] with XLA tracers stages its native c
 the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
 The ordinary forward pass still runs the kernel.
 
-In the [kernel rules example][example], `square` is a scalar kernel. The directional derivative of `x²` in direction
-`dx` is `2 × x × dx`. A Jacobian-vector product (JVP) computes both the value and the directional derivative.
+For a scalar kernel that computes `x²`, the directional derivative in direction `dx` is `2 × x × dx`. This example
+checks the value and the derivative on the host, then traces the same rule with XLA. Use the default `xla` feature
+of [`ryft`][ryft]. You can run it without a GPU.
 
 ```rust
+use std::ops::{Add, Mul};
+
 use ryft::xla::{ArrayTracer, trace_with_context};
-use ryft::{ArrayType, DataType, composite};
+use ryft::{Array, ArrayType, DataType, composite, kernel};
 
-let function = composite(|x: ArrayTracer| square(&x))
-    .with_jvp(|x, dx| Ok((x.clone() * x.clone(), (x.clone() + x) * dx)));
-let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 0)] input: &Array,
+    #[output(data_type = F32, shape = [])] output: &mut Array,
+) {
+    let x = input.load();
+    output.store(x * x);
+}
 
-println!("{}", program.into_flat_program().jvp()?);
+fn square_jvp<A: Clone + Add<Output = A> + Mul<Output = A>>(x: A, dx: A) -> (A, A) {
+    (x.clone() * x.clone(), (x.clone() + x) * dx)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let x = Array::scalar(3.0f32)?;
+    let (value, tangent) = square_jvp(x.clone(), Array::scalar(2.0f32)?);
+    assert_eq!(value, square(&x)?);
+    assert_eq!(tangent, Array::scalar(12.0f32)?);
+
+    let function = composite(|x: ArrayTracer| square(&x)).with_jvp(|x, dx| Ok(square_jvp(x, dx)));
+    let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
+    println!("{}", program.into_flat_program().jvp()?);
+    Ok(())
+}
 ```
 
-Run `cargo run -p ryft --example kernel_rules` from a Ryft checkout. It needs the default `xla` feature and
-[native libraries][xla-sys-example]. The example checks the value 9 and tangent 12 for `x = 3` and `dx = 2` on the host
-and prints the differentiated program. It needs no GPU.
+At `x = 3` and `dx = 2`, the value is 9 and the Jacobian-vector product (JVP) is 12. The printed program shows
+how Ryft computes both outputs for arbitrary scalar inputs. Try changing `dx` to 1. Only the tangent changes, to 6.
 
 ### Choosing a Rule
 
@@ -276,27 +304,24 @@ source to the adapter's concrete `KernelCompilationError` to inspect the request
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
 `KernelTuningBudget` limits the candidates, warmups, samples and elapsed time. Use `with_seed_inputs` to replace the
 default zeros with representative data. Give that workload its own identity so a cached measurement for different inputs
-cannot win. The [schedule comparison][schedules] shows how to measure execution separately from transfers and readback.
+cannot win. Compare the median execution times for the candidate [schedules][schedules] separately from the time
+spent transferring inputs and reading back results.
 
 ## Further Examples
 
 - The [compilation guide][compilation] explains when to use `stage` to compose functions or `compile` to prepare one
   known signature in advance. The [dispatcher tests][dispatcher] show how to report the reason for a miss.
-- The [multilayer perceptron][mlp] runs the same training loop with built-in and XLA arrays.
-- The [cuTile example][cutile-example] stages a kernel for a CUDA device, installs its runtime and checks the result
-  against the host interpreter.
+- The [runtime provider example][runtimes] registers a provider with a session and declares the runtime a custom
+  call requires.
 
 [arrays]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/mod.rs
 [cache-keys]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/keys.rs
 [compilation]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/mod.rs
 [core-example]: https://crates.io/crates/ryft-core#example
 [core-programs]: https://docs.rs/crate/ryft-core/latest/source/src/programs/mod.rs
-[cuda-xla]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mod.rs
-[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [devices]: https://docs.rs/crate/ryft-xla/latest/source/src/devices.rs
 [diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
 [dispatcher]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/functions.rs
-[example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
 [kernel-definition]: https://crates.io/crates/ryft-macros#choosing-what-to-specialize
 [kernel-example]: https://crates.io/crates/ryft-kernels#example
@@ -304,16 +329,14 @@ cannot win. The [schedule comparison][schedules] shows how to measure execution 
 [kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
 [mlir-example]: https://crates.io/crates/ryft-mlir#example
-[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
 [pjrt-example]: https://crates.io/crates/ryft-pjrt#example
 [placement]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/placement.rs
 [platforms]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/platforms.rs
-[rocm-xla]: https://docs.rs/crate/ryft-rocm/latest/source/src/xla.rs
 [runtimes]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/runtimes.rs
 [ryft]: https://crates.io/crates/ryft
 [ryft-core]: https://crates.io/crates/ryft-core
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
-[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
+[schedules]: https://crates.io/crates/ryft-kernels#choosing-a-schedule
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies

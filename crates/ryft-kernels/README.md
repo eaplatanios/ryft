@@ -5,9 +5,8 @@
 </h1>
 
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
-that the kernel writes every output element and that parallel blocks can run without data races. You can run the same
-kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler adapter][compiler]
-such as cuTile, Mosaic GPU or Triton.
+that the kernel writes every output element and that parallel blocks can run without data races. You can run the
+kernel on the CPU with the reference interpreter or supply a [compiler adapter][compiler] for another target.
 
 ## Example
 
@@ -15,8 +14,7 @@ To estimate the average power of a signal, you can square each sample and take t
 step. It squares the samples in blocks of two, called _tiles_. With five samples, the last tile is only half full.
 
 The only dependency is [`ryft`][ryft]. Set `default-features = false` in its Cargo dependency entry to run the example
-without XLA or a GPU. The host examples below use the same dependency. Examples that compile kernels name the additional
-adapter or feature they need.
+without XLA or a GPU. The host examples below use the same dependency.
 
 ```rust
 use ryft::{Array, kernel};
@@ -47,57 +45,34 @@ and operations such as `tile_index`, `tiles`, `load` and `store` inside the body
 vector of 32-bit floats. The `#[output]` annotation gives `squares` the same length as `samples`. The macro generates
 the function called in `main`, so you pass only `samples` and get the completed array back.
 
-### Compiling the Same Kernel
+### Inspecting the Grid
 
-The call to `square_samples(&samples)` runs the reference interpreter. To compile the same kernel with Mosaic GPU, add
-`ryft-mosaic` to your dependencies and insert the following code just before `Ok(())` in `main`. This step uses the
-[native MLIR libraries][xla-sys-example] and works on a host without a GPU.
+How many times does the kernel body run for five samples? You can answer that from the input type alone.
+Insert the following code before `Ok(())` in `main`.
 
 ```rust
 use ryft::Typed;
-use ryft::kernels::KernelSchedule;
-use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
 
 let definition = square_samples::definition(&samples.r#type())?;
 let verified = definition.verify()?;
-let compiler = Compiler;
-let target = Target::new(12, 1)?;
-let compiled = verified.compile(&compiler, &target, &Options::default(), &KernelSchedule::default())?;
-assert!(!compiled.module().is_empty());
+let grid = verified.definition().operation().grid();
+assert_eq!(grid.static_extents(), Some(vec![3]));
 ```
 
-The macro generates `square_samples::definition` in a module named after your kernel. It needs only the input type,
-a vector of five 32-bit floats. You can change the five values without changing the compiled kernel. You choose the
-compiler, target, options and schedule. Ryft's `verify` checks the definition, then `compile` asks the adapter whether
-it supports the operations and target. The default schedule leaves choices such as buffering to the adapter.
+The macro generates `square_samples::definition` in a module named after your kernel. The definition describes a
+one-dimensional grid with [one program per tile](#one-program-per-tile). Two programs square two samples each.
+The third handles the last sample. If you add a sixth sample, the grid still has three points. A seventh sample
+requires a fourth point.
 
-Here, `Target::new(12, 1)?` selects NVIDIA compute capability 12.1. Mosaic GPU produces a binary MLIR module for the
-native compiler. The assertion checks that the module contains data. The GPU hasn't run the kernel yet.
-
-To compile for the same target with another adapter, keep the kernel, verification and `verified.compile` call.
-Change the module in the last `use` statement and the values of `compiler` and `target` as shown below.
-
-| Replace                                   | cuTile                        | Triton                                 |
-|-------------------------------------------|-------------------------------|----------------------------------------|
-| Import of `Compiler`, `Options`, `Target` | `ryft::cuda::kernels::cutile` | `ryft_triton::kernels`                 |
-| `compiler`                                | `Compiler::from_env()`        | `Compiler::new()`                      |
-| `target`                                  | `Target::new(12, 1)?`         | `Target::Cuda { major: 12, minor: 1 }` |
-
-- **cuTile** requires the `cutile` feature of `ryft`. Set `RYFT_CUTILE_TILEIRAS` to the path of `tileiras` in a
-  CUDA 13.3 or newer installation with `ptxas` and `libnvvm`.
-- **Triton** requires `ryft-triton` and a native archive with the CUDA compiler. On Linux, enable `cuda-13` on `ryft`
-  to select one for this target.
-
-Both adapters return a GPU artifact through `compiled.artifact()`. Replace the Mosaic assertion with
-`assert_eq!(compiled.parameter_types().len(), 2);` to check that the kernel takes one input and one output buffer.
-The [cuTile example][cutile-example] shows how to launch a compiled kernel and compare its output with the reference
-result.
+`verify` checks the definition without running the kernel. If you supply a [`KernelCompiler`][compiler], you can
+pass the same verified definition to it with `verified.compile(&compiler, &target, &options, &schedule)?`. The
+adapter checks whether it supports the operations, target and [schedule](#choosing-a-schedule) before compiling.
 
 ### Reusing a Specialization
 
 For repeated calls, the macro generates `square_samples::specialize`. It traces the definition once and returns a
 binder that checks new inputs. Keep both for later calls. This example uses the interpreter. Insert it before
-`Ok(())` in the [first example](#example), independently of the compilation example.
+`Ok(())` in the [first example](#example), independently of the grid inspection above.
 
 ```rust
 use ryft::Typed;
@@ -210,8 +185,6 @@ If the transport returns the destination by consuming an event, [`KernelReadback
 event to an execution. You supply the event and functions to check readiness, wait for completion and convert
 errors. If `enqueue_readback` returns that execution, `let readback = pending.r#await()?;` gives you the completed
 `KernelReadback`. Call `readback.into_buffer()` to recover the original allocation as `Some(buffer)`.
-In a Ryft checkout, see `crates/experimental/src/kernels/readback.rs` for the PJRT adapter and
-`crates/experimental/src/kernels/pages.rs` for the transfer comparison.
 
 ### Overlapping Independent Requests
 
@@ -432,17 +405,15 @@ Specialize the grid and any prefetched scalars before verification. Array shapes
 
 ### Choosing a Schedule
 
-A tile width changes how many programs run and which elements they own. A [`KernelSchedule`][compiler] gives the
-compiler hints about how to execute those programs. Here `schedule` is a helper you write to reuse the same hints
-across tile widths. This example compiles one vector addition twice with [Mosaic GPU][mosaic]. It needs `ryft-mosaic`
-and the native MLIR libraries described [above](#compiling-the-same-kernel).
+A tile width determines how many programs run and which elements they own. A [`KernelSchedule`][compiler] gives
+the compiler hints about how to execute those programs. This example builds two definitions for the same vector
+addition and sets a common scratch budget for two candidate schedules.
 
 ```rust
 use std::num::NonZeroUsize;
 
 use ryft::kernels::KernelSchedule;
 use ryft::{ArrayType, DataType, kernel};
-use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
 
 #[kernel(requires = left.shape()[0] == right.shape()[0])]
 fn tiled_add<const WIDTH: usize>(
@@ -459,36 +430,30 @@ fn tiled_add<const WIDTH: usize>(
     output.store(left_tiles.load([i]) + right_tiles.load([i]));
 }
 
-const fn schedule(stages: NonZeroUsize) -> KernelSchedule {
-    KernelSchedule::new().with_pipeline_stages(stages).with_maximum_scratch_bytes(4096)
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const ONE_STAGE: KernelSchedule = schedule(NonZeroUsize::new(1).unwrap());
-    const EIGHT_STAGES: KernelSchedule = schedule(NonZeroUsize::new(8).unwrap());
     let vector = ArrayType::new_static(DataType::F32, [1003]);
-    let definition = tiled_add::definition::<256>(&vector, &vector)?;
-    let verified = definition.verify()?;
-    let compiler = Compiler;
-    let target = Target::new(12, 1)?;
-    for schedule in [ONE_STAGE, EIGHT_STAGES] {
-        let compiled = verified.compile(&compiler, &target, &Options::default(), &schedule)?;
-        assert!(!compiled.module().is_empty());
-        assert!(compiled.shared_memory_bytes() <= 4096);
-    }
+    let wide = tiled_add::definition::<256>(&vector, &vector)?;
+    let narrow = tiled_add::definition::<128>(&vector, &vector)?;
+    assert_eq!(wide.operation().grid().static_extents(), Some(vec![4]));
+    assert_eq!(narrow.operation().grid().static_extents(), Some(vec![8]));
+    assert_ne!(wide.semantic_key()?, narrow.semantic_key()?);
+
+    let budget = KernelSchedule::new().with_maximum_scratch_bytes(4096);
+    let one_stage = budget.with_pipeline_stages(NonZeroUsize::new(1).unwrap());
+    let two_stages = budget.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+    assert_ne!(one_stage, two_stages);
+    assert_eq!(two_stages.maximum_scratch_bytes(), Some(4096));
     Ok(())
 }
 ```
 
-Mosaic GPU reported 3,104 bytes of shared memory for each schedule even though the kernel declares no scratch.
-The 4,096-byte budget permits both compilations. A budget of zero rejects them. The two schedules keep the kernel
-semantic key and produce different Mosaic GPU configuration keys. If you change `WIDTH` from 256 to 128, the grid
-grows from four programs to eight, changing the semantic key.
+Halving the tile width doubles the number of programs here and changes the kernel's [semantic key][serialization].
+You can try both schedules with the same verified definition because the schedule is separate from that key.
+The compiler's configuration key accounts for the scheduling choices it makes.
 
-Pipeline stages and buffering depth both take a `NonZeroUsize`. Mosaic GPU ignores a `with_buffering_depth` hint.
-[Triton][triton] rejects that hint and accepts 1 through 8 pipeline stages, defaulting to two. [cuTile][cutile] ignores
-both hints and rejects explicit scratch budgets, including zero. A different configuration key alone does not establish
-that execution will be faster.
+Pipeline stages and buffering depth both take a `NonZeroUsize`. An adapter can ignore a performance hint or reject
+a schedule it cannot support. A scratch budget of zero forbids scratch allocation. To find out whether a second
+stage helps, [time the two schedules][tuning] on the same target with the same inputs.
 
 ### From Rust to a Running Kernel
 
@@ -587,7 +552,7 @@ your own derivative rules or a pure fallback to a definition, use [`ryft::xla::K
 ### Choosing a Loop
 
 Use `for i in 0..N` to stage one body with a scalar `I64` index. If a runtime value determines when to stop, use
-a [bounded `while` loop][loop]. For instance, the [paged attention kernel][paged-kernels] processes only the pages
+a [bounded `while` loop][loop]. For instance, a paged attention kernel can process only the pages
 needed by a group of queries. The following fragment belongs inside a `#[kernel]` body. Your application supplies
 `table`, a rank-3 page table indexed by row, split and page slot. The kernel computes `length`, the live token count
 for one split, and `page_size`, the number of tokens on each page. Both are scalar `U32` arrays. The macro recognizes
@@ -640,14 +605,10 @@ each reference must still identify the same allocation.
   and cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
 - To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. Replace
-  `E` with the adapter's operation type, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your kernel
-  `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile it
-  with a compatible adapter. For XLA, use `context.call_kernel` with
+  `E` with the adapter's operation type. Use `#[kernel(inline, extension = E)]` for an inline helper in the same family.
+  If you name your kernel `matmul`, the macro generates only `matmul::definition`. Verify the resulting
+  `KernelDefinition<E>` and compile it with a compatible adapter. For XLA, use `context.call_kernel` with
   [`KernelCompilerBinding::new_with_extensions`][xla-staging].
-  The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
-  nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
-  of `tmem_matmul` only in the entry region on a supported architecture. Use `with_tmem_accumulator` to sum several
-  products before loading the result. An inline helper selects the same family with `#[kernel(inline, extension = E)]`.
 - For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
   it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
 
@@ -668,33 +629,22 @@ independent calculation after the launch completes.
 
 - The [blocked matrix multiplication example][lib] uses a sequential grid axis to carry a running sum across tiles.
   The same guide covers the Rust syntax supported by `#[kernel]` and how to limit the work done by the verifier.
-- The [cuTile example][cutile-example] runs the same kernel on the host and an NVIDIA GPU and compares the results.
-- The [kernel rules example][kernel-rules] traces a square kernel with a forward derivative. Run
-  `cargo run -p ryft --example kernel_rules` from a Ryft checkout with the default XLA feature.
-- The [paged attention example][paged-decode] uses a [shared kernel][paged-kernels] for four query heads at a time.
-  `paged_decode::definition::<0>` uses a fixed range with guarded loads. `paged_decode::definition::<1>` stops at the
-  last live page. Compare both with `cargo test -p ryft --no-default-features --example paged_decode`.
+- The [XLA kernel rules example][rules] checks the derivative of a scalar square on the host and traces the
+  differentiated program with the default `xla` feature.
 
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
-[cutile]: https://crates.io/crates/ryft-cuda#optional-cutile-compiler
-[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
 [helper]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
 [inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
 [inputs]: https://docs.rs/crate/ryft-kernels/latest/source/src/inputs.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
-[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
 [loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
-[mosaic]: https://crates.io/crates/ryft-mosaic
-[mosaic-helpers]: https://crates.io/crates/ryft-mosaic#staging-gpu-operations
-[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
-[paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
 [profiles]: https://docs.rs/crate/ryft-kernels/latest/source/src/profiles.rs
@@ -704,10 +654,9 @@ independent calculation after the launch completes.
 [ryft-core]: https://crates.io/crates/ryft-core
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
 [transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
-[triton]: https://crates.io/crates/ryft-triton#supported-contract
+[tuning]: https://crates.io/crates/ryft-xla#compiling-and-tuning
 [xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
 [xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 
 #### License
 

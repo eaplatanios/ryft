@@ -4,6 +4,10 @@
     alt="ryft-mlir" width="364">
 </h1>
 
+<p align="center">
+  Rust APIs for Building and Transforming MLIR Programs
+</p>
+
 `ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/),
 a compiler intermediate representation. You can combine typed operations from several _dialects_ in one program.
 Each dialect supplies the vocabulary for a particular task, such as tensor arithmetic or GPU execution. They share
@@ -131,14 +135,12 @@ module {
 The multiplication disappeared. Nothing uses its result, and it has no side effects. This is why you should look up
 operations again after a pass that can replace or remove them.
 
-Ryft uses these interfaces at different stages of compilation. [`ryft-xla`][xla-lowering] translates Ryft programs into
-StableHLO. [`ryft-mosaic`][mosaic-gpu-module] uses passes to extract GPU kernels into functions and prepare them for
-serialization.
+[`ryft-xla`][xla-lowering] uses the same MLIR interfaces to translate traced Ryft programs into StableHLO.
 
 ## Further Examples
 
-- [StableHLO matrix multiplication][stablehlo-matmul] builds a function with two arguments, serializes it with
-  `module.as_operation()?.bytecode()`, and hands it to PJRT for compilation and execution.
+- The [`dot_general` tests][stablehlo-dot] build a batched matrix multiplication and inspect which dimensions
+  identify the batch and which ones the operation contracts.
 - The [operation traversal tests][operations] show how to inspect a module in different orders. You can start with
   `context.parse_module` when you already have MLIR text. Keep `walk` callbacks read-only. Mutating the context during
   the walk can panic.
@@ -152,7 +154,6 @@ serialization.
 [dialects]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/mod.rs
 [func]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/func/
 [modules]: https://docs.rs/crate/ryft-mlir/latest/source/src/modules.rs
-[mosaic-gpu-module]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/lowering/module.rs
 [operations]: https://docs.rs/crate/ryft-mlir/latest/source/src/operations/operation.rs
 [pass-manager]: https://docs.rs/crate/ryft-mlir/latest/source/src/passes/pass_manager.rs
 [pjrt-example]: https://crates.io/crates/ryft-pjrt#example
@@ -160,7 +161,7 @@ serialization.
 [ryft]: https://crates.io/crates/ryft
 [stablehlo]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/
 [stablehlo-arithmetic]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/arithmetic.rs
-[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
+[stablehlo-dot]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/linear_algebra.rs
 [values]: https://docs.rs/crate/ryft-mlir/latest/source/src/values.rs
 [xla-lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
 [xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
