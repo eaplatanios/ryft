@@ -12,9 +12,12 @@ use std::time::Instant;
 
 use ryft_checkpoints::{CheckpointError, Importer, LeafHandler, SafetensorsCheckpoint, XlaLeafHandler};
 use ryft_core::{
-    Array as HostArray, ArrayType, DataType, MeshAxis, MeshAxisType, ParameterPath, Parameterized, Typed, bf16,
+    Array as HostArray, ArrayType, ConvertElementType, DataType, Execution, MeshAxis, MeshAxisType, ParameterPath,
+    Parameterized, Slice, Typed, bf16,
 };
 use ryft_experiments::inkling2::Inkling2Batch;
+#[cfg(feature = "cutile")]
+use ryft_experiments::inkling2_decode::DirectExpertProjector;
 use ryft_models::FloatingExpertProjector;
 use ryft_models::inkling2::{
     INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, Inkling2Importer,
@@ -40,6 +43,8 @@ usage: inkling2_decode [options]
   --seed <number>              seed for inputs and random weights (default: 0)
   --samples <count>            paired measurements after warmup (default: 16)
   --append-kernel              use the cuTile cache update (requires cutile and CUDA)
+  --compare-projections        compare expert and vocabulary projections (requires cutile and CUDA)
+  --reverse                    reverse the projection comparison order
   --skip-reference             omit the full-sequence comparison on memory-limited Mini runs
   --memory-budget-mib <count>  budget for parameters and live cache storage in MiB (default: 65536)
   --estimate-only              report storage without opening weights or initializing XLA";
@@ -52,6 +57,61 @@ type StepOutputs<P> = (P, Inkling2Cache<P>);
 
 /// The executable accepts all weights and state at runtime.
 type Step = ExecutableFunction<StepInputs<ArrayType>, StepOutputs<ArrayType>>;
+
+/// A single static choice for the compiled step. The vocabulary control keeps ordinary routing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Variant {
+    Ordinary,
+    Append,
+    DirectShared,
+    DirectGrouped,
+    PreparedVocabulary,
+}
+
+impl Variant {
+    /// Returns the label used in the measurement order and the per-variant report.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::Append => "append",
+            Self::DirectShared => "direct_shared",
+            Self::DirectGrouped => "direct_grouped",
+            Self::PreparedVocabulary => "prepared_vocabulary",
+        }
+    }
+
+    /// Keeps packed and unsupported shapes on the ordinary projector.
+    fn projections(direct: bool, reverse: bool) -> Vec<Self> {
+        let mut variants = vec![Self::Ordinary];
+        if direct {
+            variants.extend([Self::DirectShared, Self::DirectGrouped]);
+        }
+        variants.push(Self::PreparedVocabulary);
+        if reverse {
+            variants.reverse();
+        }
+        variants
+    }
+}
+
+/// Observations of one projection run. Host snapshots allow the ordinary control to run last without
+/// keeping any preceding executable or its device cache alive.
+struct Observation {
+    /// The static choice made before compilation.
+    variant: Variant,
+
+    /// Per-invocation measurements and checks independent of the ordinary control.
+    report: Value,
+
+    /// Downloaded logits of the last measured invocation.
+    logits: Vec<f32>,
+
+    /// Independently populated prefix, before the timed invocations.
+    prefix: Inkling2Cache<HostArray>,
+
+    /// Cache after the last measured invocation.
+    next: Inkling2Cache<HostArray>,
+}
 
 /// Resident representation of the decoder and cache, computed before allocating any arrays.
 struct Storage {
@@ -112,6 +172,12 @@ impl Storage {
         let caches = if append_kernel { 3 } else { 2 };
         let host = if random { self.master_bytes } else { 0 };
         self.weight_bytes as u128 + caches * self.cache_bytes as u128 + host as u128
+    }
+
+    /// The master vocabulary stays resident. Each projection run retains its prefix and next state on the host.
+    /// During measurement there can also be a warmup snapshot alongside the ordinary input and output buffers.
+    fn projection_bytes(&self, variants: usize, prepared_bytes: usize) -> u128 {
+        prepared_bytes as u128 + (2 * variants + 1) as u128 * self.cache_bytes as u128
     }
 
     /// Uploads one leaf at a time. Both floating projections convert their weights to the compute type before
@@ -244,6 +310,9 @@ fn total_variation(actual: &[f32], expected: &[f32]) -> f64 {
 
 /// Compares all usable logits, including agreement on the greedy token chosen for each row.
 fn comparison(actual: &[f32], expected: &[f32], vocabulary: usize) -> Result<Value, Box<dyn Error>> {
+    if vocabulary == 0 || actual.is_empty() || !actual.len().is_multiple_of(vocabulary) {
+        return Err("expected complete rows of vocabulary logits".into());
+    }
     if actual.len() != expected.len() || !actual.iter().chain(expected).all(|value| value.is_finite()) {
         return Err("logits differ in size or contain non-finite values".into());
     }
@@ -277,16 +346,96 @@ fn timings(samples: &[u64]) -> Value {
     json!({"samples": samples, "p50": percentile(50), "p95": percentile(95), "p99": percentile(99)})
 }
 
+/// Prepares exactly the usable vocabulary of one immutable decoder. Replacing the decoder requires another
+/// preparation, even if every weight has the same type and shape as in the previous generation.
+fn prepare_vocabulary(
+    session: &Session,
+    configuration: &Inkling2Configuration,
+    decoder: &Inkling2Decoder<Array>,
+    options: CompilationOptions,
+    report: &mut Value,
+) -> Result<Inkling2Decoder<Array>, Box<dyn Error>> {
+    let specification = Inkling2Decoder::specification(configuration);
+    let (unembedding, _) = specification
+        .named_parameters()
+        .find(|(_, leaf)| leaf.name() == "model.llm.unembed.weight")
+        .ok_or("missing vocabulary projection")?;
+    let rows = configuration.usable_vocabulary_size();
+    decoder.clone().try_map_named_parameters(|path, array| {
+        if *path != unembedding {
+            return Ok(array);
+        }
+        let start = Instant::now();
+        let function = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, master| Ok(master.slice_axis(0, 0, rows, 1)?.convert_element_type(DataType::BF16)?),
+            vec![],
+            array.r#type().into_owned(),
+            session,
+            options.clone(),
+        )?
+        .into_executable();
+        report["preparation_compile_seconds"] = json!(start.elapsed().as_secs_f64());
+        let start = Instant::now();
+        let prepared = function.execute_async(session, array).r#await()?;
+        report["preparation_seconds"] = json!(start.elapsed().as_secs_f64());
+        Ok(prepared)
+    })
+}
+
+/// Takes the snapshots outside the timed window, including inactive slots, histories and lengths.
+fn snapshot(cache: &Inkling2Cache<Array>) -> Result<Inkling2Cache<HostArray>, ryft_xla::Error> {
+    cache.clone().try_map_parameters(|array| array.copy_to_host())
+}
+
+/// Tests the BF16 histories and cache entries without converting the snapshot into another full cache.
+fn finite_state(cache: &Inkling2Cache<HostArray>) -> bool {
+    cache.parameters().all(|array| {
+        array.r#type().data_type() == DataType::I32
+            || array.storage_bytes().as_chunks::<2>().0.iter().all(|&bytes| bf16::from_ne_bytes(bytes).is_finite())
+    })
+}
+
+/// Reports all differing leaves, including the first byte offset of each difference.
+fn state_differences(actual: &Inkling2Cache<HostArray>, expected: &Inkling2Cache<HostArray>) -> Vec<Value> {
+    if actual.parameter_structure() != expected.parameter_structure() {
+        return vec![json!({"error": "different cache structures"})];
+    }
+    let mut differences = Vec::new();
+    for ((path, output), reference) in actual.named_parameters().zip(expected.parameters()) {
+        if output.r#type() != reference.r#type() {
+            differences.push(json!({"path": path.to_string(), "error": "different cache types"}));
+            continue;
+        }
+        let bytes = output.storage_bytes().iter().zip(reference.storage_bytes());
+        let mut mismatches = bytes.enumerate().filter(|(_, (x, y))| x != y);
+        if let Some((offset, (actual, expected))) = mismatches.next() {
+            differences.push(json!({
+                "path": path.to_string(), "first_byte": offset, "different_bytes": 1 + mismatches.count(),
+                "actual": actual, "expected": expected,
+            }));
+        }
+    }
+    differences
+}
+
+/// Cancels publication after submission. The executable has no donated inputs or externally visible writes.
+/// Drain the entire invocation before releasing its outputs. No result may replace the committed cache.
+fn cancel<T, E>(pending: Execution<T, E>) -> Result<u64, E> {
+    let start = Instant::now();
+    drop(pending.r#await()?);
+    Ok(start.elapsed().as_nanos() as u64)
+}
+
 /// Compiles one shape. The implementation choice is static and the current lengths are resident arguments.
 fn compile_step(
     session: &Session,
     configuration: &Inkling2Configuration,
     inputs: &StepInputs<Array>,
     options: CompilationOptions,
-    append_kernel: bool,
+    variant: Variant,
 ) -> Result<Step, Box<dyn Error>> {
     #[cfg(feature = "cutile")]
-    let options = if append_kernel {
+    let options = if matches!(variant, Variant::Append | Variant::DirectShared | Variant::DirectGrouped) {
         options.with_kernel_compiler_binding(ryft_experiments::inkling2_decode::binding(session.client())?)
     } else {
         options
@@ -294,20 +443,28 @@ fn compile_step(
     let projector = FloatingExpertProjector::new(configuration.compute_type());
     let function = CompiledFunction::<StepInputs<ArrayType>, StepOutputs<ArrayType>>::compile(
         |_, _, (decoder, tokens, active, cache): StepInputs<ArrayCompilationTracer>| {
-            if append_kernel {
+            let output = match variant {
+                Variant::Ordinary | Variant::PreparedVocabulary => {
+                    decoder.decode_step(configuration, &projector, &tokens, &active, &cache)?
+                }
                 #[cfg(feature = "cutile")]
-                return Ok(decoder.decode_step_with_append(
+                Variant::Append => decoder.decode_step_with_append(
                     configuration,
                     &projector,
                     &tokens,
                     &active,
                     &cache,
                     ryft_experiments::inkling2_decode::append,
-                )?);
+                )?,
+                #[cfg(feature = "cutile")]
+                Variant::DirectShared | Variant::DirectGrouped => {
+                    let direct = DirectExpertProjector::new(variant == Variant::DirectGrouped);
+                    decoder.decode_step(configuration, &direct, &tokens, &active, &cache)?
+                }
                 #[cfg(not(feature = "cutile"))]
-                unreachable!("checked the feature before initializing XLA");
-            }
-            Ok(decoder.decode_step(configuration, &projector, &tokens, &active, &cache)?)
+                _ => unreachable!("checked the feature before initializing XLA"),
+            };
+            Ok(output)
         },
         vec![],
         inputs.clone().map_parameters(|array| array.r#type().into_owned())?,
@@ -325,11 +482,13 @@ fn measure(
     inputs: &StepInputs<Array>,
     vocabulary: usize,
     samples: usize,
+    check_state: bool,
     report: &mut Value,
 ) -> Result<(Vec<f32>, Inkling2Cache<Array>), Box<dyn Error>> {
     let (logits, state) = function.execute_async(session, inputs.clone()).r#await()?;
+    let warm_state = check_state.then(|| snapshot(&state)).transpose()?;
     let warm = logits.copy_to_host()?.elements::<f32>()?;
-    if !warm.iter().all(|value| value.is_finite()) {
+    if !check_state && !warm.iter().all(|value| value.is_finite()) {
         return Err("the warmup produced non-finite logits".into());
     }
     drop((logits, state));
@@ -378,8 +537,83 @@ fn measure(
         });
     }
     let actual = logits.elements::<f32>()?;
-    report["warmup_comparison"] = comparison(&actual, &warm, vocabulary)?;
+    let result = comparison(&actual, &warm, vocabulary);
+    if let Some(warm_state) = warm_state {
+        report["repeatable_state"] = json!(state_differences(&snapshot(&cache)?, &warm_state).is_empty());
+        let bits = |value: &f32| value.to_bits();
+        report["repeatable_logits"] = json!(actual.iter().map(bits).eq(warm.iter().map(bits)));
+        report["warmup_comparison"] = result.unwrap_or_else(|error| json!({"error": error.to_string()}));
+    } else {
+        report["warmup_comparison"] = result?;
+    }
     Ok((actual, cache))
+}
+
+/// Compares every variant even if the ordinary executable ran last or a previous candidate failed.
+/// The full sequence may have a different reduction order. Its comparison is diagnostic. Acceptance requires
+/// finite, repeatable outputs, unchanged inputs, ordinary cache bytes and agreement on every greedy token.
+fn compare_projections(
+    observations: &[Observation],
+    reference: Option<&[f32]>,
+    lengths: &[usize],
+    vocabulary: usize,
+    report: &mut Value,
+) -> Result<bool, Box<dyn Error>> {
+    let ordinary = observations.iter().find(|row| row.variant == Variant::Ordinary).ok_or("missing ordinary step")?;
+    let prefix = lengths.iter().map(|&length| length as i32).collect::<Vec<_>>();
+    let next = prefix.iter().map(|length| length + 1).collect::<Vec<_>>();
+    let target_ns = if lengths.len() == 1 { 100_000_000 } else { 250_000_000 };
+    report["p95_target_ns"] = json!(target_ns);
+    let mut valid = true;
+    for observation in observations {
+        let mut entry = observation.report.clone();
+        let compare = |expected: &[f32]| {
+            comparison(&observation.logits, expected, vocabulary)
+                .unwrap_or_else(|error| json!({"error": error.to_string()}))
+        };
+        entry["ordinary_comparison"] = compare(&ordinary.logits);
+        if let Some(reference) = reference {
+            entry["reference_comparison"] = compare(reference);
+        }
+        let before = state_differences(&observation.prefix, &ordinary.prefix);
+        let after = state_differences(&observation.next, &ordinary.next);
+        entry["prefix_state_equal"] = json!(before.is_empty());
+        entry["prefix_differences"] = json!(before);
+        entry["ordinary_state_equal"] = json!(after.is_empty());
+        entry["state_differences"] = json!(after);
+        let observed = observation.next.lengths().elements::<i32>()?;
+        entry["next_lengths"] = json!(observed);
+        let finite = observation.logits.iter().all(|x| x.is_finite())
+            && finite_state(&observation.prefix)
+            && finite_state(&observation.next);
+        entry["finite"] = json!(finite);
+        let passed = finite
+            && entry["repeatable_logits"] == true
+            && entry["repeatable_state"] == true
+            && entry["preserved_prefix"] == true
+            && entry["cancellation_preserved_prefix"] == true
+            && entry["ordinary_comparison"]["greedy_matches"] == lengths.len()
+            && before.is_empty()
+            && after.is_empty()
+            && observation.prefix.lengths().elements::<i32>()? == prefix
+            && observed == next;
+        entry["valid"] = json!(passed);
+        valid &= passed;
+
+        // These per-process screens exclude compilation, preparation, validation and cancellation. Selecting a
+        // candidate also requires a second, independently ordered run and comparison against packed controls.
+        let latency = |row: &Value, percentile: &str| row["total_ns"][percentile].as_f64().unwrap();
+        let p50 = latency(&entry, "p50");
+        let p95 = latency(&entry, "p95");
+        entry["timing_screen"] = json!({
+            "p95_within_target": p95 <= f64::from(target_ns),
+            "median_gain_at_least_10_percent": p50 <= 0.9 * latency(&ordinary.report, "p50"),
+            "p95_regression_at_most_5_percent": p95 <= 1.05 * latency(&ordinary.report, "p95"),
+        });
+        report["variants"][observation.variant.name()] = entry;
+    }
+    report["valid"] = json!(valid);
+    Ok(valid)
 }
 
 /// Runs one workload, writing progress to standard error and the report as one JSON object to standard output.
@@ -396,6 +630,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut seed = 0;
     let mut samples = 16;
     let mut append_kernel = false;
+    let mut projections = false;
+    let mut reverse = false;
     let mut skip_reference = false;
     let mut memory_budget_mib = 65536usize;
     let mut estimate_only = false;
@@ -427,6 +663,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--seed" => seed = parse(&argument, arguments.next())?,
             "--samples" => samples = parse(&argument, arguments.next())?,
             "--append-kernel" => append_kernel = true,
+            "--compare-projections" => projections = true,
+            "--reverse" => reverse = true,
             "--skip-reference" => skip_reference = true,
             "--memory-budget-mib" => memory_budget_mib = parse(&argument, arguments.next())?,
             "--estimate-only" => estimate_only = true,
@@ -441,9 +679,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     if samples == 0 {
         return Err("expected at least one timed sample".into());
     }
-    if append_kernel && !estimate_only {
+    if reverse && !projections {
+        return Err("option `--reverse` requires `--compare-projections`".into());
+    }
+    if projections && append_kernel {
+        return Err("projection and append comparisons require separate runs".into());
+    }
+    if projections && (!cfg!(feature = "cutile") || compute_type != DataType::BF16) {
+        return Err("option `--compare-projections` requires the cutile feature and bf16".into());
+    }
+    if (append_kernel || projections) && !estimate_only {
         if !cfg!(feature = "cutile") || platform != Platform::Cuda || compute_type != DataType::BF16 {
-            return Err("option `--append-kernel` requires the cutile feature, CUDA and bf16".into());
+            return Err("kernel comparisons require the cutile feature, CUDA and bf16".into());
         }
         let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
         let command_buffer = flags.split_whitespace().rfind(|flag| flag.starts_with("--xla_gpu_enable_command_buffer"));
@@ -473,7 +720,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     .with_compute_type(compute_type);
     configuration.validate()?;
     let storage = Storage::new(&configuration, batch, capacity)?;
-    let budget_bytes = storage.budget_bytes(append_kernel, checkpoint.is_none());
+    let mut budget_bytes = storage.budget_bytes(append_kernel, checkpoint.is_none());
+    #[cfg(feature = "cutile")]
+    let direct = DirectExpertProjector::supports(&configuration, batch);
+    #[cfg(not(feature = "cutile"))]
+    let direct = false;
+    let variants = Variant::projections(direct, reverse);
+    let vocabulary = configuration.usable_vocabulary_size();
+    let prepared_bytes = vocabulary * configuration.hidden_size() * size_of::<bf16>();
+    if projections {
+        budget_bytes += storage.projection_bytes(variants.len(), prepared_bytes);
+    }
     if !estimate_only && budget_bytes > (memory_budget_mib as u128) << 20 {
         return Err(format!("parameters and caches require {budget_bytes} bytes, exceeding the memory budget").into());
     }
@@ -493,14 +750,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         "budgeted_bytes": budget_bytes,
         "bf16_expert_projections": storage.bf16_projections.len(),
     });
+    if projections {
+        report["projection_order"] = json!(variants.iter().map(|variant| variant.name()).collect::<Vec<_>>());
+        report["direct_eligible"] = json!(direct);
+        report["prepared_vocabulary_bytes"] = json!(prepared_bytes);
+        report["prepared_vocabulary_shape"] = json!([vocabulary, configuration.hidden_size()]);
+        if direct {
+            // Logical payload per step, independent of tiling, caching and compiler-generated temporaries.
+            let routes = configuration.layer_schedule().len() * configuration.experts_per_token();
+            let matrix_bytes = routes * configuration.hidden_size() * configuration.expert_size() * size_of::<bf16>();
+            report["logical_route_index_bytes"] = json!(routes * size_of::<i32>());
+            report["logical_selected_gate_up_bytes"] = json!(2 * matrix_bytes);
+            report["logical_selected_down_bytes"] = json!(matrix_bytes);
+        }
+    }
     if estimate_only {
         println!("{report}");
         return Ok(());
     }
     let builder = Session::builder().platform(platform);
     #[cfg(feature = "cutile")]
-    let builder = if append_kernel {
-        // SAFETY: This private session only runs the decoder and the verified append compiled in this process.
+    let builder = if append_kernel || projections {
+        // SAFETY: This private session only runs the decoder and verified kernels compiled in this process.
         // All inputs remain live through completion. We own the device context and never capture a graph.
         let provider = unsafe { ryft_cuda::xla::runtime_provider() };
         builder.runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(provider)?)
@@ -536,12 +807,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (tokens, active, cache) =
         (tokens, active, cache).try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
     let mut inputs = (decoder, tokens, active, cache);
-    let start = Instant::now();
     let options = CompilationOptions::new(mesh);
-    let function = compile_step(&session, &configuration, &inputs, options.clone(), append_kernel)?;
-    report["compile_seconds"] = json!(start.elapsed().as_secs_f64());
-    eprintln!("compiled step in {:.3} s", start.elapsed().as_secs_f64());
-
+    let empty_cache = || {
+        Inkling2Cache::zeros(&configuration, batch, capacity)?
+            .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))
+    };
     let advance_prefix = |step: &Step, inputs: &mut StepInputs<Array>| -> Result<(), Box<dyn Error>> {
         for position in 0..*lengths.iter().max().unwrap() {
             let (tokens, active) = step_inputs(&rows, &lengths, Some(position))?
@@ -551,11 +821,55 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     };
+    if projections {
+        let ordinary = inputs.0.clone();
+        let prepared = prepare_vocabulary(&session, &configuration, &ordinary, options.clone(), &mut report)?;
+        let mut observations = Vec::with_capacity(variants.len());
+        for variant in variants {
+            let mut entry = json!({});
+            if !observations.is_empty() {
+                drop(inputs.3);
+                inputs.3 = empty_cache()?;
+            }
+            inputs.0 = if variant == Variant::PreparedVocabulary { prepared.clone() } else { ordinary.clone() };
+            let start = Instant::now();
+            let function = compile_step(&session, &configuration, &inputs, options.clone(), variant)?;
+            entry["compile_seconds"] = json!(start.elapsed().as_secs_f64());
+            eprintln!("compiled {} in {:.3} s", variant.name(), start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            advance_prefix(&function, &mut inputs)?;
+            entry["prefix_seconds"] = json!(start.elapsed().as_secs_f64());
+            let prefix = snapshot(&inputs.3)?;
+            let (logits, cache) = measure(&session, &function, &inputs, vocabulary, samples, true, &mut entry)?;
+            let next = snapshot(&cache)?;
+            drop(cache);
+            entry["preserved_prefix"] = json!(state_differences(&snapshot(&inputs.3)?, &prefix).is_empty());
+            let drain = cancel(function.execute_async(&session, inputs.clone()))?;
+            entry["cancellation_drain_ns"] = json!(drain);
+            entry["cancellation_preserved_prefix"] =
+                json!(state_differences(&snapshot(&inputs.3)?, &prefix).is_empty());
+            observations.push(Observation { variant, report: entry, logits, prefix, next });
+        }
+        let expected = (!skip_reference)
+            .then(|| reference(&session, &handler, &configuration, &ordinary, &rows, &lengths))
+            .transpose()?;
+        let valid = compare_projections(&observations, expected.as_deref(), &lengths, vocabulary, &mut report)?;
+        println!("{report}");
+        if !valid {
+            return Err("one or more projection variants failed validation".into());
+        }
+        return Ok(());
+    }
+
+    let start = Instant::now();
+    let variant = if append_kernel { Variant::Append } else { Variant::Ordinary };
+    let function = compile_step(&session, &configuration, &inputs, options.clone(), variant)?;
+    report["compile_seconds"] = json!(start.elapsed().as_secs_f64());
+    eprintln!("compiled step in {:.3} s", start.elapsed().as_secs_f64());
     let start = Instant::now();
     advance_prefix(&function, &mut inputs)?;
     report["prefix_seconds"] = json!(start.elapsed().as_secs_f64());
-    let vocabulary = configuration.usable_vocabulary_size();
-    let (actual, cache) = measure(&session, &function, &inputs, vocabulary, samples, &mut report)?;
+    let (actual, cache) = measure(&session, &function, &inputs, vocabulary, samples, false, &mut report)?;
     let prefix = lengths.iter().map(|&length| length as i32).collect::<Vec<_>>();
     let next = cache.lengths().copy_to_host()?.elements::<i32>()?;
     if inputs.3.lengths().copy_to_host()?.elements::<i32>()? != prefix
@@ -567,13 +881,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if append_kernel {
         // An incorrect write while building the prefix would contaminate both sides of a comparison that
         // starts from the same populated cache. Rebuild the ordinary prefix from empty storage instead.
-        let ordinary = compile_step(&session, &configuration, &inputs, options, false)?;
+        let ordinary = compile_step(&session, &configuration, &inputs, options, Variant::Ordinary)?;
         drop(inputs.3);
-        inputs.3 = Inkling2Cache::zeros(&configuration, batch, capacity)?
-            .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+        inputs.3 = empty_cache()?;
         advance_prefix(&ordinary, &mut inputs)?;
         let (expected, expected_cache) =
-            measure(&session, &ordinary, &inputs, vocabulary, samples, &mut report["ordinary"])?;
+            measure(&session, &ordinary, &inputs, vocabulary, samples, false, &mut report["ordinary"])?;
         report["ordinary_comparison"] = comparison(&actual, &expected, vocabulary)?;
         let mut differences = Vec::new();
         for ((path, output), reference) in cache.named_parameters().zip(expected_cache.parameters()) {
@@ -607,9 +920,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pretty_assertions::assert_eq;
+    use ryft_core::ReferenceCompletion;
 
     use super::*;
+
+    #[test]
+    fn test_variant_projections() {
+        let order = [Variant::Ordinary, Variant::DirectShared, Variant::DirectGrouped, Variant::PreparedVocabulary];
+        assert_eq!(Variant::projections(true, false), order);
+        assert_eq!(Variant::projections(true, true), order.into_iter().rev().collect::<Vec<_>>());
+        assert_eq!(Variant::projections(false, false), [Variant::Ordinary, Variant::PreparedVocabulary]);
+        assert_eq!(Variant::projections(false, true), [Variant::PreparedVocabulary, Variant::Ordinary]);
+    }
 
     #[test]
     fn test_storage_new() {
@@ -637,6 +962,13 @@ mod tests {
         assert_eq!(storage.budget_bytes(false, false), 14);
         assert_eq!(storage.budget_bytes(true, false), 16);
         assert_eq!(storage.budget_bytes(true, true), 34);
+    }
+
+    #[test]
+    fn test_storage_projection_bytes() {
+        let storage = Storage { bf16_projections: HashSet::new(), weight_bytes: 10, master_bytes: 18, cache_bytes: 2 };
+        assert_eq!(storage.projection_bytes(4, 8), 26);
+        assert_eq!(storage.projection_bytes(2, 8), 18);
     }
 
     #[test]
@@ -684,6 +1016,12 @@ mod tests {
 
     #[test]
     fn test_comparison() {
+        for (values, vocabulary) in [(&[][..], 2), (&[0.0][..], 0), (&[1.0, 2.0, 3.0][..], 2)] {
+            assert_eq!(
+                comparison(values, values, vocabulary).unwrap_err().to_string(),
+                "expected complete rows of vocabulary logits",
+            );
+        }
         let result = comparison(&[0.0, 1.0, 2.0, 3.0], &[0.0, 1.0, 4.0, 3.0], 2).unwrap();
         assert_eq!(result["max_absolute_error"], 2.0);
         assert_eq!(result["root_mean_square_error"], 1.0);
@@ -699,5 +1037,120 @@ mod tests {
     #[test]
     fn test_timings() {
         assert_eq!(timings(&[3, 2, 4, 1]), json!({"samples": [3, 2, 4, 1], "p50": 2, "p95": 4, "p99": 4}));
+    }
+
+    #[test]
+    fn test_prepare_vocabulary() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let handler = XlaLeafHandler::new(&session, mesh.clone());
+        let configuration = Inkling2Configuration::reduced();
+        let options = CompilationOptions::new(mesh);
+        let mut report = json!({});
+        let decoder = Inkling2Decoder::random(&configuration, 0)
+            .unwrap()
+            .try_map_named_parameters(|path, array| handler.deserialize(path, array))
+            .unwrap();
+        let unembedding = |decoder: &Inkling2Decoder<Array>| {
+            let (_, array) = decoder.named_parameters().find(|(path, _)| path.to_string() == "$.unembedding").unwrap();
+            array.copy_to_host().unwrap()
+        };
+        let master = unembedding(&decoder);
+        let first = prepare_vocabulary(&session, &configuration, &decoder, options.clone(), &mut report).unwrap();
+        let replacement = decoder
+            .clone()
+            .try_map_named_parameters(|path, array| {
+                if path.to_string() == "$.unembedding" {
+                    handler.deserialize(path, HostArray::matrix(512, 128, vec![0.25f32; 512 * 128]).unwrap())
+                } else {
+                    Ok(array)
+                }
+            })
+            .unwrap();
+        let second = prepare_vocabulary(&session, &configuration, &replacement, options, &mut report).unwrap();
+        let expected = master.slice_axis(0, 0, 500, 1).unwrap().convert_element_type(DataType::BF16).unwrap();
+        assert_eq!(unembedding(&decoder), master);
+        assert_eq!(unembedding(&first), expected);
+        assert_eq!(unembedding(&second), HostArray::matrix(500, 128, vec![bf16::from_f32(0.25); 500 * 128]).unwrap());
+        assert!(report["preparation_compile_seconds"].is_number());
+        assert!(report["preparation_seconds"].is_number());
+    }
+
+    #[test]
+    fn test_finite_state() {
+        let mut cache = Inkling2Cache::zeros(&Inkling2Configuration::reduced(), 1, 2).unwrap();
+        assert!(finite_state(&cache));
+        cache.parameters_mut().last().unwrap().storage_bytes_mut()[..2].copy_from_slice(&bf16::NAN.to_ne_bytes());
+        assert!(!finite_state(&cache));
+    }
+
+    #[test]
+    fn test_state_differences() {
+        let configuration = Inkling2Configuration::reduced();
+        let expected = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
+        let mut actual = expected.clone();
+        assert!(state_differences(&actual, &expected).is_empty());
+        actual.parameters_mut().next().unwrap().storage_bytes_mut()[0] = 1;
+        actual.parameters_mut().last().unwrap().storage_bytes_mut()[4..6].fill(2);
+        let differences = state_differences(&actual, &expected);
+        assert_eq!(differences.len(), 2);
+        assert_eq!(
+            differences[0],
+            json!({"path": "$.lengths", "first_byte": 0, "different_bytes": 1, "actual": 1, "expected": 0}),
+        );
+        assert_eq!(differences[1]["first_byte"], 4);
+        assert_eq!(differences[1]["different_bytes"], 2);
+        let larger = Inkling2Cache::zeros(&configuration, 1, 3).unwrap();
+        assert_eq!(state_differences(&larger, &expected)[0]["error"], "different cache types");
+    }
+
+    #[test]
+    fn test_cancel() {
+        let submitted = Arc::new(1);
+        cancel(Execution::ready(Ok::<_, String>(submitted.clone()))).unwrap();
+        assert_eq!(Arc::strong_count(&submitted), 1);
+        let completion = ReferenceCompletion::ready(Err("failed while draining".into()));
+        let pending = Execution::pending(Ok(submitted.clone()), completion, |error| error.to_string());
+        assert_eq!(cancel(pending), Err("failed while draining".to_string()));
+        assert_eq!(Arc::strong_count(&submitted), 1);
+    }
+
+    #[test]
+    fn test_compare_projections() {
+        let prefix = Inkling2Cache::zeros(&Inkling2Configuration::reduced(), 1, 2).unwrap();
+        let mut next = prefix.clone();
+        *next.parameters_mut().next().unwrap() = HostArray::matrix(1, 1, vec![1i32]).unwrap();
+        let mut observations = Variant::projections(true, true)
+            .into_iter()
+            .map(|variant| Observation {
+                variant,
+                report: json!({
+                    "total_ns": {"p50": 50, "p95": 100},
+                    "repeatable_logits": true,
+                    "repeatable_state": true,
+                    "preserved_prefix": true,
+                    "cancellation_preserved_prefix": true,
+                }),
+                logits: vec![0.0, 1.0],
+                prefix: prefix.clone(),
+                next: next.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut report = json!({});
+        assert!(compare_projections(&observations, Some(&[0.0, 1.0]), &[0], 2, &mut report).unwrap());
+        assert_eq!(report["variants"]["direct_grouped"]["reference_comparison"]["max_absolute_error"], 0.0);
+        observations[0].logits[0] = f32::NAN;
+        observations[1].prefix.parameters_mut().last().unwrap().storage_bytes_mut()[0] = 1;
+        observations[2].logits.reverse();
+        observations[2].report["total_ns"] = json!({"p50": 45, "p95": 106});
+        let mut report = json!({});
+        assert!(!compare_projections(&observations, None, &[0], 2, &mut report).unwrap());
+        let variants = &report["variants"];
+        assert_eq!(variants["prepared_vocabulary"]["finite"], false);
+        assert_eq!(variants["direct_grouped"]["prefix_state_equal"], false);
+        assert_eq!(variants["direct_shared"]["ordinary_comparison"]["greedy_matches"], 0);
+        assert_eq!(variants["direct_shared"]["timing_screen"]["median_gain_at_least_10_percent"], true);
+        assert_eq!(variants["direct_shared"]["timing_screen"]["p95_regression_at_most_5_percent"], false);
+        assert_eq!(variants["ordinary"]["valid"], true);
     }
 }

@@ -43,6 +43,7 @@ mod cache;
 mod execution;
 mod leases;
 mod megakernel;
+mod projections;
 mod qualification;
 mod queue;
 mod sweep;

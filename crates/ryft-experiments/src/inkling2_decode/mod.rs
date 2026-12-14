@@ -1,8 +1,9 @@
-//! An explicit cuTile alternative to the ordinary KV append in the Inkling 2 decode experiment.
+//! Explicit cuTile alternatives for KV append and routed expert projections in the Inkling 2 decode experiment.
 //!
-//! Each program owns one row and KV head in both caches. The model supplies the post-convolution, rounded
-//! vectors and the active mask. The host selects this implementation before compilation. The ordinary model
-//! remains available for other layouts, numerical modes and transformations.
+//! Each program in [`append`] owns one row and KV head in both caches. The model supplies the post-convolution,
+//! rounded vectors and the active mask. [`DirectExpertProjector`] reads selected rows of the resident expert
+//! matrices in the contraction. The host selects each alternative independently before compilation. The ordinary
+//! model remains available for other layouts, numerical modes and transformations.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -13,6 +14,12 @@ use ryft_cuda::xla::CuTileCustomCallAdapter;
 use ryft_kernels::KernelSchedule;
 use ryft_macros::kernel;
 use ryft_xla::{ArrayCompilationTracer, KernelCompilerBinding, stage_kernel};
+
+#[cfg(test)]
+mod benchmark;
+mod experts;
+
+pub use experts::DirectExpertProjector;
 
 /// Updates a single token in each active row. Ignore out-of-range positions before forming either store.
 #[kernel(

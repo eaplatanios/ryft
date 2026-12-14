@@ -211,6 +211,36 @@ name, the analyzer preserves the label and warns only after an independent adapt
 sequence of launch geometries and allocations. Otherwise it rejects the trace. Keep profiled samples
 separate from ordinary host timings.
 
+### Projecting the attention output
+
+The [projection comparison](src/kernels/projections.rs) adds the same resident
+`BF16[hidden, groups × 512]` weight to each attention workload. Ordinary XLA and three smaller attention
+programs use an XLA dot after rounding the context to BF16. The projected kernel repeats attention for
+each 16-column output tile, rounds the context at the same boundary and computes an F32 partial for
+each row and KV group. A second launch sums across groups and rounds to BF16. Each group has four query
+heads. At width 2,304 the six-group case matches Mini's context width and the eight-group case matches
+its KV head count. Mini uses three query heads per group and a different attention calculation.
+
+Use the adapter variables and CUDA setup above. The small shapes exercise tails. Each shape runs all
+five length and page patterns with fixed resident operands. Select a single shape or pattern with
+`RYFT_KERNEL_PROJECTIONS_SHAPE` or `RYFT_KERNEL_PROJECTIONS_PATTERN`.
+
+```sh
+for direction in forward reverse; do
+  RYFT_KERNEL_PROJECTIONS=$direction timeout 600 cargo test --locked --release -p ryft-experimental \
+    --features cuda-13,triton,cutile,mosaic-gpu --lib kernels::projections::test_projections_on_cuda \
+    -- --exact --nocapture --test-threads=1 > "projection-$direction.log" 2>&1 || exit 1
+  python3 crates/experimental/tools/megakernel_projections.py "projection-$direction.log" \
+    --samples "projection-$direction-samples.csv" > "projection-$direction.csv" || exit 1
+done
+```
+
+For a separate Nsight Systems run, use the compiled binary as in the attention sweep. Supply its log and
+`--trace trace.sqlite --resources resources.csv` to the [analyzer](tools/megakernel_projections.py).
+Four marker copies delimit validation, the resident calls and a second validation. The analyzer checks
+the repeated launch sequences before reporting intervals and per-launch resources. `partial_bytes` counts
+the F32 projection partials. `temporary_bytes` comes from the entire executable. The two can overlap.
+
 ### Comparing independent task schedulers
 
 The [Rust model](src/kernels/queue.rs) enumerates finite claim and completion orders. The standalone

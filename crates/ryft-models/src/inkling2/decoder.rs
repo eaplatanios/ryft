@@ -25,8 +25,8 @@
 //!
 //! [Full sequences](Inkling2Decoder::logits) materialize scores for all pairs of positions. For incremental
 //! inference, [one step](Inkling2Decoder::decode_step) reads and advances an explicit [cache](Inkling2Cache),
-//! scoring one query position against the bounded history. When decoding one row, only the weights of the
-//! selected experts are gathered and projected. Batched decoding and full sequences project every expert,
+//! scoring one query position against the bounded history. When decoding one row, the [`ExpertProjector`]
+//! receives the indices of the selected experts. Batched decoding and full sequences project every expert,
 //! with a routing weight of zero for unselected experts. The full sequence path follows the pinned
 //! floating reference implementation (i.e., `tests/unit_tests/models/inkling2/reference.py` of NVIDIA NeMo AutoModel
 //! at commit `bdf1fff2e8e8ef3e4035308820495e593b7df089`) operation by operation, including the positions at which
@@ -706,7 +706,7 @@ where
     /// Routes every token of `input`, which has shape `[batch, sequence, hidden]`, to
     /// [`Inkling2Configuration::experts_per_token`] experts and returns the sum of their outputs with the shape of
     /// `input` and the compute data type, together with the `f32` routing weights of shape
-    /// `[batch · sequence, experts]`. When decoding one token, gather only its selected experts.
+    /// `[batch · sequence, experts]`. When decoding one token, project only its selected experts.
     fn forward<X: ExpertProjector<V>>(
         &self,
         configuration: &Inkling2Configuration,
@@ -739,27 +739,31 @@ where
 
         // One token needs just its selected projections, in expert order for the final sum. With several
         // tokens the dense contraction lets them share the weights without gathering a copy per token.
-        let (gate_up, down, routing, count) = if decoding && tokens == 1 {
+        let (indices, routing, count) = if decoding && tokens == 1 {
             let indices = V::sort(&[indices.reshape([selected])?], 0, SortDirection::Ascending)?.remove(0);
-            (
-                self.gate_up.gather_axis(&indices, 0, GatherMode::Clip)?,
-                self.down.gather_axis(&indices, 0, GatherMode::Clip)?,
-                weights.gather_axis(&indices, 1, GatherMode::Clip)?,
-                selected,
-            )
+            let routing = weights.gather_axis(&indices, 1, GatherMode::Clip)?;
+            (Some(indices), routing, selected)
         } else {
-            (self.gate_up.clone(), self.down.clone(), weights.clone(), experts)
+            (None, weights.clone(), experts)
         };
-        let gate_up = projector.project_shared(layer, &input.convert_element_type(compute_type)?, &gate_up)?;
+        let input = input.convert_element_type(compute_type)?;
+        let gate_up = match &indices {
+            Some(indices) => projector.project_selected_shared(layer, &input, &self.gate_up, indices)?,
+            None => projector.project_shared(layer, &input, &self.gate_up)?,
+        };
         let gate = gate_up.slice_axis(2, 0, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
         let up = gate_up.slice_axis(2, 1, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
         let activation = Mul::mul(
             &Mul::mul(&softcap(&gate, configuration.gate_softcap())?, &gate.logistic()?)?,
             &softcap(&up, configuration.up_softcap())?,
         )?;
-        let activation = Mul::mul(&activation, &routing.reshape([tokens, count, 1])?)?;
-        let output = projector
-            .project_grouped(layer, &activation.convert_element_type(compute_type)?, &down)?
+        let activation =
+            Mul::mul(&activation, &routing.reshape([tokens, count, 1])?)?.convert_element_type(compute_type)?;
+        let output = match &indices {
+            Some(indices) => projector.project_selected_grouped(layer, &activation, &self.down, indices)?,
+            None => projector.project_grouped(layer, &activation, &self.down)?,
+        };
+        let output = output
             .convert_element_type(DataType::F32)?
             .reduce(&[1], ReductionKind::Sum)?
             .convert_element_type(compute_type)?
@@ -1189,6 +1193,11 @@ where
 }
 
 /// Text decoder of the Inkling 2 model family. Refer to the [module documentation](self) for its structure.
+///
+/// For inference with fixed parameters, the `$.unembedding` leaf may contain just the
+/// [usable vocabulary](Inkling2Configuration::usable_vocabulary_size) rows rounded to the
+/// [compute type](Inkling2Configuration::compute_type). Callers can prepare that leaf once with
+/// [`Parameterized::try_map_named_parameters`] and must refresh it when the weights or compute type change.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
 #[ryft(crate = "ryft_core")]
 pub struct Inkling2Decoder<P: Parameter> {
@@ -1216,7 +1225,7 @@ pub struct Inkling2Decoder<P: Parameter> {
     /// Normalization gain of shape `[hidden]` of the output state.
     output_norm: P,
 
-    /// Unembedding matrix of shape `[vocabulary, hidden]`.
+    /// Unembedding matrix of shape `[vocabulary, hidden]`, optionally without the padding rows during inference.
     unembedding: P,
 }
 
@@ -1626,10 +1635,11 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{ConvertElementType, RandomAlgorithm, Typed, differentiate_at};
+    use ryft_core::{ConvertElementType, RandomAlgorithm, Slice, Typed, ZeroLike, differentiate_at};
 
     use crate::experts::{
         BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, FloatingExpertProjector,
@@ -2135,6 +2145,7 @@ pub(crate) mod tests {
             (leaf.name().to_string(), leaf.r#type().static_shape().unwrap().dimensions().to_vec())
         };
         assert_eq!(leaf("$.embedding"), ("model.llm.embed.weight".to_string(), vec![201_024, 2304]));
+        assert_eq!(leaf("$.unembedding"), ("model.llm.unembed.weight".to_string(), vec![201_024, 2304]));
         assert_eq!(
             leaf("$.layers[1].attention_queries.0"),
             ("model.llm.attn_res.attn_queries.0".to_string(), vec![2304]),
@@ -2383,6 +2394,121 @@ pub(crate) mod tests {
         let (logits, _) =
             decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
         assert_eq!(logits, decoder.logits(&configuration, &projector.0, &input).unwrap());
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_selected_routes() {
+        /// Records the projections that receive indices together with the full stack.
+        struct Routes {
+            /// Ordinary contractions used for both paths.
+            projector: FloatingExpertProjector,
+
+            /// Physical layers and contractions in evaluation order.
+            calls: RefCell<Vec<(usize, &'static str)>>,
+        }
+
+        impl ExpertProjector<Array> for Routes {
+            fn project_shared(&self, layer: usize, input: &Array, weights: &Array) -> Result<Array, ProgramError> {
+                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [4, 64, 32]));
+                self.projector.project_shared(layer, input, weights)
+            }
+
+            fn project_grouped(&self, layer: usize, input: &Array, weights: &Array) -> Result<Array, ProgramError> {
+                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [4, 32, 32]));
+                self.projector.project_grouped(layer, input, weights)
+            }
+
+            fn project_selected_shared(
+                &self,
+                layer: usize,
+                input: &Array,
+                weights: &Array,
+                indices: &Array,
+            ) -> Result<Array, ProgramError> {
+                assert_eq!(input.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [1, 32]));
+                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [4, 64, 32]));
+                assert_eq!(indices, &Array::vector(vec![1i32, 3]).unwrap());
+                self.calls.borrow_mut().push((layer, "shared"));
+                self.projector.project_selected_shared(layer, input, weights, indices)
+            }
+
+            fn project_selected_grouped(
+                &self,
+                layer: usize,
+                input: &Array,
+                weights: &Array,
+                indices: &Array,
+            ) -> Result<Array, ProgramError> {
+                assert_eq!(input.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [1, 2, 32]));
+                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [4, 32, 32]));
+                assert_eq!(indices, &Array::vector(vec![1i32, 3]).unwrap());
+                self.calls.borrow_mut().push((layer, "grouped"));
+                self.projector.project_selected_grouped(layer, input, weights, indices)
+            }
+        }
+
+        let configuration = test_configuration().with_compute_type(DataType::BF16);
+        let mut decoder = test_decoder(&configuration);
+        // Expert 3 wins and expert 1 wins the tie with expert 2. Both projections receive them in index order.
+        for layer in &mut decoder.layers {
+            layer.experts.router = layer.experts.router.zero_like().unwrap();
+            layer.experts.router_bias = Array::vector(vec![0.0f32, 1.0, 1.0, 2.0]).unwrap();
+        }
+        let projector = FloatingExpertProjector::new(DataType::BF16);
+        let routes = Routes { projector, calls: RefCell::default() };
+        let input = test_inputs(&[&[11]], 0);
+        let cache = Inkling2Cache::zeros(&configuration, 1, 1).unwrap();
+        assert_eq!(
+            decoder.decode_step(&configuration, &routes, input.tokens(), input.valid(), &cache).unwrap(),
+            decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap(),
+        );
+        let expected = configuration
+            .layer_schedule()
+            .into_iter()
+            .flat_map(|layer| [(layer, "shared"), (layer, "grouped")])
+            .collect::<Vec<_>>();
+        assert_eq!(routes.calls.take(), expected);
+
+        // Full sequences, even of one token, and steps with several rows stay on the dense path.
+        decoder.logits(&configuration, &routes, &input).unwrap();
+        decoder.logits(&configuration, &routes, &test_inputs(&[&[11], &[42]], 0)).unwrap();
+        let cache = Inkling2Cache::zeros(&configuration, 2, 1).unwrap();
+        let tokens = Array::matrix(2, 1, vec![11i32, 42]).unwrap();
+        let active = Array::matrix(2, 1, vec![true, true]).unwrap();
+        decoder.decode_step(&configuration, &routes, &tokens, &active, &cache).unwrap();
+        assert!(routes.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_prepared_unembedding() {
+        let configuration = test_configuration().with_compute_type(DataType::BF16);
+        let decoder = test_decoder(&configuration);
+        let prepared = decoder
+            .clone()
+            .try_map_named_parameters(|path, weight| {
+                if path.to_string() == "$.unembedding" {
+                    weight
+                        .slice_axis(0, 0, configuration.usable_vocabulary_size(), 1)?
+                        .convert_element_type(configuration.compute_type())
+                } else {
+                    Ok(weight)
+                }
+            })
+            .unwrap();
+        assert_eq!(decoder.unembedding.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [64, 32]));
+        assert_eq!(prepared.unembedding.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [60, 32]));
+        let projector = FloatingExpertProjector::new(configuration.compute_type());
+        let mut cache = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
+        for token in [11, 42] {
+            let input = test_inputs(&[&[token]], 0);
+            let expected =
+                decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
+            assert_eq!(
+                prepared.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap(),
+                expected,
+            );
+            cache = expected.1;
+        }
     }
 
     #[test]

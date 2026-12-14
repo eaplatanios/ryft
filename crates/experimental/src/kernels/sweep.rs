@@ -25,7 +25,7 @@ const SHAPES: [Workload; 7] = [
 ];
 
 /// Returns a stable identifier for filtering shapes and joining profiler records to unprofiled runs.
-fn label(shape: Workload) -> String {
+pub(super) fn label(shape: Workload) -> String {
     format!("r{}g{}s{}n{}p{}", shape.rows(), shape.groups(), shape.splits(), shape.slots(), shape.page_size())
 }
 
@@ -48,7 +48,7 @@ fn implementations(sample: &Sample, single: &Sample) -> [Case; 5] {
 
 /// Builds a balanced cycle of invocation orders. Each round rotates the alternating low and high indices.
 /// For odd counts the reflected orders balance the directed pairs of consecutive invocations.
-fn orders(count: usize, reverse: bool) -> Vec<Vec<usize>> {
+pub(super) fn orders(count: usize, reverse: bool) -> Vec<Vec<usize>> {
     let rounds = if count.is_multiple_of(2) { count } else { 2 * count };
     (0..rounds)
         .map(|round| {

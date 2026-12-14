@@ -17,7 +17,8 @@
 //!     platform, optionally checkpointing and resuming the run, and the `inkling2_checkpoint` binary writes
 //!     synthetic checkpoints in the release layout.
 //!   - The `inkling2_decode` binary measures one resident token step. With the `cutile` feature, the module of
-//!     the same name supplies a kernel for updating the decoder's key and value caches on CUDA.
+//!     the same name supplies CUDA kernels for updating the key and value caches and projecting the
+//!     selected experts directly from their stacked weights.
 
 // TODO(eaplatanios): Review this module.
 

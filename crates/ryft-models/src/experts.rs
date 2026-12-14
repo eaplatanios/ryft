@@ -16,9 +16,11 @@
 //!     implements the mixed precision training recipe that those models were trained with. Refer to its
 //!     documentation for the forward and backward computations.
 //!
-//! Both are dense. They evaluate every expert for every token and rely on the model to zero the contributions of the
-//! experts that a token is not routed to. A projector that gathers the routed tokens of every expert is a further
-//! implementation of the same trait.
+//! For batches of tokens, both projectors evaluate every expert and rely on the model to zero the contributions
+//! of unselected experts. For one token, [shared](ExpertProjector::project_selected_shared) and
+//! [grouped](ExpertProjector::project_selected_grouped) projections can use the indices of the selected experts.
+//! Both projectors gather their weights before contracting them. Other implementations can read the selected
+//! matrices directly from the stack.
 
 use std::cell::RefCell;
 
@@ -26,9 +28,9 @@ use ryft_core::{
     Abs, Add, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockScaleFormat, BlockScaleRule,
     BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals, Broadcast,
     Clamp, Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType, Div,
-    Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Iota, ManualVariationAlignment,
-    Mul, ProgramError, Random, Reduce, ReductionKind, Rem, Reshape, ScaledDotOperation, Select, StagingContext, Sub,
-    SymbolicZeroVjp, Transpose, Value, block_scaled_dot,
+    Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather, GatherMode, Iota,
+    ManualVariationAlignment, Mul, ProgramError, Random, Reduce, ReductionKind, Rem, Reshape, ScaledDotOperation,
+    Select, StagingContext, Sub, SymbolicZeroVjp, Transpose, Typed, Value, block_scaled_dot,
 };
 
 use crate::layers::static_shape;
@@ -67,6 +69,50 @@ pub trait ExpertProjector<V> {
     ///
     /// Returns a [`ProgramError`] if the shapes do not match or if the implementation cannot contract them.
     fn project_grouped(&self, layer: usize, input: &V, weights: &V) -> Result<V, ProgramError>;
+
+    /// Contracts one token with its selected experts, returning `[1, selected, outputs]` in the order of `indices`.
+    /// Indices outside the stack are [clipped](GatherMode::Clip) to the nearest expert. The default implementation
+    /// gathers the selected matrices and calls [`Self::project_shared`]. Other implementations can index the full
+    /// stack during the contraction.
+    ///
+    /// # Parameters
+    ///
+    ///   - `layer`: Index of the physical layer that owns `weights`.
+    ///   - `input`: Shared activations of shape `[1, inputs]`.
+    ///   - `weights`: Full stack of projections of shape `[experts, outputs, inputs]`.
+    ///   - `indices`: Selected expert indices of shape `[selected]` and type `i32`, in strictly increasing order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if selecting the experts or contracting their projections fails.
+    fn project_selected_shared(&self, layer: usize, input: &V, weights: &V, indices: &V) -> Result<V, ProgramError>
+    where
+        V: Typed<Type: ArrayMemberType> + Gather + Reshape,
+    {
+        self.project_shared(layer, input, &weights.gather_axis(indices, 0, GatherMode::Clip)?)
+    }
+
+    /// Contracts the activations of each selected expert with its own projection for one token. The result has
+    /// shape `[1, selected, outputs]` in the order of `indices`. Indices outside the stack are
+    /// [clipped](GatherMode::Clip) to the nearest expert. The default implementation gathers the selected matrices
+    /// and calls [`Self::project_grouped`]. Other implementations can index the full stack during the contraction.
+    ///
+    /// # Parameters
+    ///
+    ///   - `layer`: Index of the physical layer that owns `weights`.
+    ///   - `input`: Activations of shape `[1, selected, inputs]` in the order of `indices`.
+    ///   - `weights`: Full stack of projections of shape `[experts, outputs, inputs]`.
+    ///   - `indices`: Selected expert indices of shape `[selected]` and type `i32`, in strictly increasing order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if selecting the experts or contracting their projections fails.
+    fn project_selected_grouped(&self, layer: usize, input: &V, weights: &V, indices: &V) -> Result<V, ProgramError>
+    where
+        V: Typed<Type: ArrayMemberType> + Gather + Reshape,
+    {
+        self.project_grouped(layer, input, &weights.gather_axis(indices, 0, GatherMode::Clip)?)
+    }
 }
 
 /// [`ExpertProjector`] that converts activations and weights to one floating-point data type and contracts them at
@@ -402,10 +448,11 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_checkpoints::codecs::{
         Nvfp4OuterScale, Nvfp4ScaleSelection, decode_mxfp8, decode_nvfp4, encode_mxfp8, encode_nvfp4,
     };
-    use ryft_core::{Array, ArrayOperation, EagerContext, RandomAlgorithm, Typed, differentiate_at};
+    use ryft_core::{Array, ArrayOperation, EagerContext, RandomAlgorithm, Slice, differentiate_at};
 
     use super::*;
 
@@ -473,6 +520,59 @@ mod tests {
                 "element {index}: {actual} is not close to {expected}",
             );
         }
+    }
+
+    /// Returns projections with distinct first and last experts and a large, unselected middle expert.
+    fn projection_weights() -> Array {
+        Array::from_elements(ArrayType::new_static(DataType::F32, [3, 1, 2]), &[1.0f32, 2.0, 90.0, 90.0, 2.0, -3.0])
+            .unwrap()
+    }
+
+    #[test]
+    fn test_expert_projector_project_selected_shared() {
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let input = Array::matrix(1, 2, vec![1.0f32, 2.0]).unwrap();
+        let weights = projection_weights();
+        let indices = Array::vector(vec![0i32, 2]).unwrap();
+        let expected = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 2, 1]), &[5.0f32, -4.0]).unwrap();
+        assert_eq!(projector.project_selected_shared(0, &input, &weights, &indices).unwrap(), expected);
+        let clipped = Array::vector(vec![-1i32, 3]).unwrap();
+        assert_eq!(projector.project_selected_shared(0, &input, &weights, &clipped).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_expert_projector_project_selected_grouped() {
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let input =
+            Array::from_elements(ArrayType::new_static(DataType::F32, [1, 2, 2]), &[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let weights = projection_weights();
+        let indices = Array::vector(vec![0i32, 2]).unwrap();
+        let expected = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 2, 1]), &[5.0f32, -6.0]).unwrap();
+        assert_eq!(projector.project_selected_grouped(0, &input, &weights, &indices).unwrap(), expected);
+        let clipped = Array::vector(vec![-1i32, 3]).unwrap();
+        assert_eq!(projector.project_selected_grouped(0, &input, &weights, &clipped).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_expert_projector_project_selected_differentiation() {
+        // The gradient of each projection reaches the selected rows of the original stack.
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let input = Array::matrix(1, 2, vec![1.0f32, 2.0]).unwrap();
+        let shared = projection_weights();
+        let grouped =
+            Array::from_elements(ArrayType::new_static(DataType::F32, [3, 1, 1]), &[2.0f32, 90.0, -1.0]).unwrap();
+        let (input, shared, grouped) = differentiate_at((input, shared, grouped))
+            .with_captures(Array::vector(vec![0i32, 2]).unwrap())
+            .gradient(|(input, shared, grouped), indices| {
+                let output = projector.project_selected_shared(0, &input, &shared, &indices)?;
+                projector
+                    .project_selected_grouped(0, &output, &grouped, &indices)?
+                    .reduce(&[0, 1, 2], ReductionKind::Sum)
+            })
+            .unwrap();
+        assert_eq!(input.elements::<f32>().unwrap(), vec![0.0, 7.0]);
+        assert_eq!(shared.elements::<f32>().unwrap(), vec![2.0, 4.0, 0.0, 0.0, -1.0, -2.0]);
+        assert_eq!(grouped.elements::<f32>().unwrap(), vec![5.0, 0.0, -4.0]);
     }
 
     #[test]
@@ -565,6 +665,28 @@ mod tests {
         let floating = floating.elements::<f32>().unwrap();
         assert_ne!(output, floating);
         assert_close(&output, &floating, 0.05);
+    }
+
+    #[test]
+    fn test_block_scaled_expert_projector_project_selected() {
+        // Selecting experts before the quantizers preserves both formats and the order of the random draws.
+        let projections = BlockScaledProjections::<TestDomain>::new().unwrap();
+        let projector = BlockScaledExpertProjector::new(&projections, 1, DataType::BF16, random_state(7));
+        let reference = BlockScaledExpertProjector::new(&projections, 1, DataType::BF16, random_state(7));
+        let input = random_array(&[1, 32], 1);
+        let shared = random_array(&[3, 32, 32], 2);
+        let grouped = random_array(&[3, 32, 32], 3);
+        let indices = Array::vector(vec![0i32, 2]).unwrap();
+        for layer in [0, 1] {
+            let output = projector.project_selected_shared(layer, &input, &shared, &indices).unwrap();
+            let expected = reference.project_shared(layer, &input, &shared.slice_axis(0, 0, 3, 2).unwrap()).unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(
+                projector.project_selected_grouped(layer, &output, &grouped, &indices).unwrap(),
+                reference.project_grouped(layer, &expected, &grouped.slice_axis(0, 0, 3, 2).unwrap()).unwrap(),
+            );
+            assert_eq!(projector.random_state, reference.random_state);
+        }
     }
 
     #[test]

@@ -277,7 +277,7 @@ mod tests {
     use ryft::kernels::KernelError;
     use ryft::{TypeError, kernel};
 
-    use super::kernels::online_softmax_update;
+    use super::kernels::{PROJECTION_TILE, merge_projection, online_softmax_update, projected_paged_decode};
     use super::*;
 
     /// Builds a shared prefix in logical order and computes the dense reference before scattering it into pages.
@@ -454,6 +454,105 @@ mod tests {
         let empty = paged_decode::definition::<1>(&query, &pool, &pool, &table(0), &lengths).unwrap();
         empty.verify().unwrap();
         fused_paged_decode::definition(&query, &pool, &pool, &table(0), &lengths).unwrap().verify().unwrap();
+    }
+
+    #[test]
+    fn test_projected_paged_decode() {
+        // Row zero has no live pages. The second row has one full page and three tokens in a second split.
+        // The first head has uniform weights and the others select the second page with increasing emphasis.
+        let hidden = PROJECTION_TILE + 1;
+        for groups in [1, 2] {
+            let width = groups * 512;
+            let mut queries = vec![bf16::ZERO; 2 * width];
+            for (index, head) in queries[width..].chunks_mut(128).enumerate() {
+                head[0] = bf16::from_f32((index % 4) as f32);
+            }
+            let pool = ArrayType::new_static(DataType::BF16, [groups, 2, 16, 128]);
+            let mut keys = vec![bf16::NAN; groups * 32 * 128];
+            let mut values = keys.clone();
+            for group in 0..groups {
+                for token in 0..19 {
+                    let start = (group * 32 + token) * 128;
+                    keys[start..start + 128].fill(bf16::ZERO);
+                    keys[start] = if token < 16 { bf16::ZERO } else { bf16::from_f32(16.0) };
+                    for channel in 0..128 {
+                        let value = group + 1 + channel % 7 + usize::from(token >= 16);
+                        values[start + channel] = bf16::from_f32(value as f32);
+                    }
+                }
+            }
+            let inputs = [
+                Array::from_elements(ArrayType::new_static(DataType::BF16, [2, 4 * groups, 128]), &queries).unwrap(),
+                Array::from_elements(pool.clone(), &keys).unwrap(),
+                Array::from_elements(pool, &values).unwrap(),
+                Array::matrix(2, 2, vec![u32::MAX, u32::MAX, 0, 1]).unwrap(),
+                Array::vector(vec![0u32, 19]).unwrap(),
+            ];
+            let inputs = partition(&inputs, Some(2)).unwrap();
+            let context = host(&inputs, true).unwrap().elements::<bf16>().unwrap();
+
+            // A sparse, non-square projection checks the order of groups, heads and channels independently.
+            let mut weights = vec![bf16::ZERO; hidden * width];
+            let mut expected = vec![0.0f32; 2 * groups * hidden];
+            let mut output = vec![bf16::ZERO; 2 * hidden];
+            for column in 0..hidden {
+                let mut sum = 0.0;
+                for group in 0..groups {
+                    let input = group * 512 + (column % 4) * 128 + column;
+                    let coefficient = if group == 0 { 1.125 } else { -0.75 };
+                    weights[column * width + input] = bf16::from_f32(coefficient);
+                    let contribution = context[width + input].to_f32() * coefficient;
+                    expected[(groups + group) * hidden + column] = contribution;
+                    sum += contribution;
+                }
+                output[hidden + column] = bf16::from_f32(sum);
+            }
+            let weights = Array::matrix(hidden, width, weights).unwrap();
+            let [queries, keys, values, table, lengths] = &inputs;
+            let partials = projected_paged_decode(queries, keys, values, table, lengths, &weights).unwrap();
+            // The first contribution distinguishes rounding the context from projecting an unrounded average.
+            assert_eq!(expected[groups * hidden], bf16::from_f32(22.0 / 19.0).to_f32() * 1.125);
+            assert_eq!(partials.elements::<f32>().unwrap(), expected);
+            assert_eq!(merge_projection(&partials).unwrap(), Array::matrix(2, hidden, output).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_projected_paged_decode_shape_requirement() {
+        let queries = ArrayType::new_static(DataType::BF16, [1, 8, 128]);
+        let pool = ArrayType::new_static(DataType::BF16, [2, 1, 16, 128]);
+        let table = ArrayType::new_static(DataType::U32, [1, 2, 1]);
+        let lengths = ArrayType::new_static(DataType::U32, [1, 2]);
+        let expected = Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied")));
+        for shape in [[1024, 17], [17, 512], [0, 1024]] {
+            let weights = ArrayType::new_static(DataType::BF16, shape);
+            let definition = projected_paged_decode::definition(&queries, &pool, &pool, &table, &lengths, &weights);
+            assert_eq!(definition.map(|_| ()), expected);
+        }
+
+        // The second weight tile coordinate is the U32 query head index, including the head within its group.
+        let groups = u32::MAX as usize / 4 + 2;
+        let queries = ArrayType::new_static(DataType::BF16, [1, 4 * groups, 128]);
+        let pool = ArrayType::new_static(DataType::BF16, [groups, 1, 16, 128]);
+        let weights = ArrayType::new_static(DataType::BF16, [1, 512 * groups]);
+        let definition = projected_paged_decode::definition(&queries, &pool, &pool, &table, &lengths, &weights);
+        assert_eq!(definition.map(|_| ()), expected);
+    }
+
+    #[test]
+    fn test_merge_projection() {
+        // Prematurely rounding each group to BF16 would give zero after cancellation.
+        let shape = ArrayType::new_static(DataType::F32, [1, 2, 1]);
+        let partials = Array::from_elements(shape, &[1.001f32, -1.0]).unwrap();
+        let output = Array::matrix(1, 1, vec![bf16::from_f32(1.001f32 - 1.0)]).unwrap();
+        assert_eq!(merge_projection(&partials).unwrap(), output);
+        for shape in [[1, 0, 1], [1, 1, 0]] {
+            let partials = ArrayType::new_static(DataType::F32, shape);
+            assert_eq!(
+                merge_projection::definition(&partials).map(|_| ()),
+                Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))),
+            );
+        }
     }
 
     #[test]

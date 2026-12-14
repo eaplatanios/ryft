@@ -32,7 +32,7 @@ These features change what it includes:
   stages and computes for the cases that the same comparison runs through JAX.
 - `performance-benchmarking` (disabled by default) builds the `compilation_benchmark` and `dispatch_benchmark`
   binaries. With `safetensors` it also builds `inkling2_decode`.
-- `cutile` (disabled by default) enables the cuTile KV cache update in `inkling2_decode`.
+- `cutile` (disabled by default) enables the cuTile KV cache update and projection comparisons in `inkling2_decode`.
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 
@@ -79,6 +79,56 @@ The top-level samples time cuTile first. The `ordinary` field holds a second ser
 Each series starts and ends with a logits download outside the timed interval. In a CUDA trace, use the copy
 size in `final_logits_bytes` to find these boundaries. The series share resident weights and have a fixed
 order. Collect ordinary-only runs separately to check for drift.
+
+### Comparing projections
+
+To measure the cost of gathering selected expert matrices, use the same CUDA setup and run both orders in
+separate processes. Set `mini` to the directory containing the pinned release. Use `--estimate-only` first
+to check the additional storage. Omit `--mini "$mini"` for the reduced model.
+
+```sh
+(
+  export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+  result=0
+  for order in '' --reverse; do
+    timeout 600 cargo run --locked --release -p ryft-experiments --features performance-benchmarking,cuda-13,cutile \
+      --bin inkling2_decode -- --platform cuda --mini "$mini" --capacity 8 --prefix-lengths 1 \
+      --compute-type bf16 --samples 16 --compare-projections $order || result=1
+  done
+  exit "$result"
+)
+```
+
+Each process imports the weights once. The `projection_order` field gives the order of the measured
+series in `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the
+model's usual contractions. For eligible single rows, [direct_shared](src/inkling2_decode/experts.rs)
+reads the resident BF16 gate and up matrices in the contraction. `direct_grouped` extends this through
+the down projection. Each program computes eight rows with F32 accumulation and rounds to BF16. Changes
+in reduction order can affect later routing. Packed batches keep the original dense projector.
+
+The independent `prepared_vocabulary` control uses ordinary routing. It retains the F32 master and stores
+only the usable rows in a separate BF16 matrix. Refresh that matrix when replacing the decoder. Charge
+`prepared_vocabulary_bytes`, `preparation_compile_seconds` and `preparation_seconds` separately from resident
+calls. The logical expert and route sizes describe the selected data. They cannot measure memory traffic.
+
+Each series compiles its own step and builds its own prefix. The benchmark compares the warmup with the
+last sample, checks the prefix and returned state byte for byte against the ordinary step, and checks
+finite outputs, lengths and greedy tokens. It also submits one more call, cancels publication, waits for
+completion and discards the result. `cancellation_drain_ns` measures that wait and release. The committed
+prefix must remain unchanged. There is no mid-kernel interrupt. A failed validation prints the report
+before returning an error. The full-sequence comparison and timing screens are diagnostic. Check both
+timing orders and the control workloads separately before accepting a speedup.
+
+For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the following with the same
+assembler and command buffer settings. Each case uses two runtime routes, four warmup pairs and 32
+measured pairs with alternating order. The test checks both outputs against an exact integer contraction
+and verifies that the weights, activations and indices remain unchanged.
+
+```sh
+RYFT_INKLING2_COMPARE_PROJECTIONS=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_projections_on_cuda \
+  --nocapture --test-threads=1
+```
 
 #### License
 
