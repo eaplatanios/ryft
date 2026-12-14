@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2026-12-14
+
 ### Added
 
 - Added CUDA 12, CUDA 13, and ROCm 10 static archives to the native release workflow. Triton builds select the

@@ -31,14 +31,14 @@ include = [
 ]
 
 [workspace.dependencies]
-ryft = { path = "crates/ryft", version = "0.0.3", default-features = false }
-ryft-core = { path = "crates/ryft-core", version = "0.0.3", default-features = false }
-ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.1", default-features = false }
-ryft-macros = { path = "crates/ryft-macros", version = "0.0.3", default-features = false }
-ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.3", default-features = false }
-ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.3", default-features = false }
-ryft-xla = { path = "crates/ryft-xla", version = "0.0.1", default-features = false }
-ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.3", default-features = false }
+ryft = { path = "crates/ryft", version = "0.0.4", default-features = false }
+ryft-core = { path = "crates/ryft-core", version = "0.0.4", default-features = false }
+ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.2", default-features = false }
+ryft-macros = { path = "crates/ryft-macros", version = "0.0.4", default-features = false }
+ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.4", default-features = false }
+ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.4", default-features = false }
+ryft-xla = { path = "crates/ryft-xla", version = "0.0.2", default-features = false }
+ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.4", default-features = false }
 anyhow = "1.0.105"
 approx = "0.7.0"
 bindgen = "0.73.2"
