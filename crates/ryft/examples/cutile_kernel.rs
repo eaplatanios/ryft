@@ -24,11 +24,11 @@ use std::path::PathBuf;
 
 use ryft::cuda::kernels::cutile::{Compiler, Options as CuTileOptions, Target};
 use ryft::cuda::xla::CuTileCustomCallAdapter;
-use ryft::kernels::KernelSchedule;
+use ryft::kernels::{KernelCallContext, KernelSchedule};
 use ryft::pjrt::Value as PjrtValue;
 use ryft::xla::{
-    Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext, Platform,
-    RuntimeExtensions, Session, Type, Value,
+    Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
+    Value,
 };
 use ryft::{
     Array, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
@@ -93,11 +93,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     // Step 4. Stage a program that calls the kernel. The macro also generates `scaled_add::definition`, which builds
-    // the kernel definition for concrete input types. Calling `context.stage_kernel` adds a call of that definition
+    // the kernel definition for concrete input types. Calling `context.call_kernel` adds a call of that definition
     // to the program. The compilation options carry the mesh and the compiler binding.
     let definition = scaled_add::definition(&r#type, &r#type)?;
     let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
-        |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(inputs[0].context().stage_kernel(&definition, &inputs)?),
+        |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(inputs[0].context().call_kernel(&definition, &inputs)?),
         vec![],
         definition.operation().input_types(),
         CompilationOptions::new(mesh).with_kernel_compiler_binding(binding),

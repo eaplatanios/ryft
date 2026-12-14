@@ -8,12 +8,12 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use ryft_core::{ProgramError, Typed, ValueProjection};
+use ryft_core::{ProgramError, Typed};
 use ryft_cuda::kernels::cutile::{Compiler, Options, Target};
 use ryft_cuda::xla::CuTileCustomCallAdapter;
-use ryft_kernels::KernelSchedule;
+use ryft_kernels::{KernelCallContext, KernelSchedule};
 use ryft_macros::kernel;
-use ryft_xla::{ArrayCompilationTracer, KernelCompilerBinding, KernelStagingContext};
+use ryft_xla::{ArrayCompilationTracer, KernelCompilerBinding};
 
 #[cfg(test)]
 mod benchmark;
@@ -79,10 +79,10 @@ pub fn append(
         &active.r#type(),
     )
     .map_err(ProgramError::custom)?;
-    let outputs = keys.value().context().stage_kernel(&definition, &inputs.map(|input| input.value().clone()))?;
+    let outputs = keys.value().context().call_projected_kernel(&definition, &inputs.map(Clone::clone))?;
     let [keys, values] = <[_; 2]>::try_from(outputs)
         .map_err(|_| ProgramError::MalformedProgram("expected two cache outputs".to_owned()))?;
-    Ok((keys.into_projected()?, values.into_projected()?))
+    Ok((keys, values))
 }
 
 /// Targets the first addressable CUDA device using the assembler selected by `RYFT_CUTILE_TILEIRAS`.

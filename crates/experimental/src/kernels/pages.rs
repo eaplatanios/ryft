@@ -1,6 +1,10 @@
 //! Isolates input submission and page replacement on the existing two-row traffic trace. Direct and
 //! batched execute the same whole-pool kernels. The paged variant binds only active rows and fuses
 //! the append with attention, so a change in its latency cannot be attributed to ownership alone.
+//!
+//! A second comparison uses the same warmed paged executables for all three transfer policies. Each
+//! step depends on the previous publication. Overlap is limited to the current call and the two policy
+//! replacements. No upload or readback for a future request moves outside the measured interval.
 
 use std::env;
 use std::sync::Arc;
@@ -12,8 +16,8 @@ use serde_json::{Value as Json, json};
 use ryft_core::{Array, bf16};
 use ryft_kernels::KernelPageAccess::{Read, Replace};
 use ryft_kernels::{
-    KernelCatalog, KernelInputBatch, KernelPageAccess, KernelPagePool, KernelPageSubmission, KernelPageUpdate,
-    KernelProfile, KernelRequest, KernelSubmission, KernelVariant,
+    KernelCatalog, KernelInputBatch, KernelInputBuffers, KernelPageAccess, KernelPagePool, KernelPageSubmission,
+    KernelPageUpdate, KernelProfile, KernelRequest, KernelSubmission, KernelVariant,
 };
 use ryft_xla::{Array as DeviceArray, Error, Value};
 
@@ -22,21 +26,36 @@ use super::execution::{Backend, DeviceRunner, Program, run};
 use super::page_kernel::{append_and_attend, page};
 use super::page_program;
 use super::qualification::{Sample, compare_attention};
+use super::readback::{Readback, readback};
 use super::traffic::{self, COHORTS, Consumption, Frame, StreamSink, types};
 
 /// One weight allocation per policy generation, shared across the warmed row masks.
 type Owner = (Arc<Program>, Arc<DeviceArray>);
 
 /// A successful invocation yields the ordered arrays and, for independent pages, publication rights.
-type Completed<'o> = (Vec<Value>, Option<KernelPageUpdate<'o, DeviceArray, 2>>);
+struct Completed<'o> {
+    values: Vec<Value>,
+    update: Option<KernelPageUpdate<'o, DeviceArray, 2>>,
+    attention: Option<Vec<u8>>,
+}
 
 /// The same asynchronous execution for both storage policies.
 enum Pending<'o> {
     Whole(KernelSubmission<Owner, Vec<Value>, Error>),
     Paged(KernelPageSubmission<'o, DeviceArray, 2, Owner, Vec<Value>, Error>),
+    Readback(KernelPageSubmission<'o, DeviceArray, 2, Owner, (Vec<Value>, Readback), Error>),
 }
 
 impl<'o> Pending<'o> {
+    /// Observe pending work only in the untimed validation pass.
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::Whole(call) => call.is_ready().unwrap(),
+            Self::Paged(call) => call.is_ready().unwrap(),
+            Self::Readback(call) => call.is_ready().unwrap(),
+        }
+    }
+
     /// Resolve the old policy's call even when a replacement has already been published. Cancellation
     /// waits for completion without reading the attention output or exposing the reserved pages.
     fn finish(self, generation: u64, cancelled: bool) -> Option<Completed<'o>> {
@@ -47,7 +66,7 @@ impl<'o> Pending<'o> {
                     call.discard().unwrap();
                     return None;
                 }
-                Some((call.r#await().unwrap(), None))
+                Some(Completed { values: call.r#await().unwrap(), update: None, attention: None })
             }
             Self::Paged(call) => {
                 assert_eq!(call.generation(), generation);
@@ -56,7 +75,13 @@ impl<'o> Pending<'o> {
                     return None;
                 }
                 let (values, update) = call.r#await().unwrap();
-                Some((values, Some(update)))
+                Some(Completed { values, update: Some(update), attention: None })
+            }
+            Self::Readback(call) => {
+                assert!(!cancelled);
+                assert_eq!(call.generation(), generation);
+                let ((values, attention), update) = call.r#await().unwrap();
+                Some(Completed { values, update: Some(update), attention: Some(attention.into_buffer().unwrap()) })
             }
         }
     }
@@ -88,6 +113,51 @@ enum Mode {
     Paged,
 }
 
+/// The latter two policies reuse the same two host upload slots across all three row masks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transfer {
+    Blocking,
+    Upload,
+    Readback,
+}
+
+/// Storage allocated once per trial. The transport can retain the two immutable packets independently.
+/// One output allocation suffices because the consumer finishes each tick before the next arrival.
+struct Buffers {
+    uploads: KernelInputBuffers,
+    upload_addresses: Vec<usize>,
+    output: Option<Vec<u8>>,
+    output_address: Option<usize>,
+}
+
+impl Buffers {
+    /// The three row masks share one input signature and the same dense attention result.
+    fn new(inputs: &Inputs, transfer: Transfer) -> Option<Self> {
+        if transfer == Transfer::Blocking {
+            return None;
+        }
+        let Inputs::Paged(binder) = inputs else { panic!("expected a paged program") };
+        let uploads = KernelInputBuffers::new(binder.batch(), 2).unwrap();
+        let output = (transfer == Transfer::Readback).then(|| vec![0u8; 2 * 32 * 128 * size_of::<bf16>()]);
+        let output_address = output.as_ref().map(|bytes| bytes.as_ptr() as usize);
+        Some(Self { uploads, upload_addresses: Vec::with_capacity(2), output, output_address })
+    }
+
+    /// Check actual address reuse without keeping an extra owner that could delay slot retirement.
+    fn pack(&mut self, binder: &append_and_attend::Binder, inputs: &[Array]) -> Arc<[u8]> {
+        let packet = binder
+            .try_pack(&mut self.uploads, &inputs[2], &inputs[3], &inputs[6], &inputs[8])
+            .unwrap()
+            .expect("both packets still in use after the previous call drained");
+        let address = packet.as_ptr() as usize;
+        if !self.upload_addresses.contains(&address) {
+            self.upload_addresses.push(address);
+            assert!(self.upload_addresses.len() <= 2);
+        }
+        packet
+    }
+}
+
 /// A compiled and reloaded program, the checked host bindings and actual device signature.
 struct Warm {
     program: Arc<Program>,
@@ -105,6 +175,8 @@ struct Times {
     wait: Vec<u128>,
     commit: Vec<u128>,
     step: Vec<u128>,
+    pending_uploads: usize,
+    pending_calls: usize,
 }
 
 /// Resolve the same physical page table used by the whole-pool call. An active row must have
@@ -254,7 +326,9 @@ fn check_snapshots(pool: &KernelPagePool<DeviceArray, 2>, old: &[Arc<[DeviceArra
 
 /// Run once with full state readbacks, then repeat without retaining input snapshots. Distinctive
 /// readback sizes bracket only the measured trace. The weight uploads remain inside that interval.
-fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) -> (Times, Duration) {
+fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: bool) -> (Times, Duration) {
+    let paged = matches!(programs[0].inputs, Inputs::Paged(_));
+    let mut buffers = Buffers::new(&programs[0].inputs, transfer);
     let mut times = Times::default();
     let mut streams: [StreamSink; COHORTS] = std::array::from_fn(|_| StreamSink::default());
     let mut catalog = publish(programs, 0, &frames[0]);
@@ -293,23 +367,42 @@ fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) ->
         let retained = validate.then(|| pools.clone());
         let old = pages.as_ref().filter(|_| validate).map(snapshots);
         let packing = Instant::now();
-        let packet = warm.inputs.pack(&sample.inputs);
-        let uploading = Instant::now();
-        let host = packet.as_ref().map_or(&sample.inputs[2..9], std::slice::from_ref);
-        let mut inputs = program.upload_inputs(host);
+        let (uploading, mut inputs) = if let Some(buffers) = &mut buffers {
+            let Inputs::Paged(binder) = &warm.inputs else { unreachable!() };
+            let packet = buffers.pack(binder, &sample.inputs);
+            let uploading = Instant::now();
+            let array = program.upload_packet(packet, binder.batch().packed_type());
+            if validate {
+                let event = array.shards()[0].buffer().unwrap().ready().unwrap();
+                times.pending_uploads += usize::from(!event.ready().unwrap());
+            }
+            (uploading, vec![array])
+        } else {
+            let packet = warm.inputs.pack(&sample.inputs);
+            let uploading = Instant::now();
+            let host = packet.as_ref().map_or(&sample.inputs[2..9], std::slice::from_ref);
+            (uploading, program.upload_inputs(host))
+        };
         let dispatch = Instant::now();
         inputs.push(weights.as_ref().clone());
         let pending = if let Some(pool) = &pages {
             let accesses = accesses(sample, mask, &generations);
-            Pending::Paged(
-                pool.submit(selected, &accesses, inputs, |(program, _), inputs| program.submit(inputs)).unwrap(),
-            )
+            let call = pool.submit(selected, &accesses, inputs, |(program, _), inputs| program.submit(inputs)).unwrap();
+            if transfer == Transfer::Readback && !frame.cancelled() {
+                let destination = buffers.as_mut().unwrap().output.take().unwrap();
+                Pending::Readback(call.then(|values| readback(values, destination)))
+            } else {
+                Pending::Paged(call)
+            }
         } else {
             let mut args = pools.clone();
             args.extend(inputs);
             Pending::Whole(selected.submit(args, |(program, _), inputs| program.submit(inputs)).unwrap())
         };
         let submitted = Instant::now();
+        if validate {
+            times.pending_calls += usize::from(!pending.is_ready());
+        }
         let replacing = index + 1 < frames.len() && (index + 1).is_multiple_of(cohort);
         if replacing {
             catalog.replace(publish(programs, generation + 1, &frames[index + 1])).unwrap();
@@ -321,7 +414,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) ->
         if replacing {
             assert!(previous.upgrade().is_none());
         }
-        if let Some((values, update)) = completed {
+        if let Some(Completed { values, update, attention }) = completed {
             let mut next = values
                 .into_iter()
                 .map(|value| {
@@ -330,7 +423,8 @@ fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) ->
                 })
                 .collect::<Vec<_>>();
             assert_eq!(types(&next), warm.profile.output_types());
-            let attention = next.pop().unwrap().copy_to_host_bytes().unwrap();
+            let result = next.pop().unwrap();
+            let attention = attention.unwrap_or_else(|| result.copy_to_host_bytes().unwrap());
             if validate {
                 compare_attention("pages", &attention, &sample.expected[2]);
                 if paged {
@@ -353,6 +447,11 @@ fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) ->
                     pools = next;
                 }
                 frame.deliver(&mut streams[generation], &attention);
+            }
+            if transfer == Transfer::Readback {
+                let buffers = buffers.as_mut().unwrap();
+                assert_eq!(Some(attention.as_ptr() as usize), buffers.output_address);
+                assert!(buffers.output.replace(attention).is_none());
             }
         }
         let delivered = Instant::now();
@@ -381,6 +480,10 @@ fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) ->
     }
     let elapsed = origin.elapsed();
     mark();
+    if let Some(buffers) = buffers {
+        assert_eq!(buffers.upload_addresses.len(), 2);
+        assert_eq!(buffers.output.is_some(), transfer == Transfer::Readback);
+    }
     let last = frames.last().unwrap().sample();
     if let Some(pool) = &pages {
         check_pages(pool, &generations, &last.expected);
@@ -391,15 +494,22 @@ fn exercise(programs: &[Warm], frames: &[Frame], paged: bool, validate: bool) ->
 }
 
 /// Preserve all samples in trace order so the profiler can match each device interval to its call.
-fn benchmark(runner: &DeviceRunner, mode: Mode, reverse: bool, frames: &[Frame]) -> Json {
-    let paged = mode == Mode::Paged;
-    let masks = if paged { 1..=3 } else { 3..=3 };
-    let programs = masks.map(|mask| warm(runner, mode, mask, frames[1].sample())).collect::<Vec<_>>();
-    exercise(&programs, frames, paged, true);
-    let (times, elapsed) = exercise(&programs, frames, paged, false);
+fn benchmark(
+    runner: &DeviceRunner,
+    mode: Mode,
+    transfer: Transfer,
+    reverse: bool,
+    frames: &[Frame],
+    programs: &[Warm],
+) -> Json {
+    let (checks, _) = exercise(programs, frames, transfer, true);
+    let (times, elapsed) = exercise(programs, frames, transfer, false);
+    let name = if transfer == Transfer::Blocking { format!("{mode:?}") } else { format!("{transfer:?}") };
     json!({
         "backend": format!("{:?}", runner.backend),
-        "mode": format!("{mode:?}"),
+        "mode": name,
+        "validation_pending_uploads": checks.pending_uploads,
+        "validation_pending_calls": checks.pending_calls,
         "reverse": reverse,
         "masks": frames.iter().map(Frame::mask).collect::<Vec<_>>(),
         "startup_ns": programs.iter().map(|warm| warm.variant.startup()).sum::<Duration>().as_nanos(),
@@ -451,7 +561,37 @@ fn test_pages_on_cuda() {
     for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
         run(backend, |runner| {
             for mode in modes {
-                let result = benchmark(runner, mode, reverse, &frames);
+                let masks = if mode == Mode::Paged { 1..=3 } else { 3..=3 };
+                let programs = masks.map(|mask| warm(runner, mode, mask, frames[1].sample())).collect::<Vec<_>>();
+                let result = benchmark(runner, mode, Transfer::Blocking, reverse, &frames, &programs);
+                eprintln!("pages {result}");
+            }
+            launched = true;
+        });
+    }
+    assert!(launched, "enable at least one CUDA 13 kernel adapter");
+}
+
+#[test]
+fn test_transfers_on_cuda() {
+    let Ok(direction) = env::var("RYFT_KERNEL_TRANSFERS") else { return };
+    let reverse = match direction.as_str() {
+        "forward" => false,
+        "reverse" => true,
+        _ => panic!("expected forward or reverse"),
+    };
+    assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+    let mut transfers = [Transfer::Blocking, Transfer::Upload, Transfer::Readback];
+    if reverse {
+        transfers.reverse();
+    }
+    let frames = traffic::trace();
+    let mut launched = false;
+    for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
+        run(backend, |runner| {
+            let programs = (1..=3).map(|mask| warm(runner, Mode::Paged, mask, frames[1].sample())).collect::<Vec<_>>();
+            for transfer in transfers {
+                let result = benchmark(runner, Mode::Paged, transfer, reverse, &frames, &programs);
                 eprintln!("pages {result}");
             }
             launched = true;

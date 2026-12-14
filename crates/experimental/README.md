@@ -376,6 +376,38 @@ interval includes the two policy changes while earlier calls are outstanding. Us
 to count explicit transfers and launches. The [analyzer](tools/megakernel_pages.py) checks their order, byte
 sizes and grids and rejects a whole-pool copy on the paged path. Kernel memory accesses are outside those counts.
 
+### Reusing host buffers for asynchronous transfers
+
+Run the [transfer test](src/kernels/pages.rs) with the same binary and adapter switches as the
+[page comparison](#batching-inputs-and-replacing-pages). All policies share the three warmed row masks.
+
+- `Paged` allocates and uploads one packet, waits for it, launches the kernel and reads back after completion.
+- `Upload` packs into two alternating [host slots](../ryft-kernels/src/inputs.rs). PJRT retains the packet
+  until it finishes reading. Dispatch can consume the pending device array immediately.
+- `Readback` also [queues the copy](src/kernels/readback.rs) into one reusable host vector before awaiting
+  the kernel. The [submission](../ryft-kernels/src/profiles.rs) waits for both operations before publication.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+for order in forward reverse; do
+  RYFT_KERNEL_TRANSFERS=$order timeout 600 "$test_binary" --exact kernels::pages::test_transfers_on_cuda \
+    --nocapture --test-threads=1 > "transfers-$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_pages.py "transfers-$order.log" --samples "transfer-steps-$order.csv"
+done
+
+RYFT_KERNEL_TRANSFERS=forward timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node \
+  --cuda-memory-usage=true --sample=none --cpuctxsw=none --export=sqlite -o transfers \
+  "$test_binary" --exact kernels::pages::test_transfers_on_cuda --nocapture --test-threads=1 > transfers.log 2>&1
+python3 crates/experimental/tools/megakernel_pages.py transfers.log --trace transfers.sqlite --samples steps.csv
+```
+
+Each tick consumes the previous publication. The three known cancellations skip readback, while three speculative
+rejections discard the result after copying it. The two weight changes still use blocking uploads. The validation
+pass checks the host addresses and counts pending observations immediately after submission. Omit those probes
+from timing. Queued readback moves the cost of submitting the copy into dispatch and waiting for it into the wait
+interval. Compare entire steps. The CUDA trace measures actual overlap separately from the gap between the last
+kernel and the readback. A negative gap alone can also indicate a copy between kernels.
+
 ### Checking graph replay
 
 The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,
@@ -410,8 +442,8 @@ That test owns private modules and fixed bindings. It does not enable capture in
 
 After building the CUDA plugin, run the original native cases with
 `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 cargo test -p ryft-experimental --features mosaic-gpu,cuda-13 kernels::gpu`.
-The adapter tests use the generated definition, `context.stage_kernel` and an explicit Mosaic compiler binding. An
-additional explicit trace exercises asynchronous copies separately from the macro. The handwritten ABI probes
+The adapter tests use the generated definition, `context.call_projected_kernel` and an explicit Mosaic compiler binding.
+An additional explicit trace exercises asynchronous copies separately from the macro. The handwritten ABI probes
 use `RYFT_PJRT_RUN_MOSAIC_GPU_SEAM_PROBE`.
 
 The ignored assertion-failure test intentionally traps the device and must run in a separate process after the positive

@@ -180,8 +180,7 @@ mod device {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, Typed};
-    use ryft_kernels::KernelSchedule;
-    use ryft_xla::KernelStagingContext;
+    use ryft_kernels::{KernelCallContext, KernelSchedule};
 
     use super::super::attention_xla;
     use super::super::execution::{Backend, DeviceRunner, Program, run};
@@ -301,9 +300,9 @@ mod device {
                 let program = runner
                     .compile_program(&name, case, Some(binding), |inputs| {
                         let context = inputs[0].context();
-                        let outputs = context.stage_kernel(&case.definition, &inputs)?;
+                        let outputs = context.call_kernel(&case.definition, &inputs)?;
                         match &case.merge {
-                            Some(merge) => context.stage_kernel(merge, &outputs),
+                            Some(merge) => context.call_kernel(merge, &outputs),
                             None => Ok(outputs),
                         }
                     })

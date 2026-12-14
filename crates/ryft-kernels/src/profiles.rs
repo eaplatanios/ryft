@@ -671,7 +671,12 @@ impl<P> KernelSelection<'_, P> {
         self.entry.profile.validate_inputs(&inputs)?;
         let program = self.entry.program.clone();
         let execution = submit(&program, inputs);
-        Ok(KernelSubmission { generation: self.generation, execution: Some(execution), _program: program })
+        Ok(KernelSubmission {
+            generation: self.generation,
+            predecessors: Vec::new(),
+            execution: Some(execution),
+            program,
+        })
     }
 }
 
@@ -682,11 +687,14 @@ pub struct KernelSubmission<P, T, E> {
     /// Generation used to execute this submission.
     generation: u64,
 
-    /// Taken once by the explicit or implicit wait.
+    /// Earlier invocations whose pending output handles were passed to the next stage.
+    predecessors: Vec<Execution<(), E>>,
+
+    /// Last invocation. Absent after a wait or if a predecessor failed to produce output handles.
     execution: Option<Execution<T, E>>,
 
     /// Keeps the program and its bound resources alive until the invocation has drained.
-    _program: Arc<P>,
+    program: Arc<P>,
 }
 
 impl<P, T, E> KernelSubmission<P, T, E> {
@@ -696,24 +704,64 @@ impl<P, T, E> KernelSubmission<P, T, E> {
         self.generation
     }
 
-    /// Checks the entire invocation without blocking.
+    /// Checks the entire chain without blocking. Returns `Ok(false)` while any stage is pending, even after another
+    /// stage fails. Await the submission to observe reconstruction errors.
     ///
     /// # Errors
     ///
-    /// Returns the asynchronous failure of the invocation, if any.
-    #[inline]
+    /// Returns the first asynchronous failure in submission order once all stages are terminal.
     pub fn is_ready(&self) -> Result<bool, E> {
-        self.execution.as_ref().unwrap().is_ready()
+        let mut result = Ok(true);
+        let previous = self.predecessors.iter().map(Execution::is_ready);
+        for status in previous.chain(self.execution.iter().map(Execution::is_ready)) {
+            if matches!(status, Ok(false)) {
+                return Ok(false);
+            }
+            result = result.and(status);
+        }
+        result
+    }
+
+    /// Enqueues work on the pending output handles immediately, without first waiting for the producer. For example,
+    /// the next stage can enqueue a copy into an owned host buffer. The backend must order the copy after the producer
+    /// and return an [`Execution`] covering every use of the destination. Never read pending storage on the host from
+    /// `submit`. The [submission contract](KernelSelection::submit) applies to each stage.
+    ///
+    /// If a stage cannot produce handles, later callbacks are skipped. An asynchronous failure can arrive after all
+    /// stages have been submitted. Waiting, discarding and dropping drain every submitted stage before releasing the
+    /// program, even on failure.
+    pub fn then<U>(mut self, submit: impl FnOnce(T) -> Execution<U, E>) -> KernelSubmission<P, U, E> {
+        let mut output = None;
+        if let Some(producer) = self.execution.take() {
+            // Retain the original completion and its error mapping, including on a reconstruction failure.
+            // Install it before invoking user code so unwinding also drains the producer.
+            self.predecessors.push(producer.and_then(|value| {
+                output = Some(value);
+                Ok(())
+            }));
+        }
+
+        let execution = output.map(submit);
+        KernelSubmission {
+            generation: self.generation,
+            predecessors: std::mem::take(&mut self.predecessors),
+            execution,
+            program: Arc::clone(&self.program),
+        }
     }
 
     /// Waits for completion before releasing the selected program.
     ///
     /// # Errors
     ///
-    /// Returns the submission, reconstruction or completion failure.
+    /// Returns the first failure in submission order. Within each stage completion failures take precedence over
+    /// reconstruction failures, as for [`Execution::await`].
     #[inline]
     pub fn r#await(mut self) -> Result<T, E> {
-        self.execution.take().unwrap().r#await()
+        let previous = self.drain_predecessors();
+        let result = self.execution.take().map(Execution::r#await);
+        previous?;
+        result.expect("only a failed predecessor can prevent submission")
     }
 
     /// Cancels publication, drains submitted work and discards any successful result.
@@ -725,11 +773,21 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     pub fn discard(self) -> Result<(), E> {
         self.r#await().map(drop)
     }
+
+    /// Always visit later stages, retaining the first failure.
+    fn drain_predecessors(&mut self) -> Result<(), E> {
+        let mut result = Ok(());
+        for execution in self.predecessors.drain(..) {
+            result = result.and(execution.r#await());
+        }
+        result
+    }
 }
 
 impl<P, T, E> Drop for KernelSubmission<P, T, E> {
     #[inline]
     fn drop(&mut self) {
+        drop(self.drain_predecessors());
         if let Some(execution) = self.execution.take() {
             // There is no caller to receive an asynchronous failure on implicit cancellation.
             drop(execution.r#await());
@@ -1301,6 +1359,74 @@ mod tests {
             selection.submit(profile.input_types().to_vec(), |_, _| Execution::ready(Ok::<_, ()>(()))).unwrap();
         assert_eq!(pending.is_ready(), Ok(true));
         assert_eq!(pending.r#await(), Ok(()));
+    }
+
+    #[test]
+    fn test_kernel_submission_then() {
+        let profile = profile();
+        for cancel in [false, true] {
+            let mut catalog = KernelCatalog::new(1);
+            let weights = Arc::new(());
+            let previous = Arc::downgrade(&weights);
+            catalog.publish(&profile, variant("step", 2, 3), weights).unwrap();
+            let selection = catalog.select(&profile, KernelRequest::new(1, 1)).unwrap();
+            let [producer, readback] = [(); 2].map(|()| {
+                ReferenceCompletion::new(Pending {
+                    weights: previous.clone(),
+                    waited: Arc::new(AtomicBool::new(false)),
+                })
+            });
+            let pending = selection
+                .submit(profile.input_types().to_vec(), |_, _| {
+                    Execution::pending(Ok(7), producer.clone(), |error| error)
+                })
+                .unwrap();
+            catalog.replace(KernelCatalog::new(2)).unwrap();
+            let mut queued = false;
+            let pending = pending
+                .then(|value| {
+                    queued = true;
+                    assert_eq!(producer.is_ready(), Ok(false));
+                    Execution::pending(Ok([value]), readback.clone(), |error| error)
+                })
+                .then(|values| Execution::ready(Ok(values.to_vec())));
+            assert!(queued);
+            assert_eq!(pending.generation(), 1);
+            assert_eq!(pending.is_ready(), Ok(false));
+            if cancel {
+                drop(pending);
+            } else {
+                // Even a completed readback cannot establish completion of the producer.
+                readback.r#await().unwrap();
+                assert_eq!(pending.is_ready(), Ok(false));
+                assert_eq!(pending.r#await(), Ok(vec![7]));
+            }
+            assert_eq!(producer.is_ready(), Ok(true));
+            assert_eq!(readback.is_ready(), Ok(true));
+            assert!(previous.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn test_kernel_submission_then_reconstruction_failure() {
+        let profile = profile();
+        let mut catalog = KernelCatalog::new(1);
+        catalog.publish(&profile, variant("step", 2, 3), Arc::new(())).unwrap();
+        let selection = catalog.select(&profile, KernelRequest::new(1, 1)).unwrap();
+        let waited = Arc::new(AtomicBool::new(false));
+        let pending = selection
+            .submit(profile.input_types().to_vec(), |program, _| {
+                let wait = Pending { weights: Arc::downgrade(program), waited: Arc::clone(&waited) };
+                let completion = ReferenceCompletion::new(wait);
+                Execution::<(), _>::pending(Err("reconstruction failed".into()), completion, |error| error)
+            })
+            .unwrap()
+            .then::<()>(|_| panic!("submitted a readback without an output"))
+            .then::<()>(|_| panic!("submitted work after a skipped readback"));
+        assert!(!waited.load(Ordering::SeqCst));
+        assert_eq!(pending.is_ready(), Ok(false));
+        assert_eq!(pending.r#await(), Err("reconstruction failed".into()));
+        assert!(waited.load(Ordering::SeqCst));
     }
 
     #[test]

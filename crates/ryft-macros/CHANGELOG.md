@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `#[kernel]` for tracing kernels over array references. Portable kernels generate a definition and a
   `name::prepare` helper that returns the definition, arguments in binding order and a function to check and pack custom
   call results. With `extension = E`, the macro generates only the definition module.
+  - Added `name::specialize` and `name::Binder::bind` to bind new values to a portable kernel without retracing.
+    The binder checks the complete placed signature and gives each call an independent result checker.
+  - Added `#[kernel(batch(...))]` to pack selected read-only arguments into one byte vector. The binder exposes the
+    input batch and can unpack the vector into typed values on the host or in a staged program. Use `Binder::pack_into`
+    to reuse a byte slice or `Binder::try_pack` to reuse buffers across asynchronous transfers.
   - Kernels can specialize on `ArrayElement` types and `usize` constants, select branches with `#[specialize]`, unroll
     loops with `#[unroll]` and limit runtime `while` loops with `#[bound(limit)]`. A grid declared with `symbolic(name)`
     accepts bounded dimension variables so callers can specialize it without retracing the body.

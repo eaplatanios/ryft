@@ -158,7 +158,11 @@ To submit a dependent readback, call `submission.then(|outputs| enqueue_readback
 runs immediately on pending output handles. The backend must order the copy after its producer and return a
 [`ryft_core::Execution`](../ryft-core/src/compilation/functions.rs) covering that copy. Include any replacement pages
 in the returned output. Check `is_ready()` for progress or use `r#await()` to drain the chain and receive the completed
-result. Discarding or dropping the chain drains all stages, even after a failure. See the
+result. Discarding or dropping the chain drains all stages, even after a failure.
+
+If the transport returns the destination by consuming an event, use [`KernelReadback::pending`](src/readback.rs) to
+adapt the event to an execution. After a successful wait, `readback.into_buffer()` returns the original allocation.
+See the [PJRT adapter](../experimental/src/kernels/readback.rs) and the
 [transfer comparison](../experimental/src/kernels/pages.rs) for an example with both directions.
 
 ### Publishing Independent Pages

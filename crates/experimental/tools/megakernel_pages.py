@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Compare direct inputs, batched inputs and private page replacement on the same arrival trace.
+"""Compare input batching and page replacement or asynchronous transfers on the same arrival trace.
 
 Analyze one process per invocation. The first upload of each tick separates device calls. The two
 weight uploads can overlap outstanding kernels. Each step's kernel gap excludes the union of its
 kernel intervals. Uncovered time also excludes transfers and fills and spans the entire marker window,
 including host work. Copy counts cover explicit CUDA operations. Physical traffic remains unmeasured.
+
+The upload-to-kernel interval runs from completion of the first input copy to the first kernel's start. The
+readback interval runs from the last kernel's completion to the start of the result copy. A negative
+interval means a copy started earlier. Readback overlap counts only time shared with running kernels.
+Cancelled ticks contribute no readback samples.
 """
 
 import argparse
@@ -22,7 +27,10 @@ UPLOADS = {
     "Batched": [24656],
     "Paged": [24592],
 }
+PAGE_MODES = ("Paged", "Upload", "Readback")
 TIMINGS = ("pack_ns", "upload_ns", "dispatch_ns", "wait_ns", "commit_ns", "step_ns")
+INTERVALS = ("upload_to_kernel_ns", "kernel_to_readback_ns", "readback_overlap_ns")
+OBSERVATIONS = ("validation_pending_uploads", "validation_pending_calls")
 POOL_BYTES = 8 * 4 * 16 * 128 * 2
 
 
@@ -34,7 +42,9 @@ def trials(text: str) -> list[dict]:
     if not records or len(records) % len(UPLOADS) or any(not isinstance(r, dict) for r in records):
         raise ValueError("incomplete page policy comparison")
     reverse = records[0].get("reverse")
-    order = list(reversed(UPLOADS)) if reverse else list(UPLOADS)
+    order = tuple(r.get("mode") for r in records[:len(UPLOADS)])
+    if (order[::-1] if reverse else order) not in (tuple(UPLOADS), PAGE_MODES):
+        raise ValueError("unexpected page policy comparison")
     adapters = set()
     for start in range(0, len(records), len(UPLOADS)):
         group = records[start:start + len(UPLOADS)]
@@ -42,7 +52,7 @@ def trials(text: str) -> list[dict]:
         if backend not in ("Triton", "CuTile", "Mosaic") or backend in adapters:
             raise ValueError("unexpected or duplicate adapter")
         adapters.add(backend)
-        if [r.get("mode") for r in group] != order:
+        if tuple(r.get("mode") for r in group) != order:
             raise ValueError("inconsistent page policy order")
         for record in group:
             if record.get("backend") != backend or type(reverse) is not bool or record.get("reverse") is not reverse:
@@ -58,6 +68,14 @@ def trials(text: str) -> list[dict]:
             scratch = record.get("scratch_bytes")
             if not isinstance(scratch, list) or not scratch or any(type(n) is not int or n < 0 for n in scratch):
                 raise ValueError("invalid scratch sizes")
+            if "Upload" in order:
+                if scratch != group[0]["scratch_bytes"] or record["startup_ns"] != group[0]["startup_ns"]:
+                    raise ValueError("expected shared warmed programs")
+                for field in OBSERVATIONS:
+                    if type(record.get(field)) is not int or not 0 <= record[field] <= len(masks):
+                        raise ValueError(f"invalid {field} observations")
+                if record["mode"] == "Paged" and record["validation_pending_uploads"]:
+                    raise ValueError("blocking upload still pending")
             for field in TIMINGS:
                 values = record.get(field)
                 if (not isinstance(values, list) or len(values) != len(masks)
@@ -97,7 +115,8 @@ def device_work(record, lower, upper, kernels, moves, steps):
     if any(m["kind"] not in (1, 2, 8, -1) or m["bytes"] <= 0 for m in copies):
         raise ValueError("unexpected CUDA transfer")
     mode = record["mode"]
-    inputs = UPLOADS[mode]
+    paged = mode in PAGE_MODES
+    inputs = UPLOADS["Paged" if paged else mode]
     cohort = inputs * 13
     uploads = [m for m in copies if m["kind"] == 1]
     if [m["bytes"] for m in uploads] != cohort + [64] + cohort + [64] + cohort:
@@ -116,19 +135,26 @@ def device_work(record, lower, upper, kernels, moves, steps):
         reads = [m for m in transfers if m["kind"] == 2]
         if [m["bytes"] for m in reads] != ([] if i % 13 == 8 else [16384]):
             raise ValueError(f"unexpected delivery transfers at step {i}")
-        grids = [8] * step["mask"].bit_count() if mode == "Paged" else [32, 16]
+        grids = [8] * step["mask"].bit_count() if paged else [32, 16]
         actual = [(k["name"], k["gridX"], k["gridY"], k["gridZ"]) for k in launches if k["name"] in explicit]
         if actual != [(symbol, grid, 1, 1) for grid in grids]:
             raise ValueError(f"kernel choice mismatch at step {i}")
-        ready = max(m["end"] for m in transfers if m["kind"] == 1 and m["bytes"] != 64)
-        if launches[0]["start"] < ready:
+        writes = [m for m in transfers if m["kind"] == 1 and m["bytes"] != 64]
+        start = launches[0]["start"]
+        if start < max(m["end"] for m in writes):
             raise ValueError(f"incomplete input upload at step {i}")
         end = max(k["end"] for k in launches)
-        if reads and reads[0]["start"] < end:
+        if reads and reads[0]["start"] < (start if mode == "Readback" else end):
             raise ValueError(f"premature output readback at step {i}")
         step.update(metrics(launches, transfers))
-        step["kernel_gap_ns"] = end - launches[0]["start"] - step["kernel_ns"]
-        if mode == "Paged" and step["full_pool_copies"]:
+        step["kernel_gap_ns"] = end - start - step["kernel_ns"]
+        step["upload_to_kernel_ns"] = start - writes[0]["end"]
+        step["kernel_to_readback_ns"] = reads[0]["start"] - end if reads else None
+        # A queued copy can also start in an idle gap before an independent kernel runs.
+        step["readback_overlap_ns"] = (
+            step["kernel_ns"] + duration(reads) - duration(launches + reads) if reads else None
+        )
+        if paged and step["full_pool_copies"]:
             raise ValueError(f"full pool copy in paged mode at step {i}")
 
     window = upper - lower
@@ -145,6 +171,7 @@ def analyze(records, db=None):
         if len(marks) != 2 * len(records) or len({e["device"] for e in kernels + moves}) != 1:
             raise ValueError("expected one pair of markers per trial on one device")
     rows, samples = [], []
+    transfers = any(record["mode"] == "Upload" for record in records)
     for index, record in enumerate(records):
         key = {k: record[k] for k in ("backend", "mode", "reverse")}
         steps = [dict(**key, tick=i, mask=mask, **{k: record[k][i] for k in TIMINGS})
@@ -153,11 +180,9 @@ def analyze(records, db=None):
             **key, elapsed_ns=record["elapsed_ns"], startup_ns=record["startup_ns"],
             scratch_bytes=json.dumps(record["scratch_bytes"]), maximum_scratch_bytes=max(record["scratch_bytes"]),
         )
-        for field in TIMINGS:
-            times = sorted(record[field])
-            row[field] = sum(times)
-            for rank in (50, 95, 99):
-                row[f"{field[:-3]}_p{rank}_ns"] = times[(rank * len(times) - 1) // 100]
+        if transfers:
+            row.update({field: record[field] for field in OBSERVATIONS})
+        percentiles(row, steps, TIMINGS)
         if db is not None:
             lower, upper = marks[2 * index]["end"], marks[2 * index + 1]["start"]
             if any(a["kind"] == "launch" and lower <= a["start"] < upper for a in api):
@@ -167,9 +192,20 @@ def analyze(records, db=None):
                               (lower, upper)).fetchone():
                     raise ValueError("unexpected CUDA graph transfer")
             row.update(device_work(record, lower, upper, kernels, moves, steps))
+            percentiles(row, steps, INTERVALS)
+            row["readback_overlap_steps"] = sum(bool(step["readback_overlap_ns"]) for step in steps)
         rows.append(row)
         samples.extend(steps)
     return rows, samples
+
+
+def percentiles(row, steps, fields):
+    """Add signed totals and nearest-rank percentiles for all observed intervals."""
+    for field in fields:
+        times = sorted(step[field] for step in steps if step[field] is not None)
+        row[field] = sum(times)
+        for rank in (50, 95, 99):
+            row[f"{field[:-3]}_p{rank}_ns"] = times[(rank * len(times) - 1) // 100]
 
 
 def main():

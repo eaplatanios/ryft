@@ -1230,7 +1230,7 @@ mod tests {
         KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelSchedule};
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_Api, XLA_FFI_ArgType_BUFFER, XLA_FFI_AttrType_STRING, XLA_FFI_Buffer, XLA_FFI_ByteSpan,
         XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_RetType_BUFFER, XLA_FFI_State_Get_Args,
@@ -1248,7 +1248,7 @@ mod tests {
         Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Value,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelStagingContext, KernelTarget};
+    use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelTarget};
 
     use crate::launchers::tests::test_launcher_for_version;
     use crate::tests::{test_artifact, test_fatbin};
@@ -2644,7 +2644,7 @@ mod tests {
         .unwrap();
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(inputs[0].context().stage_kernel(&definition, &inputs)?)
+                Ok(inputs[0].context().call_kernel(&definition, &inputs)?)
             },
             vec![],
             definition.operation().input_types(),

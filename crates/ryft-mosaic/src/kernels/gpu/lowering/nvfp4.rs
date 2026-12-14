@@ -365,6 +365,8 @@ mod tests {
     #[cfg(feature = "xla")]
     use ryft_core::TracingContext;
     use ryft_core::{ArrayType, Context as CoreContext, ReferenceRead, ReferenceWrite};
+    #[cfg(feature = "xla")]
+    use ryft_kernels::KernelCallContext;
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelExtension, KernelExtensionMemorySemantics, KernelOperation,
         KernelParameter, KernelParameterAccess, KernelSchedule,
@@ -373,7 +375,7 @@ mod tests {
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_pass_manager;
     use ryft_mlir::{Context, DialectHandle, WalkOrder, WalkResult};
     #[cfg(feature = "xla")]
-    use ryft_xla::{Constant, KernelCompilerBinding, KernelStagingContext, Operation as XlaOperation, Tracer};
+    use ryft_xla::{Constant, KernelCompilerBinding, Operation as XlaOperation, Tracer};
 
     use crate::kernels::gpu::authoring::nvfp4_matmul;
     use crate::kernels::gpu::lowering::module;
@@ -608,7 +610,7 @@ mod tests {
     fn test_lowering_nvfp4_xla_extension() {
         let definition = dense_definition();
         let (output_types, program) = TracingContext::<Constant, XlaOperation>::trace(
-            |inputs: Vec<Tracer>| inputs[0].context().stage_kernel(&definition, &inputs),
+            |inputs: Vec<Tracer>| inputs[0].context().call_kernel(&definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap();

@@ -1,4 +1,4 @@
-//! Preparing a call constructs the same definition as the ordinary callable and validates placed results.
+//! Reusing a specialization preserves the placed signature and result structure of the ordinary callable.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -7,13 +7,16 @@ use pretty_assertions::assert_eq;
 use ryft::xla::{ArrayTracer, Operation, trace_with_context};
 use ryft::{Parameter, Parameterized};
 use ryft_core::{
-    Array, ArrayType, DataType, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, Sharding, TypeError, Typed,
-    composite,
+    Array, ArrayType, DataType, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ProgramError, Sharding,
+    TiledLayout, TypeError, Typed, composite,
 };
-use ryft_kernels::{KernelCall, KernelDefinition};
+use ryft_kernels::{KernelCall, KernelDefinition, KernelInputBuffers};
 use ryft_macros::kernel;
 
 use crate::kernels_alias;
+
+use super::helpers::{CALLS, count as specialize};
+use super::views::update_cache;
 
 /// This helper's name also occurs in the generated module. Its call must resolve in the author's scope.
 fn prepare<V: Clone>(input: &V) -> Result<V, ProgramError> {
@@ -31,7 +34,7 @@ fn copy(
 
 /// The offset comes first in the public signature but last in the bound call. The mutable state precedes the
 /// write-only result in both the kernel signature and the returned tuple.
-#[kernel(crate = "kernels_alias", grid(i = 1))]
+#[kernel(crate = "kernels_alias", grid(i = 1), batch(input, r#offset))]
 fn update<const WIDTH: usize>(
     #[prefetch(data_type = I32)] offset: &Array,
     #[input(data_type = F32, rank = 1, block = [WIDTH], index = [offset])] input: &Array,
@@ -39,13 +42,252 @@ fn update<const WIDTH: usize>(
     #[output(data_type = F32, shape = [WIDTH])] previous: &mut Array,
 ) {
     previous.store(state.load());
-    state.store(input.load());
+    state.store(specialize(input.load()));
 }
 
 /// A no-input kernel still has a concrete definition and output type.
 #[kernel(crate = "kernels_alias")]
 fn one(#[output(data_type = I32, shape = [])] value: &mut Array) {
     value.store(ones::<i32>([]));
+}
+
+#[test]
+fn test_kernel_input_batch() {
+    CALLS.set(0);
+    let input = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+    let initial = Array::vector(vec![5.0f32, 6.0]).unwrap();
+    let offset = Array::scalar(1i32).unwrap();
+    let (definition, binder) = update::specialize::<2>(&offset.r#type(), &input.r#type(), &initial.r#type()).unwrap();
+    assert_eq!(binder.batch().input_types(), &[input.r#type().into_owned(), offset.r#type().into_owned()]);
+    assert_eq!(binder.batch().packed_type(), &ArrayType::new_static(DataType::U8, [20]));
+    assert_eq!(
+        binder.pack(&offset, &input),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel input batch expected input 0 of type `f32[4]` but got `i32[]`",
+        ))),
+    );
+    assert_eq!(
+        binder.unpack(&initial),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel input batch expected packed type `u8[20]` but got `f32[2]`",
+        ))),
+    );
+
+    // The batch order, declaration order and bound input order differ. Only the state crosses the call separately.
+    for (index, expected) in [(1i32, [3.0f32, 4.0]), (0, [1.0, 2.0])] {
+        let offset = Array::scalar(index).unwrap();
+        let packed = binder.pack(&input, &offset).unwrap();
+        let (values, index) = binder.unpack(&packed).unwrap();
+        assert_eq!((&values, &index), (&input, &offset));
+        let ((values, state, index), finish) = binder.bind(&index, &values, &initial).unwrap();
+        let results = definition.interpret(vec![values, state, index], 1).unwrap();
+        assert_eq!(finish(results), Ok((Array::vector(expected.to_vec()).unwrap(), initial.clone())));
+    }
+
+    let program = trace_with_context(
+        |_, (packed, state)| {
+            let (input, offset) = binder.unpack(&packed)?;
+            let ((values, state, index), finish) = binder.bind(&offset, &input, &state)?;
+            finish(ArrayTracer::call_kernel(&definition, &[values, state, index])?)
+        },
+        (binder.batch().packed_type().clone(), initial.r#type().into_owned()),
+    )
+    .unwrap()
+    .into_flat_program();
+    assert!(matches!(program.instructions().last().unwrap().operation(), Operation::Kernel(_)));
+    assert_eq!(CALLS.get(), 1);
+}
+
+#[test]
+fn test_kernel_input_batch_pack_into() {
+    let input = Array::vector(vec![1.0f32, -0.0]).unwrap();
+    let offset = Array::scalar(0i32).unwrap();
+    let (_, binder) = update::specialize::<2>(&offset.r#type(), &input.r#type(), &input.r#type()).unwrap();
+    let mut bytes = [0xa5u8; 12];
+    assert_eq!(
+        binder.pack_into(&mut bytes[..11], &input, &offset),
+        Err(ProgramError::Type(TypeError::invalid("kernel input batch expected 12 destination bytes but got 11"))),
+    );
+    assert_eq!(
+        binder.pack_into(&mut bytes, &input, &Array::scalar(0u32).unwrap()),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel input batch expected input 1 of type `i32[]` but got `u32[]`",
+        ))),
+    );
+    assert_eq!(bytes, [0xa5; 12]);
+    assert_eq!(binder.pack_into(&mut bytes, &input, &offset), Ok(()));
+    assert_eq!(&bytes[..], binder.pack(&input, &offset).unwrap().storage_bytes());
+}
+
+#[test]
+fn test_kernel_input_batch_try_pack() {
+    // These argument names are also natural choices for the generated storage parameters.
+    #[kernel(crate = "kernels_alias", batch(destination, buffers))]
+    fn difference(
+        #[input(data_type = I32, rank = 0)] buffers: &Array,
+        #[input(data_type = I32, rank = 0)] destination: &Array,
+        #[output(data_type = I32, shape = [])] result: &mut Array,
+    ) {
+        result.store(buffers.load() - destination.load());
+    }
+
+    let first = Array::scalar(1i32).unwrap();
+    let second = Array::scalar(2i32).unwrap();
+    let (_, binder) = difference::specialize(&first.r#type(), &second.r#type()).unwrap();
+    let mut buffers = KernelInputBuffers::new(binder.batch(), 1).unwrap();
+    let packed = binder.try_pack(&mut buffers, &second, &first).unwrap().unwrap();
+    let retained = packed.clone();
+    drop(packed);
+    assert_eq!(binder.try_pack(&mut buffers, &first, &second), Ok(None));
+    assert_eq!(
+        binder.try_pack(&mut buffers, &first, &Array::scalar(2u32).unwrap()),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel input batch expected input 1 of type `i32[]` but got `u32[]`",
+        ))),
+    );
+    assert_eq!(retained.as_ref(), &[2, 0, 0, 0, 1, 0, 0, 0]);
+
+    // Releasing the last consumer makes this slot available to the next upload.
+    let address = retained.as_ptr();
+    drop(retained);
+    let reused = binder.try_pack(&mut buffers, &first, &second).unwrap().unwrap();
+    assert_eq!(reused.as_ptr(), address);
+    assert_eq!(reused.as_ref(), &[1, 0, 0, 0, 2, 0, 0, 0]);
+}
+
+#[test]
+fn test_kernel_single_input_batch() {
+    #[kernel(crate = "kernels_alias", batch(x))]
+    fn identity<T: ryft_core::ArrayElement>(
+        #[input(data_type = T, rank = 1)] x: &Array,
+        #[output(data_type = T, shape = [x.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(x.load());
+    }
+
+    let input = Array::vector(vec![1i16, -3]).unwrap();
+    let (_, binder) = identity::specialize::<i16>(&input.r#type()).unwrap();
+    assert_eq!(binder.unpack(&binder.pack(&input).unwrap()), Ok(input));
+
+    // A placed input is valid for an ordinary call even though it cannot be packed for transport.
+    let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+    let sharding = Sharding::replicated(mesh, 1).with_varying_manual_axes(["x"]).unwrap();
+    let placed = ArrayType::new_static(DataType::I16, [2]).with_sharding(sharding).unwrap();
+    let input = Array::from_elements(placed.clone(), &[1i16, -3]).unwrap();
+    assert_eq!(
+        identity::specialize::<i16>(&placed).map(|_| ()),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel input batch requires default memory and no layout or sharding for input 0",
+        ))),
+    );
+    let (_, value, finish) = identity::prepare::<i16, _>(&input).unwrap();
+    assert_eq!(finish(vec![value]), Ok(input));
+}
+
+#[test]
+fn test_kernel_specialize() {
+    CALLS.set(0);
+    let input = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+    let initial = Array::vector(vec![5.0f32, 6.0]).unwrap();
+    let offset = Array::scalar(1i32).unwrap();
+    let (definition, binder) = update::specialize::<2>(&offset.r#type(), &input.r#type(), &initial.r#type()).unwrap();
+    assert_eq!(CALLS.get(), 1);
+    assert_eq!(
+        binder.bind(&Array::scalar(1u32).unwrap(), &input, &initial).map(|_| ()),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel argument `offset` has type `u32[]` but the specialization requires `i32[]`",
+        )))
+    );
+
+    // A restored definition can use the original binder.
+    let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+    drop(definition);
+    let ((values, state, index), finish) = binder.bind(&offset, &input, &initial).unwrap();
+    assert_eq!((&values, &state, &index), (&input, &initial, &offset));
+    let (state, previous) = finish(restored.interpret(vec![values, state, index], 1).unwrap()).unwrap();
+    assert_eq!(state, Array::vector(vec![3.0f32, 4.0]).unwrap());
+    assert_eq!(previous, initial);
+
+    // Change the prefetch and the data, threading the first result into the next call.
+    let changed = Array::vector(vec![8.0f32, 9.0, 10.0, 11.0]).unwrap();
+    let ((values, next, index), finish) = binder.bind(&Array::scalar(0i32).unwrap(), &changed, &state).unwrap();
+    drop(binder);
+    let outputs = restored.interpret(vec![values, next, index], 1).unwrap();
+    assert_eq!(finish(outputs), Ok((Array::vector(vec![8.0f32, 9.0]).unwrap(), state)));
+    assert_eq!(CALLS.get(), 1);
+}
+
+#[test]
+fn test_kernel_specialize_cache_updates() {
+    let (definition, binder) = update_cache::specialize(
+        &ArrayType::scalar(DataType::I32),
+        &ArrayType::new_static(DataType::I32, [6]),
+        &ArrayType::new_static(DataType::I32, [3, 6]),
+    )
+    .unwrap();
+    let mut cache = Array::matrix(3, 6, (0i32..18).collect()).unwrap();
+    let mut expected = (0i32..18).collect::<Vec<_>>();
+    // The second tile of each write has only two valid entries. Keep both untouched rows and updated neighbors.
+    for (row, first) in [(1i32, 20i32), (2, 30), (1, 40)] {
+        let input = Array::vector((first..first + 6).collect()).unwrap();
+        let ((index, values, previous), finish) = binder.bind(&Array::scalar(row).unwrap(), &input, &cache).unwrap();
+        cache = finish(definition.interpret(vec![index, values, previous], 1).unwrap()).unwrap();
+        let offset = row as usize * 6;
+        expected[offset..offset + 6].copy_from_slice(&input.elements::<i32>().unwrap());
+        assert_eq!(cache.elements::<i32>().unwrap(), expected);
+    }
+}
+
+#[test]
+fn test_kernel_specialize_mismatches() {
+    let input = Array::vector(vec![1.0f32, 3.0]).unwrap();
+    let scalar = Array::scalar(1.0f32).unwrap();
+    assert_eq!(copy::specialize(&scalar.r#type()).map(|_| ()), copy(&scalar).map(|_| ()));
+
+    let (_, binder) = copy::specialize(&input.r#type()).unwrap();
+    let host = input.r#type().into_owned().with_memory(Memory::Host { pinned: true });
+    let tiled = input.r#type().into_owned().with_layout(Layout::Tiled(TiledLayout::new(vec![0], vec![])));
+    for changed in [
+        scalar,
+        Array::vector(vec![1.0f32]).unwrap(),
+        Array::vector(vec![1i32, 3]).unwrap(),
+        Array::from_elements(host, &[1.0f32, 3.0]).unwrap(),
+        Array::from_elements(tiled, &[1.0f32, 3.0]).unwrap(),
+    ] {
+        assert_eq!(
+            binder.bind(&changed).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "kernel argument `x` has type `{}` but the specialization requires `f32[2]`",
+                changed.r#type(),
+            ))))
+        );
+    }
+    let (x, finish) = binder.bind(&input).unwrap();
+    assert_eq!(finish(vec![x]), Ok(input));
+}
+
+#[test]
+fn test_kernel_specialize_placement() {
+    let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+    let sharding = Sharding::replicated(mesh, 1).with_varying_manual_axes(["x"]).unwrap();
+    let placed = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding).unwrap();
+    let input = Array::from_elements(placed.clone(), &[1.0f32, 3.0]).unwrap();
+    let unplaced = Array::vector(vec![1.0f32, 3.0]).unwrap();
+    let (definition, binder) = copy::specialize(&placed).unwrap();
+    assert_eq!(definition.operation().input_types(), vec![unplaced.r#type().into_owned().into()]);
+    assert_eq!(
+        binder.bind(&unplaced).map(|_| ()),
+        Err(ProgramError::Type(TypeError::invalid(format!(
+            "kernel argument `x` has type `f32[2]` but the specialization requires `{placed}`",
+        ))))
+    );
+    let (x, finish) = binder.bind(&input).unwrap();
+    let (_, pending) = binder.bind(&input).unwrap();
+    assert_eq!(finish(vec![x]), Ok(input));
+    assert_eq!(
+        pending(vec![unplaced]),
+        Err(ProgramError::Type(TypeError::invalid("kernel callback result type does not match the kernel signature"))),
+    );
 }
 
 #[test]
@@ -148,8 +390,16 @@ fn test_kernel_prepare_external_value() {
     let input = Array::vector(vec![1.0f32, 3.0]).unwrap();
     let (_, x, finish) = copy::prepare(&External(input.clone())).unwrap();
     assert_eq!(finish(vec![x]).unwrap().0, input);
+
+    // The same specialization works across value types with the same placed signature.
+    let (_, binder) = copy::specialize(&input.r#type()).unwrap();
+    let (x, check_array) = binder.bind(&input).unwrap();
+    let (y, check_external) = binder.bind(&External(input.clone())).unwrap();
+    assert_eq!(check_external(vec![y]).unwrap().0, input);
+    assert_eq!(check_array(vec![x]), Ok(input));
 }
 
+#[allow(clippy::too_many_arguments)]
 #[test]
 fn test_kernel_prepare_large_tuple() {
     // The result tuple exceeds the arity of Rust's standard tuple trait implementations.

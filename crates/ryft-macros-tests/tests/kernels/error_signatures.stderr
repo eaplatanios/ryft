@@ -1,4 +1,4 @@
-error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `inline`, `inline_helpers(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)
+error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `inline`, `inline_helpers(...)`, `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)
  --> tests/kernels/error_signatures.rs:3:34
   |
 3 | #[kernel(crate = "ryft_kernels", schedule = [1])]
@@ -147,3 +147,91 @@ error: kernel generic parameters cannot shadow kernel parameters or grid axes
    |
 92 | fn generic_grid_axis<const i: usize>(#[output(data_type = I32, shape = [i])] output: &mut Array) {}
    |                            ^
+
+error: kernel `batch` requires at least one argument
+  --> tests/kernels/error_signatures.rs:94:34
+   |
+94 | #[kernel(crate = "ryft_kernels", batch())]
+   |                                  ^^^^^
+
+error: duplicate ryft attribute `batch`
+  --> tests/kernels/error_signatures.rs:97:44
+   |
+97 | #[kernel(crate = "ryft_kernels", batch(x), batch(x))]
+   |                                            ^^^^^
+
+error: unknown kernel batch argument
+   --> tests/kernels/error_signatures.rs:100:40
+    |
+100 | #[kernel(crate = "ryft_kernels", batch(unknown))]
+    |                                        ^^^^^^^
+
+error: duplicate kernel batch argument
+   --> tests/kernels/error_signatures.rs:103:43
+    |
+103 | #[kernel(crate = "ryft_kernels", batch(x, r#x))]
+    |                                           ^^^
+
+error: kernel `batch` only accepts `input` and `prefetch`
+   --> tests/kernels/error_signatures.rs:110:40
+    |
+110 | #[kernel(crate = "ryft_kernels", batch(output))]
+    |                                        ^^^^^^
+
+error: kernel `batch` only accepts `input` and `prefetch`
+   --> tests/kernels/error_signatures.rs:113:40
+    |
+113 | #[kernel(crate = "ryft_kernels", batch(state))]
+    |                                        ^^^^^
+
+error: inline kernel functions cannot declare `batch`
+   --> tests/kernels/error_signatures.rs:116:42
+    |
+116 | #[kernel(crate = "ryft_kernels", inline, batch(x))]
+    |                                          ^^^^^
+
+error: kernel `batch` requires a portable kernel without `extension` or symbolic grid axes
+   --> tests/kernels/error_signatures.rs:121:34
+    |
+121 | #[kernel(crate = "ryft_kernels", batch(x), extension = Operation)]
+    |                                  ^^^^^
+
+error: kernel `batch` requires a portable kernel without `extension` or symbolic grid axes
+   --> tests/kernels/error_signatures.rs:128:60
+    |
+128 | #[kernel(crate = "ryft_kernels", grid(i = symbolic(rows)), batch(x))]
+    |                                                            ^^^^^
+
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+   --> tests/kernels/error_signatures.rs:141:20
+    |
+141 |     let _ = binder.pack_into(&mut []);
+    |                    ^^^^^^^^^--------- argument #2 of type `&ryft_core::Array` is missing
+    |
+note: method defined here
+   --> tests/kernels/error_signatures.rs:135:1
+    |
+135 | #[kernel(crate = "ryft_kernels", batch(x))]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: this error originates in the attribute macro `kernel` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: provide the argument
+    |
+141 |     let _ = binder.pack_into(&mut [], /* &Array */);
+    |                                     ++++++++++++++
+
+error[E0308]: mismatched types
+   --> tests/kernels/error_signatures.rs:142:29
+    |
+142 |     let _ = binder.try_pack(buffers, x);
+    |                    -------- ^^^^^^^ types differ in mutability
+    |                    |
+    |                    arguments to this method are incorrect
+    |
+    = note: expected mutable reference `&mut KernelInputBuffers`
+                       found reference `&KernelInputBuffers`
+note: method defined here
+   --> tests/kernels/error_signatures.rs:135:1
+    |
+135 | #[kernel(crate = "ryft_kernels", batch(x))]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: this error originates in the attribute macro `kernel` (in Nightly builds, run with -Z macro-backtrace for more info)

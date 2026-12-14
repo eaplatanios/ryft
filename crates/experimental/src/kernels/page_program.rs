@@ -6,8 +6,8 @@ use ryft_core::{
     ArrayIrType, ArrayType, BroadcastLike, CompilationTracer, Concatenate, DataType, DomainTracingContext, Mul,
     ProgramError, Typed, ValueProjection, ZeroLike,
 };
-use ryft_kernels::{KernelDefinition, KernelInputBatch, KernelSchedule};
-use ryft_xla::{KernelStagingContext, Operation, Session, Value as XlaValue};
+use ryft_kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelSchedule};
+use ryft_xla::{Operation, Session, Value as XlaValue};
 
 use super::cache;
 use super::execution::{DeviceRunner, Program};
@@ -67,10 +67,10 @@ fn stage_pools(
     let queries = queries.mul(&weights.broadcast_like(&queries, &[1])?)?;
     inputs.extend([key, value, rows, offsets].map(|field| field.into_value()));
     let context = inputs[0].context();
-    let mut outputs = context.stage_kernel(append, &inputs)?;
+    let mut outputs = context.call_kernel(append, &inputs)?;
     let decode_inputs =
         [queries.into_value(), outputs[0].clone(), outputs[1].clone(), table.into_value(), lengths.into_value()];
-    outputs.extend(context.stage_kernel(decode, &decode_inputs)?);
+    outputs.extend(context.call_kernel(decode, &decode_inputs)?);
     Ok(outputs)
 }
 
@@ -111,7 +111,7 @@ fn stage_pages(
     for (definition, pages) in definitions.iter().zip(pages) {
         let mut arguments = pages.to_vec();
         arguments.extend_from_slice(&shared);
-        let mut results = pages[0].context().stage_kernel(definition, &arguments)?;
+        let mut results = pages[0].context().call_kernel(definition, &arguments)?;
         rows.push(ValueProjection::<ArrayType>::into_projected(results.pop().unwrap())?);
         outputs.extend(results);
     }

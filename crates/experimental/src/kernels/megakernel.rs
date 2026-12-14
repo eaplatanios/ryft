@@ -6,11 +6,9 @@ use std::env;
 
 use pretty_assertions::assert_eq;
 use ryft_core::{Operation, TypeIdentityRenaming, Typed};
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_kernels::KernelSchedule;
 use ryft_kernels::{Grid, GridExecution, KernelCallOperation, KernelDefinition};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_xla::KernelStagingContext;
+use ryft_kernels::{KernelCallContext, KernelSchedule};
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
@@ -112,9 +110,9 @@ pub(super) fn compile(runner: &DeviceRunner, cases: &[Case; 3]) -> Vec<(&'static
         let program = runner
             .compile_program(case.name, case, Some(binding), |inputs| {
                 let context = inputs[0].context();
-                let outputs = context.stage_kernel(&case.definition, &inputs)?;
+                let outputs = context.call_kernel(&case.definition, &inputs)?;
                 match &case.merge {
-                    Some(merge) => context.stage_kernel(merge, &outputs),
+                    Some(merge) => context.call_kernel(merge, &outputs),
                     None => Ok(outputs),
                 }
             })

@@ -15,9 +15,10 @@ use pretty_assertions::assert_eq;
 use ryft::bf16;
 use ryft_core::{Array, ArrayIrType, ArrayType, BroadcastLike, Mul, Tolerance, Typed, ValueProjection};
 use ryft_kernels::{
-    KernelCatalog, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest, KernelSchedule, KernelVariant,
+    KernelCallContext, KernelCatalog, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest,
+    KernelSchedule, KernelVariant,
 };
-use ryft_xla::{Array as DeviceArray, KernelExecutionFacts, KernelStagingContext, Value};
+use ryft_xla::{Array as DeviceArray, KernelExecutionFacts, Value};
 use serde_json::{Value as Json, json};
 
 use self::Action::{Cancel, Idle, Prefill, Reject, Stream};
@@ -323,10 +324,10 @@ pub(super) fn compile(runner: &DeviceRunner, sample: &Sample, direct: bool) -> P
                 return cache::ordinary(inputs);
             }
             let context = inputs[0].context();
-            let mut outputs = context.stage_kernel(&append, &inputs[..6])?;
+            let mut outputs = context.call_kernel(&append, &inputs[..6])?;
             let decode_inputs =
                 [inputs[6].clone(), outputs[0].clone(), outputs[1].clone(), inputs[7].clone(), inputs[8].clone()];
-            outputs.extend(context.stage_kernel(&decode, &decode_inputs)?);
+            outputs.extend(context.call_kernel(&decode, &decode_inputs)?);
             Ok(outputs)
         })
         .unwrap()

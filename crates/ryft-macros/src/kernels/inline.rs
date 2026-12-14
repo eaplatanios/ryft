@@ -22,6 +22,10 @@ impl KernelParser {
             self.add_error(requirement, "inline kernel functions cannot declare `requires`");
         }
 
+        if let Some((path, _)) = self.batch.take() {
+            self.add_error(path, "inline kernel functions cannot declare `batch`");
+        }
+
         if signature.inputs.is_empty() {
             self.add_error(&signature.ident, "inline kernel functions require at least one `&Array` input");
         }

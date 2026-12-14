@@ -9,7 +9,7 @@
 //! runtime and PTX 9.0. These target names are checked against actual device facts rather than silently normalized.
 //!
 //! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier. Stage kernels that use GPU
-//! extensions with [`ryft_xla::KernelStagingContext::stage_kernel`] and compile them with a binding created by
+//! extensions with [`ryft_kernels::KernelCallContext::call_kernel`] and compile them with a binding created by
 //! [`ryft_xla::KernelCompilerBinding::new_with_extensions`] for that family.
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};

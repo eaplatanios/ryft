@@ -148,12 +148,12 @@ mod tests {
             ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
             StagedFunction,
         };
-        use ryft_kernels::KernelSchedule;
+        use ryft_kernels::{KernelCallContext, KernelSchedule};
         use ryft_macros::kernel;
         use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
         use ryft_xla::{
-            Array, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext, Platform,
-            RuntimeExtensions, Session, Type, Value,
+            Array, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
+            Value,
         };
 
         use crate::kernels::{Compiler, Options as TritonOptions, Target};
@@ -230,7 +230,7 @@ mod tests {
                 .unwrap();
                 let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
                     |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                        Ok(inputs[0].context().stage_kernel(&definition, &inputs)?)
+                        Ok(inputs[0].context().call_kernel(&definition, &inputs)?)
                     },
                     vec![],
                     vec![Type::Array(r#type.clone())],

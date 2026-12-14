@@ -16,8 +16,8 @@ use ryft_core::{
     Array, ArrayIrType, ArrayType, CompilationTracer, DataType, DomainTracingContext, Mul, ParameterProjection,
     ProgramError, Typed,
 };
-use ryft_kernels::{KernelDefinition, KernelSchedule};
-use ryft_xla::{Array as XlaArray, KernelStagingContext, Session, Value as XlaValue};
+use ryft_kernels::{KernelCallContext, KernelDefinition, KernelSchedule};
+use ryft_xla::{Array as XlaArray, Session, Value as XlaValue};
 
 use super::attention_xla;
 use super::cache::{self, STEPS, Step, TABLE};
@@ -89,7 +89,7 @@ impl Region {
         check_count!("input", inputs, 10, ProgramError);
         let context = inputs[0].context();
         let mut pools = if self == Self::Mosaic {
-            context.stage_kernel(append, &inputs[..6])?
+            context.call_kernel(append, &inputs[..6])?
         } else {
             cache::ordinary_append(&inputs[..6])?
         };
@@ -98,7 +98,7 @@ impl Region {
         let mut output = if self == Self::Xla {
             attention_xla::decode(attention)?
         } else {
-            context.stage_kernel(decode, &attention)?
+            context.call_kernel(decode, &attention)?
         };
         output.push(inputs[9].clone());
         let output = output.project_parameters::<ArrayType>()?;

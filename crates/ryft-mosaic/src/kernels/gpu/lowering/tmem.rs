@@ -844,16 +844,16 @@ mod tests {
         MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext,
         Tracer as CoreTracer, bf16, f16,
     };
-    #[cfg(feature = "xla")]
-    use ryft_kernels::KernelExtension;
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
         KernelSchedule,
     };
+    #[cfg(feature = "xla")]
+    use ryft_kernels::{KernelCallContext, KernelExtension};
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, OperationResultRef, Value, WalkOrder, WalkResult};
     #[cfg(feature = "xla")]
-    use ryft_xla::{Constant, KernelStagingContext, Operation as XlaOperation, Tracer};
+    use ryft_xla::{Constant, Operation as XlaOperation, Tracer};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, with_tmem_accumulator};
     use crate::kernels::gpu::lowering::module;
@@ -1250,7 +1250,7 @@ mod tests {
         )
         .unwrap();
         let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
-            |inputs: Vec<Tracer>| inputs[0].context().stage_kernel(&definition, &inputs),
+            |inputs: Vec<Tracer>| inputs[0].context().call_kernel(&definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap();

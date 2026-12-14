@@ -198,8 +198,7 @@ mod device {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Array, Typed};
-    use ryft_kernels::KernelSchedule;
-    use ryft_xla::KernelStagingContext;
+    use ryft_kernels::{KernelCallContext, KernelSchedule};
 
     use super::super::attention_xla;
     use super::super::execution::{Backend, DeviceRunner, Program, run};
@@ -236,9 +235,9 @@ mod device {
                 .compile_inputs(case.name, inputs.clone(), Some(binding), None, |mut inputs| {
                     let weights = inputs.pop().unwrap();
                     let context = inputs[0].context();
-                    let mut outputs = context.stage_kernel(&case.definition, &inputs)?;
+                    let mut outputs = context.call_kernel(&case.definition, &inputs)?;
                     if let Some(merge) = &case.merge {
-                        outputs = context.stage_kernel(merge, &outputs)?;
+                        outputs = context.call_kernel(merge, &outputs)?;
                     }
                     outputs.push(weights);
                     attention_xla::project(outputs)
@@ -253,8 +252,8 @@ mod device {
         let program = runner
             .compile_inputs("projected", inputs, Some(binding), None, |inputs| {
                 let context = inputs[0].context();
-                let partials = context.stage_kernel(&projected, &inputs)?;
-                context.stage_kernel(&merge, &partials)
+                let partials = context.call_kernel(&projected, &inputs)?;
+                context.call_kernel(&merge, &partials)
             })
             .unwrap();
         programs.push(Candidate { name: "projected", program, launches: 2 });

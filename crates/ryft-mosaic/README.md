@@ -113,9 +113,10 @@ order. Both helpers trace inside conditionals and loops. The [GPU target checks]
 the entry region.
 
 The extension attribute generates only the definition. Call `verify()` and choose a compatible compiler explicitly.
-For XLA, import `ryft_xla::KernelStagingContext` and call `context.stage_kernel(&definition, &inputs)` with a
-compiler binding created by `KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative
-rules or a pure fallback separately. Use the portable kernel form when a generated callable is needed.
+For XLA, import `ryft_kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
+`context.call_projected_kernel(&definition, &inputs)` for projected arrays. Create a compiler binding with
+`KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
+separately. Use the portable kernel form when a generated callable is needed.
 
 ### Reusing Tensor Memory
 

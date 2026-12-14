@@ -53,6 +53,8 @@ mod projections;
 mod qualification;
 mod queue;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod readback;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod replay;
 mod sweep;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
@@ -1236,15 +1238,16 @@ mod gpu {
     use ryft_core::{
         AddOperation, ArrayIrOperation, ArrayIrValue, ArrayOperation, Device, DeviceMesh, DimensionBounds,
         DimensionFromScalarOperation, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, ProgramError,
-        ProjectedValue, Typed,
     };
-    use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule};
+    use ryft_kernels::{
+        KernelCallContext, KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule,
+    };
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target};
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
-        KernelCompilerBinding, KernelExtension, KernelStagingContext, Session, compile,
+        KernelCompilerBinding, KernelExtension, Session, compile,
     };
     use sha2::{Digest, Sha256};
 
@@ -1343,19 +1346,7 @@ mod gpu {
         let session = Session::builder().client(client).build()?;
         let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
             |inputs: Vec<ArrayCompilationTracer>| {
-                let values = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                values[0]
-                    .context()
-                    .stage_kernel(definition, &values)
-                    .unwrap()
-                    .into_iter()
-                    .map(|value| {
-                        let ArrayIrType::Array(r#type) = value.r#type().into_owned() else {
-                            panic!("kernel output must be an array");
-                        };
-                        ProjectedValue::new(value, r#type)
-                    })
-                    .collect()
+                inputs[0].value().context().call_projected_kernel(definition, &inputs).unwrap()
             },
             input_types.clone(),
             &session,
@@ -1944,18 +1935,18 @@ mod cutile {
         CompilationCacheDomain, CompilationTracer, ConstantOperation, ConvertElementTypeOperation, Device, DeviceMesh,
         DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DotOperation,
         LogicalMesh, LogisticOperation, MaxOperation, MeshAxis, MeshAxisType, MinOperation, PowOperation,
-        ProjectedValue, ReduceOperation, ReductionKind, ShardMapOptions, Sharding, ShardingDimension,
+        ReduceOperation, ReductionKind, ShardMapOptions, Sharding, ShardingDimension,
         StagedFunction as CoreStagedFunction, Typed, bf16, f8e4m3fn, f8e5m2, f16, shard_map,
     };
     use ryft_cuda::kernels::cutile::{CompiledKernel, Compiler, Options as CuTileOptions, Target};
     use ryft_cuda::xla::CuTileCustomCallAdapter;
     use ryft_kernels::{
-        BoundaryPolicy, GridAxis, KernelCompilationError, KernelCompiler, KernelSchedule, MappingExpression,
-        MaskedLoadOperation, ParameterWindow,
+        BoundaryPolicy, GridAxis, KernelCallContext, KernelCompilationError, KernelCompiler, KernelSchedule,
+        MappingExpression, MaskedLoadOperation, ParameterWindow,
     };
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
-        KernelCompilerBinding, KernelStagingContext, Session, Value, compile,
+        KernelCompilerBinding, Session, Value, compile,
     };
     use sha2::{Digest, Sha256};
 
@@ -2063,7 +2054,7 @@ mod cutile {
         let producer = unsafe { kernel_session(client) }?;
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(inputs[0].context().stage_kernel(&case.definition, &inputs)?)
+                Ok(inputs[0].context().call_kernel(&case.definition, &inputs)?)
             },
             vec![],
             case.definition.operation().input_types(),
@@ -2304,12 +2295,8 @@ mod cutile {
                                     },
                                 )
                                 .unwrap();
-                                let value = local.into_value();
-                                let output = value.context().stage_kernel(&definition, &[value.clone()])?.remove(0);
-                                let ArrayIrType::Array(output_type) = output.r#type().into_owned() else {
-                                    unreachable!("kernel results are arrays");
-                                };
-                                Ok(ProjectedValue::new(output, output_type))
+                                let context = local.value().context();
+                                Ok(context.call_projected_kernel(&definition, std::slice::from_ref(&local))?.remove(0))
                             },
                             input,
                             logical_mesh.clone(),
@@ -2846,10 +2833,10 @@ mod tuning {
         ArrayIrType, CompilationTracer, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
         StagedFunction as CoreStagedFunction,
     };
-    use ryft_kernels::{KernelCompiler, KernelSchedule};
+    use ryft_kernels::{KernelCallContext, KernelCompiler, KernelSchedule};
     use ryft_xla::{
-        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter,
-        KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget, Session, SessionKernelTuningRunner, Value,
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter, KernelTarget,
+        KernelTuner, KernelTuningBudget, Session, SessionKernelTuningRunner, Value,
     };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -2924,7 +2911,7 @@ mod tuning {
         let binding = KernelCompilerBinding::new(compiler, target, options, winning_schedule, adapter, 1024).unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(inputs[0].context().stage_kernel(&case.definition, &inputs)?)
+                Ok(inputs[0].context().call_kernel(&case.definition, &inputs)?)
             },
             vec![],
             case.definition.operation().input_types(),
@@ -3330,14 +3317,14 @@ mod triton {
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelSchedule};
     use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
     use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
     use ryft_triton::xla::TritonCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, FromPjrt, KernelCallError, KernelCompilerBinding,
-        KernelCustomCallAdapter, KernelStagingContext, Session, Value,
+        KernelCustomCallAdapter, Session, Value,
     };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -3456,9 +3443,7 @@ mod triton {
         // capture.
         let producer = unsafe { kernel_session(client) }.unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-            |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(inputs[0].context().stage_kernel(definition, &inputs)?)
-            },
+            |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(inputs[0].context().call_kernel(definition, &inputs)?),
             vec![],
             definition.operation().input_types(),
             CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),

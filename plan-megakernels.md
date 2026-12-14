@@ -888,8 +888,120 @@ the ordinary, direct and mixed policies issued 546, 117 and 447 kernels per 39 s
 All explicit kernel choices matched the catalog. However, each direct call added two 131,072-byte
 device copies to preserve both input pools. Across the nine trials, 98.23–99.82% of each profiled
 window had no traced GPU kernels, transfers or fills. Those intervals include host and profiler overhead.
-The setup misses the idle and copy budgets. Measure batched metadata uploads and ownership of touched
-pages before extending the fused region.
+The setup misses the idle and copy budgets. These measurements motivate the following comparison.
+
+#### Batched inputs and independent pages
+
+The [page comparison](crates/experimental/src/kernels/pages.rs) repeats the same trace on the Spark.
+The three adapters each run three policies in forward and reverse order, with a fresh process per order.
+Repeat on cores `5-9,15-19` to check sensitivity to host scheduling. A fifth process collects the
+[CUDA trace](crates/experimental/tools/megakernel_pages.py) with graph capture disabled. The timed build
+uses source manifest `8b183c11db759594d75eaf9f05b781a0b695d6180d9ed4398a1f8183f927dc97`.
+See [reproduction instructions](crates/experimental/README.md#batching-inputs-and-replacing-pages).
+
+- **Direct** retains seven blocking uploads and both whole-pool kernels.
+- **Batched** uses [`KernelInputBatch`](crates/ryft-kernels/src/inputs.rs) to upload the same seven
+  arrays in one 24,656-byte vector, unpacked during staged execution. The kernels and pools stay the same.
+- **Paged** uses [`#[kernel(batch(key, value, queries, lengths))]`](crates/experimental/src/kernels/page_kernel.rs)
+  to pack 24,592 bytes. The host resolves page numbers and selects one of three warmed row masks.
+  A [`KernelPagePool`](crates/ryft-kernels/src/pages.rs) supplies one immutable prefix pair and one
+  replaceable tail pair per active row. A fused append and attention kernel returns complete private
+  tails. This changes both ownership and device work. It measures the combined effect.
+
+Each measured trial follows a separate validation pass. All 1,620 validation attention results across
+the five processes had zero observed error. Cache bytes, including poison and stale lanes, matched
+exactly. Shared, inactive and rolled back pages retained their addresses and generations. New tails
+were disjoint from the previous live pages. Cancellation drained the call without reading the output.
+Each policy starts from the same state and carries the cost of both weight replacements inside the trace.
+A separate confirmation after tightening the staging and result checks passed on all three adapters with
+324 further exact attention comparisons. Its observations are excluded from the timing ranges below.
+
+| Policy  | H2D calls | H2D bytes | Whole-pool copies | D2D bytes  | GPU launches | Scratch bytes |
+|---------|----------:|----------:|------------------:|-----------:|-------------:|--------------:|
+| Direct  |       275 |   961,712 |                78 | 10,223,616 |          117 |        16,640 |
+| Batched |        41 |   961,712 |                78 | 10,865,712 |          117 |        16,912 |
+| Paged   |        41 |   959,216 |                 0 |    639,600 |          144 |  8,464–16,912 |
+
+Counts per 39 steps agreed across adapters. H2D includes two 64-byte weight uploads. All policies read
+back 589,824 bytes in 36 transfers. The remaining paged D2D copies were 16 and 16,384 bytes per step,
+reducing explicit device copy volume by 93.7% relative to Direct.
+The paged path launched 66 explicit row kernels and 78 other kernels. The whole-pool paths launched 78
+explicit kernels and 39 others. Copy counts cover explicit CUDA operations only. The profiler still saw
+no kernel, transfer or fill during 97.99–99.90% of the windows, including host and profiler overhead.
+
+| Policy  | Unrestricted trace ms | Restricted trace ms | Restricted step p50 ms | Restricted step p95 ms |
+|---------|----------------------:|--------------------:|-----------------------:|-----------------------:|
+| Direct  |          34.67–508.27 |       255.28–354.93 |              6.54–8.90 |            10.16–12.75 |
+| Batched |         136.64–158.77 |       111.36–140.37 |              2.80–3.39 |              4.23–5.83 |
+| Paged   |          96.11–208.56 |       115.40–128.44 |              2.91–3.27 |              4.49–5.59 |
+
+Ranges span six trials per policy and CPU setting. On the restricted cores, batching alone sped up
+the trace by 1.96–2.93× in matched comparisons. Median packing took 4.72–7.68 µs across both packed
+paths. Each beat Direct in 11 of 12 unprofiled comparisons. The exception was reverse Triton with
+unrestricted scheduling. Paged beat Batched in four of 12. Its three specializations cost 0.45–2.49 s
+through first completion in total. Prewarming every possible mask does not scale to large batches.
+
+Keep both features opt-in. Use private pages for isolation and bounded copy volume. The single synchronous
+stream still misses the idle budget.
+
+#### Asynchronous transfers and reusable host buffers
+
+The [transfer comparison](crates/experimental/README.md#reusing-host-buffers-for-asynchronous-transfers)
+keeps the paged kernels, cache ownership and traffic fixed. All three modes share one set of warmed
+executables per adapter. Each step waits for the preceding publication. The two weight uploads remain
+blocking and inside the measured interval.
+
+- **Paged** allocates a fresh packet and waits for upload, then for execution, then for readback.
+- **Upload** uses [`binder.try_pack`](crates/ryft-macros/src/kernels/mod.rs) with two 24,592-byte
+  [host buffers](crates/ryft-kernels/src/inputs.rs). PJRT retains a reference until it releases the
+  source. Dispatch consumes the pending array. When all slots are busy the binder returns `Ok(None)`.
+- **Readback** also uses [`KernelPageSubmission::then`](crates/ryft-kernels/src/pages.rs) to enqueue a
+  copy into one 16,384-byte vector. [`KernelReadback`](crates/ryft-kernels/src/readback.rs) returns the
+  same allocation on success. Both the producer and the copy must drain before reservations can be
+  released. An error from either prevents publication. Known cancellations skip readback entirely.
+
+The main Spark runs used source manifest `03c3e2a9bcb211fe26605e1de35343c7bbf3ff389b39e9d253755a2b310e4047`.
+They repeated both orders once without CPU restrictions and three times on cores `5-9,15-19`.
+The table shows medians across the 24 unprofiled trials per mode. Step percentiles are calculated
+within each trial. The upload and dispatch columns sum host intervals over 39 steps before taking
+the median. Dispatch includes submitting the queued readback where applicable.
+
+| Mode     | Trace ms | Step p50 ms | Step p95 ms | Upload ms | Dispatch ms | Faster than Paged |
+|----------|---------:|------------:|------------:|----------:|------------:|------------------:|
+| Paged    |   117.12 |        2.94 |        5.19 |     35.02 |        8.60 |                 — |
+| Upload   |   101.67 |        2.59 |        4.27 |      2.60 |       24.45 |          21 of 24 |
+| Readback |    87.22 |        2.17 |        3.84 |      2.49 |       23.69 |          24 of 24 |
+
+For the same adapter and process, the median speedup over Paged was 1.22× for Upload and 1.41× for
+Readback. Readback beat Upload in 22 of 24 trials. The median paired speedup over Paged was 1.35×
+on Triton, 1.55× on cuTile and 1.48× on Mosaic. Some of the host work shifted from upload to dispatch.
+Queued readback moved waiting for the copy from publication into the combined wait. Compare whole
+steps because individual host intervals change meaning. In validation, all 1,872 asynchronous packet
+uploads in these eight processes were pending when first queried.
+
+After adding cleanup for panicking event observers, the confirmation build used source manifest
+`48a0c6f587afeec8edb27d76abf2545a3e1932dd231e05358419777b4ebdb4f9`. Both orders ran again with and
+without CPU restrictions. Median trace times were 123.32 ms for Paged, 98.38 ms for Upload and
+88.66 ms for Readback. Readback beat Paged in 11 of 12 comparisons with a median paired speedup
+of 1.41×. Reverse Triton without CPU restrictions took 134.13 ms versus 119.85 ms for Paged.
+
+Across these two builds, including a separate forward profile of each, all 4,536 validation
+attention results had zero observed error. Cache bytes, host allocation reuse, generations, rollback
+and final state passed on all adapters. Both [CUDA traces](crates/experimental/tools/megakernel_pages.py)
+showed the same 144 launches, 41 uploads, 78 device copies and 36 readbacks per mode and adapter.
+The respective transfer volumes were 959,216, 639,600 and 589,824 bytes. No whole pool was copied.
+None of the 216 queued readbacks overlapped any running kernel. The profiler still saw no kernel,
+copy or fill in 78.46–99.73% of the windows, including host and profiler overhead.
+
+An earlier pilot with the event adapter in the fixture had much higher variability. Readback beat
+Paged in eight of 12 trials, with ratios from 0.33× to 4.51×. Keep the policies selectable. These
+comparisons include both the host storage change and a different PJRT submission path. They cannot
+isolate the benefit of buffer reuse alone or establish a serving throughput improvement.
+
+The idle budget remains open. Measure the cost of unpacking and assembling the dense output before
+expanding the fused region. For larger batches, test a fixed set of reusable row groups. To measure
+actual device overlap, queue work for independent, already arrived requests with disjoint writable
+pages. Keep backpressure and drain time inside the comparison.
 
 #### Replay by execution path
 
@@ -1133,6 +1245,12 @@ client transport, full policy lifecycles and external comparisons.
 - [x] Exercise mixed prefill and decode, changing arrivals and membership, speculative rollback, prefix
       reuse and turnover, streaming, cancellation, retries and publication. Pin old resources until completion.
       Count useful and discarded work, separate waiting from service time and check fairness and starvation.
+- [x] Compare [batched submission and independent page replacement](#batched-inputs-and-independent-pages)
+      with the same whole-pool kernels. Check input transfers, copy volumes, unchanged generations and
+      private outputs on all three GPU adapters.
+- [x] Compare [asynchronous transfers](#asynchronous-transfers-and-reusable-host-buffers) on the same
+      warmed programs with reusable host storage. Check ownership, backpressure, failure propagation,
+      exact output and measured overlap on all three adapters.
 - [ ] Meet the [full-checkpoint service criteria](plan-inference.md#18-benchmark-and-acceptance-strategy).
       Compare the same sessions and policy updates on the same hardware, including the external baselines.
       Measure delivery at the client and acknowledged complete groups and distinct actions at the learner.

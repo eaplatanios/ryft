@@ -10,10 +10,10 @@ use ryft_core::{
     CompilationCacheDomain, CompilationTracer, ExecutableFunction, Execution, ProgramError, StagedFunction,
 };
 use ryft_cuda::kernels::cutile;
-use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft_kernels::{KernelCallContext, KernelCompiler, KernelDefinition, KernelSchedule};
 use ryft_mosaic::kernels::gpu;
 use ryft_triton::kernels as triton;
-use ryft_xla::{KernelCustomCallAdapter, KernelStagingContext, KernelTarget, Session, Value};
+use ryft_xla::{KernelCustomCallAdapter, KernelTarget, Session, Value};
 
 use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -155,9 +155,9 @@ impl DeviceRunner {
     pub(super) fn compile(&self, case: &Case, binding: KernelCompilerBinding) -> Result<Program, ryft_xla::Error> {
         self.compile_program(case.name, case, Some(binding), |inputs| {
             let context = inputs[0].context();
-            let mut outputs = context.stage_kernel(&case.definition, &inputs)?;
+            let mut outputs = context.call_kernel(&case.definition, &inputs)?;
             if let Some(merge) = &case.merge {
-                outputs.extend(context.stage_kernel(merge, &outputs)?);
+                outputs.extend(context.call_kernel(merge, &outputs)?);
             }
             Ok(outputs)
         })
@@ -285,6 +285,14 @@ impl Program {
                 input
             })
             .collect()
+    }
+
+    /// Submits a single dense packet to this fixture's one device. PJRT keeps its own strong reference
+    /// to the bytes until its host transfer callback runs. The returned device array can still be pending.
+    pub(super) fn upload_packet(&self, packet: Arc<[u8]>, r#type: &ArrayType) -> XlaArray {
+        let [device] = self.mesh.devices() else { panic!("expected a single device") };
+        XlaArray::from_host_shards(&self.session, r#type.clone(), self.mesh.clone(), None, [(device.id(), packet)])
+            .unwrap()
     }
 
     /// Moves input handles into the call so that an unshared state buffer can be donated.

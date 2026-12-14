@@ -776,7 +776,7 @@ masking even when a target cannot admit it.
 | Mosaic GPU | [`ryft-mosaic`](crates/ryft-mosaic/README.md), its GPU target, `MosaicGpuCustomCallAdapter` and PJRT execution. Label the path experimental. | Require a compatible GPU and matching plugin. Keep compiler-specific extension operations on the dedicated page. |
 
 Follow the [staging API](crates/ryft-xla/src/kernels/staging.rs) used in the program being taught. A traced
-kernel call can use a session binding. The cuTile example demonstrates `context.stage_kernel`. Show the
+kernel call can use a session binding. The cuTile example demonstrates `context.call_kernel`. Show the
 appropriate `context.stage_kernel_with_*` method for custom derivatives or a pure fallback. A device comparison must
 verify that a fallback did not satisfy the test. Extend the lesson with
 [paged decode](crates/ryft/examples/paged_decode/main.rs).

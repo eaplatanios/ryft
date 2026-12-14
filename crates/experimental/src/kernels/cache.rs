@@ -14,10 +14,10 @@ use ryft_core::{
     ParameterProjection, ProgramError, Select, Slice, Transpose, Value, ValueProjection,
 };
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_kernels::KernelSchedule;
+use ryft_kernels::{KernelCallContext, KernelSchedule};
 use ryft_kernels::{KernelDefinition, KernelTransformError};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_xla::{Array as XlaArray, KernelStagingContext, Session, Value as XlaValue};
+use ryft_xla::{Array as XlaArray, Session, Value as XlaValue};
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
@@ -471,10 +471,10 @@ fn qualify(runner: &DeviceRunner) {
     let kernels = runner
         .compile_inputs("cache_kernels", types, Some(binding), donation, |inputs| {
             let context = inputs[0].context();
-            let mut outputs = context.stage_kernel(&append, &inputs[..6])?;
+            let mut outputs = context.call_kernel(&append, &inputs[..6])?;
             let decode_inputs =
                 [inputs[6].clone(), outputs[0].clone(), outputs[1].clone(), inputs[7].clone(), inputs[8].clone()];
-            outputs.extend(context.stage_kernel(&decode, &decode_inputs)?);
+            outputs.extend(context.call_kernel(&decode, &decode_inputs)?);
             Ok(outputs)
         })
         .unwrap();
