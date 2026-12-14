@@ -38,9 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `VerifiedKernel` and `KernelCompiler` now require `Extension: KernelExtension`, matching the bound on
-  `KernelDefinition::verify`. The default remains `NoKernelExtension`. Generic code that only inspects a
-  `KernelDefinition` can still use `Extension: Operation<Type = ArrayIrType>`.
+- `KernelOperation`, `KernelDefinition`, `VerifiedKernel` and `KernelCompiler` now require `Extension: KernelExtension`.
+  The same bound applies to the destination family of `with_extension` and `map_extension`. Portable kernels continue to
+  use `NoKernelExtension` by default.
+- `RegionRefKernelValidationExtension::validate_kernel_body` now accepts only regions of `KernelOperation`s. Swap
+  recognition is internal to `KernelOperation`. Validation requires each portable or masked swap to have exactly one
+  output of the selected view's type. Use `RegionRef::reference_view_analysis` to check reference lifetimes and access
+  paths in other programs.
 - Moved `Target`, `Options`, `Error` and `configuration_key` to `KernelCompilerConfiguration`. Implement this
   supertrait once per compiler and import it to call either key method on a concrete compiler.
   `KernelCompiler<Extension>` retains `Output`, `report`, `admit` and `compile` for each supported extension.

@@ -520,17 +520,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 /// target and options before artifact lookup or compilation. No hardware capability is implied.
 ///
 /// Verification uses [`KernelExtension::memory_semantics`] to check when extension operations read or write memory.
-/// Generic code can inspect a [`KernelDefinition`] with the [`Operation`](ryft_core::Operation) bound alone.
-///
-/// ```
-/// # use ryft_core::{ArrayIrType, Operation};
-/// # use ryft_kernels::{KernelCallOperation, KernelDefinition};
-/// fn signature<E: Operation<Type = ArrayIrType>>(definition: &KernelDefinition<E>) -> &KernelCallOperation {
-///     definition.operation()
-/// }
-/// ```
-///
-/// A caller that accepts a verified kernel must require [`KernelExtension`] even if it only borrows the proof.
+/// A verified kernel retains the [`KernelExtension`] bound of the definition it borrows. An
+/// [`Operation`](ryft_core::Operation) bound alone is insufficient even for callers that only inspect the proof.
 ///
 /// ```compile_fail,E0277
 /// # use ryft_core::{ArrayIrType, Operation};

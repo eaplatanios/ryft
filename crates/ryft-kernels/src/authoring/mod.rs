@@ -109,9 +109,7 @@ where
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> KernelCallOperationFamily<ArrayIrValue<Array>>
-    for KernelOperation<Extension>
-{
+impl<Extension: KernelExtension> KernelCallOperationFamily<ArrayIrValue<Array>> for KernelOperation<Extension> {
     #[inline]
     fn stage_kernel_call(
         definition: &KernelDefinition,
@@ -2510,6 +2508,7 @@ mod tests {
     use crate::grids::GridError;
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME};
     use crate::memory::WAIT_OPERATION_NAME;
+    use crate::operations::tests::TestExtension;
 
     use super::MappingExpression::{Constant, GridCoordinate, Prefetch};
     use super::*;
@@ -2927,7 +2926,7 @@ mod tests {
         assert_eq!(body.to_string(), expected);
 
         // Converting the portable body to another operation family preserves its full signature and writes.
-        let (operation, body) = KernelOperation::<ArrayIrOperation<Array>>::stage_kernel_call(&definition).unwrap();
+        let (operation, body) = KernelOperation::<TestExtension>::stage_kernel_call(&definition).unwrap();
         assert_eq!(operation, KernelOperation::Call(definition.operation().clone()));
         assert_eq!(body.to_string(), expected);
     }
@@ -4211,7 +4210,7 @@ mod tests {
     #[test]
     fn test_kernel_reference_target_bindings_extended_family() {
         // Stage accesses through a nested view in a family that also admits extension operations.
-        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation<ArrayIrOperation<Array>>>::trace(
+        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
                 let dynamic_row = ReferenceView::new(inputs[0].clone())?.dynamic_index(0, &inputs[1])?;

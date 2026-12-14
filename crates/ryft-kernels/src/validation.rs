@@ -19,11 +19,15 @@
 //!     written them. Initialization analysis verifies that each such read follows a definite write.
 //!   - A read-write input contains its entering value and publishes its final value.
 //!
-//! A [`ReferenceSwapOperation`](ryft_core::ReferenceSwapOperation) replaces the selected value of a reference and
-//! returns its previous value. If no instruction in the region uses that result and the region does not return it,
-//! the swap can omit the read and lower to a [`store`](KernelSwapLowering::Store). Otherwise, it must read the previous
-//! value and lower to an [`exchange`](KernelSwapLowering::Exchange). [`KernelReferenceSummary::swap_lowering`] records
-//! this decision for each swap, including swaps of local references.
+//! [`KernelOperation`] recognizes [`ReferenceSwapOperation`](ryft_core::ReferenceSwapOperation) and
+//! [`MaskedSwapOperation`](crate::MaskedSwapOperation) as swaps. Each swap returns the previous value of the selected
+//! view as its only output. Both operations declare a single read-write access at input `0`. Validation checks the
+//! instruction's output count and type because sealing a region does not repeat operation type inference.
+//! If the region neither uses nor returns the previous value, the swap can omit the read and lower to a
+//! [`store`](KernelSwapLowering::Store). Otherwise, it must read the previous value and lower to an
+//! [`exchange`](KernelSwapLowering::Exchange).
+//! [`KernelReferenceSummary::swap_lowering`] records this decision for each swap, including swaps of local references.
+//! An extension keeps its declared accesses even when it returns an unused value.
 //!
 //! A kernel body can neither capture references from outside its inputs nor return a reference. The generic reference
 //! analysis also prevents consumption of entering references. A nested call can bind captures explicitly through its
@@ -57,7 +61,6 @@
 //!   - The [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization)
 //!     also verifies completion protocols, output coverage and race freedom for a concrete
 //!     [`KernelCallOperation`](crate::KernelCallOperation).
-//!   - [`KernelReferenceOperation`] identifies the old value output of swaps in an operation family.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,15 +71,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrType, ArrayReferenceAnalysis, ArrayReferenceTransformPath, AtomId, Effects, InstructionId,
+    ArrayIrType, ArrayReferenceAnalysis, ArrayReferenceTransformPath, AtomId, InstructionId, Operation,
     ReferenceAccessMode, ReferenceAnalysis, ReferenceAnalysisError, ReferenceMemberType, ReferenceRoot,
     ReferenceViewAnalysisError, RegionRef, RegionRole, Typed, Value, ValueId,
 };
 
-use crate::operations::KernelReferenceOperation;
+use crate::operations::{KernelExtension, KernelOperation};
 
 /// Failure to validate a kernel body against its [`KernelBoundaryContract`]. [`Self::Analysis`] wraps errors from
-/// reference analysis, view validation, and kernel checks on reference uses and swap declarations. Boxing
+/// reference analysis, view validation, and kernel checks on reference uses and swap outputs. Boxing
 /// [`ReferenceViewAnalysisError`] keeps this error and the errors that embed it compact.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelValidationError {
@@ -184,8 +187,8 @@ impl KernelBoundaryContract {
     }
 }
 
-/// Lowering of one [`ReferenceSwapOperation`](ryft_core::ReferenceSwapOperation) or other swap inside a kernel body,
-/// chosen by the liveness of its old value result.
+/// Lowering of a [`ReferenceSwapOperation`](ryft_core::ReferenceSwapOperation) or
+/// [`MaskedSwapOperation`](crate::MaskedSwapOperation) according to whether the kernel uses the previous value.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KernelSwapLowering {
     /// The old value result is provably dead, so the swap is a plain store that never reads the reference.
@@ -306,16 +309,17 @@ impl KernelReferenceSummary {
     }
 }
 
-/// Validates the reference accesses of a [`RegionRef`] against a [`KernelBoundaryContract`] for any
-/// [`KernelReferenceOperation`] family.
+/// Checks reference accesses in a kernel body against a [`KernelBoundaryContract`]. The [`RegionRef`] must contain
+/// [`KernelOperation`]s, including any operations supplied by the selected [`KernelExtension`]. For ordinary programs,
+/// use [`RegionRef::reference_view_analysis`] to check reference lifetimes and access paths.
 pub trait RegionRefKernelValidationExtension {
     /// Validates this region as a kernel body against the given [`KernelBoundaryContract`] and returns its
     /// [`KernelReferenceSummary`].
     ///
     /// The region's cached [`ArrayReferenceAnalysis`] first checks roots, lifetimes, and access paths with no captures
-    /// at the kernel boundary. Validation then checks swap declarations and uses of consumed references in the active
-    /// computation regions, visiting shared regions once. It classifies swaps using the instructions and outputs of
-    /// their own region. Dormant rule regions contribute no uses.
+    /// at the kernel boundary. Validation then checks swap outputs and uses of consumed references in the active
+    /// computation regions, visiting shared regions once. It classifies swaps using the instructions and outputs
+    /// of their own region. Dormant rule regions contribute no uses.
     ///
     /// Next, the contract must declare an access for every reference input and only those inputs. The body may return
     /// ordinary values but no references. Finally, reads are the only accesses permitted on read-only inputs. Both
@@ -334,8 +338,8 @@ pub trait RegionRefKernelValidationExtension {
     ) -> Result<KernelReferenceSummary, KernelValidationError>;
 }
 
-impl<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation> RegionRefKernelValidationExtension
-    for RegionRef<'_, V, O>
+impl<V: Value<Type = ArrayIrType>, Extension: KernelExtension> RegionRefKernelValidationExtension
+    for RegionRef<'_, V, KernelOperation<Extension>>
 {
     fn validate_kernel_body(
         self,
@@ -388,11 +392,11 @@ impl<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation> RegionRefKernelV
     }
 }
 
-/// Checks swap declarations and reference uses that have no access effect (e.g., a window mask). Returns the
+/// Checks swap outputs and reference uses that have no access effect (e.g., a window mask). Returns the
 /// [`KernelSwapLowering`] of every swap in the active computation regions. The generic analysis already checks
 /// the lifetimes of declared accesses and resolves all reference atoms to roots.
-fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation>(
-    region: RegionRef<'_, V, O>,
+fn validate_reference_uses<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
+    region: RegionRef<'_, V, KernelOperation<Extension>>,
     analysis: &ArrayReferenceAnalysis,
 ) -> Result<BTreeMap<InstructionId, KernelSwapLowering>, KernelValidationError> {
     let generic = analysis.analysis();
@@ -412,9 +416,8 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOpera
         for (index, instruction) in current.instructions().iter().enumerate() {
             let id = InstructionId::new(region_id, index);
             let operation = instruction.operation();
-            let effects = operation.effects();
-            if let Some(output_index) = operation.swap_output_index() {
-                let output = validate_swap_output(current, id, &effects, output_index, analysis)?;
+            if operation.is_swap() {
+                let output = validate_swap_output(current, id, analysis)?;
 
                 // Compute use information once, and only for regions containing a swap. Every instruction input
                 // counts as a use, even when the consuming instruction's own outputs are dead.
@@ -451,7 +454,7 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOpera
                 }
             }
 
-            for (input_index, mode) in effects.reference_accesses() {
+            for (input_index, mode) in operation.effects().reference_accesses() {
                 if !mode.is_consuming() {
                     continue;
                 }
@@ -489,22 +492,16 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOpera
     Ok(swap_lowerings)
 }
 
-/// Returns the old value atom after checking that the swap's access and output agree with the selected view.
-fn validate_swap_output<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation>(
-    region: RegionRef<'_, V, O>,
+/// Returns the atom holding the previous value of the selected view. Both swaps recognized by
+/// [`KernelOperation::is_swap`] read and write input `0`. Check the instruction's actual output against that view
+/// because [`Program::map_operations`](ryft_core::Program::map_operations) preserves the original output atoms.
+fn validate_swap_output<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
+    region: RegionRef<'_, V, KernelOperation<Extension>>,
     id: InstructionId,
-    effects: &Effects,
-    output_index: usize,
     analysis: &ArrayReferenceAnalysis,
 ) -> Result<AtomId, KernelValidationError> {
     let instruction = &region.instructions()[id.index()];
-    let message = if !effects.reference_accesses().eq([(0, ReferenceAccessMode::ReadWrite)]) {
-        format!(
-            "swap output {} requires a single `{}` reference access at input 0",
-            output_index,
-            ReferenceAccessMode::ReadWrite,
-        )
-    } else if let Some(&output) = instruction.outputs().get(output_index) {
+    let message = if let [output] = instruction.outputs() {
         // The view analysis has checked the reference input and its path. For a read-write access it also rejects
         // dynamic indices that would introduce additional manual variation, so the path determines the exact type.
         let input_type = region.atoms()[instruction.inputs()[0].index()].r#type();
@@ -512,15 +509,11 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, O: KernelReferenceOperatio
         let expected = path.output_type(input_type.referent().unwrap()).unwrap();
         let actual = region.atoms()[output.index()].r#type();
         if actual.as_referent() == Some(&expected) {
-            return Ok(output);
+            return Ok(*output);
         }
-        format!("swap output {output_index} has type `{actual}` but the selected reference value has type `{expected}`")
+        format!("swap output has type `{actual}` but the selected reference value has type `{expected}`")
     } else {
-        format!(
-            "swap output {} is out of range for an application with {} outputs",
-            output_index,
-            instruction.outputs().len(),
-        )
+        format!("swap requires exactly one output but has {}", instruction.outputs().len())
     };
     Err(ReferenceViewAnalysisError::Analysis(ReferenceAnalysisError::InvalidReferenceDeclaration {
         operation: instruction.operation().name(),
@@ -532,8 +525,8 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, O: KernelReferenceOperatio
 
 /// Locates the first direct access that violates a read-only declaration. Only the error path needs the binding
 /// graph because the cached analysis already summarizes transitive modes for each input.
-fn disallowed_access<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation>(
-    region: RegionRef<'_, V, O>,
+fn disallowed_access<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
+    region: RegionRef<'_, V, KernelOperation<Extension>>,
     analysis: &ReferenceAnalysis,
     parameters: &[Option<KernelParameterSummary>],
 ) -> KernelValidationError {
@@ -589,199 +582,43 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArraySliceAxis,
-        ArrayType, CallOperation, CaptureReference, ConditionOperation, DataType, EffectClasses, InputRegionProvenance,
-        NothingSavable, Operation, Placeholder, Program, ProgramBuilder, ProgramError, REFERENCE_FREEZE_OPERATION_NAME,
-        REFERENCE_SWAP_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceAccessDescriptor,
-        ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceEffect,
-        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource,
-        ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, RegionId, RegionInterface, RegionSlot,
-        RematerializeOperation, ResidualPolicyReference, ScanOperation, TypeError, WhileOperation,
+        Array, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType,
+        CallOperation, CaptureReference, ConditionOperation, DataType, EffectClasses, Effects, InputRegionProvenance,
+        Instruction, NothingSavable, Placeholder, Program, ProgramBuilder, ProgramError,
+        REFERENCE_FREEZE_OPERATION_NAME, REFERENCE_SWAP_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
+        ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceAddUpdateOperation,
+        ReferenceAtomicAddUpdateOperation, ReferenceEffect, ReferenceFreezeOperation, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceSource, ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation,
+        RegionId, RegionInterface, RegionSlot, RematerializeOperation, ResidualPolicyReference, ScanOperation,
+        TypeError, WhileOperation,
     };
 
     use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::Grid;
-    use crate::memory::{ScratchOperation, WINDOW_MASK_OPERATION_NAME, WindowMaskOperation};
-    use crate::operations::KernelOperation;
+    use crate::memory::{
+        MASKED_SWAP_OPERATION_NAME, MaskedSwapOperation, ScratchOperation, WINDOW_MASK_OPERATION_NAME,
+        WindowMaskOperation,
+    };
+    use crate::operations::NoKernelExtension;
+    use crate::operations::tests::ForwardingExtension;
 
     use super::*;
 
     /// Concrete core values for portable kernel validation fixtures.
     type TestValue = ArrayIrValue<Array>;
 
-    /// Existing array IR operation family, including references and attached regions.
-    type TestOperation = ArrayIrOperation<Array>;
-
-    /// Core builder used by portable kernel validation fixtures.
-    type TestBuilder = ProgramBuilder<TestValue, TestOperation>;
+    /// Builder for portable kernel bodies.
+    type TestBuilder = ProgramBuilder<TestValue, KernelOperation>;
 
     /// A flat body with one value per input and output, including bodies with explicit reference captures.
-    type TestProgram<V = TestValue, O = TestOperation> = Program<V, O, Vec<V>, Vec<V>>;
-
-    /// Returns a scalar and a vector. Only the vector can hold the previous value of the swapped reference.
-    /// Two reference inputs let tests vary the declared accesses while keeping the access layout valid.
-    #[derive(Clone, Debug)]
-    struct TestSwap {
-        /// Accesses that the generic reference analysis sees.
-        effects: Effects,
-
-        /// Index of the output that the operation identifies as the previous value.
-        output_index: usize,
-    }
-
-    impl TestSwap {
-        /// Name used to identify the operation in validation errors.
-        const NAME: &str = "test_swap";
-    }
-
-    impl Operation for TestSwap {
-        type Type = ArrayIrType;
-
-        fn name(&self) -> &'static str {
-            Self::NAME
-        }
-
-        fn infer_output_types(
-            &self,
-            input_types: &[ArrayIrType],
-            region_interfaces: &[RegionInterface<ArrayIrType>],
-        ) -> Result<Vec<ArrayIrType>, TypeError> {
-            let _ = (input_types, region_interfaces);
-            Ok(vec![array_type([]), array_type([2])])
-        }
-
-        fn effects(&self) -> Cow<'_, Effects> {
-            Cow::Borrowed(&self.effects)
-        }
-    }
-
-    impl ReferenceAccessOperation for TestSwap {
-        type Transform = ArrayReferenceTransform;
-
-        fn base_input_count(&self) -> usize {
-            2
-        }
-
-        fn reference_access_descriptor(
-            &self,
-            input_index: usize,
-        ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
-            self.effects
-                .reference_accesses()
-                .any(|(index, _)| index == input_index)
-                .then(|| ReferenceAccessDescriptor::new(&[], 2..2))
-        }
-
-        fn with_reference_access_transforms(
-            &self,
-            input_index: usize,
-            transforms: Vec<ArrayReferenceTransform>,
-        ) -> Result<Self, ProgramError> {
-            let _ = transforms;
-            Err(ProgramError::MalformedProgram(format!("unsupported transform at {input_index}")))
-        }
-    }
-
-    impl KernelReferenceOperation for TestSwap {
-        fn swap_output_index(&self) -> Option<usize> {
-            Some(self.output_index)
-        }
-    }
-
-    /// Models a single instruction that ends the lifetime of one reference and inspects another without
-    /// declaring a memory access for the inspection.
-    #[derive(Clone, Debug)]
-    enum ConsumeAndInspectOperation {
-        /// Creates a fresh reference that the current region may consume.
-        Allocate,
-
-        /// Consumes the reference at `consuming_index` and inspects the other input.
-        ConsumeAt {
-            /// Position of the consuming input in a pair of references.
-            consuming_index: usize,
-        },
-    }
-
-    impl ConsumeAndInspectOperation {
-        /// Name of the local allocation in lifetime diagnostics.
-        const ALLOCATE_NAME: &str = "allocate_local";
-
-        /// Name of the instruction that inspects and consumes references.
-        const CONSUME_NAME: &str = "consume_and_inspect";
-    }
-
-    impl Operation for ConsumeAndInspectOperation {
-        type Type = ArrayIrType;
-
-        fn name(&self) -> &'static str {
-            match self {
-                Self::Allocate => Self::ALLOCATE_NAME,
-                Self::ConsumeAt { .. } => Self::CONSUME_NAME,
-            }
-        }
-
-        fn infer_output_types(
-            &self,
-            input_types: &[ArrayIrType],
-            region_interfaces: &[RegionInterface<ArrayIrType>],
-        ) -> Result<Vec<ArrayIrType>, TypeError> {
-            let _ = (input_types, region_interfaces);
-            match self {
-                Self::Allocate => Ok(vec![reference_type([])]),
-                Self::ConsumeAt { .. } => Ok(vec![]),
-            }
-        }
-
-        fn effects(&self) -> Cow<'_, Effects> {
-            let effect = match self {
-                Self::Allocate => ReferenceEffect::Allocate { output_index: 0 },
-                Self::ConsumeAt { consuming_index } => {
-                    ReferenceEffect::Access { input_index: *consuming_index, mode: ReferenceAccessMode::Consume }
-                }
-            };
-            Cow::Owned(Effects::new(EffectClasses::NONE, vec![effect]).unwrap())
-        }
-    }
-
-    impl ReferenceAccessOperation for ConsumeAndInspectOperation {
-        type Transform = ArrayReferenceTransform;
-
-        fn base_input_count(&self) -> usize {
-            match self {
-                Self::Allocate => 0,
-                Self::ConsumeAt { .. } => 2,
-            }
-        }
-
-        fn reference_access_descriptor(
-            &self,
-            input_index: usize,
-        ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
-            match self {
-                Self::Allocate => None,
-                Self::ConsumeAt { consuming_index } => {
-                    (input_index == *consuming_index).then(|| ReferenceAccessDescriptor::new(&[], 2..2))
-                }
-            }
-        }
-
-        fn with_reference_access_transforms(
-            &self,
-            input_index: usize,
-            transforms: Vec<ArrayReferenceTransform>,
-        ) -> Result<Self, ProgramError> {
-            let _ = transforms;
-            Err(ProgramError::MalformedProgram(format!("unsupported transform at {input_index}")))
-        }
-    }
-
-    impl KernelReferenceOperation for ConsumeAndInspectOperation {}
+    type TestProgram<V = TestValue, Extension = NoKernelExtension> =
+        Program<V, KernelOperation<Extension>, Vec<V>, Vec<V>>;
 
     /// Seals a flat body with one placeholder for each input and each output.
-    fn build<V: Value<Type = ArrayIrType>, O: Operation<Type = ArrayIrType>>(
-        builder: ProgramBuilder<V, O>,
+    fn build<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
+        builder: ProgramBuilder<V, KernelOperation<Extension>>,
         outputs: Vec<AtomId>,
-    ) -> TestProgram<V, O> {
+    ) -> TestProgram<V, Extension> {
         let inputs = vec![Placeholder; builder.input_ids().len()];
         let results = vec![Placeholder; outputs.len()];
         builder.build(outputs, inputs, results).unwrap()
@@ -857,21 +694,6 @@ mod tests {
     fn accepted_summary() -> KernelReferenceSummary {
         let (program, contract) = accepted_body();
         program.entry_region_ref().validate_kernel_body(&contract).unwrap()
-    }
-
-    /// Selects one of two outputs as the declared old value of a vector swap. Only the vector output is live.
-    fn validate_swap(
-        effects: Vec<ReferenceEffect>,
-        output_index: usize,
-    ) -> Result<KernelReferenceSummary, KernelValidationError> {
-        let mut builder = ProgramBuilder::<TestValue, TestSwap>::new();
-        let first = builder.add_input(reference_type([2]));
-        let second = builder.add_input(reference_type([2]));
-        let swap = TestSwap { effects: Effects::new(EffectClasses::NONE, effects).unwrap(), output_index };
-        let vector = builder.add_instruction(swap, vec![], vec![first, second], None).unwrap()[1];
-        let body = build(builder, vec![vector]);
-        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite); 2]);
-        body.entry_region_ref().validate_kernel_body(&contract)
     }
 
     #[test]
@@ -1315,62 +1137,105 @@ mod tests {
     }
 
     #[test]
-    fn test_region_ref_validate_kernel_body_nonzero_swap_output() {
-        let access = ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::ReadWrite };
-        let summary = validate_swap(vec![access], 1).unwrap();
-        assert_eq!(summary.swap_lowering(instruction_id(0, 0)), Some(KernelSwapLowering::Exchange));
-    }
-
-    #[test]
-    fn test_region_ref_validate_kernel_body_rejects_invalid_swap_accesses() {
-        let swap = ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::ReadWrite };
-        let other = ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::ReadWrite };
-        let write = ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Write };
-        let read = ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Read };
-        for effects in [vec![], vec![other], vec![write], vec![write, other], vec![swap, read]] {
-            assert_eq!(
-                validate_swap(effects, 1),
-                Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
-                    ReferenceAnalysisError::InvalidReferenceDeclaration {
-                        operation: TestSwap::NAME,
-                        instruction: instruction_id(0, 0),
-                        message: "swap output 1 requires a single `read/write` reference access at input 0".to_owned(),
-                    },
-                ))),
-            );
-        }
-    }
-
-    #[test]
-    fn test_region_ref_validate_kernel_body_rejects_out_of_bounds_swap_output_index() {
-        let access = ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::ReadWrite };
+    fn test_region_ref_validate_kernel_body_rejects_missing_swap_output() {
+        // Mapping a write to a swap preserves the write's empty output list, even after the new program seals.
+        let mut builder = TestBuilder::new();
+        let reference = builder.add_input(reference_type([]));
+        let value = builder.add_input(array_type([]));
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![reference, value], None)
+            .unwrap();
+        let write = build(builder, vec![]);
+        let swap: TestProgram = write.map_operations(|_| Ok(ReferenceSwapOperation::new().into())).unwrap();
+        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None]);
         assert_eq!(
-            validate_swap(vec![access], 2),
+            swap.entry_region_ref().validate_kernel_body(&contract),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
                 ReferenceAnalysisError::InvalidReferenceDeclaration {
-                    operation: TestSwap::NAME,
+                    operation: REFERENCE_SWAP_OPERATION_NAME,
                     instruction: instruction_id(0, 0),
-                    message: "swap output 2 is out of range for an application with 2 outputs".to_owned(),
+                    message: "swap requires exactly one output but has 0".to_owned(),
                 },
             ))),
         );
     }
 
     #[test]
-    fn test_region_ref_validate_kernel_body_rejects_mismatched_swap_output_type() {
-        // A dead scalar result cannot be the previous value of the vector. Treating it as a store would drop a read.
-        let access = ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::ReadWrite };
+    fn test_region_ref_validate_kernel_body_rejects_extra_swap_output() {
+        // Both outputs have the selected type, but only one atom can hold the previous value.
+        let mut builder = TestBuilder::new();
+        let reference = builder.add_input(reference_type([]));
+        let value = builder.add_input(array_type([]));
+        let first = builder.add_variable(array_type([]));
+        let second = builder.add_variable(array_type([]));
+        builder.add_instruction_unchecked(Instruction::new(
+            ReferenceSwapOperation::new().into(),
+            vec![reference, value],
+            vec![first, second],
+            vec![],
+        ));
+        let body = build(builder, vec![]);
+        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None]);
         assert_eq!(
-            validate_swap(vec![access], 0),
+            body.entry_region_ref().validate_kernel_body(&contract),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
                 ReferenceAnalysisError::InvalidReferenceDeclaration {
-                    operation: TestSwap::NAME,
+                    operation: REFERENCE_SWAP_OPERATION_NAME,
                     instruction: instruction_id(0, 0),
-                    message: "swap output 0 has type `f32[]` but the selected reference value has type `f32[2]`"
+                    message: "swap requires exactly one output but has 2".to_owned(),
+                },
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_body_rejects_mismatched_masked_swap_output() {
+        // The selected view is a scalar. Even an unused result cannot have the type of the full vector.
+        let mut builder = TestBuilder::new();
+        let reference = builder.add_input(reference_type([2]));
+        let value = builder.add_input(array_type([]));
+        let mask = builder.add_input(ArrayIrType::Array(ArrayType::scalar(DataType::Boolean)));
+        let output = builder.add_variable(array_type([2]));
+        let swap = MaskedSwapOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+            axis: 0,
+            index: ArrayReferenceTransformIndex::Static(0),
+        }]);
+        builder.add_instruction_unchecked(Instruction::new(
+            swap.into(),
+            vec![reference, value, mask, value],
+            vec![output],
+            vec![],
+        ));
+        let body = build(builder, vec![]);
+        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None, None]);
+        assert_eq!(
+            body.entry_region_ref().validate_kernel_body(&contract),
+            Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
+                ReferenceAnalysisError::InvalidReferenceDeclaration {
+                    operation: MASKED_SWAP_OPERATION_NAME,
+                    instruction: instruction_id(0, 0),
+                    message: "swap output has type `f32[2]` but the selected reference value has type `f32[]`"
                         .to_owned(),
                 },
             ))),
         );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_body_preserves_extension_accesses() {
+        // The same swap wrapped in an extension retains the read even when the previous value is unused.
+        let mut builder = ProgramBuilder::<TestValue, KernelOperation<ForwardingExtension>>::new();
+        let reference = builder.add_input(reference_type([]));
+        let value = builder.add_input(array_type([]));
+        let extension = ForwardingExtension::ArrayIr(ReferenceSwapOperation::new().into());
+        builder
+            .add_instruction(KernelOperation::Extension(extension), vec![], vec![reference, value], None)
+            .unwrap();
+        let body = build(builder, vec![]);
+        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None]);
+        let summary = body.entry_region_ref().validate_kernel_body(&contract).unwrap();
+        assert_eq!(summary.swap_lowering(instruction_id(0, 0)), None);
+        assert_eq!(summary.parameter(0).unwrap().modes(), &BTreeSet::from([ReferenceAccessMode::ReadWrite]));
     }
 
     #[test]
@@ -1435,7 +1300,7 @@ mod tests {
     fn test_region_ref_validate_kernel_body_rejects_unbound_reference_capture() {
         // A call can bind its own captures. The kernel boundary has no captures to supply this constant.
         let contract = KernelBoundaryContract::new(vec![]);
-        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestOperation>::new();
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, KernelOperation>::new();
         let captured = builder.add_constant(CaptureReference::new(0, reference_type([])));
         let snapshot = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![captured], None).unwrap()[0];
         let program = build(builder, vec![snapshot]);
@@ -1477,7 +1342,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_body_rejects_non_access_use_after_consume() {
         // `window_mask` inspects a reference without declaring a memory access. Its input must still be live.
-        let mut builder = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let mut builder = TestBuilder::new();
         let allocation = ScratchOperation::new(ArrayType::new_static(DataType::F32, [2]), 4).unwrap();
         let scratch = builder.add_instruction(allocation, vec![], vec![], None).unwrap()[0];
         builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap();
@@ -1499,8 +1364,8 @@ mod tests {
         );
 
         // Both conditions have an invalid branch. The error must identify the first condition's branch.
-        let empty_branch = build(ProgramBuilder::<TestValue, KernelOperation>::new(), vec![]);
-        let mut outer = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let empty_branch = build(TestBuilder::new(), vec![]);
+        let mut outer = TestBuilder::new();
         let first = outer.import_region(program.entry_region_ref());
         let second = outer.import_region(program.entry_region_ref());
         assert_ne!(first, second);
@@ -1526,12 +1391,12 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_body_rejects_forwarded_alias_after_consume() {
-        let mut branch = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let mut branch = TestBuilder::new();
         let input = branch.add_input(reference_type([2]));
         let identity = build(branch, vec![input]);
 
         // Both branches forward the original allocation. Freezing it invalidates the distinct result atom too.
-        let mut builder = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let mut builder = TestBuilder::new();
         let branch = builder.import_region(identity.entry_region_ref());
         let predicate = builder.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
         let initial = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![1.0f32, 2.0]).unwrap()));
@@ -1565,34 +1430,100 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_body_rejects_intra_instruction_consume_and_non_access_use() {
+        /// Ends the lifetime of one reference and inspects the other without declaring an access to it.
+        #[derive(Clone, Debug)]
+        struct ConsumeAndInspect {
+            /// Index of the input that the operation consumes.
+            consuming_index: usize,
+        }
+
+        impl ConsumeAndInspect {
+            /// Name of the instruction in lifetime diagnostics.
+            const NAME: &str = "consume_and_inspect";
+        }
+
+        impl Operation for ConsumeAndInspect {
+            type Type = ArrayIrType;
+
+            fn name(&self) -> &'static str {
+                Self::NAME
+            }
+
+            fn infer_output_types(
+                &self,
+                input_types: &[ArrayIrType],
+                region_interfaces: &[RegionInterface<ArrayIrType>],
+            ) -> Result<Vec<ArrayIrType>, TypeError> {
+                let _ = (input_types, region_interfaces);
+                Ok(vec![])
+            }
+
+            fn effects(&self) -> Cow<'_, Effects> {
+                let effect =
+                    ReferenceEffect::Access { input_index: self.consuming_index, mode: ReferenceAccessMode::Consume };
+                Cow::Owned(Effects::new(EffectClasses::NONE, vec![effect]).unwrap())
+            }
+        }
+
+        impl ReferenceAccessOperation for ConsumeAndInspect {
+            type Transform = ArrayReferenceTransform;
+
+            fn base_input_count(&self) -> usize {
+                2
+            }
+
+            fn reference_access_descriptor(
+                &self,
+                input_index: usize,
+            ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                (input_index == self.consuming_index).then(|| ReferenceAccessDescriptor::new(&[], 2..2))
+            }
+
+            fn with_reference_access_transforms(
+                &self,
+                input_index: usize,
+                transforms: Vec<ArrayReferenceTransform>,
+            ) -> Result<Self, ProgramError> {
+                let _ = transforms;
+                Err(ProgramError::MalformedProgram(format!("unsupported transform at {input_index}")))
+            }
+        }
+
+        impl KernelExtension for ConsumeAndInspect {}
+
         let contract = KernelBoundaryContract::new(vec![]);
-        let mut builder = ProgramBuilder::<TestValue, ConsumeAndInspectOperation>::new();
-        let first = builder.add_instruction(ConsumeAndInspectOperation::Allocate, vec![], vec![], None).unwrap()[0];
+        let mut builder = ProgramBuilder::<TestValue, KernelOperation<ConsumeAndInspect>>::new();
+        let allocate = ScratchOperation::new(ArrayType::scalar(DataType::F32), 4).unwrap();
+        let first = builder.add_instruction(allocate.clone(), vec![], vec![], None).unwrap()[0];
 
         // Input order gives no guarantee that the inspection happens before the consume.
         for consuming_index in [0, 1] {
             let mut same_root = builder.clone();
-            let operation = ConsumeAndInspectOperation::ConsumeAt { consuming_index };
-            same_root.add_instruction(operation, vec![], vec![first, first], None).unwrap();
+            let operation = ConsumeAndInspect { consuming_index };
+            same_root
+                .add_instruction(KernelOperation::Extension(operation), vec![], vec![first, first], None)
+                .unwrap();
             let program = build(same_root, vec![]);
             assert_eq!(
                 program.entry_region_ref().validate_kernel_body(&contract),
                 Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
                     ReferenceAnalysisError::UseAfterConsume {
-                        operation: ConsumeAndInspectOperation::CONSUME_NAME,
+                        operation: ConsumeAndInspect::NAME,
                         instruction: instruction_id(0, 1),
                         root: ReferenceRoot::Allocation { instruction: instruction_id(0, 0), output_index: 0 },
                         consumer: instruction_id(0, 1),
-                        consumer_operation: ConsumeAndInspectOperation::CONSUME_NAME,
+                        consumer_operation: ConsumeAndInspect::NAME,
                     },
                 ))),
             );
         }
 
         // Inspecting a different root in the same instruction is valid.
-        let second = builder.add_instruction(ConsumeAndInspectOperation::Allocate, vec![], vec![], None).unwrap()[0];
-        let operation = ConsumeAndInspectOperation::ConsumeAt { consuming_index: 0 };
-        builder.add_instruction(operation, vec![], vec![first, second], None).unwrap();
+        let second = builder.add_instruction(allocate, vec![], vec![], None).unwrap()[0];
+        let operation = ConsumeAndInspect { consuming_index: 0 };
+        builder
+            .add_instruction(KernelOperation::Extension(operation), vec![], vec![first, second], None)
+            .unwrap();
         let program = build(builder, vec![]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
         assert_eq!(summary.parameters(), &[]);
@@ -1659,7 +1590,7 @@ mod tests {
         let scalar = builder.add_input(array_type([]));
         let output = builder
             .add_instruction(
-                TestOperation::Condition(ConditionOperation::new()),
+                ConditionOperation::new(),
                 vec![true_branch, false_branch],
                 vec![predicate, reference, scalar],
                 None,
@@ -1716,7 +1647,7 @@ mod tests {
         let scalar = builder.add_input(array_type([]));
         let output = builder
             .add_instruction(
-                TestOperation::While(WhileOperation::new().with_iteration_bound(2).unwrap()),
+                WhileOperation::new().with_iteration_bound(2).unwrap(),
                 vec![condition_region, body_region],
                 vec![reference, scalar],
                 None,
@@ -1767,12 +1698,7 @@ mod tests {
         let reference = builder.add_input(reference_type([2]));
         let stacked = builder.add_input(array_type([2]));
         builder
-            .add_instruction(
-                TestOperation::Scan(ScanOperation::new(0, 2usize)),
-                vec![scan_region],
-                vec![reference, stacked],
-                None,
-            )
+            .add_instruction(ScanOperation::new(0, 2usize), vec![scan_region], vec![reference, stacked], None)
             .unwrap();
         let program = build(builder, vec![]);
 
@@ -1802,7 +1728,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_body_nested_call() {
         // The call binds the captured reference to its first input and returns its second reference to the caller.
-        let mut callee = ProgramBuilder::<CaptureReference<ArrayIrType>, TestOperation>::new();
+        let mut callee = ProgramBuilder::<CaptureReference<ArrayIrType>, KernelOperation>::new();
         callee.add_input(reference_type([]));
         let target = callee.add_input(reference_type([]));
         let captured = callee.add_constant(CaptureReference::new(0, reference_type([])));
@@ -1810,17 +1736,12 @@ mod tests {
         callee.add_instruction(ReferenceSwapOperation::new(), vec![], vec![target, loaded], None).unwrap();
         let callee = build(callee, vec![target, loaded]);
 
-        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestOperation>::new();
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, KernelOperation>::new();
         let callee_region = builder.import_region(callee.entry_region_ref());
         let source = builder.add_input(reference_type([]));
         let destination = builder.add_input(reference_type([]));
         let outputs = builder
-            .add_instruction(
-                TestOperation::Call(CallOperation::new(1)),
-                vec![callee_region],
-                vec![source, destination],
-                None,
-            )
+            .add_instruction(CallOperation::new(1), vec![callee_region], vec![source, destination], None)
             .unwrap()
             .to_vec();
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], outputs, None).unwrap();
@@ -1868,7 +1789,7 @@ mod tests {
         let scalar = builder.add_input(array_type([]));
         builder
             .add_instruction(
-                TestOperation::Rematerialize(RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable))),
+                RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable)),
                 vec![body_region],
                 vec![reference, scalar],
                 None,
@@ -1908,14 +1829,14 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut body = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let mut body = TestBuilder::new();
         let source = body.add_input(call.parameters()[0].body_type());
         let target = body.add_input(call.parameters()[1].body_type());
         let value = body.add_instruction(ReferenceReadOperation::new(), vec![], vec![source], None).unwrap()[0];
         body.add_instruction(ReferenceSwapOperation::new(), vec![], vec![target, value], None).unwrap();
         let body = build(body, vec![]);
 
-        let mut builder = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let mut builder = TestBuilder::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let reference = builder.add_input(reference_type([]));
         let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![reference], None).unwrap()[0];
@@ -1995,6 +1916,8 @@ mod tests {
             }
         }
 
+        impl KernelExtension for WithRule {}
+
         let mut primal = ProgramBuilder::<TestValue, KernelOperation<WithRule>>::new();
         let reference = primal.add_input(reference_type([2]));
         let value = primal.add_instruction(ReferenceReadOperation::new(), vec![], vec![reference], None).unwrap()[0];
@@ -2056,7 +1979,7 @@ mod tests {
             let right = level.add_input(reference_type([]));
             let predicate = level.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
             let shared = level.import_region(program.entry_region_ref());
-            let condition = TestOperation::Condition(ConditionOperation::new());
+            let condition = ConditionOperation::new();
             level
                 .add_instruction(condition.clone(), vec![shared, shared], vec![predicate, left, right], None)
                 .unwrap();

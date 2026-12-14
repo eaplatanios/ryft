@@ -141,7 +141,7 @@ use crate::mappings::BoundaryPolicy;
 use crate::memory::{KernelMemoryError, MaskedStoreOperation, WINDOW_MASK_OPERATION_NAME};
 use crate::operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    KernelReferenceOperation, is_completion_compatible,
+    is_completion_compatible,
 };
 use crate::scheduling::{KernelSchedulingError, validate_extension_replay_cost};
 use crate::validation::{KernelParameterAccess, KernelParameterSummary, KernelReferenceSummary, KernelSwapLowering};
@@ -993,9 +993,9 @@ where
     }
 }
 
-/// A kernel with its scalar prefetch inputs specialized and its original call signature checked once.
+/// A [`KernelDefinition`] with its scalar prefetch inputs specialized and its original call signature checked once.
 /// Interleavings share these inputs and output types. Each replay allocates fresh parameter roots.
-pub(crate) struct KernelInvocation<'o, Extension: Operation<Type = ArrayIrType>> {
+pub(crate) struct KernelInvocation<'o, Extension: KernelExtension> {
     /// Definition whose body and mappings take only ordinary inputs and grid coordinates.
     definition: Cow<'o, KernelDefinition<Extension>>,
 
@@ -1164,7 +1164,7 @@ struct KernelTraceState {
 /// body passes initialization qualification. Portable operations use their ordinary eager rules, and [`KernelDriver`]
 /// routes nested regions and operations bound by those rules through the same context.
 #[derive(Clone)]
-struct KernelContext<Extension: Operation<Type = ArrayIrType>> {
+struct KernelContext<Extension: KernelExtension> {
     /// Canonical eager arithmetic and reference semantics.
     eager: EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>,
 
@@ -1172,7 +1172,7 @@ struct KernelContext<Extension: Operation<Type = ArrayIrType>> {
     state: Rc<KernelContextState>,
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> KernelContext<Extension> {
+impl<Extension: KernelExtension> KernelContext<Extension> {
     /// Charges one bounded replay step before any instruction or region entry can perform effects, and fails with a
     /// [`KernelInterpretationError::StepLimit`] when the invocation has no steps left.
     fn charge_step(&self, operation: &'static str) -> Result<(), ProgramError> {
@@ -2518,7 +2518,7 @@ where
     }
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> KernelContext<Extension>
+impl<Extension: KernelExtension> KernelContext<Extension>
 where
     Self: Context<
             Type = ArrayIrType,
@@ -2638,7 +2638,7 @@ where
     }
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> Domain for KernelContext<Extension> {
+impl<Extension: KernelExtension> Domain for KernelContext<Extension> {
     type Type = ArrayIrType;
     type Value = ArrayIrValue<Array>;
     type Constant = ArrayIrValue<Array>;
@@ -2684,7 +2684,7 @@ where
         // inherit the enclosing body instruction identity.
         let instruction = self.state.instruction.take();
         let verified_regions = instruction.is_some() && matches!(regions, AttachedRegions::Replay(_));
-        let store = operation.swap_output_index().is_some()
+        let store = operation.is_swap()
             && instruction.and_then(|instruction| self.state.references.swap_lowering(instruction))
                 == Some(KernelSwapLowering::Store);
 
@@ -2977,7 +2977,7 @@ struct PendingCopy {
 
 /// Runs nested regions and operation bindings requested by eager interpretation rules in the same [`KernelContext`]
 /// as the enclosing instruction.
-struct KernelDriver<'r, Extension: Operation<Type = ArrayIrType>> {
+struct KernelDriver<'r, Extension: KernelExtension> {
     /// Context that enforces the kernel's replay limits and reference checks for this grid point.
     context: &'r KernelContext<Extension>,
 
@@ -2991,7 +2991,7 @@ struct KernelDriver<'r, Extension: Operation<Type = ArrayIrType>> {
     verified: bool,
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> RegionDriver<ArrayIrValue<Array>, KernelOperation<Extension>>
+impl<Extension: KernelExtension> RegionDriver<ArrayIrValue<Array>, KernelOperation<Extension>>
     for KernelDriver<'_, Extension>
 {
     #[inline]
@@ -4633,12 +4633,12 @@ mod tests {
     }
 
     /// Creates a standalone context with no active instruction or swap lowerings.
-    fn test_context<Extension: Operation<Type = ArrayIrType>>() -> TestContext<Extension> {
+    fn test_context<Extension: KernelExtension>() -> TestContext<Extension> {
         context_with_references(definition(false, false).references())
     }
 
     /// Uses the body's reference summary when a test replays instructions by their original identity.
-    fn context_with_references<Extension: Operation<Type = ArrayIrType>>(
+    fn context_with_references<Extension: KernelExtension>(
         references: &KernelReferenceSummary,
     ) -> TestContext<Extension> {
         TestContext {

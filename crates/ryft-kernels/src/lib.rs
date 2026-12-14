@@ -37,12 +37,14 @@
 //! operations of each program in one function. For direct control over the call and tracing context, construct a
 //! [`KernelCallOperation`] and pass it to [`KernelDefinition::trace`] with a closure over the body inputs. Both paths
 //! construct a [`KernelDefinition`] after checking the traced body against the declared parameter accesses with
-//! [`RegionRefKernelValidationExtension::validate_kernel_body`]. [`KernelDefinition::verify`] checks that the
-//! definition initializes every result completely, accesses only valid windows, and has no conflicting writes.
-//! It returns a [`VerifiedKernel`] that borrows the definition. Call [`VerifiedKernel::compile`] with a
-//! [`KernelCompiler`] to compile it. Compiler options never rewrite the definition, so different compilers can compile
-//! the same verified definition. For host execution, [`KernelDefinition::interpret`] performs the same verification
-//! before running the kernel.
+//! [`RegionRefKernelValidationExtension::validate_kernel_body`]. For each portable or masked swap, this check verifies
+//! that its only output has the type of the selected view. If the region neither uses nor returns the previous value,
+//! the swap can lower to a [`store`](KernelSwapLowering::Store). [`KernelDefinition::verify`] checks that the
+//! definition initializes every result completely, accesses only valid windows, and has no conflicting writes. It
+//! returns a [`VerifiedKernel`] that borrows the definition. Call [`VerifiedKernel::compile`] with a [`KernelCompiler`]
+//! to compile it. Compiler options never rewrite the definition, so different compilers can compile the same verified
+//! definition. For host execution, [`KernelDefinition::interpret`] performs the same verification before running the
+//! kernel.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
@@ -416,15 +418,17 @@
 //! Include [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this or other shared
 //! kernel analyses, such as [`VerifiedKernel::counted_loop`] and the [block mapping proofs](BlockMapping).
 //!
-//! A [`KernelExtension`] adds target-specific operations whose semantics a compiler owns.
-//! Select a family `E` with `#[kernel(extension = E)]` to generate only the definition module. A helper can then
-//! bind a [`KernelOperation::Extension`] in the trace. Verify the resulting `KernelDefinition<E>` and compile it
-//! with a compatible compiler. For `ryft-xla`, use [`KernelCallContext::call_kernel`] and select the compiler with
-//! `KernelCompilerBinding::new_with_extensions`. The ordinary [`KernelCall`] interface uses the portable family.
-//! Asynchronous producers, commits, and waits declare a [`KernelExtensionCompletionProtocol`] in their
-//! [`KernelExtensionMemorySemantics`]. For example, `ryft_mosaic::kernels::gpu::tmem_matmul` allocates tensor memory,
-//! waits for multiplication to complete and releases the allocation before returning a staged array. Use explicit
-//! tracing for custom protocols that span several computations.
+//! A [`KernelExtension`] adds target-specific operations whose semantics a compiler owns. The family `E` in
+//! [`KernelOperation<E>`](KernelOperation) must implement this trait and defaults to [`NoKernelExtension`]. An inline
+//! helper infers the caller's family unless `#[kernel(inline, extension = E)]` fixes it. Use `#[kernel(extension = E)]`
+//! on a kernel to generate only the definition module. A helper can then bind a [`KernelOperation::Extension`] in the
+//! trace. Verify the resulting [`KernelDefinition`] and compile it with a compatible compiler. For `ryft-xla`, use
+//! [`KernelCallContext::call_kernel`] and select the compiler with `KernelCompilerBinding::new_with_extensions`. The
+//! ordinary [`KernelCall`] interface uses the portable family. Asynchronous producers, commits, and waits declare a
+//! [`KernelExtensionCompletionProtocol`] in their [`KernelExtensionMemorySemantics`]. For example,
+//! `ryft_mosaic::kernels::gpu::tmem_matmul` allocates tensor memory, waits for multiplication to complete and releases
+//! the allocation before returning a staged array. Use explicit tracing for custom protocols that span several
+//! computations.
 //!
 //! # Qualification and Execution Bounds
 //!
@@ -539,7 +543,7 @@ pub use memory::{
 };
 pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    KernelOperationKey, KernelReferenceOperation, NoKernelExtension, SerializedKernelOperation,
+    KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};

@@ -921,13 +921,10 @@ impl KernelCallOperation {
     /// output atoms, and attached body before this call's own boundary is checked.
     /// [`RegionRefKernelValidationExtension::validate_kernel_body`] also rejects consumption of any body input,
     /// as required by [`Self::allows_reference_access_through_region_input`].
-    pub(crate) fn validate_body<Extension>(
+    pub(crate) fn validate_body<Extension: KernelExtension>(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    ) -> Result<KernelReferenceSummary, KernelError>
-    where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
-    {
+    ) -> Result<KernelReferenceSummary, KernelError> {
         // This structural restriction includes unselected branches and dormant transformation rules.
         if let Some((instruction, operation)) =
             region.instructions_in_closure().find_map(|(instruction_id, instruction)| {
@@ -1439,8 +1436,31 @@ where
 /// construct a new definition so reference validation cannot remain attached to changed semantics. Before execution,
 /// [`Self::verify`] checks initialization, output coverage, bounds, and parallel races. The body remains an ordinary
 /// Ryft program, with no compiler dependencies.
+///
+/// Each definition uses a [`KernelExtension`] family, defaulting to [`NoKernelExtension`] for portable kernels.
+/// This bound gives construction and verification a common contract for reference accesses and memory semantics.
+/// Construction checks the body against the call boundary. It leaves launch checks to [`Self::verify`].
+///
+/// ```rust
+/// # use ryft_kernels::{KernelCallOperation, KernelDefinition, KernelExtension};
+/// fn signature<E: KernelExtension>(definition: &KernelDefinition<E>) -> &KernelCallOperation {
+///     definition.operation()
+/// }
+/// ```
+///
+/// A generic function that only inspects the definition still needs the [`KernelExtension`] bound.
+/// Describing reference accesses alone is insufficient.
+///
+/// ```compile_fail,E0277
+/// # use ryft_core::{ArrayIrType, ArrayReferenceTransform, ReferenceAccessOperation};
+/// # use ryft_kernels::KernelDefinition;
+/// fn inspect<E>(definition: &KernelDefinition<E>)
+/// where
+///     E: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
+/// {}
+/// ```
 #[derive(Clone, Debug)]
-pub struct KernelDefinition<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
+pub struct KernelDefinition<Extension: KernelExtension = NoKernelExtension> {
     /// Full logical call metadata.
     operation: KernelCallOperation,
 
@@ -1451,7 +1471,7 @@ pub struct KernelDefinition<Extension: Operation<Type = ArrayIrType> = NoKernelE
     references: KernelReferenceSummary,
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
+impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates
     /// the result and its call interface before retaining either. Simplification removes dead work, which is every
     /// instruction that has no observable consequence and whose results nothing uses, and it keeps observable effects
@@ -1470,10 +1490,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     pub fn new(
         operation: KernelCallOperation,
         body: FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
-    ) -> Result<Self, KernelError>
-    where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
-    {
+    ) -> Result<Self, KernelError> {
         Self::from_simplified_body(operation, body.into_simplified()?)
     }
 
@@ -1482,10 +1499,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     fn from_simplified_body(
         operation: KernelCallOperation,
         body: FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
-    ) -> Result<Self, KernelError>
-    where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
-    {
+    ) -> Result<Self, KernelError> {
         let references = operation.validate_body(body.entry_region_ref())?;
         Ok(Self { operation, body, references })
     }
@@ -1506,7 +1520,6 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     #[inline]
     pub fn trace<F>(operation: KernelCallOperation, function: F) -> Result<Self, KernelError>
     where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
         F: FnOnce((Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>)) -> Result<(), ProgramError>,
     {
         Self::trace_with_prefetch(operation, |(references, coordinates, _)| function((references, coordinates)))
@@ -1522,7 +1535,6 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     /// traced body fails validation.
     pub fn trace_with_prefetch<F>(operation: KernelCallOperation, function: F) -> Result<Self, KernelError>
     where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
         F: FnOnce(
             (Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>),
         ) -> Result<(), ProgramError>,
@@ -1565,10 +1577,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     ///
     /// Returns [`KernelError::Type`] when `index` is not a parameter of the call and [`KernelError::Validation`]
     /// when the body violates `access` (e.g., when it writes a parameter that becomes read-only).
-    pub fn with_parameter_access(&self, index: usize, access: KernelParameterAccess) -> Result<Self, KernelError>
-    where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
-    {
+    pub fn with_parameter_access(&self, index: usize, access: KernelParameterAccess) -> Result<Self, KernelError> {
         let mut operation = self.operation.clone();
         let parameter = operation
             .parameters
@@ -1623,10 +1632,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     ///
     /// Returns the errors of [`KernelCallOperation::specialize_grid`] and the body validation errors of [`Self::new`].
     #[inline]
-    pub fn specialize_grid(&self, extents: &[usize]) -> Result<Self, KernelError>
-    where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
-    {
+    pub fn specialize_grid(&self, extents: &[usize]) -> Result<Self, KernelError> {
         Self::from_simplified_body(self.operation.specialize_grid(extents)?, self.body.clone())
     }
 
@@ -1639,10 +1645,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     ///
     /// Returns the errors of [`KernelCallOperation::specialize_prefetch`], [`KernelError::Program`] when splicing the
     /// body fails, and the errors of [`Self::new`].
-    pub fn specialize_prefetch(&self, values: &[Array]) -> Result<Self, KernelError>
-    where
-        Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
-    {
+    pub fn specialize_prefetch(&self, values: &[Array]) -> Result<Self, KernelError> {
         let operation = self.operation.specialize_prefetch(values)?;
         let input_types = self.body.input_types();
         let remaining = input_types.len() - values.len();
@@ -1677,12 +1680,11 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
 ///
 /// Returns the errors of [`KernelDefinition::trace_with_prefetch`] and propagates failures of boundary pruning.
 #[doc(hidden)]
-pub fn trace_kernel<Extension, F>(
+pub fn trace_kernel<Extension: KernelExtension, F>(
     operation: KernelCallOperation,
     function: F,
 ) -> Result<KernelDefinition<Extension>, KernelError>
 where
-    Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
     F: FnOnce(
         (Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>),
     ) -> Result<(), ProgramError>,

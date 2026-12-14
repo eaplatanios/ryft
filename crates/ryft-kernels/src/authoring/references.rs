@@ -20,14 +20,13 @@
 
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformPath, ArraySliceAxis, ArrayType,
-    DataType, Operation, ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceAtomicAddUpdate,
-    ReferenceMemberType, ReferenceRead, ReferenceSwap, ReferenceView, ReferenceWrite, StagingContext, Tracer,
-    TypeError, Typed,
+    DataType, ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceAtomicAddUpdate, ReferenceMemberType,
+    ReferenceRead, ReferenceSwap, ReferenceView, ReferenceWrite, StagingContext, Tracer, TypeError, Typed,
 };
 
 use crate::initialization::slice_axes_overlap;
 use crate::mappings::BoundaryPolicy;
-use crate::operations::KernelOperation;
+use crate::operations::{KernelExtension, KernelOperation};
 
 use super::{
     KernelContextExtension, KernelFill, KernelReferenceTarget, StaticReference, kernel_input, kernel_output,
@@ -228,7 +227,7 @@ impl<'o, C: StagingContext<Type = ArrayIrType>> KernelReference<'o, C> {
 impl<C, Extension> KernelRead<ArrayTracer<C>> for KernelReference<'_, C>
 where
     C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
-    Extension: Operation<Type = ArrayIrType>,
+    Extension: KernelExtension,
 {
     #[inline]
     fn load(&self) -> Result<ArrayTracer<C>, ProgramError> {
@@ -270,7 +269,7 @@ where
 impl<C, Extension> KernelWrite<ArrayTracer<C>> for KernelReference<'_, C>
 where
     C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
-    Extension: Operation<Type = ArrayIrType>,
+    Extension: KernelExtension,
 {
     #[inline]
     fn store(&mut self, value: &ArrayTracer<C>) -> Result<(), ProgramError> {

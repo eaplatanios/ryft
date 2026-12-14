@@ -606,14 +606,21 @@ Mosaic GPU reported 3,104 bytes of shared memory for each schedule even though t
 The 4,096-byte budget permits both compilations. A budget of zero rejects them. The two schedules keep the kernel
 semantic key. If you change `WIDTH` from 256 to 128, the grid grows from four programs to eight, changing that key.
 
-Generic code that accepts a [`VerifiedKernel`][compiler] or selects a [`KernelCompiler`][compiler] for an extension
-`E` must require `E: KernelExtension`. Verification uses that contract to check when extension operations read or
-write memory. Portable kernels use `NoKernelExtension` by default.
+Generic code that accepts a [`KernelOperation`][operations], [`KernelDefinition`][calls], [`VerifiedKernel`][compiler]
+or [`KernelCompiler`][compiler] for a family `E` must require `E: KernelExtension`. Portable kernels use
+`NoKernelExtension` by default. Use `with_extension` to carry a portable operation into another family and
+`map_extension` to convert an extension payload between families. Constructing a definition checks reference accesses
+against the call boundary. Verification checks when extension operations read or write memory for a particular launch.
 
-Mosaic GPU implements `KernelCompiler` for several extension types. The verified kernel tells Rust which
-implementation to use for `compiler.report(...)`. All extensions share one
-[`KernelCompilerConfiguration`][compiler] implementation. Import that trait to call either key method directly
-on the compiler, without choosing an extension.
+To check a region of `KernelOperation`s directly, call [`validate_kernel_body`][validation] with its
+`KernelBoundaryContract`. A portable or masked swap returns the previous value of the selected view as its only output.
+If the region neither uses nor returns this value, the `KernelReferenceSummary` classifies the swap as a store that can
+omit the read. Extension operations keep their declared accesses. For ordinary programs, use
+`RegionRef::reference_view_analysis` to check reference lifetimes and access paths.
+
+Mosaic GPU implements `KernelCompiler` for several extension types. The verified kernel tells Rust which implementation
+to use for `compiler.report(...)`. All extensions share one [`KernelCompilerConfiguration`][compiler] implementation.
+Import that trait to call either key method directly on the compiler, without choosing an extension.
 
 The compilations illustrate how to compare schedules for the same verified kernel:
 
@@ -877,13 +884,13 @@ are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled for
 - Write a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the
   body. For example, if you define a helper named `update`, call `update(&source, &mut destination, value)` to give
   it a readable view, a writable view and a value. Ryft checks that a mutable borrow cannot overlap another argument.
-- An [inline helper][inline] such as `double` above uses kernel syntax. Both kinds of helpers work inside a staged
-  condition or loop. Calling a kernel inside another kernel would stage a nested launch, which verification rejects.
-  Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to choose which helper calls run while tracing.
-  A reference used only in an inactive static branch or an empty unroll adds no state to an enclosing staged loop.
-  If you define an [inline helper named `power`][loop] with a constant exponent, list its path in
-  `#[kernel(inline_helpers(power))]` and call it as `power::<2>(value)`. The macro infers the staging parameters.
-  Other Rust paths keep their ordinary generic arguments.
+- An [inline helper][inline] such as `double` above uses kernel syntax and infers the caller's `KernelExtension` family
+  by default. Both kinds of helpers work inside a staged condition or loop. Calling a kernel inside another kernel would
+  stage a nested launch, which verification rejects. Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to
+  choose which helper calls run while tracing. A reference used only in an inactive static branch or an empty unroll
+  adds no state to an enclosing staged loop. If you define an [inline helper named `power`][loop] with a constant
+  exponent, list its path in `#[kernel(inline_helpers(power))]` and call it as `power::<2>(value)`. The macro infers
+  the staging parameters. Other Rust paths keep their ordinary generic arguments.
 - Call `window_mask()` on a view to get its validity mask. Given a readable view `source` and a writable view `buffer`,
   use `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));` to start a copy. Ryft returns a token so you
   can do independent work before calling `token.wait();`.
@@ -896,15 +903,15 @@ are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled for
   writes columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched
   and cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
-- To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace
-  `E` with the compiler's operation type, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your kernel
-  `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile it
-  with a compatible compiler. For XLA, use `context.call_kernel` with
-  [`KernelCompilerBinding::new_with_extensions`][xla-staging].
-  The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
-  nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
-  of `tmem_matmul` only in the entry region on a supported architecture. Use `with_tmem_accumulator` to sum several
-  products before loading the result. An inline helper selects the same family with `#[kernel(inline, extension = E)]`.
+- To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace `E`
+  with a type that implements `KernelExtension`, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your
+  kernel `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile
+  it with a compatible compiler. For XLA, use `context.call_kernel` with
+  [`KernelCompilerBinding::new_with_extensions`][xla-staging]. The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul`
+  and `tmem_matmul` in the `GpuOperation` family can trace in nested regions. The compiler checks target support
+  separately. For example, it can lower the tensor memory protocol of `tmem_matmul` only in the entry region on a
+  supported architecture. Use `with_tmem_accumulator` to sum several products before loading the result. An inline
+  helper selects the same family with `#[kernel(inline, extension = E)]`.
 - For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
   it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
 
@@ -952,6 +959,7 @@ independent calculation after the launch completes.
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
 [mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
 [mosaic-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations
+[operations]: https://docs.rs/crate/ryft-kernels/latest/source/src/operations.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
 [paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
@@ -963,6 +971,7 @@ independent calculation after the launch completes.
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
 [transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
 [triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract
+[validation]: https://docs.rs/crate/ryft-kernels/latest/source/src/validation.rs
 [xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
 [xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example

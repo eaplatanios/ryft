@@ -2605,7 +2605,7 @@ mod tests {
     }
 
     /// Builds a body program whose inputs match `call.body_input_types()`.
-    fn build_body<Extension: Operation<Type = ArrayIrType>>(
+    fn build_body<Extension: KernelExtension>(
         call: &KernelCallOperation,
         build: impl FnOnce(&mut TestBuilder<Extension>, &[AtomId]),
     ) -> TestProgram<Extension> {
