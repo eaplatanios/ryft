@@ -1,0 +1,708 @@
+//! Independently versioned pages for warmed kernel submissions.
+//!
+//! A page groups arrays that must change together (e.g., keys and values for one block of tokens). Keep shared prefixes
+//! read-only. Request a replacement for each tail, pass the old tail as an immutable input and write the entire new
+//! tail into private outputs. No other pages enter the call. The kernel must preserve unwritten elements in those
+//! outputs.
+//!
+//! A submission pins its read set and reserves its write set until completion. After a successful wait, the caller can
+//! inspect the results and commit all replacements together. Dropping the update rejects the speculative work. Neither
+//! rejection nor cancellation requires copying the old state back.
+//!
+//! The pool coordinates access to its own slots. As with [ordinary submissions](KernelSelection::submit), the backend
+//! and caller must ensure device compatibility and storage isolation. Never donate, mutate, or otherwise invalidate a
+//! published array or a snapshot of it. Prefer cheap, shared array handles.
+//!
+//! # Example
+//!
+//! A host invocation shares one prefix and computes a private tail. A device implementation can return a pending
+//! [`Execution`] from the same callback.
+//!
+//! ```rust
+//! # use std::time::Duration;
+//! #
+//! # use ryft_core::{Add, Array, ArrayType, DataType, Execution};
+//! # use ryft_kernels::{KernelCatalog, KernelNumerics, KernelPageAccess, KernelPagePool, KernelProfile};
+//! # use ryft_kernels::{KernelProfileTarget, KernelRequest, KernelVariant};
+//! #
+//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! # let scalar = ArrayType::scalar(DataType::I32);
+//! # let profile = KernelProfile::new(
+//! #     "sum", KernelProfileTarget::Interpreter, KernelNumerics::Exact, vec![scalar.clone(); 2], vec![scalar],
+//! # )?;
+//! # let mut catalog = KernelCatalog::new(1);
+//! # let variant = KernelVariant::new("add", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO)?;
+//! # catalog.publish(&profile, variant, ())?;
+//! let pool = KernelPagePool::new(vec![[Array::scalar(2i32)?], [Array::scalar(3i32)?]])?;
+//! let accesses = [
+//!     KernelPageAccess::Read { page: 0, generation: 0 },
+//!     KernelPageAccess::Replace { page: 1, generation: 0 },
+//! ];
+//! let selection = catalog.select(&profile, KernelRequest::new(1, 1))?;
+//! let pending = pool.submit(selection, &accesses, vec![], |_, inputs| {
+//!     Execution::ready(inputs[0].add(&inputs[1]))
+//! })?;
+//! let (tail, update) = pending.r#await()?;
+//! update.commit(vec![[tail]])?;
+//! let (generation, page) = pool.page(1)?;
+//! assert_eq!(generation, 1);
+//! assert_eq!(page[0], Array::scalar(5i32)?);
+//! # Ok(())
+//! # }
+//! # example().unwrap();
+//! ```
+
+use std::sync::{Arc, Mutex};
+
+use thiserror::Error;
+
+use ryft_core::{ArrayType, Execution, Typed};
+
+use crate::profiles::{KernelProfileError, KernelSelection, KernelSubmission};
+
+/// One input page in kernel argument order. Generations belong to individual slots and are independent of the
+/// generation of the selected program.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KernelPageAccess {
+    /// Bind the current arrays. Multiple readers can share a page, including within one call.
+    Read { page: usize, generation: u64 },
+
+    /// Bind the current arrays and reserve the right to replace them after completion. No other access to this page can
+    /// be outstanding, including in the same call.
+    Replace { page: usize, generation: u64 },
+}
+
+// TODO(eaplatanios): Review from here onwards.
+
+/// Errors reserving pages, binding a kernel or publishing private replacements.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum KernelPageError {
+    #[error("a kernel page must contain at least one array")]
+    Empty,
+
+    #[error("page {page} is outside a pool of {count} pages")]
+    Index { page: usize, count: usize },
+
+    #[error("page {page} has generation {actual} but the request expected {expected}")]
+    Generation { page: usize, expected: u64, actual: u64 },
+
+    #[error("page {page} has a conflicting reservation")]
+    Conflict { page: usize },
+
+    #[error("page {page} cannot advance beyond the last generation")]
+    Exhausted { page: usize },
+
+    #[error(transparent)]
+    Profile(#[from] KernelProfileError),
+
+    #[error("expected {expected} replacement pages but received {actual}")]
+    ReplacementCount { expected: usize, actual: usize },
+
+    #[error("array {index} of page {page} has type `{actual}` but its replacement requires `{expected}`")]
+    ReplacementType { page: usize, index: usize, expected: ArrayType, actual: ArrayType },
+}
+
+/// A set of independently owned pages, each containing `N` ordered arrays. A short lock protects
+/// reservations and atomic publication. Upload, dispatch, completion and result validation run outside it.
+#[derive(Debug)]
+pub struct KernelPagePool<V, const N: usize = 1> {
+    /// The slot index is stable for the entire lifetime of the pool.
+    slots: Mutex<Vec<Slot<V, N>>>,
+}
+
+/// Published state and outstanding accesses to a single slot.
+#[derive(Debug)]
+struct Slot<V, const N: usize> {
+    /// Current immutable contents, retained by any outstanding snapshots.
+    arrays: Arc<[V; N]>,
+
+    /// Advances once per successful replacement.
+    generation: u64,
+
+    /// Number of active read bindings, including repeated reads by a single call.
+    readers: usize,
+
+    /// True while a call owns the exclusive right to publish a new version.
+    writer: bool,
+}
+
+impl<V, const N: usize> KernelPagePool<V, N> {
+    /// Takes ownership of the initial pages, all at generation zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelPageError::Empty`] if `N` is zero.
+    pub fn new(pages: Vec<[V; N]>) -> Result<Self, KernelPageError> {
+        if N == 0 {
+            return Err(KernelPageError::Empty);
+        }
+        let slots = pages
+            .into_iter()
+            .map(|arrays| Slot { arrays: Arc::new(arrays), generation: 0, readers: 0, writer: false })
+            .collect();
+        Ok(Self { slots: Mutex::new(slots) })
+    }
+
+    /// Returns the last published generation and an immutable snapshot. The owner can keep reading
+    /// this snapshot even after a later publication. Use the generation to bind that exact version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelPageError::Index`] for an unknown page.
+    pub fn page(&self, page: usize) -> Result<(u64, Arc<[V; N]>), KernelPageError> {
+        let slots = self.slots.lock().unwrap();
+        let slot = slots.get(page).ok_or(KernelPageError::Index { page, count: slots.len() })?;
+        Ok((slot.generation, Arc::clone(&slot.arrays)))
+    }
+
+    /// Holds the requested pages in argument order. On an early return the lock drops before the
+    /// partially built update, so its destructor can release exactly the acquired reservations.
+    fn reserve(&self, accesses: &[KernelPageAccess]) -> Result<KernelPageUpdate<'_, V, N>, KernelPageError> {
+        let mut update = KernelPageUpdate { pool: self, bindings: Vec::with_capacity(accesses.len()) };
+        let mut slots = self.slots.lock().unwrap();
+        let count = slots.len();
+        for &access in accesses {
+            let (page, expected) = match access {
+                KernelPageAccess::Read { page, generation } | KernelPageAccess::Replace { page, generation } => {
+                    (page, generation)
+                }
+            };
+            let slot = slots.get_mut(page).ok_or(KernelPageError::Index { page, count })?;
+            if slot.generation != expected {
+                return Err(KernelPageError::Generation { page, expected, actual: slot.generation });
+            }
+            match access {
+                KernelPageAccess::Read { .. } if !slot.writer => slot.readers += 1,
+                KernelPageAccess::Replace { .. } if !slot.writer && slot.readers == 0 => {
+                    if expected == u64::MAX {
+                        return Err(KernelPageError::Exhausted { page });
+                    }
+                    slot.writer = true;
+                }
+                _ => return Err(KernelPageError::Conflict { page }),
+            }
+            update.bindings.push((access, Arc::clone(&slot.arrays)));
+        }
+        Ok(update)
+    }
+}
+
+impl<V: Clone + Typed<Type = ArrayType>, const N: usize> KernelPagePool<V, N> {
+    /// Reserves all requested pages and submits once. Each access contributes its `N` immutable
+    /// arrays in order, followed by `inputs` (e.g., a packed batch and a resident weight array).
+    /// The [submission contract](KernelSelection::submit) applies, including completion on failure.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown or stale pages, conflicting accesses, exhausted writers and mismatched
+    /// kernel input signatures before calling `submit`. Releases all reservations on failure.
+    pub fn submit<P, T, E>(
+        &self,
+        selection: KernelSelection<'_, P>,
+        accesses: &[KernelPageAccess],
+        inputs: Vec<V>,
+        submit: impl FnOnce(&P, Vec<V>) -> Execution<T, E>,
+    ) -> Result<KernelPageSubmission<'_, V, N, P, T, E>, KernelPageError> {
+        let update = self.reserve(accesses)?;
+        let mut arguments = Vec::with_capacity(accesses.len() * N + inputs.len());
+        for (_, page) in &update.bindings {
+            arguments.extend_from_slice(page.as_ref());
+        }
+        arguments.extend(inputs);
+        let submission = selection.submit(arguments, submit)?;
+        Ok(KernelPageSubmission { submission, update })
+    }
+}
+
+/// Outstanding work and its reserved pages. Dropping this handle waits and rejects all results.
+/// Use [`Self::discard`] to observe errors on cancellation.
+#[must_use = "await or discard the page submission"]
+pub struct KernelPageSubmission<'o, V, const N: usize, P, T, E> {
+    // Field drop order matters. Drain the backend before releasing the reservations.
+    submission: KernelSubmission<P, T, E>,
+    update: KernelPageUpdate<'o, V, N>,
+}
+
+impl<'o, V, const N: usize, P, T, E> KernelPageSubmission<'o, V, N, P, T, E> {
+    /// Returns the selected program generation. A caller that retires a program can use this
+    /// generation to decide whether to accept its results. Page versions advance independently.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.submission.generation()
+    }
+
+    /// Checks completion without releasing the reservations or publishing the outputs.
+    ///
+    /// # Errors
+    ///
+    /// Reports any asynchronous failure observed by the backend.
+    pub fn is_ready(&self) -> Result<bool, E> {
+        self.submission.is_ready()
+    }
+
+    /// Enqueues dependent work on the pending results as in [`KernelSubmission::then`]. Keep the
+    /// replacement handles in the returned execution if they should be published. All readers and
+    /// writers stay reserved until the entire chain drains. A failed readback rejects the update.
+    pub fn then<U>(self, submit: impl FnOnce(T) -> Execution<U, E>) -> KernelPageSubmission<'o, V, N, P, U, E> {
+        KernelPageSubmission { submission: self.submission.then(submit), update: self.update }
+    }
+
+    /// Waits for completion. Only a successful invocation can publish replacements.
+    ///
+    /// # Errors
+    ///
+    /// Returns any submission or completion failure and releases the reservations.
+    pub fn r#await(self) -> Result<(T, KernelPageUpdate<'o, V, N>), E> {
+        Ok((self.submission.r#await()?, self.update))
+    }
+
+    /// Waits for completion and rejects all results, leaving every generation unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same failures as [`Self::await`].
+    pub fn discard(self) -> Result<(), E> {
+        self.submission.discard()
+    }
+}
+
+/// Exclusive right to publish the completed call's private replacements. Dropping this handle releases
+/// both readers and writers without publishing anything.
+#[must_use = "commit the replacements or drop the update to reject them"]
+#[derive(Debug)]
+pub struct KernelPageUpdate<'o, V, const N: usize> {
+    pool: &'o KernelPagePool<V, N>,
+    bindings: Vec<(KernelPageAccess, Arc<[V; N]>)>,
+}
+
+impl<V: Typed<Type = ArrayType>, const N: usize> KernelPageUpdate<'_, V, N> {
+    /// Publishes all replacements atomically, advancing each written generation once. Supply one
+    /// page per [`KernelPageAccess::Replace`] in request order, skipping read-only pages. The caller
+    /// must establish that these are the correct private outputs of the completed invocation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a wrong count or any change in array type, including placement or layout. No page
+    /// changes on failure.
+    pub fn commit(self, replacements: Vec<[V; N]>) -> Result<(), KernelPageError> {
+        let writes = self.bindings.iter().filter_map(|(access, arrays)| match access {
+            KernelPageAccess::Replace { page, .. } => Some((*page, arrays)),
+            KernelPageAccess::Read { .. } => None,
+        });
+        let expected = writes.clone().count();
+        if expected != replacements.len() {
+            return Err(KernelPageError::ReplacementCount { expected, actual: replacements.len() });
+        }
+        let mut ready = Vec::with_capacity(expected);
+        for ((page, previous), replacement) in writes.zip(replacements) {
+            for (index, (old, new)) in previous.iter().zip(&replacement).enumerate() {
+                let expected = old.r#type();
+                let actual = new.r#type();
+                if expected != actual {
+                    return Err(KernelPageError::ReplacementType {
+                        page,
+                        index,
+                        expected: expected.into_owned(),
+                        actual: actual.into_owned(),
+                    });
+                }
+            }
+            ready.push((page, Arc::new(replacement)));
+        }
+        let mut slots = self.pool.slots.lock().unwrap();
+        for (page, arrays) in ready {
+            // The binding retains the old arrays until after unlocking. Reservation checked overflow.
+            slots[page].arrays = arrays;
+            slots[page].generation += 1;
+        }
+        Ok(())
+    }
+}
+
+impl<V, const N: usize> Drop for KernelPageUpdate<'_, V, N> {
+    fn drop(&mut self) {
+        let mut slots = self.pool.slots.lock().unwrap();
+        for (access, _) in &self.bindings {
+            match *access {
+                KernelPageAccess::Read { page, .. } => slots[page].readers -= 1,
+                KernelPageAccess::Replace { page, .. } => slots[page].writer = false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use pretty_assertions::assert_eq;
+    use ryft_core::{Array, DataType, ReferenceCompletion, ReferenceCompletionBackend};
+
+    use crate::profiles::{
+        KernelCatalog, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest, KernelVariant,
+    };
+
+    use super::KernelPageAccess::{Read, Replace};
+    use super::*;
+
+    const PREFIX: KernelPageAccess = Read { page: 0, generation: 0 };
+    const FIRST: KernelPageAccess = Replace { page: 1, generation: 0 };
+    const SECOND: KernelPageAccess = Replace { page: 2, generation: 0 };
+
+    /// Observes both reservations from inside the backend wait, including when the caller drops the submission.
+    struct Delayed {
+        pool: Arc<KernelPagePool<Array>>,
+        waited: AtomicBool,
+        result: Result<(), Arc<str>>,
+    }
+
+    impl ReferenceCompletionBackend for Delayed {
+        fn r#await(&self) -> Result<(), Arc<str>> {
+            if !self.waited.load(Ordering::SeqCst) {
+                let prefix = Replace { page: 0, generation: 0 };
+                assert_eq!(self.pool.reserve(&[prefix]).unwrap_err(), KernelPageError::Conflict { page: 0 });
+                assert_eq!(self.pool.reserve(&[FIRST]).unwrap_err(), KernelPageError::Conflict { page: 1 });
+                self.waited.store(true, Ordering::SeqCst);
+            }
+            self.result.clone()
+        }
+
+        fn is_ready(&self) -> Result<bool, Arc<str>> {
+            if self.waited.load(Ordering::SeqCst) { self.result.clone().map(|()| true) } else { Ok(false) }
+        }
+    }
+
+    /// One shared prefix and two independent tails, each initially holding its one-based page number.
+    fn pages() -> Arc<KernelPagePool<Array>> {
+        let pages = (1i32..=3).map(|value| [Array::scalar(value).unwrap()]).collect();
+        Arc::new(KernelPagePool::new(pages).unwrap())
+    }
+
+    /// Uses a program generation independent of the page generations.
+    fn catalog(inputs: usize, outputs: usize) -> (KernelCatalog<()>, KernelProfile) {
+        let scalar = ArrayType::new_static(DataType::I32, []);
+        let profile = KernelProfile::new(
+            "step",
+            KernelProfileTarget::Interpreter,
+            KernelNumerics::Exact,
+            vec![scalar.clone(); inputs],
+            vec![scalar; outputs],
+        )
+        .unwrap();
+        let variant = KernelVariant::new("step", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
+        let mut catalog = KernelCatalog::new(7);
+        catalog.publish(&profile, variant, ()).unwrap();
+        (catalog, profile)
+    }
+
+    /// Submits a private replacement and keeps a completion handle to observe the wait independently.
+    fn delayed(
+        pool: &Arc<KernelPagePool<Array>>,
+        result: Result<(), Arc<str>>,
+    ) -> (KernelPageSubmission<'_, Array, 1, (), Array, Arc<str>>, ReferenceCompletion) {
+        let (catalog, profile) = catalog(2, 1);
+        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let completion =
+            ReferenceCompletion::new(Delayed { pool: Arc::clone(pool), waited: AtomicBool::new(false), result });
+        let submission = pool
+            .submit(selection, &[PREFIX, FIRST], vec![], |_, _| {
+                Execution::pending(Ok(Array::scalar(9i32).unwrap()), completion.clone(), |error| error)
+            })
+            .unwrap();
+        (submission, completion)
+    }
+
+    #[test]
+    fn test_kernel_page_pool_new() {
+        assert_eq!(KernelPagePool::<Array, 0>::new(vec![[]]).unwrap_err(), KernelPageError::Empty);
+        let pool = KernelPagePool::<Array>::new(vec![]).unwrap();
+        assert_eq!(pool.page(0), Err(KernelPageError::Index { page: 0, count: 0 }));
+    }
+
+    #[test]
+    fn test_kernel_page_pool_page() {
+        let arrays = [1i32, 2].map(|value| Array::scalar(value).unwrap());
+        let pool = KernelPagePool::new(vec![arrays.clone()]).unwrap();
+        assert_eq!(pool.page(0), Ok((0, Arc::new(arrays))));
+        assert_eq!(pool.page(1), Err(KernelPageError::Index { page: 1, count: 1 }));
+    }
+
+    #[test]
+    fn test_kernel_page_pool_submit() {
+        let [prefix, tail, extra] = [1i32, 2, 3].map(|value| Array::scalar(value).unwrap());
+        let pool = KernelPagePool::new(vec![[prefix.clone()], [tail.clone()]]).unwrap();
+        let (catalog, profile) = catalog(4, 1);
+        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let pending = pool
+            .submit(selection, &[PREFIX, FIRST, PREFIX], vec![extra.clone()], |_, inputs| {
+                assert_eq!(inputs, [prefix.clone(), tail, prefix, extra]);
+                Execution::ready(Ok::<_, ()>(Array::scalar(4i32).unwrap()))
+            })
+            .unwrap();
+        let (output, update) = pending.r#await().unwrap();
+        drop(update);
+        assert_eq!(output, Array::scalar(4i32).unwrap());
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_pool_submit_partial_reservations() {
+        let pool = KernelPagePool::new(vec![[0], [1]]).unwrap();
+        let read = Read { page: 1, generation: 0 };
+        let conflict = KernelPageError::Conflict { page: 1 };
+        assert_eq!(pool.reserve(&[FIRST, FIRST]).unwrap_err(), conflict);
+        assert_eq!(pool.reserve(&[read, FIRST]).unwrap_err(), conflict);
+        assert_eq!(pool.reserve(&[FIRST, read]).unwrap_err(), conflict);
+        assert_eq!(pool.reserve(&[PREFIX, FIRST, SECOND]).unwrap_err(), KernelPageError::Index { page: 2, count: 2 });
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_pool_submit_invalid_signature() {
+        let pool = pages();
+        let (catalog, profile) = catalog(2, 1);
+        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let result = pool.submit::<_, (), ()>(selection, &[FIRST], vec![], |_, _| panic!("missing input"));
+        let count = KernelProfileError::InputCount { expected: 2, actual: 1 };
+        assert_eq!(result.err(), Some(KernelPageError::Profile(count)));
+        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let other = Array::scalar(1u32).unwrap();
+        let expected = profile.input_types()[1].clone();
+        let actual = other.r#type().into_owned();
+        let result = pool.submit::<_, (), ()>(selection, &[FIRST], vec![other], |_, _| panic!("wrong type"));
+        let error = KernelProfileError::InputType { index: 1, expected, actual };
+        assert_eq!(result.err(), Some(KernelPageError::Profile(error)));
+        drop(pool.reserve(&[FIRST]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_pool_submit_generation_exhaustion() {
+        let pool = pages();
+        pool.slots.lock().unwrap()[1].generation = u64::MAX - 1;
+        let update = pool.reserve(&[Replace { page: 1, generation: u64::MAX - 1 }]).unwrap();
+        assert_eq!(update.commit(vec![[Array::scalar(3i32).unwrap()]]), Ok(()));
+        let last = Replace { page: 1, generation: u64::MAX };
+        assert_eq!(pool.reserve(&[PREFIX, last]).unwrap_err(), KernelPageError::Exhausted { page: 1 });
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, Read { page: 1, generation: u64::MAX }]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_pool_submit_concurrent_writers() {
+        let pool = pages();
+        let (first, completion) = delayed(&pool, Ok(()));
+        let (catalog, profile) = catalog(2, 1);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+                let second = pool
+                    .submit(selection, &[PREFIX, SECOND], vec![], |_, _| {
+                        Execution::ready(Ok::<_, ()>(Array::scalar(5i32).unwrap()))
+                    })
+                    .unwrap();
+                let (output, update) = second.r#await().unwrap();
+                assert_eq!(pool.reserve(&[FIRST]).unwrap_err(), KernelPageError::Conflict { page: 1 });
+                assert_eq!(update.commit(vec![[output]]), Ok(()));
+            });
+        });
+        assert_eq!(completion.is_ready(), Ok(false));
+        let prefix = Replace { page: 0, generation: 0 };
+        assert_eq!(pool.reserve(&[prefix]).unwrap_err(), KernelPageError::Conflict { page: 0 });
+        assert_eq!(pool.page(2), Ok((1, Arc::new([Array::scalar(5i32).unwrap()]))));
+        let (output, update) = first.r#await().unwrap();
+        assert_eq!(update.commit(vec![[output]]), Ok(()));
+        assert_eq!(pool.page(1), Ok((1, Arc::new([Array::scalar(9i32).unwrap()]))));
+        drop(pool.reserve(&[prefix]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_submission_generation() {
+        let pool = pages();
+        let (pending, _) = delayed(&pool, Ok(()));
+        assert_eq!(pending.generation(), 7);
+        assert_eq!(pool.page(1).unwrap().0, 0);
+    }
+
+    #[test]
+    fn test_kernel_page_submission_is_ready() {
+        let pool = pages();
+        let (pending, completion) = delayed(&pool, Ok(()));
+        assert_eq!(pending.is_ready(), Ok(false));
+        completion.r#await().unwrap();
+        assert_eq!(pending.is_ready(), Ok(true));
+        assert_eq!(pool.reserve(&[FIRST]).unwrap_err(), KernelPageError::Conflict { page: 1 });
+    }
+
+    #[test]
+    fn test_kernel_page_submission_await() {
+        let pool = pages();
+        let previous = pool.page(1).unwrap();
+        let (pending, completion) = delayed(&pool, Ok(()));
+        assert_eq!(completion.is_ready(), Ok(false));
+        let (output, update) = pending.r#await().unwrap();
+        assert_eq!(completion.is_ready(), Ok(true));
+        assert_eq!(pool.page(1), Ok(previous.clone()));
+        assert_eq!(pool.reserve(&[FIRST]).unwrap_err(), KernelPageError::Conflict { page: 1 });
+        assert_eq!(update.commit(vec![[output]]), Ok(()));
+        assert_eq!(pool.page(1), Ok((1, Arc::new([Array::scalar(9i32).unwrap()]))));
+        assert_eq!(previous, (0, Arc::new([Array::scalar(2i32).unwrap()])));
+    }
+
+    #[test]
+    fn test_kernel_page_submission_await_failures() {
+        let pool = pages();
+        let (catalog, profile) = catalog(2, 1);
+        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let pending = pool
+            .submit(selection, &[PREFIX, FIRST], vec![], |_, _| Execution::<(), _>::ready(Err("not submitted")))
+            .unwrap();
+        assert_eq!(pending.r#await().unwrap_err(), "not submitted");
+        let (pending, completion) = delayed(&pool, Err("device failed".into()));
+        assert_eq!(pending.r#await().unwrap_err(), Arc::<str>::from("device failed"));
+        assert_eq!(completion.is_ready(), Err("device failed".into()));
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_submission_discard() {
+        let pool = pages();
+        let previous = pool.page(1).unwrap();
+        let (pending, completion) = delayed(&pool, Ok(()));
+        assert_eq!(pending.discard(), Ok(()));
+        assert_eq!(completion.is_ready(), Ok(true));
+        let (pending, _) = delayed(&pool, Err("discard failed".into()));
+        assert_eq!(pending.discard(), Err("discard failed".into()));
+        let (pending, completion) = delayed(&pool, Ok(()));
+        drop(pending);
+        assert_eq!(completion.is_ready(), Ok(true));
+        assert_eq!(pool.page(1), Ok(previous));
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit() {
+        let [prefix, first, second, other, left, right] =
+            [0i32, 2, 4, 6, 8, 10].map(|value| [Array::scalar(value).unwrap(), Array::scalar(value + 1).unwrap()]);
+        let pool = KernelPagePool::new(vec![prefix.clone(), first.clone(), second.clone(), other.clone()]).unwrap();
+        let (catalog, profile) = catalog(6, 4);
+        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let pending = pool
+            .submit(selection, &[SECOND, PREFIX, FIRST], vec![], |_, inputs| {
+                assert_eq!(inputs, [second, prefix.clone(), first].concat());
+                Execution::ready(Ok::<_, ()>(vec![right.clone(), left.clone()]))
+            })
+            .unwrap();
+        let (outputs, update) = pending.r#await().unwrap();
+        assert_eq!(update.commit(outputs), Ok(()));
+        assert_eq!(pool.page(0), Ok((0, Arc::new(prefix))));
+        assert_eq!(pool.page(1), Ok((1, Arc::new(left))));
+        assert_eq!(pool.page(2), Ok((1, Arc::new(right))));
+        assert_eq!(pool.page(3), Ok((0, Arc::new(other))));
+        let stale = KernelPageError::Generation { page: 1, expected: 0, actual: 1 };
+        assert_eq!(pool.reserve(&[PREFIX, FIRST]).unwrap_err(), stale);
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_atomicity() {
+        let [first, second, replacement] =
+            [0i32, 2, 4].map(|value| [Array::scalar(value).unwrap(), Array::scalar(value + 1).unwrap()]);
+        let pool = KernelPagePool::new(vec![first.clone(), second.clone()]).unwrap();
+        let accesses = [Replace { page: 0, generation: 0 }, FIRST];
+        let update = pool.reserve(&accesses).unwrap();
+        assert_eq!(
+            update.commit(vec![replacement.clone()]),
+            Err(KernelPageError::ReplacementCount { expected: 2, actual: 1 }),
+        );
+        let update = pool.reserve(&accesses).unwrap();
+        let invalid = [Array::scalar(6i32).unwrap(), Array::scalar(7u32).unwrap()];
+        let expected = second[1].r#type().into_owned();
+        let actual = invalid[1].r#type().into_owned();
+        assert_eq!(
+            update.commit(vec![replacement, invalid]),
+            Err(KernelPageError::ReplacementType { page: 1, index: 1, expected, actual }),
+        );
+        assert_eq!(pool.page(0), Ok((0, Arc::new(first))));
+        assert_eq!(pool.page(1), Ok((0, Arc::new(second))));
+        drop(pool.reserve(&accesses).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_submission_then() {
+        let pool = pages();
+        let (pending, producer) = delayed(&pool, Ok(()));
+        let readback = ReferenceCompletion::new(Delayed {
+            pool: Arc::clone(&pool),
+            waited: AtomicBool::new(false),
+            result: Ok(()),
+        });
+        let pending = pending.then(|output| {
+            assert_eq!(producer.is_ready(), Ok(false));
+            Execution::pending(Ok(vec![[output]]), readback.clone(), |error| error)
+        });
+        assert_eq!(pending.generation(), 7);
+        producer.r#await().unwrap();
+        assert_eq!(pending.is_ready(), Ok(false));
+        readback.r#await().unwrap();
+        assert_eq!(pending.is_ready(), Ok(true));
+        let (outputs, update) = pending.r#await().unwrap();
+        assert_eq!(pool.reserve(&[FIRST]).unwrap_err(), KernelPageError::Conflict { page: 1 });
+        assert_eq!(update.commit(outputs), Ok(()));
+        assert_eq!(pool.page(1), Ok((1, Arc::new([Array::scalar(9i32).unwrap()]))));
+    }
+
+    #[test]
+    fn test_kernel_page_submission_then_failed_producer() {
+        let pool = pages();
+        let previous = pool.page(1).unwrap();
+        for discard in [true, false] {
+            let (pending, producer) = delayed(&pool, Err("kernel failed".into()));
+            let readback = ReferenceCompletion::new(Delayed {
+                pool: Arc::clone(&pool),
+                waited: AtomicBool::new(false),
+                result: Err("copy failed".into()),
+            });
+            let pending = pending.then(|output| Execution::pending(Ok(output), readback.clone(), |error| error));
+            if discard {
+                // Learning of the producer failure cannot release the reservations while the copy is pending.
+                assert_eq!(producer.r#await(), Err("kernel failed".into()));
+                assert_eq!(pending.is_ready(), Ok(false));
+                assert_eq!(pending.discard(), Err("kernel failed".into()));
+            } else {
+                drop(pending);
+            }
+            assert_eq!(producer.is_ready(), Err("kernel failed".into()));
+            assert_eq!(readback.is_ready(), Err("copy failed".into()));
+            assert_eq!(pool.page(1), Ok(previous.clone()));
+            drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_kernel_page_submission_then_failed_readback() {
+        let pool = pages();
+        let (pending, producer) = delayed(&pool, Ok(()));
+        let pending = pending.then(|output| {
+            let completion = ReferenceCompletion::ready(Err("copy failed".into()));
+            Execution::pending(Ok(output), completion, |error| error)
+        });
+        assert_eq!(pending.is_ready(), Ok(false));
+        producer.r#await().unwrap();
+        assert_eq!(pending.is_ready(), Err("copy failed".into()));
+        assert_eq!(pending.r#await().unwrap_err(), Arc::<str>::from("copy failed"));
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_submission_then_callback_panic() {
+        let pool = pages();
+        let (pending, producer) = delayed(&pool, Ok(()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pending.then::<()>(|_| panic!("failed before enqueue"))
+        }));
+        assert!(result.is_err());
+        assert_eq!(producer.is_ready(), Ok(true));
+        drop(pool.reserve(&[Replace { page: 0, generation: 0 }, FIRST]).unwrap());
+    }
+}
