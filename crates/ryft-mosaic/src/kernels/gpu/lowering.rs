@@ -61,7 +61,7 @@ pub(super) use module::serialize;
 /// A value whose owning MLIR context outlives every region built by this lowering.
 type KernelValue<'c, 't> = ValueRef<'c, 'c, 't>;
 
-/// A typed logical array backed by a flat allocation or by a single-use scalar view.
+/// A typed logical array backed by a flat allocation or a scalar view.
 #[derive(Clone)]
 struct Buffer<'c, 't> {
     /// Canonical owner shared by every alias of an allocation.
@@ -98,9 +98,12 @@ enum Storage<'c, 't> {
     View(Rc<ScalarView<'c, 't>>),
 }
 
-/// A single-use expression evaluated at the logical index requested by its consumer. Admission confines
-/// these views to one region with no intervening writes and bounds the depth of a chain.
+/// A uniform value or a deferred expression evaluated at the logical index requested by its consumer.
+/// Deferred expressions have one use in the same region, a bounded depth and no intervening writes.
 enum ScalarView<'c, 't> {
+    /// A uniform scalar I64 literal, counted induction variable or arithmetic on such values.
+    Index(KernelValue<'c, 't>),
+
     /// Read the selected element or its padding without touching an invalid address.
     Tile { window: Reference<'c, 't>, padding: Buffer<'c, 't> },
 
@@ -150,6 +153,17 @@ impl<'c, 't> Lowered<'c, 't> {
     fn array(&self) -> &Buffer<'c, 't> {
         let Self::Array(value) = self else { unreachable!() };
         value
+    }
+
+    /// A uniform index needs no communication between lanes. Never promote a read of shared state.
+    fn uniform_index(&self) -> Option<KernelValue<'c, 't>> {
+        if let Self::Array(Buffer { storage: Storage::View(view), .. }) = self
+            && let ScalarView::Index(value) = view.as_ref()
+        {
+            Some(*value)
+        } else {
+            None
+        }
     }
 
     /// Extracts a verifier-established dimension input.
@@ -232,6 +246,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         if let Storage::View(view) = &buffer.storage {
             return match view.as_ref() {
+                ScalarView::Index(value) => Ok(*value),
                 ScalarView::Tile { window, padding } => self.read_element(block, window, index, Some(padding), None),
                 ScalarView::Array { operation, inputs } => {
                     self.view_element(block, operation, inputs, &buffer.r#type, index)
@@ -1002,7 +1017,7 @@ impl<'c, 't> Lowering<'c, 't> {
             inputs.push(Lowered::Reference(window));
         }
         inputs.extend(coordinates.iter().copied().map(Lowered::Dimension));
-        self.region(block, kernel.definition().body().entry_region_ref(), &inputs)?;
+        self.region(block, plan, kernel.definition().body().entry_region_ref(), &inputs)?;
         if self.cluster_rank.is_some() {
             self.barrier(block)?;
         }
@@ -1126,6 +1141,39 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
+    /// Issue independent global loads for a dynamically indexed BF16 matrix before consuming the
+    /// results. Bound the number of live values per lane. Only expand complete groups so each element
+    /// has the same owner as in the distributed loop. Keep the expansion out of statically unrolled
+    /// loads, where duplicating it for every tile would increase compilation cost.
+    fn read_matrix(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+        output: &Buffer<'c, 't>,
+    ) -> Result<(), Error> {
+        let count = output.r#type.element_count()?.unwrap();
+        let lanes = self.synchronization.as_ref().unwrap()[0].participants().get() as usize;
+        if !matches!(reference.buffer.storage, Storage::Global(_))
+            || reference.shape.len() != 2
+            || output.r#type.data_type() != DataType::BF16
+            || !count.is_multiple_of(lanes)
+            || !(2..=8).contains(&(count / lanes))
+        {
+            return self.read(block, reference, output, None, None);
+        }
+        self.record_copy_read(reference)?;
+        let mut values = Vec::with_capacity(count / lanes);
+        for offset in (0..count).step_by(lanes) {
+            let offset = self.index(block, offset)?;
+            let index = append(block, arith::addi(self.thread, offset, self.location)?)?;
+            values.push((index, self.read_element(block, reference, index, None, None)?));
+        }
+        for (index, value) in values {
+            self.store(block, output, index, value)?;
+        }
+        self.barrier(block)
+    }
+
     /// Reads valid lanes and selects explicit padding in a control-flow branch for all invalid lanes.
     fn read(
         &mut self,
@@ -1230,7 +1278,7 @@ impl<'c, 't> Lowering<'c, 't> {
         source: &Buffer<'c, 't>,
         destination: &Buffer<'c, 't>,
     ) -> Result<(), Error> {
-        if source.memref() == destination.memref() {
+        if matches!(source.storage, Storage::Shared(_)) && source.memref() == destination.memref() {
             return Ok(());
         }
         self.distributed(block, destination.r#type.element_count()?.unwrap(), |lowering, body, index| {
@@ -1244,6 +1292,7 @@ impl<'c, 't> Lowering<'c, 't> {
     fn region<Extension: KernelExtension + Into<GpuOperation>>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        plan: &validation::Plan,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         inputs: &[Lowered<'c, 't>],
     ) -> Result<Vec<Lowered<'c, 't>>, Error> {
@@ -1255,6 +1304,14 @@ impl<'c, 't> Lowering<'c, 't> {
             if let Atom::Constant(value) = atom {
                 values[index] = Some(match value {
                     ArrayIrValue::Dimension(value) => Lowered::Dimension(self.index(block, value.extent())?),
+                    ArrayIrValue::Array(value) if validation::index_literal(value) => {
+                        let scalar = self.literal(block, DataType::I64, value.elements::<i64>()?[0] as u64)?;
+                        Lowered::Array(Buffer {
+                            owner: ValueId::new(region.id(), AtomId::new(index)),
+                            storage: Storage::View(Rc::new(ScalarView::Index(scalar))),
+                            r#type: value.r#type().into_owned(),
+                        })
+                    }
                     ArrayIrValue::Array(value) => {
                         let buffer = self.storage[&ValueId::new(region.id(), AtomId::new(index))].clone();
                         self.array(
@@ -1321,13 +1378,22 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             let output_ids =
                 instruction.outputs().iter().map(|atom| ValueId::new(region.id(), *atom)).collect::<Vec<_>>();
-            let output_buffers = output_ids.iter().map(|id| self.storage.get(id).cloned()).collect::<Vec<_>>();
+            let output_buffers = output_ids
+                .iter()
+                .map(|id| {
+                    if let Some(input) = plan.accumulator(*id) {
+                        Some(values[input.index()].as_ref().unwrap().array().clone())
+                    } else {
+                        self.storage.get(id).cloned()
+                    }
+                })
+                .collect::<Vec<_>>();
             let output = || output_buffers[0].as_ref().unwrap();
-            let view = |expression| {
-                let r#type = region.atoms()[instruction.outputs()[0].index()].r#type();
+            let view = |position: usize, expression| {
+                let r#type = region.atoms()[instruction.outputs()[position].index()].r#type();
                 let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
                 Lowered::Array(Buffer {
-                    owner: output_ids[0],
+                    owner: output_ids[position],
                     storage: Storage::View(Rc::new(expression)),
                     r#type: r#type.clone(),
                 })
@@ -1340,9 +1406,27 @@ impl<'c, 't> Lowering<'c, 't> {
                         reason: "runtime assertions require native failure propagation".to_owned(),
                     });
                 }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant)))
+                    if validation::index_literal(constant.value()) =>
+                {
+                    let bits = constant.value().elements::<i64>()?[0] as u64;
+                    vec![view(0, ScalarView::Index(self.literal(block, DataType::I64, bits)?))]
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    operation @ (ArrayOperation::Add(_) | ArrayOperation::Mul(_)),
+                )) if output_buffers[0].is_none()
+                    && let Some(left) = inputs[0].uniform_index()
+                    && let Some(right) = inputs[1].uniform_index() =>
+                {
+                    let result = match operation {
+                        ArrayOperation::Add(_) => append(block, arith::addi(left, right, self.location)?)?,
+                        _ => append(block, arith::muli(left, right, self.location)?)?,
+                    };
+                    vec![view(0, ScalarView::Index(result))]
+                }
                 KernelOperation::Portable(ArrayIrOperation::Array(operation)) if output_buffers[0].is_none() => {
                     let inputs = inputs.iter().map(|input| input.array().clone()).collect();
-                    vec![view(ScalarView::Array { operation: operation.clone(), inputs })]
+                    vec![view(0, ScalarView::Array { operation: operation.clone(), inputs })]
                 }
                 KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
@@ -1567,7 +1651,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 KernelOperation::Portable(
                     ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceFreeze(_),
                 ) => {
-                    self.read(block, inputs[0].reference(), output(), None, None)?;
+                    // A dynamic view supplied trailing index bindings before resolving the access path.
+                    if instruction.inputs().len() > inputs.len() {
+                        self.read_matrix(block, inputs[0].reference(), output())?;
+                    } else {
+                        self.read(block, inputs[0].reference(), output(), None, None)?;
+                    }
                     vec![Lowered::Array(output().clone())]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)) => {
@@ -1622,7 +1711,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         self.read(block, &window, output, Some(padding), None)?;
                         vec![Lowered::Array(output.clone())]
                     } else {
-                        vec![view(ScalarView::Tile { window, padding: padding.clone() })]
+                        vec![view(0, ScalarView::Tile { window, padding: padding.clone() })]
                     }
                 }
                 KernelOperation::TileStore(operation) => {
@@ -1681,7 +1770,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let mut branches = Vec::new();
                     for id in instruction.regions() {
                         let mut branch = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                        let results = self.region(&mut branch, region.with_id(*id)?, &inputs[1..])?;
+                        let results = self.region(&mut branch, plan, region.with_id(*id)?, &inputs[1..])?;
                         for (result, destination) in results.iter().zip(&output_buffers) {
                             self.copy(&mut branch, result.array(), destination.as_ref().unwrap())?;
                         }
@@ -1694,84 +1783,97 @@ impl<'c, 't> Lowering<'c, 't> {
                     output_buffers.iter().map(|buffer| Lowered::Array(buffer.as_ref().unwrap().clone())).collect()
                 }
                 KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
-                    // The canonical while ABI has no separate capture prefix: every input is a carried value.
-                    let mut carries = inputs.clone();
-                    for (carry, destination) in carries.iter_mut().zip(&output_buffers) {
-                        if let Lowered::Array(source) = carry {
+                    let counted = plan.counted_loop(InstructionId::new(region.id(), instruction_index));
+                    let source_body = region.with_id(instruction.regions()[1])?;
+                    let mut carries = inputs;
+                    let induction = counted.as_ref().map(|&(position, _)| position);
+                    for (position, (carry, destination)) in carries.iter_mut().zip(&output_buffers).enumerate() {
+                        if Some(position) != induction
+                            && let Lowered::Array(source) = carry
+                        {
                             let destination = destination.as_ref().unwrap();
                             self.copy(block, source, destination)?;
                             *source = destination.clone();
                         }
                     }
-                    let initial = self.index(block, 0)?;
-                    let bound = self.index(block, operation.iteration_bound().unwrap())?;
-                    let index_type = self.context.index_type().as_ref();
-                    let mut condition = self.context.block(&[(index_type, self.location)]);
-                    let counter = condition.argument(0)?.as_ref();
-                    let within_bound = append(
-                        &mut condition,
-                        arith::cmpi(
-                            counter,
-                            bound,
-                            arith::IntegerComparisonPredicate::UnsignedLessThan,
+                    if let Some((position, range)) = counted {
+                        // An empty or truncated range still returns its final induction value. Every lane sees the
+                        // same I64 argument. Neither the source predicate nor the unit increment needs a CTA barrier.
+                        let lower = self.literal(block, DataType::I64, range.start as u64)?;
+                        let upper = self.literal(block, DataType::I64, range.end as u64)?;
+                        let step = self.literal(block, DataType::I64, 1)?;
+                        let mut body =
+                            self.context.block(&[(self.context.signless_integer_type(64).as_ref(), self.location)]);
+                        carries[position] = view(position, ScalarView::Index(body.argument(0)?.as_ref()));
+                        self.loop_body(&mut body, plan, source_body, &carries, induction)?;
+                        body.append_operation(scf::r#yield(&[], self.location)?)?;
+                        block.append_operation(scf::r#for(
+                            lower,
+                            upper,
+                            step,
+                            &[],
+                            false,
+                            body.try_into()?,
                             self.location,
-                        )?,
-                    )?;
-                    // Reaching the semantic bound skips the source condition, including all of its reference effects.
-                    let mut evaluate = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                    let predicate = self.region(&mut evaluate, region.with_id(instruction.regions()[0])?, &carries)?;
-                    let zero = self.index(&mut evaluate, 0)?;
-                    let predicate = self.load(&mut evaluate, predicate[0].array(), zero)?;
-                    // Every thread must read the predicate before any thread can reuse its storage, including
-                    // on a false exit followed by another invocation of the same region.
-                    self.barrier(&mut evaluate)?;
-                    evaluate.append_operation(scf::r#yield(&[predicate], self.location)?)?;
-                    let mut finished = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                    let boolean_type = self.context.signless_integer_type(1);
-                    let no = append(
-                        &mut finished,
-                        arith::constant(self.context.integer_attribute(boolean_type, 0), self.location)?,
-                    )?;
-                    finished.append_operation(scf::r#yield(&[no], self.location)?)?;
-                    let predicate = append(
-                        &mut condition,
-                        scf::r#if(
-                            within_bound,
-                            &[boolean_type.as_ref()],
-                            evaluate.try_into()?,
-                            Some(finished.try_into()?),
+                        )?)?;
+                        carries[position] = view(position, ScalarView::Index(upper));
+                    } else {
+                        let initial = self.index(block, 0)?;
+                        let bound = self.index(block, operation.iteration_bound().unwrap())?;
+                        let index_type = self.context.index_type().as_ref();
+                        let mut condition = self.context.block(&[(index_type, self.location)]);
+                        let counter = condition.argument(0)?.as_ref();
+                        let within_bound = append(
+                            &mut condition,
+                            arith::cmpi(
+                                counter,
+                                bound,
+                                arith::IntegerComparisonPredicate::UnsignedLessThan,
+                                self.location,
+                            )?,
+                        )?;
+                        // Reaching the bound skips the source condition and all its reference effects.
+                        let mut evaluate = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                        let predicate =
+                            self.region(&mut evaluate, plan, region.with_id(instruction.regions()[0])?, &carries)?;
+                        let zero = self.index(&mut evaluate, 0)?;
+                        let predicate = self.load(&mut evaluate, predicate[0].array(), zero)?;
+                        // Every thread must read the predicate before any thread can reuse its storage, including
+                        // on a false exit followed by another invocation of the same region.
+                        self.barrier(&mut evaluate)?;
+                        evaluate.append_operation(scf::r#yield(&[predicate], self.location)?)?;
+                        let mut finished = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                        let boolean_type = self.context.signless_integer_type(1);
+                        let no = append(
+                            &mut finished,
+                            arith::constant(self.context.integer_attribute(boolean_type, 0), self.location)?,
+                        )?;
+                        finished.append_operation(scf::r#yield(&[no], self.location)?)?;
+                        let predicate = append(
+                            &mut condition,
+                            scf::r#if(
+                                within_bound,
+                                &[boolean_type.as_ref()],
+                                evaluate.try_into()?,
+                                Some(finished.try_into()?),
+                                self.location,
+                            )?,
+                        )?;
+                        condition.append_operation(scf::condition(predicate, &[counter], self.location)?)?;
+                        let mut body = self.context.block(&[(index_type, self.location)]);
+                        let counter = body.argument(0)?.as_ref();
+                        self.loop_body(&mut body, plan, source_body, &carries, None)?;
+                        let one = self.index(&mut body, 1)?;
+                        let next_counter = append(&mut body, arith::addi(counter, one, self.location)?)?;
+                        body.append_operation(scf::r#yield(&[next_counter], self.location)?)?;
+                        block.append_operation(scf::r#while(
+                            &[initial],
+                            &[index_type],
+                            condition.try_into()?,
+                            body.try_into()?,
                             self.location,
-                        )?,
-                    )?;
-                    condition.append_operation(scf::condition(predicate, &[counter], self.location)?)?;
-                    let mut body = self.context.block(&[(index_type, self.location)]);
-                    let counter = body.argument(0)?.as_ref();
-                    let source_body = region.with_id(instruction.regions()[1])?;
-                    self.region(&mut body, source_body, &carries)?;
-                    // Protect every old array forwarded to another position before updating any carry. Computed
-                    // results and constants already have independent storage. Views cannot escape the body.
-                    for (&input, carry) in source_body.input_ids().iter().zip(&carries) {
-                        if let Some(snapshot) = self.storage.get(&ValueId::new(source_body.id(), input)).cloned() {
-                            self.copy(&mut body, carry.array(), &snapshot)?;
-                        }
+                        )?)?;
                     }
-                    let updates = source_body.input_ids().iter().zip(source_body.output_ids());
-                    for ((input, output), carry) in updates.zip(&carries) {
-                        if input != output {
-                            let source = self.storage[&ValueId::new(source_body.id(), *output)].clone();
-                            self.copy(&mut body, &source, carry.array())?;
-                        }
-                    }
-                    let one = self.index(&mut body, 1)?;
-                    let next_counter = append(&mut body, arith::addi(counter, one, self.location)?)?;
-                    body.append_operation(scf::r#yield(&[next_counter], self.location)?)?;
-                    block.append_operation(scf::r#while(
-                        &[initial],
-                        &[index_type],
-                        condition.try_into()?,
-                        body.try_into()?,
-                        self.location,
-                    )?)?;
                     carries
                 }
                 operation => {
@@ -1791,6 +1893,36 @@ impl<'c, 't> Lowering<'c, 't> {
             lower(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
+    }
+
+    /// Apply simultaneous updates. A forwarded input can be overwritten by another carry, so preserve it
+    /// in the snapshot reserved by the storage plan. Only an exclusive update can reuse the entering storage.
+    fn loop_body<Extension: KernelExtension + Into<GpuOperation>>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &validation::Plan,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        carries: &[Lowered<'c, 't>],
+        induction: Option<usize>,
+    ) -> Result<(), Error> {
+        let results = self.region(block, plan, body, carries)?;
+        for (&input, carry) in body.input_ids().iter().zip(carries) {
+            if let Some(snapshot) = self.storage.get(&ValueId::new(body.id(), input)).cloned() {
+                self.copy(block, carry.array(), &snapshot)?;
+            }
+        }
+        let updates = body.input_ids().iter().zip(body.output_ids());
+        for (position, (((input, output), carry), result)) in updates.zip(carries).zip(&results).enumerate() {
+            if Some(position) != induction && input != output {
+                let source = if body.input_ids().contains(output) {
+                    self.storage[&ValueId::new(body.id(), *output)].clone()
+                } else {
+                    result.array().clone()
+                };
+                self.copy(block, &source, carry.array())?;
+            }
+        }
+        Ok(())
     }
 
     /// Widens a scalar before checking its dimension bounds or normalizing it as a dynamic reference index.
@@ -2360,7 +2492,13 @@ mod tests {
                 let mut waits = Vec::new();
                 module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                     match operation.name().as_str().unwrap() {
-                        "scf.while" => loops += 1,
+                        "scf.while" => panic!("expected a counted tile loop"),
+                        "scf.for"
+                            if operation.operand_value(0).unwrap().r#type().unwrap()
+                                == context.signless_integer_type(64).as_ref() =>
+                        {
+                            loops += 1;
+                        }
                         "nvgpu.device_async_copy" => {
                             assert!(dynamic_offset(operation.operand_value(3).unwrap()));
                             copies.push(
@@ -2718,6 +2856,42 @@ mod tests {
         });
         assert_eq!(divisions, vec![(0, "2 : index".to_owned()), (12, "4 : index".to_owned())]);
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_module_matrix_read() {
+        /// Select one matrix with a staged index and copy it to the output.
+        #[kernel(crate = "ryft_kernels")]
+        fn select_matrix(
+            #[input(data_type = BF16, rank = 3)] matrices: &Array,
+            #[output(data_type = BF16, shape = [matrices.shape()[1], matrices.shape()[2]])] output: &mut Array,
+        ) {
+            output.store(matrices.dynamic_index(0, 1i64).load());
+        }
+
+        let context = Context::new();
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        // A partial lane group and a ninth value per lane must both keep the strided loop.
+        for (rows, loads) in [(2, 1), (4, 2), (8, 4), (15, 1), (16, 8), (18, 1)] {
+            let matrices = ArrayType::new_static(DataType::BF16, [2, rows, 16]);
+            let definition = select_matrix::definition(&matrices).unwrap();
+            let kernel = definition.verify().unwrap();
+            let (module, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let mut memory = Vec::new();
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                match operation.name().as_str().unwrap() {
+                    "memref.load" => memory.push("load"),
+                    "memref.store" => memory.push("store"),
+                    "gpu.barrier" => return WalkResult::Interrupt,
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(memory, [vec!["load"; loads], vec!["store"; loads]].concat());
+            assert_serializes(&module);
+        }
     }
 
     #[test]
@@ -3219,7 +3393,7 @@ mod tests {
                 )
             );
         }
-        // One grid point makes the mixed accesses legal to the verifier. The adapter still rejects them.
+        // One grid point makes the mixed accesses legal to the verifier. The compiler still rejects them.
         assert_eq!(
             rejection(&definition(Array::scalar(1f32).unwrap(), true)),
             (
@@ -3374,9 +3548,9 @@ mod tests {
         let (module, _, _, bytes) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
-        // The load, loop result, predicate, increment and sum each occupy one aligned slot. The computed sum
-        // can be copied directly into the carry without allocating either region's input a second time.
-        assert_eq!(bytes, 5 * 16);
+        // The load, loop result, predicate and sum each occupy one aligned slot. The unit increment
+        // is a uniform I64 literal and needs no shared slot.
+        assert_eq!(bytes, 4 * 16);
         let mut loop_signature = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             let name = operation.name().as_str().unwrap().to_owned();
@@ -3426,9 +3600,9 @@ mod tests {
         let (module, _, _, bytes) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
-        // Three initial values and three carries need only two snapshots. The unchanged predicate borrows
-        // its carry even though every iteration reads it.
-        assert_eq!(bytes, 8 * 16);
+        // The initial load and predicate, three carries and two snapshots occupy seven slots.
+        // The initial I64 literal can initialize its carry directly.
+        assert_eq!(bytes, 7 * 16);
         let mut copies = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str() == Ok("scf.while") {
@@ -3484,9 +3658,9 @@ mod tests {
         let (module, _, _, bytes) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
-        // Five reads, five carries, a predicate and a constant. Both uses of the overwritten input need just
-        // one snapshot. The three uses of the constant share its own storage.
-        assert_eq!(bytes, 13 * 16);
+        // Five reads, five carries, a predicate and one snapshot of the overwritten input.
+        // The three uses of the I64 literal need no shared slot.
+        assert_eq!(bytes, 12 * 16);
         assert_serializes(&module);
     }
 

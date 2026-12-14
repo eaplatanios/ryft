@@ -202,7 +202,6 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         validate(operation, &inputs.iter().map(|input| input.r#type.clone()).collect::<Vec<_>>(), &output.r#type)?;
         let output_shape = shape(&output.r#type)?;
-        let input_shapes = inputs.iter().map(|input| shape(&input.r#type)).collect::<Result<Vec<_>, _>>()?;
         let data_type = output.r#type.data_type();
         let count = output_shape.iter().product();
         self.distributed(block, count, |lowering, body, index| {
@@ -242,14 +241,21 @@ impl<'c, 't> Lowering<'c, 't> {
                 | ArrayOperation::Transpose(_)
                 | ArrayOperation::Broadcast(_)
                 | ArrayOperation::BroadcastLike(_)
-                | ArrayOperation::Select(_) => lowering.view_element(body, operation, inputs, &output.r#type, index)?,
+                | ArrayOperation::Select(_)
+                | ArrayOperation::Dot(_) => lowering.view_element(body, operation, inputs, &output.r#type, index)?,
+                ArrayOperation::Add(_) if inputs.iter().all(|input| input.r#type == output.r#type) => {
+                    let left = lowering.load(body, &inputs[0], index)?;
+                    let right = lowering.load(body, &inputs[1], index)?;
+                    lowering.add(body, data_type, left, right)?
+                }
                 ArrayOperation::Reduce(reduction) if reduction.axes().is_empty() => {
                     lowering.load(body, &inputs[0], index)?
                 }
                 ArrayOperation::Reduce(reduction) => {
                     let coordinates = lowering.coordinates(body, index, &output_shape)?;
+                    let input_shape = shape(&inputs[0].r#type)?;
                     let axes = reduction.axes();
-                    let reduction_shape = axes.iter().map(|&axis| input_shapes[0][axis]).collect::<Vec<_>>();
+                    let reduction_shape = axes.iter().map(|&axis| input_shape[axis]).collect::<Vec<_>>();
                     lowering.accumulate(
                         body,
                         reduction_shape.iter().product(),
@@ -262,7 +268,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         |lowering, body, reduction_index, accumulator| {
                             let reduction_coordinates =
                                 lowering.coordinates(body, reduction_index, &reduction_shape)?;
-                            let mut source_coordinates = vec![index; input_shapes[0].len()];
+                            let mut source_coordinates = vec![index; input_shape.len()];
                             let mut result_axis = 0;
                             for (axis, coordinate) in source_coordinates.iter_mut().enumerate() {
                                 if let Some(position) = axes.iter().position(|&reduction_axis| reduction_axis == axis) {
@@ -272,7 +278,7 @@ impl<'c, 't> Lowering<'c, 't> {
                                     result_axis += 1;
                                 }
                             }
-                            let source = lowering.flat_index(body, &source_coordinates, &input_shapes[0])?;
+                            let source = lowering.flat_index(body, &source_coordinates, &input_shape)?;
                             let value = lowering.load(body, &inputs[0], source)?;
                             if reduction.kind() == ReductionKind::Max {
                                 append(body, arith::maximumf(accumulator, value, lowering.location)?)
@@ -284,69 +290,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 ArrayOperation::ArgMax(argmax) => {
                     let coordinates = lowering.coordinates(body, index, &output_shape)?;
-                    lowering.argmax(body, &inputs[0], &input_shapes[0], coordinates, argmax.axis())?
-                }
-                ArrayOperation::Dot(dot) => {
-                    let coordinates = lowering.coordinates(body, index, &output_shape)?;
-                    let dimensions = dot.dimensions();
-                    let left_contracting = dimensions.lhs_contracting_dimensions();
-                    let right_contracting = dimensions.rhs_contracting_dimensions();
-                    let left_batching = dimensions.lhs_batching_dimensions();
-                    let right_batching = dimensions.rhs_batching_dimensions();
-                    let contraction_shape =
-                        left_contracting.iter().map(|&axis| input_shapes[0][axis]).collect::<Vec<_>>();
-                    lowering.accumulate(
-                        body,
-                        contraction_shape.iter().product(),
-                        data_type,
-                        0,
-                        |lowering, body, contraction_index, accumulator| {
-                            let contraction_coordinates =
-                                lowering.coordinates(body, contraction_index, &contraction_shape)?;
-                            let mut left = vec![index; input_shapes[0].len()];
-                            let mut right = vec![index; input_shapes[1].len()];
-                            for (position, (&left_axis, &right_axis)) in
-                                left_batching.iter().zip(right_batching).enumerate()
-                            {
-                                left[left_axis] = coordinates[position];
-                                right[right_axis] = coordinates[position];
-                            }
-                            for (position, (&left_axis, &right_axis)) in
-                                left_contracting.iter().zip(right_contracting).enumerate()
-                            {
-                                left[left_axis] = contraction_coordinates[position];
-                                right[right_axis] = contraction_coordinates[position];
-                            }
-                            let mut output_axis = left_batching.len();
-                            for (axis, coordinate) in left.iter_mut().enumerate() {
-                                if !left_batching.contains(&axis) && !left_contracting.contains(&axis) {
-                                    *coordinate = coordinates[output_axis];
-                                    output_axis += 1;
-                                }
-                            }
-                            for (axis, coordinate) in right.iter_mut().enumerate() {
-                                if !right_batching.contains(&axis) && !right_contracting.contains(&axis) {
-                                    *coordinate = coordinates[output_axis];
-                                    output_axis += 1;
-                                }
-                            }
-                            let left_index = lowering.flat_index(body, &left, &input_shapes[0])?;
-                            let right_index = lowering.flat_index(body, &right, &input_shapes[1])?;
-                            let left = lowering.load(body, &inputs[0], left_index)?;
-                            let right = lowering.load(body, &inputs[1], right_index)?;
-                            let product = if inputs[0].r#type.data_type() == DataType::BF16 {
-                                let wide = lowering.context.float32_type();
-                                let left = append(body, arith::extf(left, wide, lowering.location)?)?;
-                                let right = append(body, arith::extf(right, wide, lowering.location)?)?;
-                                append(body, arith::mulf(left, right, lowering.location)?)?
-                            } else if is_float(data_type) {
-                                append(body, arith::mulf(left, right, lowering.location)?)?
-                            } else {
-                                append(body, arith::muli(left, right, lowering.location)?)?
-                            };
-                            lowering.add(body, data_type, accumulator, product)
-                        },
-                    )?
+                    lowering.argmax(body, &inputs[0], &shape(&inputs[0].r#type)?, coordinates, argmax.axis())?
                 }
                 _ => lowering.pointwise(body, operation, inputs, &output.r#type, index)?,
             };
@@ -355,7 +299,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Computes one row-major element of a validated view or selection. A consumer may load the element directly
+    /// Computes one row-major element of a validated array expression. A consumer may load the element directly
     /// when all of its sources remain available, avoiding a shared allocation and a barrier for the entire result.
     pub(super) fn view_element(
         &self,
@@ -387,6 +331,71 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.broadcast(block, &inputs[0], broadcast.output_axes(), &coordinates)
             }
             ArrayOperation::Select(_) => self.pointwise(block, operation, inputs, output, index),
+            ArrayOperation::Dot(dot) => {
+                // Finish the contraction from zero before a consuming addition. Seeding it with the other input
+                // to the addition would change rounding at each step.
+                let coordinates = self.coordinates(block, index, &shape(output)?)?;
+                let input_shapes = [shape(&inputs[0].r#type)?, shape(&inputs[1].r#type)?];
+                let data_type = output.data_type();
+                let dimensions = dot.dimensions();
+                let left_contracting = dimensions.lhs_contracting_dimensions();
+                let right_contracting = dimensions.rhs_contracting_dimensions();
+                let left_batching = dimensions.lhs_batching_dimensions();
+                let right_batching = dimensions.rhs_batching_dimensions();
+                let contraction_shape = left_contracting.iter().map(|&axis| input_shapes[0][axis]).collect::<Vec<_>>();
+                self.accumulate(
+                    block,
+                    contraction_shape.iter().product(),
+                    data_type,
+                    0,
+                    |lowering, body, contraction_index, accumulator| {
+                        let contraction_coordinates =
+                            lowering.coordinates(body, contraction_index, &contraction_shape)?;
+                        let mut left = vec![index; input_shapes[0].len()];
+                        let mut right = vec![index; input_shapes[1].len()];
+                        for (position, (&left_axis, &right_axis)) in
+                            left_batching.iter().zip(right_batching).enumerate()
+                        {
+                            left[left_axis] = coordinates[position];
+                            right[right_axis] = coordinates[position];
+                        }
+                        for (position, (&left_axis, &right_axis)) in
+                            left_contracting.iter().zip(right_contracting).enumerate()
+                        {
+                            left[left_axis] = contraction_coordinates[position];
+                            right[right_axis] = contraction_coordinates[position];
+                        }
+                        let mut output_axis = left_batching.len();
+                        for (axis, coordinate) in left.iter_mut().enumerate() {
+                            if !left_batching.contains(&axis) && !left_contracting.contains(&axis) {
+                                *coordinate = coordinates[output_axis];
+                                output_axis += 1;
+                            }
+                        }
+                        for (axis, coordinate) in right.iter_mut().enumerate() {
+                            if !right_batching.contains(&axis) && !right_contracting.contains(&axis) {
+                                *coordinate = coordinates[output_axis];
+                                output_axis += 1;
+                            }
+                        }
+                        let left_index = lowering.flat_index(body, &left, &input_shapes[0])?;
+                        let right_index = lowering.flat_index(body, &right, &input_shapes[1])?;
+                        let left = lowering.load(body, &inputs[0], left_index)?;
+                        let right = lowering.load(body, &inputs[1], right_index)?;
+                        let product = if inputs[0].r#type.data_type() == DataType::BF16 {
+                            let wide = lowering.context.float32_type();
+                            let left = append(body, arith::extf(left, wide, lowering.location)?)?;
+                            let right = append(body, arith::extf(right, wide, lowering.location)?)?;
+                            append(body, arith::mulf(left, right, lowering.location)?)?
+                        } else if is_float(data_type) {
+                            append(body, arith::mulf(left, right, lowering.location)?)?
+                        } else {
+                            append(body, arith::muli(left, right, lowering.location)?)?
+                        };
+                        lowering.add(body, data_type, accumulator, product)
+                    },
+                )
+            }
             _ => Err(unsupported(operation, "array operation cannot be loaded as a view")),
         }
     }
@@ -499,13 +508,13 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Accumulates a static Cartesian contraction in a runtime SCF loop with a scalar carried value.
     fn accumulate(
-        &mut self,
+        &self,
         block: &mut DetachedBlock<'c, 't>,
         count: usize,
         data_type: DataType,
         identity: u64,
         function: impl FnOnce(
-            &mut Self,
+            &Self,
             &mut DetachedBlock<'c, 't>,
             KernelValue<'c, 't>,
             KernelValue<'c, 't>,
@@ -765,7 +774,8 @@ mod tests {
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
     };
-    use ryft_mlir::{Context as MlirContext, Module, WalkOrder, WalkResult};
+    use ryft_macros::kernel;
+    use ryft_mlir::{Context as MlirContext, Module, OperationResultRef, WalkOrder, WalkResult};
 
     use crate::kernels::gpu::{Compiler, Options, Target};
 
@@ -1241,6 +1251,48 @@ mod tests {
                 vec!["arith.extf", "arith.extf", "arith.mulf", "arith.addf"],
             );
         }
+    }
+
+    #[test]
+    fn test_array_dot_add() {
+        /// Accumulate a separately rounded contraction into an existing matrix.
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[inout(data_type = F32, rank = 2)] result: &mut Array,
+        ) {
+            let total = result.load();
+            result.store(total + left.load().dot::<f32>(right.load()));
+        }
+
+        let context = MlirContext::new();
+        let matrix = ArrayType::new_static(DataType::BF16, [4, 4]);
+        let total = ArrayType::new_static(DataType::F32, [4, 4]);
+        let definition = product::definition(&matrix, &matrix, &total).unwrap();
+        let kernel = definition.verify().unwrap();
+        let module = Compiler
+            .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
+            .unwrap();
+        assert!(module.verify().unwrap());
+
+        // Only the contraction has a loop-carried scalar. The final add consumes its result directly.
+        let mut additions = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            if operation.name().as_str() == Ok("arith.addf") {
+                let right = operation.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
+                let producer = right.operation().unwrap();
+                additions.push(producer.name().to_string());
+                if producer.name().as_str() == Ok("scf.for") {
+                    let seed = producer.operand_value(3).unwrap().cast::<OperationResultRef>().unwrap();
+                    let bits =
+                        seed.operation().unwrap().operand_value(0).unwrap().cast::<OperationResultRef>().unwrap();
+                    assert_eq!(bits.operation().unwrap().integer_attribute("value").unwrap().signless_value(), 0);
+                }
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(additions, ["arith.mulf", "scf.for"]);
     }
 
     #[test]

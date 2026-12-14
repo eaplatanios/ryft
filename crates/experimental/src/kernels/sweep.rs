@@ -137,7 +137,7 @@ fn test_orders() {
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
 fn test_sweep_admission() {
-    use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
+    use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 
     for shape in SHAPES {
         let cases = implementations(&shape.sample(Pattern::Empty), &shape.single_sample(Pattern::Empty));

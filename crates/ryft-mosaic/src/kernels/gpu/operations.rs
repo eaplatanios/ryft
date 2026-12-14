@@ -16,8 +16,8 @@ use crate::kernels::gpu::tmem::TmemOperation;
 
 /// Operations whose instruction selection is part of the kernel contract.
 ///
-/// These operations use canonical array values and Ryft's ordinary staging machinery. Their presence requires an
-/// adapter that implements the exact instruction family; it never authorizes a scalar fallback. Target admission
+/// These operations use canonical array values and Ryft's ordinary staging machinery. They require a
+/// compiler that implements the exact instruction family. A scalar fallback is invalid. Target admission
 /// checks architecture, participating threads, operand geometry, and storage before constructing native code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GpuOperation {

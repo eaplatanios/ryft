@@ -49,17 +49,17 @@ Keep measured performance, unsupported combinations and untested hardware separa
 
 ## Phase 1 — Select and deploy an implementation
 
-### 1A — Typed families and eligibility
+### 1A — Typed contracts and eligibility
 
-- [x] Generate one typed route from an ordinary `#[kernel]` binder to a reusable family of implementations.
+- [x] Derive a shared contract for interchangeable implementations from an ordinary `#[kernel]` binder.
       Use the existing [specialization and binding code](crates/ryft-macros/src/kernels/mod.rs).
       Keep ordinary calls, `#[kernel(inline)]` helpers and lower-level builders available. Extension-only
-      definitions keep explicit adapter selection. Do not introduce another expression language.
-- [x] Put the family contract and eligibility checks in `ryft-kernels`. Start from an explicit, versioned
+      definitions keep explicit compiler selection. Do not introduce another expression language.
+- [x] Put the contract and eligibility checks in `ryft-kernels`. Start from an explicit, versioned
       reference, public array signature, placement, allowed mutations, aliases and per-output numerical policy.
       Keep ordinary execution available. A split attention region can have private intermediates while a fused
       one returns the same public results. Compare external state transitions too.
-- [x] Use [KernelProfile](crates/ryft-kernels/src/profiles.rs) for the region contract. Keep each definition's
+- [x] Use [KernelContract](crates/ryft-kernels/src/contracts.rs) for qualification and selection. Keep each definition's
       own semantic key, scheduled compiler configuration, binding, artifact and target identity. A common
       signature or label alone never proves equivalence. Specialize symbolic bounds before admission. Never
       reuse one definition's serialized artifact as another's.
@@ -76,7 +76,7 @@ the macro or portable crate. A second example or fixture exercises a region span
 
 - [x] Reuse [KernelTuner](crates/ryft-xla/src/kernels/tuning.rs) for the schedule search within a verified
       definition. Reuse its seed identity, cooperative deadline, cancellation, device gate and sample validation.
-      Add one coordinator for different definitions and regions. A family budget bounds the combined search,
+      Add one coordinator for different definitions and regions. One budget bounds the combined search,
       compilation count, retained bytes and warmup. Do not restart the clock or recursively lock the tuner.
 - [x] Verify the ordinary result first. Use an identical, fresh snapshot for every mutable trial. Include the
       cost of deterministic resets when measuring mutable work. Check every output and proposed write before
@@ -93,7 +93,7 @@ the macro or portable crate. A second example or fixture exercises a region span
 - [x] Distinguish unsupported candidates and numerical mismatches from execution failures. Abort a failed
       measurement, drain submitted work and leave the previous record intact. Never rerun an uncertain write.
       Test cancellation, corrupt records, cache misses, target drift, duplicate identities and replacement
-      under load, including a reference-only family.
+      under load, including a search with only the reference.
 
 **Exit.** Run ordinary, split and fused attention and ordinary versus direct routed projection through the
 same selection API. Reload in a fresh process. Repeated eligible requests do no tracing, compilation or
@@ -156,14 +156,15 @@ traffic. Keep inline available when tail latency or contention outweighs the gai
       delivery, peak memory and numerical deviations. Separate compilation from asynchronous submission.
       Validate the measurement parser against incomplete runs, wrong output, reordered samples and cache hits.
 - [x] Use [Triton's tuning interface](https://triton-lang.org/main/python-api/generated/triton.autotune.html)
-      as a usability comparison. A run of Ryft through its Triton adapter is a separate competitor in the
+      as a usability comparison. A run of Ryft through its Triton compiler is a separate competitor in the
       table from a hand-written Triton program.
 
 ### 3B — Admission and hardware qualification
 
-- [x] Emit an adapter report for each requested stage count, buffering depth, memory budget, layout, precision
+- [x] Emit a `KernelCompilerReport` for each requested stage count, buffering depth, memory budget, layout, precision
       and instruction choice. Distinguish applied, ignored, emulated and rejected settings. Reject unmet
-      mandatory requirements. Do not rank duplicate effective configurations as independent wins.
+      mandatory requirements. Use `KernelCompiler::code_generation_key` to avoid ranking equivalent choices
+      for the same admitted kernel as independent wins.
 - [x] Cover the first missing precision case with a dense F16 Triton path for the comparison tiles, including
       conversion, masked loads, reductions and F32 accumulation. Reject unqualified mixed layouts. Test
       replicated and manually sharded inputs, extension-only definitions and cross-target artifact rejection.
@@ -204,9 +205,10 @@ workload does not improve. Record why any native path failed rather than reporti
 ## Phase 5 — Rotating buffers and warp specialization
 
 **Partially implemented on December 14.** The [matrix experiment](#matrix-scaling-on-the-spark) showed
-that unrolling exhausts the Spark adapter's shared memory budget. A compact loop fixes that scaling limit.
-One buffer narrowly beat plain loads for long reductions. The wait policies were close even
-when the emitted instructions differed. Keep the new surface available for explicit scheduling.
+that the storage required by full unrolling grows with the number of tiles. After [improving ordinary
+loops](#ordinary-loops-and-matrix-accumulation), all measured shapes fit, including the four previously
+rejected 32-tile variants. A compact loop keeps storage independent of the reduction length. Use ordinary
+loops as the first comparison for explicit scheduling.
 
 - [x] Add a bounded tile loop with an explicit bound, window, stage count and carry. Use the canonical
       `WhileOperation`, scratch, copy and wait operations and their existing interpreters. A full window
@@ -219,6 +221,11 @@ when the emitted instructions differed. Keep the new surface available for expli
       Triton and cuTile. The existing semantic key covers the operations and regions that actually run.
       Mosaic's configuration digest includes the modified lowering sources. No serialized operation changed.
       Compare numerical output, instructions, compile time, storage and latency with Phase 4 on the Spark.
+- [x] Prove counted ranges over the ordinary staged loop, preserve separate dot and sum rounding, and
+      avoid redundant shared copies for single-use products and exclusive accumulators. Check grouped
+      BF16 loads against the original compiler, including short loops and the largest admitted shapes.
+- [x] Separate [synchronous host costs](#kernel-uploads-and-completion-on-the-spark) from device time.
+      Compare upload order and bounded polling on the same executable. Keep blocking waits available.
 - [ ] Reopen cross-window transfers only when the drained boundary measurably limits a competitive workload.
       A group that survives a backedge needs explicit generation and phase tracking, producer and consumer
       sets, uniform barriers and delayed release through the last asynchronous matrix read.
@@ -381,14 +388,14 @@ distinct and each line has one owner. Amounts are planning estimates, not predic
 
 | Scope                       | Files | Production |   Tests |   Docs |   Total |           Range |
 |-----------------------------|------:|-----------:|--------:|-------:|--------:|----------------:|
-| First milestone             |    98 |      4,815 |  16,418 |  2,550 |  23,783 |   15,400–35,700 |
+| First milestone             |    97 |      4,815 |  16,418 |  2,550 |  23,783 |   15,400–35,700 |
 | Service integration only    |    14 |        350 |   1,925 |    235 |   2,510 |     1,600–3,900 |
-| First milestone and service |   110 |      5,165 |  18,343 |  2,785 |  26,293 |   17,000–39,600 |
+| First milestone and service |   109 |      5,165 |  18,343 |  2,785 |  26,293 |   17,000–39,600 |
 | Conditional work only       |   122 |     12,012 |  26,672 |  4,823 |  43,507 |   23,900–80,500 |
-| All kernel work             |   170 |     17,177 |  45,015 |  7,608 |  69,800 |  41,000–120,100 |
+| All kernel work             |   169 |     17,177 |  45,015 |  7,608 |  69,800 |  41,000–120,100 |
 | Shared prerequisites only   |    64 |     33,331 |  71,347 | 10,001 | 114,679 |  63,000–206,500 |
-| First, service and shared   |   163 |     38,496 |  89,690 | 12,786 | 140,972 |  80,100–246,000 |
-| All work from this tree     |   221 |     50,508 | 116,362 | 17,609 | 184,479 | 104,000–326,500 |
+| First, service and shared   |   162 |     38,496 |  89,690 | 12,786 | 140,972 |  80,100–246,000 |
+| All work from this tree     |   220 |     50,508 | 116,362 | 17,609 | 184,479 | 104,000–326,500 |
 
 The first four phases stand alone. Adding 7 assumes an available service. The full kernel estimate includes
 every gated branch. The combined estimate also funds the shared prerequisites from this checkout. Do not add
@@ -398,7 +405,7 @@ these cumulative rows together or add the original megakernel and inference budg
 
 | Phase | Files | Production |  Tests |  Docs |  Total |
 |-------|------:|-----------:|-------:|------:|-------:|
-| 1     |    33 |      1,927 |  4,650 |   914 |  7,491 |
+| 1     |    32 |      1,927 |  4,650 |   914 |  7,491 |
 | 2     |    33 |        765 |  3,900 |   464 |  5,129 |
 | 3     |    40 |        570 |  4,024 |   540 |  5,134 |
 | 4     |    31 |      1,553 |  3,844 |   632 |  6,029 |
@@ -415,7 +422,7 @@ these cumulative rows together or add the original megakernel and inference budg
 
 | Item | Deliverable                        | Files | Production |  Tests |  Docs |  Total |
 |------|------------------------------------|------:|-----------:|-------:|------:|-------:|
-| 1A   | Typed families and eligibility     |    16 |        875 |  1,840 |   478 |  3,193 |
+| 1A   | Typed contracts and eligibility    |    15 |        875 |  1,840 |   478 |  3,193 |
 | 1B   | Session tuning and publication     |    19 |      1,052 |  2,810 |   436 |  4,298 |
 | 2A   | Host attribution and counters      |    10 |          0 |  1,115 |    82 |  1,197 |
 | 2B   | Prepared dispatch and row grouping |    27 |        765 |  2,785 |   382 |  3,932 |
@@ -467,7 +474,7 @@ a future path under `ryft-inference`. Preserve module ownership and use `mod.rs`
 ### Kernel work by file
 
 <details>
-<summary>crates/ryft-kernels · 24 files · 21,002 lines</summary>
+<summary>crates/ryft-kernels · 23 files · 21,002 lines</summary>
 
 | Path                            | Status   | Items                     |  Prod |  Tests |  Docs |  Total |
 |---------------------------------|----------|---------------------------|------:|-------:|------:|-------:|
@@ -478,7 +485,7 @@ a future path under `ryft-inference`. Preserve module ownership and use `mod.rs`
 | `src/authoring/references.rs`   | Existing | 5, 6A, 6B, 8              |   225 |    460 |    79 |    764 |
 | `src/calls.rs`                  | Existing | 1A, 5, 6A, 6B, 9          |   222 |    480 |    65 |    767 |
 | `src/compilation.rs`            | Existing | 1A, 3B, 4, 5, 6, 8        |   510 |    965 |   170 |  1,645 |
-| `src/families.rs`               | New      | 1A                        |   375 |    720 |   110 |  1,205 |
+| `src/contracts.rs`              | Existing | 1, 2B, 6A, 8, 9           |   671 |  1,460 |   210 |  2,341 |
 | `src/grids.rs`                  | Existing | 6B                        |    45 |    105 |    15 |    165 |
 | `src/initialization.rs`         | Existing | 4, 5, 6A, 6B              |   435 |  1,010 |   120 |  1,565 |
 | `src/inputs.rs`                 | Existing | 2B                        |   150 |    295 |    32 |    477 |
@@ -488,7 +495,6 @@ a future path under `ryft-inference`. Preserve module ownership and use `mod.rs`
 | `src/operations.rs`             | Existing | 5, 6A, 6B, 8              |   370 |    535 |   115 |  1,020 |
 | `src/pages.rs`                  | Existing | 2B, 6B                    |    70 |    245 |    15 |    330 |
 | `src/pipeline.rs`               | Existing | 2B                        |   185 |    395 |    55 |    635 |
-| `src/profiles.rs`               | Existing | 1, 2B, 6A, 8, 9           |   296 |    740 |   100 |  1,136 |
 | `src/readback.rs`               | Existing | 2B                        |    50 |    110 |    18 |    178 |
 | `src/scheduling.rs`             | Existing | 5, 6A, 6B                 |   440 |    830 |   113 |  1,383 |
 | `src/serialization.rs`          | Existing | 4, 5, 6A, 6B, 8           |   275 |    590 |    60 |    925 |
@@ -883,13 +889,13 @@ The measurements below use synthetic inputs. The [historical baseline](#historic
 stage numbers and earlier experiments.
 
 **1. Selection.** Start with the [CPU example](crates/ryft/examples/kernel_selection.rs).
-A generated binder creates a [family](crates/ryft-kernels/src/families.rs). Each implementation supplies its own
+A generated binder creates a [contract](crates/ryft-kernels/src/contracts.rs). Each implementation supplies its own
 program and binding. [Preparation](crates/ryft-xla/src/kernels/selection.rs) checks the reference and candidates
 under one budget, then publishes a catalog generation. Qualification covers a concrete forward signature on
 one fixed device with uncaptured submission. Qualify transformed signatures separately. For a mutable trial
 the updated arrays are public results and each run starts from the same snapshot.
 
-All five [fresh-process reloads](crates/experimental/README.md#selecting-and-reloading-a-family) reused their
+All five [fresh-process reloads](crates/experimental/README.md#selecting-and-reloading-an-implementation) reused their
 measurement records and passed live validation. In the repeated run attention selected split on Triton,
 ordinary on cuTile and fused on Mosaic. The cuTile gate/up comparison selected direct at both reduced and
 Mini dimensions. Earlier preparations chose differently for two attention adapters and the small projection.
@@ -1055,6 +1061,111 @@ See [reproduction commands](crates/experimental/README.md#scaling-a-matrix-reduc
 [trace analyzer](crates/experimental/tools/megakernel_matrix.py). The local evidence files are
 `.tasks/matrix_scaling_spark.csv` and `.tasks/matrix_scaling_spark.zip`.
 
+### Ordinary loops and matrix accumulation
+
+The [ordinary source](crates/ryft-kernels/README.md#accumulating-matrix-products) uses a Rust range and
+`total += a.dot::<f32>(b)`. It needs no schedule attribute. The verified kernel identifies the induction
+variable from the comparison, even when references precede it. Mosaic uses a counted loop and keeps
+uniform I64 index calculations in registers. A dynamic or effectful predicate retains the bounded
+`scf.while` path. Updating a sum in place requires an exclusive use of the old accumulator. If the body
+also returns the old value, lowering preserves it before updating any carries.
+
+A dot with one immediately following, same-shaped addition can feed it directly. The reduction starts
+from zero. A separate test adds one to a tile whose first two products are 2²⁴ and −2²⁴. Using one as
+the seed of the second reduction would round it away. Both the interpreter and the Spark return one.
+
+The compiler groups global reads of dynamically indexed BF16 matrices when all lanes read the same
+number of elements, from two through eight. Expanding the independent dot products per lane instead
+raised the plain loop's PTX size at 24 tiles from 7,751 to 13,880 bytes without a consistent gain.
+The final compiler keeps that loop compact.
+
+We reran the same GB10 workload with the previous and revised compilers, twice in each order per binary.
+The table gives the range of four median GPU durations per build in µs. Each median covers 32 launches
+per variant. The four-tile loop uses two buffers and partial waits.
+
+| Tiles | Plain before |   Plain now | One slot now | Two-tile loop now | Four-tile loop now |
+| ----: | -----------: | ----------: | -----------: | ----------------: | -----------------: |
+|     2 |      6.0–6.9 |     4.1–4.6 |      4.6–4.8 |           5.3–5.9 |            5.1–5.6 |
+|     4 |    18.0–18.6 |   14.6–15.5 |    14.3–15.2 |         15.9–16.5 |          14.6–16.3 |
+|     8 |    34.0–37.1 |   28.6–29.4 |    28.4–29.7 |         31.1–32.2 |          29.2–30.4 |
+|    16 |    66.9–72.0 |   54.8–58.0 |    55.2–58.7 |         60.9–63.1 |          56.6–59.2 |
+|    24 |   99.1–101.2 |   84.3–86.0 |    84.0–88.3 |         91.5–93.1 |          87.1–88.8 |
+|    32 |  129.7–133.7 | 111.6–117.5 |  111.3–118.0 |       121.9–126.8 |        113.3–119.7 |
+
+At 24 tiles the median of the four plain GPU medians fell 15.1%. The four p95s went from
+102.6–106.5 to 85.5–93.6 µs. Compilation fell from 51.1–52.7 to 44.2–47.8 ms and the executable
+shrank from 32,698 to 31,117 bytes. Shared storage fell from 2,912 to 1,792 bytes. The generated PTX
+shrank from 11,760 to 8,702 bytes and has six static barrier instructions, down from 16. Registers per
+thread rose from 56 to 62. The assembler reported no spills across the measured programs. The four-tile
+loop fell from 153.2–154.2 to 87.1–88.8 µs, a 42.8% reduction by the same measure. Its register count
+rose from 98 to 121. The one-slot pipeline and ordinary loop have overlapping times at 24 and 32 tiles.
+
+The GPU improvement did not produce a reliable synchronized host gain. With the same CPU affinity the
+24-tile plain medians ranged from 586 to 930 µs before and 722 to 908 µs after. The median of those
+medians rose 13.4% and the median of the p95s rose 13.2%. Without pinning, the corresponding medians
+were 416–911 and 440–603 µs in two additional orders. Treat these as device and compilation improvements.
+Keep end-to-end qualification separate.
+
+The new runs admitted all 81 configurations. At 32 tiles the four fully unrolled schedules use 42,000
+to 42,512 bytes. Their storage still grows with the number of tiles. Use ordinary loops first and measure
+an explicit schedule against them. The measurements do not isolate a cost at the boundary between
+windows. The native product test still confirms the expected WGMMA and TCGen05 rejections on GB10.
+
+The local files `.tasks/counted_kernel_loops_spark.csv` and `.tasks/counted_kernel_loops_spark.zip` contain
+the measurements and supporting logs, reduced traces, PTX, assembler reports, build manifests and checks.
+The archive also includes separate results for the exploratory variants and the runs without CPU pinning.
+
+### Kernel uploads and completion on the Spark
+
+In an instrumented 24-tile run without CPU pinning, median submission took 110 µs, waiting for the
+execution fence took 722 µs and checking the output buffer took 8 µs. The fence includes device work
+and host notification. It does not isolate a compiler regression. The cost of putting the caller to
+sleep and waking it varied enough to change the ordering of the original binaries.
+
+For [independent inputs](crates/ryft-xla/README.md#uploading-inputs-for-a-prepared-kernel), queue all uploads
+of one call before waiting. XLA's `PreparedKernel::upload` and `submit_host` now do this. Each input
+still has its own buffer. Wait for every submitted transfer and report the first failure in input
+order before launching. For [short calls](crates/ryft-kernels/README.md#waiting-for-a-short-kernel),
+the caller can also poll with a budget and yield between checks. The final wait still drains all work.
+Neither choice changes the macro, executable, numerical policy or number of launches.
+
+The [comparison](crates/experimental/README.md#comparing-completion-waits) uses one reloaded plain loop
+per size per process on GB10. Two processes used CPUs 5–9 and 15–19 and two were unrestricted, one in each
+order. Each measured 384 resident calls per wait policy and 48 fresh calls per combination of upload
+order and wait policy. A balanced Latin square varies the six fresh combinations. Each fresh request
+includes allocating device inputs, uploading both matrices, execution, synchronization and host readback.
+Exact output and unchanged input checks follow outside the interval. No requests overlap.
+
+The table shows the median of the four process medians and the median of their nearest-rank p95s in ms.
+Ordinary execution checks the output buffers. The blocking and polling columns submit asynchronously,
+wait on the entire execution, then check the same buffers. The polling budget is 1 ms per execution.
+
+| Tiles | Inputs | Ordinary median / p95 | Blocking median / p95 | Polling median / p95 |
+| ----: | :----- | --------------------: | --------------------: | -------------------: |
+| 2 | Resident | 0.425 / 0.828 | 0.427 / 0.799 | 0.323 / 0.508 |
+| 2 | Serial uploads | 3.339 / 5.172 | 3.388 / 5.183 | 3.468 / 4.980 |
+| 2 | Queued uploads | 2.720 / 4.163 | 2.692 / 3.936 | 2.375 / 4.238 |
+| 24 | Resident | 0.657 / 1.080 | 0.652 / 1.107 | 0.551 / 0.816 |
+| 24 | Serial uploads | 7.443 / 9.486 | 7.420 / 9.348 | 7.104 / 8.282 |
+| 24 | Queued uploads | 4.051 / 5.389 | 4.024 / 5.161 | 3.928 / 4.842 |
+
+At 24 tiles the ordinary upload phase fell from 5.29 to 2.04 ms. Queuing alone reduced the median
+total by 45.6%. With polling too, it fell 47.2% and p95 fell 49.0%. The resident median fell 16.1%.
+All four processes improved in these comparisons. At two tiles, polling on top of queued asynchronous
+submission reduced the median but increased p95 by 7.7% over blocking. It can also occupy a CPU core.
+Keep it opt-in and qualify each workload and host.
+
+Separate processes ran the entire scaling experiment with ordinary execution and with polling, four
+pinned pairs and two unrestricted pairs. Polling improved 427 of 486 resident medians but lost in two
+of the six 24-tile plain comparisons. Across six separate GPU traces all 81 configurations ran, all
+78 PTX images per order matched the previous optimized build byte for byte, and no registers spilled.
+The plain loop's 24-tile GPU medians were 83.9–87.8 µs, still below 99.1–101.2 µs before counted loops.
+These results cover this matrix workload. They do not measure an entire model step.
+
+The local files `.tasks/kernel_host_latency_spark.csv` and `.tasks/kernel_host_latency_spark.zip`
+contain the final comparison and the raw measurements, reduced traces, compiler output, manifests and
+replay checks. The archive separates earlier probes and the first, less balanced upload comparison.
+
 ### Verification and remaining scope
 
 The original local suites passed for the macro (233), macro integration (189), kernels (1,427), XLA (3,266),
@@ -1102,7 +1213,7 @@ Keep `--fused` and `--append-kernel` opt-in. The [host timeline](#where-the-host
 shorter GPU interval alone cannot predict single-call latency. A [full Mini step](#incremental-inkling-2-mini)
 now runs on one Spark with bounded dense state. A [separate paged comparison](#stateful-paged-attention-and-completion)
 qualifies cache mutation and dependent attention across three adapters. The
-[warmed catalog and replay tests](#warmed-profiles-and-replay) now cover changing assignments, in-flight
+[warmed catalog and replay tests](#warmed-contracts-and-replay) now cover changing assignments, in-flight
 weight replacement and bounded CUDA graphs. [Concurrent dispatch](#dispatching-short-kernels-concurrently)
 lets independent requests overlap short kernels with packet uploads on all three adapters. General
 cross-worker synchronization, a serving allocator and client and learner qualification remain open.
@@ -1377,7 +1488,7 @@ The 48 custom appends together took 0.074 ms p50. Keeping the prefix immutable a
 16,384 bytes each, or 1.5 MiB per step. Total copy time rose from 0.087 to 0.198 ms. Eliminating **all**
 ordinary gaps would remove only about 0.6% of a 100 ms step with kernel times held fixed. Even removing the
 whole inter-call interval would recover about 5% in this benchmark. CUDA graph capture is unsupported for the
-custom launcher used here. [Stage 4](#warmed-profiles-and-replay) tests a separate graph owner and
+custom launcher used here. [Stage 4](#warmed-contracts-and-replay) tests a separate graph owner and
 command buffers around unsupported calls. Hardware counter profiling requires admin access on
 this Spark. Nsight Systems measures launch gaps and explicit transfers, leaving DRAM traffic and warp stalls
 unresolved.
@@ -1904,14 +2015,14 @@ control by even 1% in both processes. The comparison included 17 tasks on 768 bl
 empty-work correctness check. Retain direct and static assignments. This result applies to this payload
 and hardware. A different region would need its own comparison.
 
-### Warmed profiles and replay
+### Warmed contracts and replay
 
 A portable [`#[kernel]`](crates/ryft-macros/src/lib.rs) can trace once and bind multiple sets of values
 with `name::specialize` and `binder.bind`. Each binding owns a separate result checker. This amortizes
 tracing while leaving verification, compilation and the choice of program explicit. The
-[`KernelCatalog`](crates/ryft-kernels/src/profiles.rs) holds already warmed implementations of a
-verified kernel or a multi-kernel region. Static identity includes the computation, complete placed
-input and output types, target environment and numerical contract. Bind occupancy, scratch and p95
+[`KernelCatalog`](crates/ryft-kernels/src/contracts.rs) holds already warmed implementations of a
+verified kernel or a multi-kernel region. Static identity includes the computation, reference version,
+aliases, placed input and output types, execution environment and numerical policy. Bind occupancy, scratch and p95
 limits, membership changes, graph permissions and weight generation separately. A graph request must
 match the published mode exactly, including for fallback. An implementation that requires fixed
 addresses must check them again at launch.
@@ -2304,8 +2415,8 @@ The diagnostic uses one fixed generation and no graph. It provides no evidence f
   lowering, target, options, schedule, ABI and execution requirements in the appropriate configuration keys.
 - **Deployment.** A portable kernel's `specialize` takes placed types in declaration order. Keep the binder
   with the executable. Its `bind` method validates values and moves prefetch inputs to the end without tracing.
-  Use [`KernelProfile::from_kernel`](crates/ryft-kernels/src/profiles.rs) with the verified definition and
-  types in binding order. For several kernels, name the whole computation and supply both signatures.
+  Use [`KernelContract::from_kernel`](crates/ryft-kernels/src/contracts.rs) with the verified definition, reference
+  version, environment, numerical policy and input types in binding order. Regions need both signatures and aliases.
   Publication certifies the implementation against that contract. The caller owns numerical qualification,
   resource measurements and checks on data-dependent metadata. A catalog miss must be resolved before enqueue.
   Do not retry an uncertain write on the fallback.

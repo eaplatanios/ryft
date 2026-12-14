@@ -7,9 +7,9 @@ use ryft::kernel;
 use ryft_core::{Array, ArrayType, DataType, Reshape, Slice};
 use ryft_kernels::KernelDefinition;
 
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::attention::attend_page;
 use super::cache::{Step, TABLE, check_bytes, initial_state};
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::qualification::compare_attention;
 
 /// One worker owns a complete key/value head and its four query heads. The selected row is static so
@@ -130,7 +130,7 @@ fn test_append_and_attend() {
 }
 
 #[test]
-fn test_adapter_admission() {
+fn test_compiler_admission() {
     for (definition, _) in [define::<0>(), define::<1>()] {
         let kernel = definition.verify().unwrap();
         check_mosaic("append_and_attend", &kernel);

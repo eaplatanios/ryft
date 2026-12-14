@@ -4381,8 +4381,8 @@ mod tests {
     #[test]
     fn test_lower_tile_load_unreachable() {
         // Admission cannot tell whether an in-bounds load runs, so it rejects the load even where the host never
-        // executes it. This is a missing capability of the adapter, unlike a malformed load, which fails when it is
-        // staged and never reaches an adapter.
+        // executes it. This is a missing capability of the compiler, unlike a malformed load, which fails when it is
+        // staged and never reaches a compiler.
         let source = Array::vector(vec![3f32, 5.0, 7.0, 9.0]).unwrap();
         let [empty_grid, untaken_branch] = unreachable_tile_load_definitions().try_into().ok().unwrap();
         let output = Array::vector(vec![1f32, 2.0]).unwrap();
@@ -5428,7 +5428,7 @@ mod tests {
             ));
         }
 
-        // F32 is the default accumulation type for F32 operands. The adapter can represent F16 and I64 tiles,
+        // F32 is the default accumulation type for F32 operands. The compiler can represent F16 and I64 tiles,
         // but it cannot use either type as a dot accumulator.
         assert_eq!(
             dot(DotOperation::matmul().with_accumulation_type(DataType::F32)).ok(),

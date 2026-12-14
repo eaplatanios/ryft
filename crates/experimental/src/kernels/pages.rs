@@ -20,8 +20,8 @@ use serde_json::{Value as Json, json};
 use ryft_core::{Array, ArrayType, DataType, Execution, bf16};
 use ryft_kernels::KernelPageAccess::{Read, Replace};
 use ryft_kernels::{
-    KernelCatalog, KernelInputBatch, KernelInputBuffers, KernelPageAccess, KernelPagePool, KernelPageSubmission,
-    KernelPageUpdate, KernelPipeline, KernelProfile, KernelRequest, KernelSubmission, KernelVariant,
+    KernelCatalog, KernelContract, KernelInputBatch, KernelInputBuffers, KernelPageAccess, KernelPagePool,
+    KernelPageSubmission, KernelPageUpdate, KernelPipeline, KernelRequest, KernelSubmission, KernelVariant,
 };
 use ryft_pjrt::BufferType;
 use ryft_xla::{Array as DeviceArray, ArrayTypeExtension, Error, Session, Value};
@@ -178,7 +178,7 @@ impl Buffers {
 struct Warm {
     program: Arc<Program>,
     inputs: Inputs,
-    profile: KernelProfile,
+    contract: KernelContract,
     variant: KernelVariant,
 }
 
@@ -324,7 +324,7 @@ fn warm_path(runner: &DeviceRunner, mode: Mode, mask: usize, sample: &Sample, pa
     }
     compare_attention("warm", &attention_bytes(&outputs, path, mask), &expected);
     let name = format!("{mode:?} {path:?} mask {mask}");
-    let profile = traffic::attention_profile(runner, name, &placed, &outputs, path.results(mask));
+    let contract = traffic::attention_contract(name, &placed, &outputs, path.results(mask));
     let mut costs: [Duration; 9] = std::array::from_fn(|_| program.invoke(&placed).1);
     costs.sort_unstable();
     let count = mask.count_ones() as usize;
@@ -333,7 +333,7 @@ fn warm_path(runner: &DeviceRunner, mode: Mode, mask: usize, sample: &Sample, pa
         .unwrap()
         .with_scratch_bytes(program.scratch_bytes())
         .with_changing_membership(true);
-    Warm { program: Arc::new(program), inputs, profile, variant }
+    Warm { program: Arc::new(program), inputs, contract, variant }
 }
 
 /// Qualify the wider boundary on identical rows before comparing distinct per-request data. Pages stay
@@ -370,7 +370,7 @@ fn warm_requests(runner: &DeviceRunner, mask: usize, sample: &Sample) -> Warm {
     for result in bytes.as_chunks::<{ 2 * ROW_BYTES }>().0 {
         compare_attention("warm requests", result, &expected);
     }
-    let profile = traffic::attention_profile(runner, format!("requests mask {mask}"), &placed, &outputs, 1);
+    let contract = traffic::attention_contract(format!("requests mask {mask}"), &placed, &outputs, 1);
     let mut costs: [Duration; 9] = std::array::from_fn(|_| program.invoke(&placed).1);
     costs.sort_unstable();
     let occupancy = count * LANES.len();
@@ -378,7 +378,7 @@ fn warm_requests(runner: &DeviceRunner, mask: usize, sample: &Sample) -> Warm {
         .unwrap()
         .with_scratch_bytes(program.scratch_bytes())
         .with_changing_membership(true);
-    Warm { program: Arc::new(program), inputs, profile, variant }
+    Warm { program: Arc::new(program), inputs, contract, variant }
 }
 
 /// Upload the new policy exactly once and publish all its variants together.
@@ -387,7 +387,7 @@ fn publish(programs: &[Warm], generation: usize, frame: &Frame) -> KernelCatalog
     let weights = Arc::new(programs[0].program.upload_inputs(&frame.sample().inputs[9..]).pop().unwrap());
     for warm in programs {
         catalog
-            .publish(&warm.profile, warm.variant.clone(), (warm.program.clone(), weights.clone()))
+            .publish(&warm.contract, warm.variant.clone(), (warm.program.clone(), weights.clone()))
             .unwrap();
     }
     catalog
@@ -474,7 +474,7 @@ fn results(values: Vec<Value>, warm: &Warm) -> (Vec<DeviceArray>, DeviceArray) {
             array
         })
         .collect::<Vec<_>>();
-    assert_eq!(types(&arrays), warm.profile.output_types());
+    assert_eq!(types(&arrays), warm.contract.output_types());
     let attention = arrays.pop().unwrap();
     (arrays, attention)
 }
@@ -531,7 +531,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
         let request = KernelRequest::new(generation as u64, frame.occupancy())
             .with_changing_membership(frame.changing())
             .with_scratch_limit(warm.variant.scratch_bytes());
-        let selected = catalog.select(&warm.profile, request).unwrap();
+        let selected = catalog.select(&warm.contract, request).unwrap();
         let (program, weights) = selected.program();
         let previous = Arc::downgrade(weights);
         let sample = frame.sample();
@@ -578,7 +578,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
         if replacing {
             catalog.replace(publish(programs, generation + 1, &frames[index + 1])).unwrap();
             assert!(previous.upgrade().is_some());
-            assert!(catalog.select(&warm.profile, request).is_err());
+            assert!(catalog.select(&warm.contract, request).is_err());
         }
         let completed = pending.finish(generation as u64, frame.cancelled());
         let ready = Instant::now();
@@ -857,14 +857,14 @@ fn run_independent<'t>(
                 let start = origin.elapsed().as_nanos();
                 // The selection can run after a policy update. Capture the generation that admitted the request.
                 let owner = catalog.clone();
-                let profile = &warm.profile;
+                let contract = &warm.contract;
                 let batch = binder.batch();
                 let bindings = accesses(sample, mask, &generations[next], next);
                 let cancelled = frame.cancelled();
                 let stamp = &callbacks[base + next];
                 let enqueue = move |packet| {
                     let worker = origin.elapsed().as_nanos();
-                    let selected = owner.select(profile, request).unwrap();
+                    let selected = owner.select(contract, request).unwrap();
                     let (program, weights) = selected.program();
                     // PJRT allocates the destination and enqueues the upload in the same API call.
                     let upload = origin.elapsed().as_nanos();
@@ -875,13 +875,9 @@ fn run_independent<'t>(
                     };
                     let uploaded = origin.elapsed().as_nanos();
                     let arguments = [packet, weights.as_ref().clone()];
-                    let launch = |(program, _): &Owner, inputs| program.submit(inputs);
-                    let call = if prepared {
-                        pages.submit_with_inputs(selected, &bindings, arguments, launch)
-                    } else {
-                        pages.submit(selected, &bindings, Vec::from(arguments), launch)
-                    }
-                    .unwrap();
+                    let call = pages
+                        .submit(selected, &bindings, arguments, |(program, _), inputs| program.submit(inputs))
+                        .unwrap();
                     let launched = origin.elapsed().as_nanos();
                     assert_eq!(call.generation(), generation as u64);
                     let mut call = call.then(|values| {
@@ -951,10 +947,10 @@ fn run_independent<'t>(
                     peak = peak.max(pipeline.len());
                     next += 1;
                     if next == LANES.len() && replacing {
-                        previous = Some(Arc::downgrade(&catalog.select(profile, request).unwrap().program().1));
+                        previous = Some(Arc::downgrade(&catalog.select(contract, request).unwrap().program().1));
                         catalog = Arc::new(publish(programs, generation + 1, &traces[0][tick + 1]));
                         assert!(previous.as_ref().unwrap().upgrade().is_some());
-                        assert!(catalog.select(&warm.profile, request).is_err());
+                        assert!(catalog.select(&warm.contract, request).is_err());
                     }
                     continue;
                 }
@@ -1156,7 +1152,7 @@ fn request_trial(
         let request = KernelRequest::new(generation as u64, first.occupancy() * LANES.len())
             .with_changing_membership(first.changing())
             .with_scratch_limit(warm.variant.scratch_bytes());
-        let selected = catalog.select(&warm.profile, request).unwrap();
+        let selected = catalog.select(&warm.contract, request).unwrap();
         let packet = loop {
             if let Some(bytes) = group.try_pack(&mut buffers, &fields).unwrap() {
                 break bytes;
@@ -1187,10 +1183,10 @@ fn request_trial(
         queued[indices.clone()].fill(origin.elapsed().as_nanos());
         let replacing = tick + 1 < traces[0].len() && (tick + 1).is_multiple_of(cohort);
         let previous = replacing.then(|| {
-            let old = Arc::downgrade(&catalog.select(&warm.profile, request).unwrap().program().1);
+            let old = Arc::downgrade(&catalog.select(&warm.contract, request).unwrap().program().1);
             catalog = publish(programs, generation + 1, &traces[0][tick + 1]);
             assert!(old.upgrade().is_some());
-            assert!(catalog.select(&warm.profile, request).is_err());
+            assert!(catalog.select(&warm.contract, request).is_err());
             old
         });
         if first.cancelled() {

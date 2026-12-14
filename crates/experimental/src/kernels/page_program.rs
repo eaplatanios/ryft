@@ -9,8 +9,8 @@ use ryft_core::{
 use ryft_kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelInputGroup, KernelSchedule};
 use ryft_xla::{Operation, Session, Value as XlaValue};
 
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::cache;
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::execution::{DeviceRunner, Program};
 use super::page_kernel::{self, append_and_attend};
 use super::qualification::{Sample, compare_attention};

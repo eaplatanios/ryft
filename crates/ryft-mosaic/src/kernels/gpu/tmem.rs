@@ -20,7 +20,7 @@ const TMEM_COMPLETION_PROTOCOL: KernelExtensionCompletionProtocol =
 /// A datacenter Blackwell tensor-memory allocation and its ordered asynchronous operations.
 ///
 /// Tensor memory uses canonical reference types for logical contents and lifetime analysis. Its physical placement
-/// is established by `Allocate` and retained by the GPU adapter; an ordinary array or scratch reference cannot be
+/// is established by `Allocate` and retained by the GPU compiler; an ordinary array or scratch reference cannot be
 /// substituted for that allocation. An accumulator has 128 rows for one CTA or 256 rows for a two-CTA cooperative
 /// program.
 /// Native target admission checks that the selected launch geometry implements those logical rows.

@@ -9,7 +9,7 @@ use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
 };
 use ryft_kernels::{
-    KERNEL_CALL_OPERATION_NAME, KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelOperation,
+    KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelOperation,
     KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
@@ -278,13 +278,13 @@ impl KernelCompiler for Compiler {
         _target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
-    ) -> KernelAdapterReport {
+    ) -> KernelCompilerReport {
         let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::new(2).unwrap());
         let mut effective = schedule.without_buffering_depth().without_pipeline_stages();
         if stages.get() <= 8 {
             effective = effective.with_pipeline_stages(stages);
         }
-        let mut report = KernelAdapterReport::new(*schedule, effective)
+        let mut report = KernelCompilerReport::new(*schedule, effective)
             .with_setting("warp_count", KernelSetting::Applied(options.warp_count().to_string()))
             .with_dense_body(kernel, |id, operation| match operation {
                 KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
@@ -334,7 +334,7 @@ impl KernelCompiler for Compiler {
         report
     }
 
-    fn effective_configuration_key(
+    fn code_generation_key(
         &self,
         _kernel: &VerifiedKernel<'_>,
         target: &Target,
@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_effective_configuration_key() {
+    fn test_compiler_code_generation_key() {
         let array = ArrayType::new_static(DataType::F32, [32]);
         let definition = vector::definition(&array, &array).unwrap();
         let kernel = definition.verify().unwrap();
@@ -948,7 +948,7 @@ mod tests {
             let schedule = KernelSchedule::new()
                 .with_pipeline_stages(NonZeroUsize::new(stages).unwrap())
                 .with_maximum_scratch_bytes(maximum);
-            let key = compiler.effective_configuration_key(&kernel, &target, &Options::default(), &schedule).unwrap();
+            let key = compiler.code_generation_key(&kernel, &target, &Options::default(), &schedule).unwrap();
             (bytes, key)
         };
         let (artifact, tuning) = configuration(2, 1024);

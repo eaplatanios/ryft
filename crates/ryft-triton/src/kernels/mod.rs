@@ -1,13 +1,13 @@
 //! Direct typed TTIR compilation of verified portable kernels.
 //!
-//! The adapter admits static dense F16, BF16, F32, I32 and U32 arrays, masked windows, private F32 scratch, reductions,
+//! Triton admits static dense F16, BF16, F32, I32 and U32 arrays, masked windows, private F32 scratch, reductions,
 //! bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup barriers for
 //! supported cross-thread accesses. F16, BF16 and F32 dot products accumulate in F32. Unsupported effects fail
 //! before native compilation. The linked native bridge compiles without creating a GPU context. Artifact deployment
 //! uses the corresponding runtime adapter.
 
 use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
-use ryft_kernels::{KernelInstructionLocation, PRIVATE_SCRATCH_SHA256};
+use ryft_kernels::{KERNEL_ANALYSIS_SHA256, KernelInstructionLocation};
 use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,7 +22,7 @@ pub enum Error {
         /// Exact instruction and its recorded source scopes.
         location: KernelInstructionLocation,
 
-        /// Original adapter diagnostic.
+        /// Original compiler diagnostic.
         #[source]
         source: Box<Self>,
     },
@@ -44,7 +44,7 @@ pub enum Error {
     #[error("compiler installation differs from the qualified source and toolchain contract")]
     IncompatibleVersions,
 
-    /// A canonical operation requires semantics unavailable in this adapter.
+    /// A canonical operation requires semantics unavailable in this compiler.
     #[error("triton cannot lower `{operation}`: {reason}")]
     Unsupported {
         /// Canonical operation name.
@@ -98,7 +98,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Extracts the original adapter error once its location has been recorded separately.
+    /// Extracts the original compiler error once its location has been recorded separately.
     fn into_cause(self) -> Self {
         match self {
             Self::Instruction { source, .. } => *source,
@@ -125,10 +125,10 @@ pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter and the shared block
-/// mapping and private scratch analyses. Compiler configurations record native tool versions separately.
+/// Returns the hexadecimal SHA-256 digest of this Triton compiler's non-test Rust sources and the
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). Compiler configurations record native tool versions separately.
 pub fn lowering_sha256() -> String {
-    lowering_sha256_with_scratch(PRIVATE_SCRATCH_SHA256)
+    lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
 }
 
 /// Version of the typed lowering, native bridge and physical argument contract.
@@ -337,8 +337,8 @@ impl CompiledKernel {
     }
 }
 
-/// Hashes the two fixed-width hexadecimal source digests in order.
-fn lowering_sha256_with_scratch(scratch: &str) -> String {
+/// Hashes the two fixed-width hexadecimal source digests in compiler and analysis order.
+fn lowering_sha256_with_analysis(analysis: &str) -> String {
     let local = sources_sha256!(
         include_str!("mod.rs"),
         include_str!("lowering/mod.rs"),
@@ -346,7 +346,7 @@ fn lowering_sha256_with_scratch(scratch: &str) -> String {
         include_str!("lowering/memory.rs"),
         include_str!("compiler.rs")
     );
-    let digest = Sha256::new().chain_update(local).chain_update(scratch).finalize();
+    let digest = Sha256::new().chain_update(local).chain_update(analysis).finalize();
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -401,10 +401,10 @@ mod tests {
             expected_hash.update(production.as_bytes());
         }
         let local: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        let digest = Sha256::digest(format!("{local}{PRIVATE_SCRATCH_SHA256}"));
+        let digest = Sha256::digest(format!("{local}{KERNEL_ANALYSIS_SHA256}"));
         let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(lowering_sha256(), expected);
-        assert_ne!(lowering_sha256(), lowering_sha256_with_scratch(&"0".repeat(64)));
+        assert_ne!(lowering_sha256(), lowering_sha256_with_analysis(&"0".repeat(64)));
     }
 
     #[test]

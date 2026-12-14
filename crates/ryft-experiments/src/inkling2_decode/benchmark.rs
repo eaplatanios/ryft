@@ -20,12 +20,12 @@ use ryft_core::{
     Typed, Value, bf16,
 };
 use ryft_cuda::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
-use ryft_kernels::{KernelCatalog, KernelFamily, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest};
+use ryft_kernels::{KernelCatalog, KernelContract, KernelNumerics, KernelRequest};
 use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
 use ryft_xla::{
-    Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, KernelExecutionFacts, KernelRegion,
-    KernelSelectionOptions, KernelTuner, KernelTuningBudget, Platform, PreparedKernel, RuntimeExtensions,
-    RuntimeRequirement, Session, Value as XlaValue,
+    Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, KernelRegion, KernelSelectionOptions,
+    KernelTuner, KernelTuningBudget, Platform, PreparedKernel, RuntimeExtensions, RuntimeRequirement, Session,
+    Value as XlaValue,
 };
 use serde_json::json;
 
@@ -63,7 +63,7 @@ enum Consumer {
 const PERIOD: i32 = 61;
 
 /// Builds the full BF16 stack on the device from a runtime scalar. The largest fixture occupies 1.27 GiB.
-/// Only the family selection test copies that stack to the host to supply an immutable tuning seed.
+/// Only the contract selection test copies that stack to the host to supply an immutable tuning seed.
 fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayCompilationTracer, ProgramError> {
     let indices = ArrayType::new_static(DataType::I32, [shape.iter().product()]);
     seed.domain()
@@ -443,23 +443,18 @@ fn select_gate_up(
     reload: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mesh = session.device_mesh()?;
-    let facts = KernelExecutionFacts::from_target(session.target()?, mesh)?;
     let binding = cuda.then(|| binding(session.client())).transpose()?;
-    let compiler = match &binding {
-        Some(binding) => binding.configuration().into(),
-        None => b"ordinary XLA on CPU".as_slice().into(),
-    };
-    let target =
-        KernelProfileTarget::Device { mesh: mesh.clone(), execution: facts.configuration_key()?.into(), compiler };
+    let environment = session.kernel_environment(mesh)?;
     let inputs = [input, weights, &routes[0]].map(|array| array.r#type().into_owned());
-    let profile = KernelProfile::new(
+    let contract = KernelContract::new(
         "routed gate and up",
-        target,
+        1,
+        environment,
         KernelNumerics::Exact,
         inputs.into(),
         vec![reference[0].r#type().into_owned()],
+        vec![],
     )?;
-    let family = KernelFamily::new(profile, 1, vec![])?;
     let activations = input.copy_to_host()?;
     let stack = weights.copy_to_host()?;
     let mut seeds = Vec::new();
@@ -483,9 +478,9 @@ fn select_gate_up(
         .with_expected(expected);
     let tuner = KernelTuner::for_session(session);
     let mut catalog = KernelCatalog::new(0);
-    let report = tuner.prepare_family(
+    let report = tuner.prepare_contract(
         session,
-        &family,
+        &contract,
         ordinary,
         vec![direct],
         &seeds,
@@ -520,7 +515,7 @@ fn select_gate_up(
         assert_eq!(report.winner(), "ordinary");
     }
     for (route, expected) in routes.iter().zip(reference) {
-        let selected = catalog.select(family.profile(), KernelRequest::new(1, 1))?;
+        let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
         assert_eq!(selected.variant().name(), report.winner());
         assert_eq!(selected.variant().is_fallback(), report.winner() == "ordinary");
         let inputs = vec![input.clone(), weights.clone(), route.clone()];

@@ -30,6 +30,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use ryft_core::{
@@ -101,7 +102,8 @@ pub enum KernelContractError {
 /// and process ownership separately. Implementations can use different compilers and schedules with the same execution
 /// key.
 ///
-/// Equality and hashing use the encoded bytes. Cloning the key shares its immutable storage.
+/// Equality and hashing use the encoded bytes. Cloning the key shares its immutable storage. Serialization writes the
+/// original byte sequence. Deserialization rejects empty sequences just like [`Self::new`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelExecutionKey(Arc<[u8]>);
 
@@ -124,6 +126,20 @@ impl KernelExecutionKey {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl Serialize for KernelExecutionKey {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_bytes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for KernelExecutionKey {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(Vec::<u8>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1305,6 +1321,22 @@ mod tests {
         let key = KernelExecutionKey::new(bytes.clone()).unwrap();
         assert_eq!(key.as_bytes(), &[0, 1, 255]);
         assert!(std::ptr::eq(key.clone().as_bytes(), bytes.as_ref()));
+    }
+
+    #[test]
+    fn test_kernel_execution_key_serialize() {
+        let key = KernelExecutionKey::new(vec![0, 1, 255]).unwrap();
+        assert_eq!(serde_json::to_string(&key).unwrap(), "[0,1,255]");
+    }
+
+    #[test]
+    fn test_kernel_execution_key_deserialize() {
+        let key = serde_json::from_str::<KernelExecutionKey>("[0,1,255]").unwrap();
+        assert_eq!(key.as_bytes(), &[0, 1, 255]);
+        assert_eq!(
+            serde_json::from_str::<KernelExecutionKey>("[]").unwrap_err().to_string(),
+            "invalid kernel contract: empty execution key",
+        );
     }
 
     #[test]

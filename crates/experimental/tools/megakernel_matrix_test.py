@@ -70,6 +70,17 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual((direct["host_median_ns"], direct["host_p95_ns"]), (16.5, 31))
             self.assertNotIn("device_median_ns", direct)
 
+    def test_trials_polling(self):
+        for budget in (None, 0, 1_000_000):
+            rows = [dict(row, poll_ns=budget) for row in records()]
+            self.assertEqual(trials(log(rows))[0][0]["poll_ns"], budget)
+        for budget in (False, -1, 1.5):
+            with self.assertRaisesRegex(ValueError, "polling budget"):
+                trials(log([dict(row, poll_ns=budget) for row in records()]))
+        for budget in (None, 0):
+            with self.assertRaisesRegex(ValueError, "polling budget"):
+                trials(log(records() + [dict(row, poll_ns=budget) for row in records(8)]))
+
     def test_trials_loops(self):
         names = ["window_pair", "loop_direct", "loop_unit", "loop_single", "loop_drained", "loop",
                  "loop_pair_drained", "loop_pair", "loop_three"]

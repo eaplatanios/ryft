@@ -18,7 +18,7 @@ use ryft_kernels::KernelSchedule;
 use ryft_kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelInitializationError};
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::execution::{Backend, DeviceRunner, run};
 use super::qualification::{Case, Sample};
@@ -294,7 +294,7 @@ fn test_pair() {
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
-fn test_adapter_admission() {
+fn test_compiler_admission() {
     let cases = [assignments::<32>(SMALL), assignments::<32>(LARGE), assignments::<128>(LARGE)];
     for (_, case) in cases.into_iter().flatten().chain(buffering()) {
         let kernel = case.definition.verify_with_limit(0).unwrap();

@@ -19,11 +19,11 @@ use ryft_kernels::{KernelDefinition, KernelTransformError};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_xla::{Array as XlaArray, Session, Value as XlaValue};
 
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::attention::fused_paged_decode;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::attention_xla;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::execution::{Backend, DeviceRunner, Program, run};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
@@ -575,7 +575,7 @@ fn test_append_batched() {
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
-fn test_adapter_admission() {
+fn test_compiler_admission() {
     let (append, decode) = definitions();
     for (name, definition) in [("append", append), ("decode", decode)] {
         let kernel = definition.verify().unwrap();

@@ -8,12 +8,10 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use ryft_core::{DiskCache, MeshAxis, MeshAxisType, Tolerance};
-use ryft_kernels::{
-    KernelCatalog, KernelNumerics, KernelProfileError, KernelProfileTarget, KernelRequest, KernelSchedule,
-};
+use ryft_kernels::{KernelCatalog, KernelContractError, KernelNumerics, KernelRequest, KernelSchedule};
 use ryft_xla::{
-    CompilationOptions, KernelExecutionFacts, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget,
-    PreparedKernel, Session, Value,
+    CompilationOptions, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget, PreparedKernel, Session,
+    Value,
 };
 
 use crate::tests::{TestPlatform, test_for_each_platform};
@@ -25,21 +23,12 @@ use super::{attention_xla, megakernel};
 /// A CPU session can execute the ordinary reference even though none of these GPU adapters is eligible.
 fn qualify(session: &Session, runner: Option<&DeviceRunner>, reload: bool) {
     let mesh = session.device_mesh().unwrap();
-    let facts = KernelExecutionFacts::from_target(session.target().unwrap(), mesh).unwrap();
     let binding = runner.map(|runner| runner.binding_for(&[], KernelSchedule::default(), false).unwrap());
-    let compiler = match &binding {
-        Some(binding) => binding.configuration().into(),
-        None => b"ordinary XLA on CPU".as_slice().into(),
-    };
-    let target = KernelProfileTarget::Device {
-        mesh: mesh.clone(),
-        execution: facts.configuration_key().unwrap().into(),
-        compiler,
-    };
+    let environment = session.kernel_environment(mesh).unwrap();
     let split = megakernel::parallel(16);
     let (fused, binder) = megakernel::fused("fused", &split.samples);
     let tolerance = Tolerance::new(0.0, f64::from(BF16_ATTENTION_RELATIVE_TOLERANCE), 0).unwrap();
-    let family = binder.family("paged decode", 1, target, KernelNumerics::Approximate(tolerance)).unwrap();
+    let contract = binder.contract("paged decode", 1, environment, KernelNumerics::Approximate(tolerance)).unwrap();
     let seeds = fused.samples.iter().map(|sample| sample.inputs.clone()).collect::<Vec<_>>();
     let expected = fused.samples.iter().map(|sample| sample.expected.clone()).collect();
     let budget = KernelTuningBudget::new(3, 4, 32, Duration::from_secs(300)).unwrap();
@@ -65,7 +54,7 @@ fn qualify(session: &Session, runner: Option<&DeviceRunner>, reload: bool) {
     let cancelled = AtomicBool::new(false);
     let mut catalog = KernelCatalog::new(0);
     let report = tuner
-        .prepare_family(session, &family, ordinary(), candidates, &seeds, &options, &cancelled, &mut catalog, 1)
+        .prepare_contract(session, &contract, ordinary(), candidates, &seeds, &options, &cancelled, &mut catalog, 1)
         .unwrap();
     assert_eq!(report.cache_hit(), reload);
     let statistics = session.compilation_cache().statistics();
@@ -98,7 +87,7 @@ fn qualify(session: &Session, runner: Option<&DeviceRunner>, reload: bool) {
     let unseen = pages(16, [1, 31]);
     let request = KernelRequest::new(1, 1);
     for sample in &fused.samples {
-        let selected = catalog.select(family.profile(), request).unwrap();
+        let selected = catalog.select(&contract, request).unwrap();
         assert_eq!(selected.variant().name(), report.winner());
         assert_eq!(selected.variant().is_fallback(), report.winner() == "ordinary");
         let submission = selected.submit(sample.inputs.clone(), PreparedKernel::submit_host).unwrap();
@@ -107,31 +96,31 @@ fn qualify(session: &Session, runner: Option<&DeviceRunner>, reload: bool) {
         compare_attention(report.winner(), &result.copy_to_host_bytes().unwrap(), &sample.expected[0]);
     }
     let previous = catalog
-        .select(family.profile(), request)
+        .select(&contract, request)
         .unwrap()
         .submit(unseen.inputs.clone(), PreparedKernel::submit_host)
         .unwrap();
     assert_eq!(session.compilation_cache().statistics(), statistics);
     let replacement = tuner
-        .prepare_family(session, &family, ordinary(), vec![], &seeds, &options, &cancelled, &mut catalog, 2)
+        .prepare_contract(session, &contract, ordinary(), vec![], &seeds, &options, &cancelled, &mut catalog, 2)
         .unwrap();
     assert_eq!(replacement.winner(), "ordinary");
     assert_eq!(replacement.cache_hit(), reload);
     assert!(matches!(
-        catalog.select(family.profile(), request),
-        Err(KernelProfileError::Generation { requested: 1, published: 2 }),
+        catalog.select(&contract, request),
+        Err(KernelContractError::Generation { requested: 1, published: 2 }),
     ));
     assert_eq!(previous.generation(), 1);
     let outputs = previous.r#await().unwrap();
     let [Value::Array(result)] = &outputs[..] else { panic!("expected normalized attention") };
     let previous = result.copy_to_host().unwrap();
     compare_attention(report.winner(), &previous.logical_bytes(), &unseen.expected[3]);
-    let current = catalog.select(family.profile(), KernelRequest::new(2, 1)).unwrap();
+    let current = catalog.select(&contract, KernelRequest::new(2, 1)).unwrap();
     assert_eq!(current.variant().name(), "ordinary");
     assert!(current.variant().is_fallback());
     let outputs = current.submit(unseen.inputs, PreparedKernel::submit_host).unwrap().r#await().unwrap();
     let [Value::Array(result)] = &outputs[..] else { panic!("expected normalized attention") };
-    family.validate_outputs(&[result.copy_to_host().unwrap()], &[previous]).unwrap();
+    contract.validate_outputs(&[result.copy_to_host().unwrap()], &[previous]).unwrap();
 }
 
 #[test]

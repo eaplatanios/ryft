@@ -121,7 +121,7 @@ individual crates directly or add libraries for [models and training](#models-an
   [`ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
 - <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
     alt="" width="20" height="20" align="absmiddle">
-  [`ryft-mosaic`][ryft-mosaic] provides an experimental compiler adapter for Mosaic GPU.
+  [`ryft-mosaic`][ryft-mosaic] provides an experimental compiler for Mosaic GPU.
 - <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
     alt="" width="20" height="20" align="absmiddle">
   [`ryft-triton`][ryft-triton] compiles Ryft kernels for NVIDIA and AMD GPUs through Triton.
@@ -168,7 +168,7 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **Write a kernel.** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles.
   Share arithmetic with a [Rust helper][kernel-helpers] or use [`#[kernel(inline)]`][kernel-inline]. You can
   [specialize the grid][kernel-grid] or use a [bounded loop][kernel-loop] when an input determines how long to run.
-  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler] adapter.
+  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler].
 
 ## Further Examples
 

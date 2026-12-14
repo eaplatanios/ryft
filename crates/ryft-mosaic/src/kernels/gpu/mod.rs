@@ -64,7 +64,7 @@ use ryft_core::{
     ProgramError, Provenance, TypeError, Typed,
 };
 use ryft_kernels::{
-    KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelExtension, KernelInstructionLocation,
+    KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelExtension, KernelInstructionLocation,
     KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
@@ -94,7 +94,7 @@ pub enum Error {
         /// Exact instruction and its recorded source scopes.
         location: KernelInstructionLocation,
 
-        /// Original adapter diagnostic.
+        /// Original compiler diagnostic.
         #[source]
         source: Box<Self>,
     },
@@ -147,7 +147,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Extracts the original adapter error once its location has been recorded separately.
+    /// Extracts the original compiler error once its location has been recorded separately.
     fn into_cause(self) -> Self {
         match self {
             Self::Instruction { source, .. } => *source,
@@ -381,15 +381,16 @@ impl CompiledKernel {
 
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
-/// The adapter reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such as an
+/// The compiler reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such as an
 /// invalid configuration or a shared-memory limit violation, retain their concrete [`Error`](enum@Error) in
-/// [`KernelCompilationError::Compiler`]. The adapter starts no external tool and checks no installed version, so it
+/// [`KernelCompilationError::Compiler`]. The compiler starts no external tool and checks no installed version, so it
 /// never reports an unavailable or incompatible compiler.
 ///
-/// The configuration key identifies the pinned native sources, the target, the options, the effective schedule
-/// parameters (i.e., pipeline stages, copy depth and scratch budget), and a SHA-256 digest of the non-test sources
-/// of this adapter. Any non-test edit, including a formatting or documentation edit, therefore changes the key
-/// and conservatively invalidates ahead-of-time bundles and tuning records.
+/// The configuration key identifies the pinned native sources, the target, the options and the effective schedule
+/// parameters (i.e., pipeline stages, copy depth and scratch budget). It includes separate SHA-256 digests for this
+/// compiler and the [shared kernel analyses](ryft_kernels::KERNEL_ANALYSIS_SHA256). Any edit to the non-test sources
+/// covered by either digest, including a formatting or documentation edit, changes the key and conservatively
+/// invalidates ahead-of-time bundles and tuning records.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Compiler;
 
@@ -419,7 +420,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
-    ) -> KernelAdapterReport {
+    ) -> KernelCompilerReport {
         let body = kernel.definition().body();
         let failure = lowering::validate(kernel, target, options, schedule).err();
         let wgmma_target = target.compute_capability() == (9, 0) && target.threads_per_block() == 128;
@@ -470,7 +471,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         if matches!(failure, Some(Error::SharedMemory { .. })) {
             effective = effective.without_maximum_scratch_bytes();
         }
-        let mut report = KernelAdapterReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
+        let mut report = KernelCompilerReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
             if let Some(Error::Instruction { location, source }) = &failure
                 && location.instruction() == id
             {
@@ -543,7 +544,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         report
     }
 
-    fn effective_configuration_key(
+    fn code_generation_key(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
@@ -577,9 +578,10 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         // The lowering digest identifies the Rust lowering and admission policy, so that ahead-of-time bundles and
         // tuning records of a different lowering never match this key. TMA has its own completion barriers.
         Ok(format!(
-            "mosaic gpu 3; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
-             pipeline_stages={:?}; copy_depth={}; maximum_scratch_bytes={:?}",
+            "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
+             {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; maximum_scratch_bytes={:?}",
             LOWERING_SHA256,
+            ryft_kernels::KERNEL_ANALYSIS_SHA256,
             ryft_xla_sys::XLA_COMMIT,
             ryft_xla_sys::JAX_COMMIT,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
@@ -645,7 +647,7 @@ impl From<Error> for KernelCompilationError<Error> {
     }
 }
 
-/// Hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU adapter.
+/// Hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU compiler.
 const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("mod.rs"),
     include_str!("authoring.rs"),
@@ -961,7 +963,7 @@ mod tests {
 
     #[test]
     fn test_compiler_configuration_key_lowering() {
-        // The key identifies the non-test Rust sources of this adapter so that an executable or tuning record of a
+        // The key identifies the non-test Rust sources of this compiler so that an executable or tuning record of a
         // different lowering or admission policy never matches it.
         let mut expected_hash = Sha256::new();
         for source in [
@@ -995,9 +997,10 @@ mod tests {
         assert_eq!(
             String::from_utf8(key).unwrap(),
             format!(
-                "mosaic gpu 3; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
-                 pipeline_stages={:?}; copy_depth=1; maximum_scratch_bytes={:?}",
+                "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
+                 {target:?}; {options:?}; pipeline_stages={:?}; copy_depth=1; maximum_scratch_bytes={:?}",
                 fingerprint,
+                ryft_kernels::KERNEL_ANALYSIS_SHA256,
                 ryft_xla_sys::XLA_COMMIT,
                 ryft_xla_sys::JAX_COMMIT,
                 MOSAIC_GPU_SERDE_VERSION,
@@ -1057,8 +1060,8 @@ mod tests {
         assert_eq!(report.effective(), schedule);
         assert_eq!(report.settings()["instruction[1]"], KernelSetting::Applied("cp.async".into()));
         assert_ne!(
-            Compiler.effective_configuration_key(&kernel, &target, &options, &schedule).unwrap(),
-            Compiler.effective_configuration_key(&kernel, &target, &options, &KernelSchedule::new()).unwrap(),
+            Compiler.code_generation_key(&kernel, &target, &options, &schedule).unwrap(),
+            Compiler.code_generation_key(&kernel, &target, &options, &KernelSchedule::new()).unwrap(),
         );
         let tma = options.with_tma(true);
         Compiler.admit(&kernel, &target, &tma, &schedule).unwrap();
@@ -1068,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_effective_configuration_key() {
+    fn test_compiler_code_generation_key() {
         let definition = scalar_definition();
         let kernel = definition.verify().unwrap();
         let target = Target::new(12, 1).unwrap();
@@ -1078,10 +1081,10 @@ mod tests {
             .with_maximum_scratch_bytes(16);
         let options = Options::default();
         let default = KernelSchedule::new();
-        let key = Compiler.effective_configuration_key(&kernel, &target, &options, &default).unwrap();
-        assert_eq!(Compiler.effective_configuration_key(&kernel, &target, &options, &schedule).unwrap(), key);
+        let key = Compiler.code_generation_key(&kernel, &target, &options, &default).unwrap();
+        assert_eq!(Compiler.code_generation_key(&kernel, &target, &options, &schedule).unwrap(), key);
         let tma = options.with_tma(true);
-        assert_eq!(Compiler.effective_configuration_key(&kernel, &target, &tma, &schedule).unwrap(), key);
+        assert_eq!(Compiler.code_generation_key(&kernel, &target, &tma, &schedule).unwrap(), key);
     }
 
     #[test]
@@ -1133,8 +1136,7 @@ mod tests {
 
     #[test]
     fn test_compiler_admit_unsupported_arrays() {
-        // Well formed arrays that this adapter does not implement are unsupported, so that an adapter selector can
-        // try its next adapter, while a malformed request remains invalid.
+        // Callers can try another compiler for a well-formed but unsupported array. Malformed requests are invalid.
         let target = Target::new(9, 0).unwrap();
         let (options, schedule) = (Options::default(), KernelSchedule::default());
         let definition = copy_definition(ArrayType::scalar(DataType::I16));

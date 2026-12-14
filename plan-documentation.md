@@ -594,7 +594,7 @@ These are independent choices with different obligations.
 
           ryft-kernels  ·  verified definition using core operations
                            │                        │
-                    host interpreter          compiler adapter
+                    host interpreter         kernel compiler
                                                     │
                                           target-specific result
 ```

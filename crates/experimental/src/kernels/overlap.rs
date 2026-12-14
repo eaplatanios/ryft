@@ -11,13 +11,13 @@ use serde_json::json;
 use ryft::kernel;
 use ryft_core::{Array, ArrayIrType, ArrayType, DataType, ProgramError, Typed, ValueProjection};
 use ryft_kernels::{
-    KernelCallContext, KernelCatalog, KernelNumerics, KernelPipeline, KernelProfile, KernelRequest, KernelSchedule,
+    KernelCallContext, KernelCatalog, KernelContract, KernelNumerics, KernelPipeline, KernelRequest, KernelSchedule,
     KernelVariant,
 };
 use ryft_pjrt::Layout;
 use ryft_xla::Value;
 
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::execution::{Backend, DeviceRunner, Program, run};
 use super::readback::transfer;
 use super::{pages, traffic};
@@ -78,20 +78,22 @@ fn vectors(runner: &DeviceRunner, reverse: bool) {
     let (output, _) = program.invoke(&placed);
     let startup = start.elapsed();
     check_vector(0, &output[0].copy_to_host_bytes().unwrap(), &answers);
-    let profile = KernelProfile::new(
+    let contract = KernelContract::new(
         "independent vectors",
-        traffic::target(runner, &placed[0]),
+        1,
+        placed[0].session().kernel_environment(placed[0].mesh()).unwrap(),
         KernelNumerics::Exact,
         traffic::types(&placed),
         traffic::types(&output),
+        vec![],
     )
     .unwrap();
     let mut costs: [Duration; 9] = std::array::from_fn(|_| program.invoke(&placed).1);
     costs.sort_unstable();
     let variant = KernelVariant::new("permute", 1..=1, startup, costs[4], costs[8]).unwrap();
     let mut catalog = KernelCatalog::new(0);
-    catalog.publish(&profile, variant, program).unwrap();
-    let selected = catalog.select(&profile, KernelRequest::new(0, 1)).unwrap();
+    catalog.publish(&contract, variant, program).unwrap();
+    let selected = catalog.select(&contract, KernelRequest::new(0, 1)).unwrap();
     let marker = selected.program().upload_inputs(&[Array::vector(vec![0u32; 331]).unwrap()]);
     let mark = || assert_eq!(marker[0].copy_to_host_bytes().unwrap().len(), 1324);
 
@@ -113,7 +115,7 @@ fn vectors(runner: &DeviceRunner, reverse: bool) {
                 let start = origin.elapsed();
                 let accepted = binder
                     .try_submit(&mut pipeline, next, &inputs[next], |packet| {
-                        let selected = catalog.select(&profile, KernelRequest::new(0, 1)).unwrap();
+                        let selected = catalog.select(&contract, KernelRequest::new(0, 1)).unwrap();
                         let input = uploads.upload(packet);
                         let call = selected.submit(vec![input], Program::submit).unwrap();
                         Ok::<_, ProgramError>(call.then(|values| {

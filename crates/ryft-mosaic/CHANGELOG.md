@@ -21,6 +21,9 @@
   depth to two for a double buffer. By default a new copy waits for the previous group.
 - Added asynchronous copies of dynamically indexed F32 and BF16 tiles in bounded loops. Each iteration
   finishes its transfers before reusing the same shared memory for the next window.
+- Lower verified unit-step ranges to counted loops and reuse storage for exclusive accumulator updates.
+  An ordinary dot can feed an adjacent addition directly while preserving the separate reduction and addition.
+- Group independent reads of small dynamically indexed BF16 matrices from global memory.
 
 ### Changed
 

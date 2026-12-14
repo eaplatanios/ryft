@@ -35,6 +35,7 @@ def trials(text):
     if not records:
         raise ValueError("missing matrix measurements")
     reverse = records[0][1].get("reverse")
+    first = next((row for rejected, row in records if not rejected), {})
     compact = any(row.get("variant") in LOOPS for _, row in records)
     for rejected, row in records:
         if type(reverse) is not bool or row.get("reverse") is not reverse:
@@ -49,6 +50,11 @@ def trials(text):
                     or not row["required"] > row["maximum"] > 0):
                 raise ValueError("invalid matrix shared-memory rejection")
             continue
+        duration = row.get("poll_ns")
+        if duration is not None and (type(duration) is not int or duration < 0):
+            raise ValueError("invalid polling budget")
+        if ("poll_ns" in row) != ("poll_ns" in first) or duration != first.get("poll_ns"):
+            raise ValueError("inconsistent polling budget")
         times = row.get("host_ns")
         if not isinstance(times, list) or len(times) != SAMPLES or any(type(t) is not int or t <= 0 for t in times):
             raise ValueError("invalid host samples")

@@ -92,7 +92,7 @@ pub(super) fn scale_requirements(source: &ArrayType) -> Result<ArrayType, Error>
     Ok(ArrayType::new_static(DataType::U8, [dimensions[0].div_ceil(128) * dimensions[1].div_ceil(4) * 512]))
 }
 
-/// Constructs an exact adapter-owned admission or protocol error.
+/// Constructs an exact compiler-owned admission or protocol error.
 fn unsupported(reason: &str) -> Error {
     Error::Unsupported { operation: "mosaic_gpu.tmem", reason: reason.to_owned() }
 }

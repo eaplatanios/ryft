@@ -414,7 +414,7 @@ fn attention_case() -> KernelCase {
     )
 }
 
-/// The same 18 original programs and argument shapes drive adapter admission and compiler-only checks.
+/// The same 18 original programs and argument shapes drive admission and compilation checks.
 #[cfg(any(feature = "cutile", feature = "triton"))]
 fn macro_definitions() -> Vec<(&'static str, KernelDefinition)> {
     let vector = |extent: usize| ArrayType::new_static(DataType::F32, [extent]);
@@ -1160,7 +1160,7 @@ fn execute_aot_case(
             "identity": {
                 "semantic_digest": report.semantic_digest(),
                 "configuration_digest": report.configuration_digest(),
-                "execution_digest": hex::encode(Sha256::digest(facts.configuration_key().unwrap())),
+                "execution_digest": hex::encode(Sha256::digest(facts.execution_key().unwrap().as_bytes())),
                 "environment": format!(
                     "{backend}; {environment}; host={}/{}; fixed-f32-add-64; ordinary-cache; iterations={iterations}",
                     std::env::consts::OS,
@@ -3823,7 +3823,7 @@ mod triton {
 
 /// Verifies lowering for CUDA compute capability 12.1 without requiring a GPU or invoking a native compiler.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-mod adapters {
+mod compilers {
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
 
@@ -3907,8 +3907,8 @@ mod adapters {
     }
 
     #[test]
-    fn test_adapter_admission() {
-        // Verification requires every prefetched scalar to be specialized into a constant first, so no adapter
+    fn test_compiler_admission() {
+        // Verification requires every prefetched scalar to be specialized into a constant first, so no compiler
         // receives a runtime prefetch, and `macro_definitions` specializes `gather_block` to the block index 2.
         let definition =
             gather_block::definition(&ArrayType::new_static(DataType::F32, [512]), &ArrayType::scalar(DataType::I32))

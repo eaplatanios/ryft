@@ -10,11 +10,13 @@ use ryft_core::{
     CompilationCacheDomain, CompilationTracer, DiskCache, ExecutableFunction, Execution, ProgramError, StagedFunction,
 };
 use ryft_cuda::kernels::cutile;
-use ryft_kernels::{KernelCallContext, KernelCompiler, KernelDefinition, KernelInputBatch, KernelSchedule};
+use ryft_kernels::{
+    KernelCallContext, KernelCompiler, KernelDefinition, KernelInputBatch, KernelPending, KernelSchedule,
+};
 use ryft_mosaic::kernels::gpu;
 use ryft_pjrt::{BufferType, Event, HostToDeviceTransferManager};
 use ryft_triton::kernels as triton;
-use ryft_xla::{ArrayTypeExtension, KernelCustomCallAdapter, KernelTarget, Session, Value};
+use ryft_xla::{ArrayTypeExtension, KernelCustomCallAdapter, KernelTarget, PreparedKernel, Session, Value};
 
 use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -353,14 +355,19 @@ impl Program {
         self.upload_inputs(&sample.inputs)
     }
 
+    /// Uses the reloaded executable's session and placement for both upload orders.
+    pub(super) fn upload_session(&self) -> Session {
+        self.session.with_device_mesh(self.mesh.clone())
+    }
+
     /// Uploads just the host inputs when a previous invocation already produced the device state.
+    /// This is also the serial control for the matrix comparison.
     pub(super) fn upload_inputs(&self, arrays: &[Array]) -> Vec<XlaArray> {
-        let placed = self.session.with_device_mesh(self.mesh.clone());
+        let placed = self.upload_session();
         arrays
             .iter()
             .map(|array| {
-                // A dense input, including a packed byte vector, is already in upload order. The
-                // backend checks the element encodings before submitting the transfer.
+                // Dense inputs, including packed byte vectors, are already in upload order.
                 let r#type = array.r#type().into_owned();
                 let bytes = if r#type.layout().is_none() {
                     Cow::Borrowed(array.storage_bytes())
@@ -394,9 +401,22 @@ impl Program {
 
     /// Times dispatch through completion on resident buffers, excluding upload and result readback.
     pub(super) fn invoke(&self, inputs: &[XlaArray]) -> (Vec<XlaArray>, Duration) {
+        self.invoke_with_polling(inputs, None)
+    }
+
+    /// Compare the ordinary call with a submitted execution on the same executable and resident inputs.
+    /// A zero budget waits on the whole execution without polling. All routes check every output buffer.
+    pub(super) fn invoke_with_polling(
+        &self,
+        inputs: &[XlaArray],
+        budget: Option<Duration>,
+    ) -> (Vec<XlaArray>, Duration) {
         let submitted = Instant::now();
-        let outputs =
-            self.executable.execute(&self.session, inputs.iter().cloned().map(Value::Array).collect()).unwrap();
+        let inputs = inputs.iter().cloned().map(Value::Array).collect();
+        let outputs = match budget {
+            None => self.executable.execute(&self.session, inputs).unwrap(),
+            Some(budget) => self.executable.execute_async(&self.session, inputs).await_with_polling(budget).unwrap(),
+        };
         let outputs = outputs
             .into_iter()
             .map(|output| {
@@ -411,10 +431,24 @@ impl Program {
     /// Uploads fresh buffers even for the inout case. Keep input handles alive through execution and check their
     /// original bytes after the last readback, outside every measured interval.
     pub(super) fn execute(&self, case: &Case, sample: &Sample) -> Timings {
+        self.execute_with_transfers(case, sample, None, None)
+    }
+
+    /// Measures upload order independently of the completion policy, with the same checks for every call.
+    pub(super) fn execute_with_transfers(
+        &self,
+        case: &Case,
+        sample: &Sample,
+        prepared: Option<&PreparedKernel>,
+        budget: Option<Duration>,
+    ) -> Timings {
         let start = Instant::now();
-        let inputs = self.upload(sample);
+        let inputs = match prepared {
+            Some(program) => program.upload(&sample.inputs).unwrap(),
+            None => self.upload(sample),
+        };
         let upload = start.elapsed();
-        let (outputs, execution) = self.invoke(&inputs);
+        let (outputs, execution) = self.invoke_with_polling(&inputs, budget);
         let read = Instant::now();
         let bytes = outputs.iter().map(|output| output.copy_to_host_bytes().unwrap()).collect::<Vec<_>>();
         let timings = Timings { upload, execution, readback: read.elapsed(), total: start.elapsed() };

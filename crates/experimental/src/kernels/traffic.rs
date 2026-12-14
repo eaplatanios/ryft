@@ -15,10 +15,9 @@ use pretty_assertions::assert_eq;
 use ryft::bf16;
 use ryft_core::{Array, ArrayIrType, ArrayType, BroadcastLike, Mul, Tolerance, Typed, ValueProjection};
 use ryft_kernels::{
-    KernelCallContext, KernelCatalog, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest,
-    KernelSchedule, KernelVariant,
+    KernelCallContext, KernelCatalog, KernelContract, KernelNumerics, KernelRequest, KernelSchedule, KernelVariant,
 };
-use ryft_xla::{Array as DeviceArray, KernelExecutionFacts, Value};
+use ryft_xla::{Array as DeviceArray, Value};
 use serde_json::{Value as Json, json};
 
 use self::Action::{Cancel, Idle, Prefill, Reject, Stream};
@@ -344,42 +343,30 @@ pub(super) fn types(arrays: &[DeviceArray]) -> Vec<ArrayType> {
     arrays.iter().map(|array| array.r#type().into_owned()).collect()
 }
 
-/// Target identity shared by the attention profiles and the independent vector control.
-pub(super) fn target(runner: &DeviceRunner, input: &DeviceArray) -> KernelProfileTarget {
-    let mesh = input.mesh();
-    let facts = KernelExecutionFacts::from_target(input.session().target().unwrap(), mesh).unwrap();
-    let binding = runner.binding_for(&[], KernelSchedule::default(), false).unwrap();
-    KernelProfileTarget::Device {
-        mesh: mesh.clone(),
-        execution: facts.configuration_key().unwrap().into(),
-        compiler: binding.configuration().into(),
-    }
-}
-
-/// Qualifies each KV result by its bits and the final attention result by the same tolerance as the
-/// host oracle. Competing programs share the adapter configuration of the run, including the XLA control.
-pub(super) fn profile(
-    runner: &DeviceRunner,
-    name: impl Into<String>,
-    inputs: &[DeviceArray],
-    outputs: &[DeviceArray],
-) -> KernelProfile {
-    attention_profile(runner, name, inputs, outputs, 1)
-}
-
-/// The direct row control exposes a distinct attention array for every active row.
-pub(super) fn attention_profile(
-    runner: &DeviceRunner,
+/// Checks each KV result bit for bit and each attention result with the host oracle's tolerance. The direct
+/// row control exposes one attention array per active row. All paths return replacement pages or pools
+/// without mutating their inputs, so the public contract has no aliases.
+pub(super) fn attention_contract(
     name: impl Into<String>,
     inputs: &[DeviceArray],
     outputs: &[DeviceArray],
     attention_results: usize,
-) -> KernelProfile {
-    let target = target(runner, &inputs[0]);
+) -> KernelContract {
+    let input = &inputs[0];
+    let environment = input.session().kernel_environment(input.mesh()).unwrap();
     let mut policies = vec![KernelNumerics::Exact; outputs.len()];
     let tolerance = Tolerance::new(0.0, f64::from(BF16_ATTENTION_RELATIVE_TOLERANCE), 0).unwrap();
     policies[outputs.len() - attention_results..].fill(KernelNumerics::Approximate(tolerance));
-    KernelProfile::new(name, target, KernelNumerics::PerOutput(policies.into()), types(inputs), types(outputs)).unwrap()
+    KernelContract::new(
+        name,
+        1,
+        environment,
+        KernelNumerics::PerOutput(policies.into()),
+        types(inputs),
+        types(outputs),
+        vec![],
+    )
+    .unwrap()
 }
 
 /// Verifies the returned pools against the independent logical-index oracle, including poisoned stale slots.
@@ -390,9 +377,9 @@ pub(super) fn check_pools(pools: &[DeviceArray], sample: &Sample) {
     }
 }
 
-/// The two programs must have the same placed signature before sharing a profile. Measure their resident
+/// The two programs must have the same placed signature before sharing a contract. Measure their resident
 /// costs on two active rows and check the results before publication.
-fn warm(runner: &DeviceRunner, sample: &Sample, direct: bool) -> (Warm, KernelProfile) {
+fn warm(runner: &DeviceRunner, sample: &Sample, direct: bool) -> (Warm, KernelContract) {
     let start = Instant::now();
     let program = Arc::new(compile(runner, sample, direct));
     let inputs = program.upload(sample);
@@ -400,19 +387,19 @@ fn warm(runner: &DeviceRunner, sample: &Sample, direct: bool) -> (Warm, KernelPr
     let startup = start.elapsed();
     check_pools(&outputs[..2], sample);
     compare_attention("warm", &outputs[2].copy_to_host_bytes().unwrap(), &sample.expected[2]);
-    let profile = profile(runner, "weighted paged append and attention", &inputs, &outputs);
+    let contract = attention_contract("weighted paged append and attention", &inputs, &outputs, 1);
     let mut costs = std::array::from_fn(|_| program.invoke(&inputs).1);
     costs.sort_unstable();
     eprintln!(
         "traffic warm direct={direct} startup={startup:?} resident={costs:?} scratch={}",
         program.scratch_bytes(),
     );
-    (Warm { program, startup, costs }, profile)
+    (Warm { program, startup, costs }, contract)
 }
 
 /// The mixed trial admits the kernel pair only on stable, full batches. The direct trial separately tests
 /// every transition on the same pair. No catalog miss triggers compilation.
-fn publish(programs: &[Warm; 2], profile: &KernelProfile, mode: Mode, generation: usize, frame: &Frame) -> Catalog {
+fn publish(programs: &[Warm; 2], contract: &KernelContract, mode: Mode, generation: usize, frame: &Frame) -> Catalog {
     let mut catalog = KernelCatalog::new(generation as u64);
     let weights = Arc::new(programs[0].program.upload_inputs(&frame.sample.inputs[9..]).pop().unwrap());
     for (index, warm) in programs.iter().enumerate() {
@@ -432,16 +419,16 @@ fn publish(programs: &[Warm; 2], profile: &KernelProfile, mode: Mode, generation
         .with_scratch_bytes(warm.program.scratch_bytes())
         .with_changing_membership(!limited)
         .with_fallback(mode == Mode::Mixed && !direct);
-        catalog.publish(profile, variant, (warm.program.clone(), weights.clone())).unwrap();
+        catalog.publish(contract, variant, (warm.program.clone(), weights.clone())).unwrap();
     }
     catalog
 }
 
 /// Runs the same workload twice. The validation pass checks every unchanged input and replacement byte.
 /// The measured pass only reads back attention for the local stream and checks its final pools after timing.
-fn exercise(programs: &[Warm; 2], profile: &KernelProfile, frames: &[Frame], mode: Mode, validate: bool) -> Trial {
+fn exercise(programs: &[Warm; 2], contract: &KernelContract, frames: &[Frame], mode: Mode, validate: bool) -> Trial {
     let mut trial = Trial::default();
-    let mut catalog = publish(programs, profile, mode, 0, &frames[0]);
+    let mut catalog = publish(programs, contract, mode, 0, &frames[0]);
     let mut pools = programs[0].program.upload_inputs(&frames[0].sample.inputs[..2]);
     let scratch = programs.iter().map(|warm| warm.program.scratch_bytes()).max().unwrap();
     // Two distinctive readbacks bracket each measured trial in the CUDA trace. Neither marker
@@ -460,7 +447,7 @@ fn exercise(programs: &[Warm; 2], profile: &KernelProfile, frames: &[Frame], mod
         let request = KernelRequest::new(generation as u64, frame.occupancy())
             .with_changing_membership(frame.changing)
             .with_scratch_limit(scratch);
-        let selected = catalog.select(profile, request).unwrap();
+        let selected = catalog.select(contract, request).unwrap();
         let direct = selected.variant().name() == "direct";
         assert_eq!(direct, mode == Mode::Direct || (mode == Mode::Mixed && !frame.changing && frame.occupancy() == 2));
         trial.kernels.push(direct);
@@ -477,9 +464,9 @@ fn exercise(programs: &[Warm; 2], profile: &KernelProfile, frames: &[Frame], mod
         if replacing {
             trial.outstanding.push(!pending.is_ready().unwrap());
             let update = Instant::now();
-            catalog.replace(publish(programs, profile, mode, generation + 1, &frames[index + 1])).unwrap();
+            catalog.replace(publish(programs, contract, mode, generation + 1, &frames[index + 1])).unwrap();
             trial.updates.push(update.elapsed());
-            assert!(catalog.select(profile, request).is_err());
+            assert!(catalog.select(contract, request).is_err());
             assert!(previous.upgrade().is_some());
         }
         assert_eq!(pending.generation(), generation as u64);
@@ -501,7 +488,7 @@ fn exercise(programs: &[Warm; 2], profile: &KernelProfile, frames: &[Frame], mod
                     array
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(types(&next), profile.output_types());
+            assert_eq!(types(&next), contract.output_types());
             let attention = next.pop().unwrap().copy_to_host_bytes().unwrap();
             if validate {
                 compare_attention("traffic", &attention, &frame.sample.expected[2]);
@@ -653,17 +640,17 @@ fn report(trial: &Trial, frames: &[Frame]) -> Json {
 fn benchmark(runner: &DeviceRunner, reverse: bool) {
     let frames = trace();
     let sample = &frames[3].sample;
-    let (ordinary, profile) = warm(runner, sample, false);
+    let (ordinary, contract) = warm(runner, sample, false);
     let (direct, second) = warm(runner, sample, true);
-    assert_eq!(profile, second);
+    assert_eq!(contract, second);
     let programs = [ordinary, direct];
     let mut modes = [Mode::Ordinary, Mode::Direct, Mode::Mixed];
     if reverse {
         modes.reverse();
     }
     for mode in modes {
-        let validated = exercise(&programs, &profile, &frames, mode, true);
-        let measured = exercise(&programs, &profile, &frames, mode, false);
+        let validated = exercise(&programs, &contract, &frames, mode, true);
+        let measured = exercise(&programs, &contract, &frames, mode, false);
         assert!(measured.streams == validated.streams);
         let mut result = report(&measured, &frames);
         result["backend"] = json!(format!("{:?}", runner.backend));

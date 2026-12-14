@@ -8,9 +8,9 @@ use ryft::bf16;
 use ryft_core::{Array, ArrayIrType, ArrayType, DataType, Typed};
 use ryft_kernels::{KernelDefinition, KernelParameterAccess};
 
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::attention::{PROJECTION_TILE, merge_projection, projected_paged_decode};
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::megakernel::schedules;
 use super::qualification::{Sample, compare_attention, decoder};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]

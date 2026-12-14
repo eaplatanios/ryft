@@ -12,7 +12,7 @@
 
 ---
 
-Direct Triton compilation of verified Ryft kernels. The adapter constructs typed TTIR through `ryft-mlir` and invokes
+Direct Triton compilation of verified Ryft kernels. The compiler constructs typed TTIR through `ryft-mlir` and invokes
 the linked `ryft-xla-sys` C ABI. It has no dependency on Python or JAX Pallas lowering, and it depends on `ryft-xla`
 only through its optional `xla` feature.
 NVIDIA artifacts use the existing `ryft-cuda` launcher; AMD artifacts use the concrete `ryft-rocm` HIP launcher.
@@ -39,12 +39,12 @@ exact ABI contract. A full native build with CUDA configuration disabled has not
 
 The portable subset uses static, unsharded, dense row-major F16, BF16, F32, I32 and U32 device parameters. Each logical
 parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit one
-through 64 physical parameters. Intermediate values can also use I64 and Boolean elements. The adapter supports
+through 64 physical parameters. Intermediate values can also use I64 and Boolean elements. The compiler supports
 static parallel and sequential grid axes, conditions and bounded loops, including [runtime predicates][loop].
 
 ### Array Operations
 
-The adapter supports arithmetic, comparisons, selection, broadcasting, transpose and power-of-two reshapes.
+The compiler supports arithmetic, comparisons, selection, broadcasting, transpose and power-of-two reshapes.
 A reshape can also insert or remove singleton axes when other axes need padding. Admission checks each
 operation's element types and precision before generating code.
 
@@ -57,7 +57,7 @@ operation's element types and precision before generating code.
   widen to F32 and narrow once after reducing all requested axes. To keep an F32 sum, cast the tile to F32 first.
 - Rank-2 matrix products with matching F16, BF16 or F32 operands accumulate in F32. F32 products use IEEE precision.
   For F16 and BF16 the physical inner dimension and output width must each be at least 16. The [paged decoder][decoder]
-  multiplies four query rows at a time. The adapter repeats those rows to make a 16-row tile, computes the product
+  multiplies four query rows at a time. The compiler repeats those rows to make a 16-row tile, computes the product
   and selects the four result rows. The extra rows introduce no additional terms in those sums.
 
 ### Windows and Copies
@@ -130,8 +130,9 @@ buffer ABI, including restored executables, and coordinates graph capture across
 ## Persistence and deployment
 
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
-architecture, warp count, pipeline stages and scratch budget. The lowering digest covers both the adapter and the
-shared block mapping and private scratch analyses. It contains no executable hash or subprocess protocol.
+architecture, warp count, pipeline stages and scratch budget. The lowering digest covers the compiler and the
+shared kernel analyses for private scratch, counted loops and block mappings. It contains no executable hash or
+subprocess protocol.
 The [schedule comparison][schedules] uses the default of two pipeline stages and tries one and three stages.
 Triton accepts one through eight stages and rejects explicit buffering depth. The comparison also tries
 `Options::with_warp_count(8)` with the default schedule.
@@ -177,7 +178,7 @@ With both compiler targets in the linked archive, `RYFT_RUN_TRITON_COMPILER_TEST
 
 `cargo test -p ryft-triton --lib` checks typed lowering, admission, compiler identity, cancellation and malformed
 products without a GPU. Set `RYFT_RUN_TRITON_COMPILER_TESTS=1` with the qualified native archive to include actual
-CUDA/ROCm compilation and exact output-limit checks. The earlier bridge qualification covered 37 adapter tests
+CUDA/ROCm compilation and exact output-limit checks. The earlier bridge qualification covered 37 Triton tests
 and six native ownership tests. `cargo test -p ryft-rocm --lib` checks actual HSACO metadata and injected ownership
 failures. These compiler and ownership checks do not establish AMD hardware execution correctness.
 

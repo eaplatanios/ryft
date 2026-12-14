@@ -1,6 +1,7 @@
 //! Checked native ABI and conservative CTA-local storage accounting before MLIR construction.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
@@ -13,11 +14,17 @@ use crate::kernels::gpu::{Error, GpuOperation, Mma, Options, Target, TmemOperati
 
 // TODO(eaplatanios): Review this module.
 
-/// Complete immutable resource plan. Materialized private arrays have distinct storage. Single-use tile views
-/// can instead feed their scalar consumers directly, without allocating a second copy of the same elements.
+/// Complete immutable resource plan. A single-use expression or the update of an exclusively owned
+/// accumulator can avoid allocating a second copy of the same elements.
 pub(in crate::kernels::gpu) struct Plan {
     /// All private array values and scratch roots in canonical region/atom order.
     pub(super) storage: Vec<(ValueId, ArrayType)>,
+
+    /// Proven trip ranges. Other loops must execute the original condition and check the semantic bound.
+    ranges: HashMap<InstructionId, (usize, Range<usize>)>,
+
+    /// The entering array that can hold an elementwise sum in its own loop body.
+    accumulators: HashMap<ValueId, AtomId>,
 
     /// Native arguments in logical-input then logical-output order, retaining alias duplicates.
     pub(super) argument_types: Vec<ArrayType>,
@@ -112,15 +119,37 @@ impl Plan {
         let mut tmem_allocations = HashMap::<ValueId, usize>::new();
         let mut tmem_pending = HashMap::<ValueId, bool>::new();
         let mut uses_tmem = false;
+        let mut ranges = HashMap::new();
+        let mut accumulators = HashMap::new();
         let mut loop_bodies = vec![false; body.regions().len()];
-        for (_, instruction) in body.entry_region_ref().instructions_in_closure() {
+        let mut uses = vec![0; body.regions().len()];
+        let mut counted = vec![None; body.regions().len()];
+        for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
+            for nested in instruction.regions() {
+                uses[nested.index()] += 1;
+            }
             if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
                 loop_bodies[instruction.regions()[1].index()] = true;
+                if let Some((position, range)) = kernel.counted_loop(id) {
+                    ranges.insert(id, (position, range));
+                    for nested in instruction.regions() {
+                        counted[nested.index()] = Some(position);
+                    }
+                }
             }
         }
         for (region_index, region) in body.regions().iter().enumerate() {
             work = checked_work(work, region.instructions().len(), options.maximum_instructions())?;
-            let views = scalar_views(body.region_ref(RegionId::new(region_index))?, options);
+            let region = body.region_ref(RegionId::new(region_index))?;
+            let views = scalar_views(region, options);
+            // A shared body can have different physical arguments at different call sites.
+            let exclusive = counted[region_index].filter(|_| uses[region_index] == 1);
+            let induction = exclusive.filter(|_| loop_bodies[region_index]);
+            let predicate = exclusive.is_some() && !loop_bodies[region_index];
+            if let Some(position) = induction {
+                plan_accumulators(region, position, &mut accumulators);
+            }
+            let indices = uniform_indices(region, induction, &ranges);
             // Region inputs borrow the caller's storage. A loop body needs a snapshot only when it forwards an
             // old input into another position. Multiple consumers of that input share the same snapshot.
             let mut borrowed = vec![false; region.atoms().len()];
@@ -148,9 +177,14 @@ impl Plan {
                 }
                 if let ArrayIrType::Array(r#type) = atom_type.as_ref() {
                     checked_array(r#type)?;
-                    if !borrowed[atom_index] && views[atom_index] == 0 {
-                        storage
-                            .push((ValueId::new(RegionId::new(region_index), AtomId::new(atom_index)), r#type.clone()));
+                    let id = ValueId::new(region.id(), AtomId::new(atom_index));
+                    if !predicate
+                        && !borrowed[atom_index]
+                        && views[atom_index] == 0
+                        && !indices[atom_index]
+                        && !accumulators.contains_key(&id)
+                    {
+                        storage.push((id, r#type.clone()));
                     }
                 }
             }
@@ -491,6 +525,8 @@ impl Plan {
         }
         Ok(Self {
             storage,
+            ranges,
+            accumulators,
             argument_types,
             parameter_slots,
             shared_memory_bytes,
@@ -502,27 +538,129 @@ impl Plan {
         })
     }
 
+    /// Returns the induction position and range if lowering may omit the loop predicate.
+    pub(super) fn counted_loop(&self, instruction: InstructionId) -> Option<(usize, Range<usize>)> {
+        self.ranges.get(&instruction).cloned()
+    }
+
+    /// Returns the incoming carry whose storage this sum can update directly.
+    pub(super) fn accumulator(&self, sum: ValueId) -> Option<AtomId> {
+        self.accumulators.get(&sum).copied()
+    }
+
     /// Returns the checked number of parallel programs before cluster expansion.
     pub(super) fn parallel_count(&self) -> usize {
         self.parallel_count
     }
 }
 
+/// An I64 expression formed solely from literals and induction variables has the same value on
+/// every lane. Keep its arithmetic in SSA so that indexing needs no shared stores or barriers.
+fn uniform_indices<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    induction: Option<usize>,
+    ranges: &HashMap<InstructionId, (usize, Range<usize>)>,
+) -> Vec<bool> {
+    let mut indices = region
+        .atoms()
+        .iter()
+        .map(|atom| matches!(atom.as_constant(), Some(ArrayIrValue::Array(value)) if index_literal(value)))
+        .collect::<Vec<_>>();
+    if let Some(position) = induction {
+        indices[region.input_ids()[position].index()] = true;
+    }
+    for (index, instruction) in region.instructions().iter().enumerate() {
+        let uniform = match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant))) => {
+                index_literal(constant.value())
+            }
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_) | ArrayOperation::Mul(_))) => {
+                instruction.inputs().iter().all(|input| indices[input.index()])
+            }
+            KernelOperation::Portable(ArrayIrOperation::While(_)) => {
+                if let Some(&(position, _)) = ranges.get(&InstructionId::new(region.id(), index)) {
+                    indices[instruction.outputs()[position].index()] = true;
+                }
+                continue;
+            }
+            _ => false,
+        };
+        if uniform {
+            indices[instruction.outputs()[0].index()] = true;
+        }
+    }
+    // The input itself can still require a physical snapshot when forwarded into a different carry.
+    if let Some(position) = induction {
+        indices[region.input_ids()[position].index()] = false;
+    }
+    indices
+}
+
+/// Only the exact scalar induction type can participate in the uniform index calculation.
+pub(super) fn index_literal(value: &Array) -> bool {
+    value.r#type().data_type() == DataType::I64 && value.r#type().rank() == 0
+}
+
+/// A lane can write back to the element it just read if that read is the only use of the incoming
+/// carry and the sum returns to the same position. Forwarding the old value also counts as a use.
+fn plan_accumulators<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    induction: usize,
+    accumulators: &mut HashMap<ValueId, AtomId>,
+) {
+    let mut uses = vec![0; region.atoms().len()];
+    let mut sums = vec![None; region.atoms().len()];
+    for instruction in region.instructions() {
+        for input in instruction.inputs() {
+            uses[input.index()] += 1;
+        }
+        if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))
+        {
+            sums[instruction.outputs()[0].index()] = Some(instruction.inputs());
+        }
+    }
+    for output in region.output_ids() {
+        uses[output.index()] += 1;
+    }
+    for (position, (&input, &output)) in region.input_ids().iter().zip(region.output_ids()).enumerate() {
+        if position != induction
+            && let Some(operands) = sums[output.index()]
+            && uses[input.index()] == 1
+            && uses[output.index()] == 1
+            && operands.contains(&input)
+            && operands
+                .iter()
+                .all(|id| region.atoms()[id.index()].r#type() == region.atoms()[output.index()].r#type())
+        {
+            accumulators.insert(ValueId::new(region.id(), output), input);
+        }
+    }
+}
+
 /// Computes the number of deferred operations along each value's longest input path. Zero requires storage.
-/// A region containing a mutable access, a child computation or a native transport retains all snapshots.
-/// In a region with only reads, delaying an in-bounds checked tile load until its consumer cannot cross a
-/// conflicting write. A single use in a scalar array operation prevents an expression tree from growing through
-/// repeated uses or escaping the region. Bound the recursion depth even for long sequences of shape changes.
+/// Only a region with read-only accesses can defer tile snapshots. An ordinary dot can also feed an adjacent
+/// addition in a region with writes, since the reduction uses immutable arrays and crosses no other operation.
+/// Single use prevents the expression from escaping the region or growing through repeated uses. Bound the
+/// recursion depth even for long sequences of shape changes.
 fn scalar_views<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     options: &Options,
 ) -> Vec<u8> {
     let mut depth = vec![0; region.atoms().len()];
-    if options.mma().is_some()
-        || !region
-            .instructions()
-            .iter()
-            .any(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+    if options.mma().is_some() {
+        return depth;
+    }
+    let mut defer_tiles = region
+        .instructions()
+        .iter()
+        .any(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)));
+    if !defer_tiles
+        && !region.instructions().iter().any(|instruction| {
+            matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+            )
+        })
     {
         return depth;
     }
@@ -538,7 +676,10 @@ fn scalar_views<Extension: KernelExtension>(
                 | ArrayIrOperation::Compare(_)
                 | ArrayIrOperation::ReferenceRead(_),
             ) => false,
-            _ => return depth,
+            _ => {
+                defer_tiles = false;
+                false
+            }
         };
         for input in instruction.inputs() {
             uses[input.index()] = if scalar { uses[input.index()].saturating_add(1) } else { 2 };
@@ -547,24 +688,41 @@ fn scalar_views<Extension: KernelExtension>(
     for output in region.output_ids() {
         uses[output.index()] = 2;
     }
-    for instruction in region.instructions() {
-        if !matches!(
-            instruction.operation(),
-            KernelOperation::TileLoad(_)
-                | KernelOperation::Portable(ArrayIrOperation::Array(
-                    ArrayOperation::Reshape(_)
-                        | ArrayOperation::Transpose(_)
-                        | ArrayOperation::Broadcast(_)
-                        | ArrayOperation::BroadcastLike(_)
-                        | ArrayOperation::Select(_)
-                ))
-        ) {
+    for (index, instruction) in region.instructions().iter().enumerate() {
+        let [output] = instruction.outputs() else { continue };
+        if uses[output.index()] != 1 {
             continue;
         }
-        let output = instruction.outputs()[0].index();
+        match instruction.operation() {
+            KernelOperation::TileLoad(_)
+            | KernelOperation::Portable(ArrayIrOperation::Array(
+                ArrayOperation::Reshape(_)
+                | ArrayOperation::Transpose(_)
+                | ArrayOperation::Broadcast(_)
+                | ArrayOperation::BroadcastLike(_)
+                | ArrayOperation::Select(_),
+            )) if defer_tiles => {}
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
+                // Each lane must evaluate exactly one contraction per result element. Broadcasting the
+                // dot to a larger shape could repeat the reduction many times.
+                let Some(next) = region.instructions().get(index + 1) else { continue };
+                if !matches!(
+                    next.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))
+                ) || !next.inputs().contains(output)
+                    || !next
+                        .inputs()
+                        .iter()
+                        .all(|input| region.atoms()[input.index()].r#type() == region.atoms()[output.index()].r#type())
+                {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
         let inputs = instruction.inputs().iter().map(|input| depth[input.index()]).max().unwrap_or(0);
-        if uses[output] == 1 && inputs < 8 {
-            depth[output] = inputs + 1;
+        if inputs < 8 {
+            depth[output.index()] = inputs + 1;
         }
     }
     depth
@@ -579,9 +737,9 @@ fn checked_work(work: usize, additional: usize, maximum: usize) -> Result<usize,
 
 /// Checks native layouts and representability without constructing MLIR.
 ///
-/// A well formed array that this adapter does not implement (i.e., one with a dynamic shape, host memory, a sharding,
-/// an unsupported element type, or a layout other than untiled dense row-major) is [`Error::Unsupported`], so that an
-/// adapter selector can try another adapter. An array beyond the native index limits is [`Error::Invalid`].
+/// Returns [`Error::Unsupported`] for well-formed arrays with a dynamic shape, host memory, a sharding, an
+/// unsupported element type, or a layout other than untiled dense row-major. The caller can then try another
+/// compiler. An array beyond the native index limits is [`Error::Invalid`].
 pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
     let unsupported = |reason: &str| Error::Unsupported { operation: "array", reason: reason.to_owned() };
     let Some(shape) = r#type.static_shape() else {
@@ -630,8 +788,8 @@ pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, Context, Dimension, Layout, ProgramBuilder, ReferenceRead,
-        ReferenceRoot, ReferenceWrite, TiledLayout,
+        AddOperation, Array, ArrayIrOperation, ArrayIrValue, Context, Dimension, DotOperation, ExpOperation, Layout,
+        Placeholder, ProgramBuilder, ReferenceRead, ReferenceRoot, ReferenceWrite, TiledLayout,
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
@@ -688,7 +846,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Builds explicit allocations so adapter ownership and live column limits are tested independently of MMA.
+    /// Builds explicit allocations so compiler ownership and live column limits are tested independently of MMA.
     fn tmem_definition(columns: &[u16]) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -1008,6 +1166,99 @@ mod tests {
                     if message == "kernel instruction and literal count exceeds the source compilation limit",
             ));
         }
+    }
+
+    #[test]
+    fn test_plan_accumulators() {
+        enum Update {
+            Exclusive,
+            RepeatedInput,
+            RepeatedOutput,
+            Forwarded,
+            Swapped,
+        }
+
+        let planned = |update| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let index = builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let left = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
+            let right = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
+            let other = if matches!(update, Update::RepeatedInput) { left } else { right };
+            let add = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
+            let sum = builder.add_instruction(add, vec![], vec![left, other], None).unwrap()[0];
+            let outputs = match update {
+                Update::Exclusive | Update::RepeatedInput => vec![index, sum, right],
+                Update::RepeatedOutput => vec![index, sum, sum],
+                Update::Forwarded => vec![index, sum, left],
+                Update::Swapped => vec![index, right, sum],
+            };
+            let program = builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    outputs,
+                    vec![Placeholder; 3],
+                    vec![Placeholder; 3],
+                )
+                .unwrap();
+            let mut accumulators = HashMap::new();
+            plan_accumulators(program.entry_region_ref(), 0, &mut accumulators);
+            accumulators.into_values().collect::<Vec<_>>()
+        };
+        assert_eq!(planned(Update::Exclusive), [AtomId::new(1)]);
+        assert!(planned(Update::RepeatedInput).is_empty());
+        assert!(planned(Update::RepeatedOutput).is_empty());
+        assert!(planned(Update::Forwarded).is_empty());
+        assert!(planned(Update::Swapped).is_empty());
+    }
+
+    #[test]
+    fn test_scalar_views_dot() {
+        enum Consumer {
+            Left,
+            Right,
+            Repeated,
+            Escaping,
+            Broadcast,
+            Nonadjacent,
+        }
+
+        let depth = |consumer: Consumer| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let left = builder.add_input(ArrayType::new_static(DataType::F32, [2, 4]).into());
+            let right = builder.add_input(ArrayType::new_static(DataType::F32, [4, 1]).into());
+            let columns = if matches!(consumer, Consumer::Broadcast) { 3 } else { 1 };
+            let mut total = builder.add_input(ArrayType::new_static(DataType::F32, [2, columns]).into());
+            let dot = ArrayIrOperation::Array(ArrayOperation::Dot(DotOperation::matmul()));
+            let product = builder.add_instruction(dot, vec![], vec![left, right], None).unwrap()[0];
+            if matches!(consumer, Consumer::Nonadjacent) {
+                let exp = ArrayIrOperation::Array(ArrayOperation::Exp(ExpOperation::new()));
+                total = builder.add_instruction(exp, vec![], vec![total], None).unwrap()[0];
+            }
+            let inputs = match consumer {
+                Consumer::Left => vec![product, total],
+                Consumer::Repeated => vec![product, product],
+                _ => vec![total, product],
+            };
+            let add = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
+            let sum = builder.add_instruction(add, vec![], inputs, None).unwrap()[0];
+            let mut outputs = vec![sum];
+            if matches!(consumer, Consumer::Escaping) {
+                outputs.push(product);
+            }
+            let structure = vec![Placeholder; outputs.len()];
+            let program = builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(outputs, vec![Placeholder; 3], structure)
+                .unwrap();
+            let region = program.entry_region_ref();
+            let options = Options::default().with_mma(Mma::Wgmma);
+            assert_eq!(scalar_views(region, &options), vec![0; region.atoms().len()]);
+            scalar_views(region, &Options::default())
+        };
+        assert_eq!(depth(Consumer::Left), [0, 0, 0, 1, 0]);
+        assert_eq!(depth(Consumer::Right), [0, 0, 0, 1, 0]);
+        assert_eq!(depth(Consumer::Repeated), [0; 5]);
+        assert_eq!(depth(Consumer::Escaping), [0; 5]);
+        assert_eq!(depth(Consumer::Broadcast), [0; 5]);
+        assert_eq!(depth(Consumer::Nonadjacent), [0; 6]);
     }
 
     #[test]

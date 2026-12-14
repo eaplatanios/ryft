@@ -4,12 +4,20 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use ryft::kernel;
-use ryft_core::{Array, ArrayType, DataType, Typed, bf16};
-use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft_core::{Array, ArrayType, DataType, Dot, DotDimensionNumbers, ParameterProjection, Typed, bf16};
+use ryft_kernels::{
+    KernelCatalog, KernelCompilationError, KernelCompiler, KernelContract, KernelDefinition, KernelNumerics,
+    KernelRequest, KernelSchedule,
+};
 use ryft_mosaic::kernels::gpu::{Compiler, Error, Options, Target};
+use ryft_xla::{
+    CompilationOptions, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget, PreparedKernel, Session,
+};
 use serde_json::json;
 
 use super::execution::{Backend, DeviceRunner, run};
@@ -153,7 +161,7 @@ fn cases<const TILES: usize>(batches: usize) -> Vec<(Case, usize, usize, KernelS
 
 /// Compile and reload each candidate once, keeping inputs resident. The start of each round rotates so
 /// that a fixed variant does not always run first. A reverse run reverses compilation and call order.
-fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
+fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool, budget: Option<Duration>) {
     let batches = 1024;
     let mut cases = cases::<TILES>(batches);
     if reverse {
@@ -189,7 +197,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
                 "module_bytes": compiled.module().len(), "shared_bytes": compiled.shared_memory_bytes(),
                 "artifact_bytes": program.artifact_bytes(), "compile_ns": program.compilation_duration().as_nanos(),
                 "reload_ns": program.reload_duration().as_nanos(), "temporary_bytes": program.scratch_bytes(),
-                "reverse": reverse,
+                "reverse": reverse, "poll_ns": budget.map(|duration| duration.as_nanos()),
             });
             Some((case, program, inputs, record))
         })
@@ -197,7 +205,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
     assert!(!programs.is_empty());
     let validate = || {
         for (case, program, inputs, _) in &programs {
-            let (outputs, _) = program.invoke(inputs);
+            let (outputs, _) = program.invoke_with_polling(inputs, budget);
             let [output] = outputs.as_slice() else { unreachable!() };
             case.compare(&output.copy_to_host_bytes().unwrap(), &case.samples[0].expected[0]);
             for (actual, original) in inputs.iter().zip(&case.samples[0].inputs) {
@@ -211,7 +219,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
         for offset in 0..programs.len() {
             let index = (round + offset) % programs.len();
             let (_, program, inputs, _) = &programs[index];
-            let (_, elapsed) = program.invoke(inputs);
+            let (_, elapsed) = program.invoke_with_polling(inputs, budget);
             if round >= 4 {
                 samples[index].push(elapsed.as_nanos());
             }
@@ -219,7 +227,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
     }
     validate();
     for ((case, program, _, mut record), times) in programs.into_iter().zip(samples) {
-        program.execute(case, &case.samples[1]);
+        program.execute_with_transfers(case, &case.samples[1], None, budget);
         record["host_ns"] = json!(times);
         eprintln!("\nmatrix_scale {record}");
     }
@@ -253,10 +261,15 @@ fn test_product_storage() {
                     assert_eq!(usage, prior);
                 }
             } else if window == 32 {
+                // A single-use dot no longer needs its own shared tile. Even the unrolled schedules
+                // should now fit. Tightening the budget by one byte must reject the same definition.
+                let bytes = compiled.unwrap().shared_memory_bytes();
+                assert!(bytes <= target.maximum_shared_memory_bytes());
+                let limited = schedule.with_maximum_scratch_bytes(bytes - 1);
                 assert!(matches!(
-                    compiled,
+                    Compiler.compile(&kernel, &target, &Options::default(), &limited),
                     Err(KernelCompilationError::Compiler(Error::SharedMemory { required, maximum }))
-                        if required > maximum && maximum == target.maximum_shared_memory_bytes()
+                        if required == bytes && maximum == bytes - 1
                 ));
             } else {
                 compiled.unwrap();
@@ -287,7 +300,7 @@ fn test_weighted_sum_admission() {
     use ryft_cuda::kernels::cutile;
     use ryft_triton::kernels as triton;
 
-    use super::adapters::{MISSING_TILEIRAS, check_mosaic};
+    use super::compilers::{MISSING_TILEIRAS, check_mosaic};
 
     let matrix = ArrayType::new_static(DataType::F32, [7, 128]);
     let weights = ArrayType::new_static(DataType::F32, [7]);
@@ -328,6 +341,77 @@ fn weighted(rows: usize) -> Case {
 }
 
 #[test]
+fn test_counted_loop() {
+    /// Keep the previous row and its index alive across an update. The final index selects the next row.
+    #[kernel]
+    fn rows<const END: usize>(
+        #[input(data_type = I64, rank = 2)] matrix: &Array,
+        #[output(data_type = I64, shape = [matrix.shape()[1]])] output: &mut Array,
+    ) {
+        let mut index = 1i64;
+        let mut last = 0i64;
+        let mut total = matrix.index(0, 0).load();
+        let mut previous = total;
+        #[bound(2)]
+        while index < scalar::<i64>(END) {
+            last = index;
+            previous = total;
+            total += matrix.dynamic_index(0, index).load();
+            index += 1i64;
+        }
+        output.store(previous + total + matrix.dynamic_index(0, index).load() + last);
+    }
+
+    let matrix = Array::matrix(4, 2, vec![1i64, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let empty = rows::definition::<1>(&matrix.r#type()).unwrap();
+    let clipped = rows::definition::<4>(&matrix.r#type()).unwrap();
+    let cases = [
+        Case::new("empty", empty, vec![matrix.clone()], Array::vector(vec![5i64, 8]).unwrap()),
+        Case::new("clipped", clipped, vec![matrix], Array::vector(vec![22i64, 28]).unwrap()),
+    ];
+    for (case, expected) in cases.iter().zip([1..1, 1..3]) {
+        case.check();
+        let kernel = case.definition.verify().unwrap();
+        let entry = case.definition.body().entry_region_ref();
+        let loops = entry.instructions_in_closure().filter_map(|(id, _)| kernel.counted_loop(id));
+        // The captured reference to the matrix occupies the first position.
+        assert_eq!(loops.collect::<Vec<_>>(), [(1, expected)]);
+    }
+    run(Backend::Mosaic, |runner| {
+        for case in &cases {
+            let binding = runner.binding(case, KernelSchedule::default(), false).unwrap();
+            runner.compile(case, binding).unwrap().execute(case, &case.samples[0]);
+        }
+    });
+}
+
+#[test]
+fn test_product_rounding() {
+    // The first tile contributes one. The second contributes 2^24 and -2^24. Starting its dot
+    // with the previous total would round away the one before the two products cancel.
+    let mut left = vec![bf16::from_f32(0.0); 2 * 8 * 16];
+    let mut right = vec![bf16::from_f32(0.0); 2 * 16 * 16];
+    for row in 0..8 {
+        left[row * 16] = bf16::from_f32(1.0);
+        let start = (8 + row) * 16;
+        left[start..start + 2].fill(bf16::from_f32(4096.0));
+    }
+    right[..16].fill(bf16::from_f32(1.0));
+    right[256..272].fill(bf16::from_f32(4096.0));
+    right[272..288].fill(bf16::from_f32(-4096.0));
+    let left = Array::from_elements(ArrayType::new_static(DataType::BF16, [1, 2, 8, 16]), &left).unwrap();
+    let right = Array::from_elements(ArrayType::new_static(DataType::BF16, [1, 2, 16, 16]), &right).unwrap();
+    let expected = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 8, 16]), &[1.0f32; 128]).unwrap();
+    let definition = compact::definition::<2, 1, 0>(&left.r#type(), &right.r#type()).unwrap();
+    let case = Case::new("cancellation", definition, vec![left, right], expected);
+    case.check();
+    run(Backend::Mosaic, |runner| {
+        let binding = runner.binding(&case, KernelSchedule::default(), false).unwrap();
+        runner.compile(&case, binding).unwrap().execute(&case, &case.samples[0]);
+    });
+}
+
+#[test]
 fn test_product_tail_on_cuda() {
     // The second reduction exceeds the definition-wide budget of a fully unrolled pipeline.
     let reductions = [weighted(7), weighted(1025)];
@@ -354,23 +438,171 @@ fn test_product_tail_on_cuda() {
     });
 }
 
-#[test]
-fn test_scaling_on_cuda() {
-    let Ok(order) = env::var("RYFT_KERNEL_MATRIX_SCALE") else { return };
+/// Both experiments use separate processes for opposite call orders, with command buffers disabled.
+fn reverse_order(variable: &str) -> Option<bool> {
+    let order = env::var(variable).ok()?;
     assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
-    let reverse = match order.as_str() {
+    Some(match order.as_str() {
         "forward" => false,
         "reverse" => true,
         _ => panic!("expected forward or reverse"),
-    };
+    })
+}
+
+#[test]
+fn test_scaling_on_cuda() {
+    let Some(reverse) = reverse_order("RYFT_KERNEL_MATRIX_SCALE") else { return };
+    let budget = env::var("RYFT_KERNEL_MATRIX_POLL_US")
+        .ok()
+        .map(|value| Duration::from_micros(value.parse().unwrap()));
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        measure::<2>(runner, reverse);
-        measure::<4>(runner, reverse);
-        measure::<8>(runner, reverse);
-        measure::<16>(runner, reverse);
-        measure::<24>(runner, reverse);
-        measure::<32>(runner, reverse);
+        measure::<2>(runner, reverse, budget);
+        measure::<4>(runner, reverse, budget);
+        measure::<8>(runner, reverse, budget);
+        measure::<16>(runner, reverse, budget);
+        measure::<24>(runner, reverse, budget);
+        measure::<32>(runner, reverse, budget);
+        launched = true;
+    });
+    assert!(launched, "enable RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 for matrix timings");
+}
+
+/// Prepare the ordinary matrix product with the same input contract and session as the reloaded loop.
+/// Only its upload path participates in the comparison. Every timed launch uses the same loop executable.
+fn prepare_uploads(session: &Session, case: &Case) -> (KernelCatalog<PreparedKernel>, KernelContract) {
+    let mesh = session.device_mesh().unwrap();
+    let environment = session.kernel_environment(mesh).unwrap();
+    let sample = &case.samples[0];
+    let types = sample.inputs.iter().map(|input| input.r#type().into_owned()).collect();
+    let contract =
+        KernelContract::from_kernel(&case.definition.verify().unwrap(), 1, environment, KernelNumerics::Exact, types)
+            .unwrap();
+    let reference = KernelRegion::new("matrix", CompilationOptions::new(mesh.clone()), |inputs| {
+        let inputs = inputs.project_parameters::<ArrayType>()?;
+        let dimensions = DotDimensionNumbers::new(vec![1, 3], vec![1, 2], vec![0], vec![0]);
+        Ok(vec![inputs[0].dot_with_accumulation_type(&inputs[1], &dimensions, DataType::F32)?.into_value()])
+    });
+    let budget = KernelTuningBudget::new(1, 0, 1, Duration::from_secs(60)).unwrap();
+    let options = KernelSelectionOptions::new(budget, b"matrix uploads").with_expected(vec![sample.expected.clone()]);
+    let mut catalog = KernelCatalog::new(0);
+    KernelTuner::for_session(session)
+        .prepare_contract(
+            session,
+            &contract,
+            reference,
+            vec![],
+            std::slice::from_ref(&sample.inputs),
+            &options,
+            &AtomicBool::new(false),
+            &mut catalog,
+            1,
+        )
+        .unwrap();
+    (catalog, contract)
+}
+
+/// Compare waits on a single reloaded executable. Rotate through all six orders so that no wait
+/// systematically follows another. Each invocation finishes before the next one starts.
+fn measure_completion<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
+    let (case, _, _, schedule) =
+        cases::<TILES>(1024).into_iter().find(|(case, ..)| case.name == "loop_direct").unwrap();
+    let binding = runner.binding(&case, schedule, false).unwrap();
+    let program = runner.compile(&case, binding).unwrap();
+    let inputs = program.upload(&case.samples[0]);
+    let budgets = [None, Some(Duration::ZERO), Some(Duration::from_millis(1))];
+    let order = |round: usize| {
+        let mut indices = [0, 1, 2];
+        indices.rotate_left(round % 3);
+        if reverse != round.is_multiple_of(2) {
+            indices.reverse();
+        }
+        indices
+    };
+    let mut resident = budgets.map(|_| Vec::with_capacity(384));
+    for round in 0..396 {
+        for index in order(round) {
+            let (outputs, elapsed) = program.invoke_with_polling(&inputs, budgets[index]);
+            if round >= 12 {
+                resident[index].push(elapsed.as_nanos());
+            }
+            if round == 0 || round == 395 {
+                case.compare(&outputs[0].copy_to_host_bytes().unwrap(), &case.samples[0].expected[0]);
+            }
+        }
+    }
+    for (actual, original) in inputs.iter().zip(&case.samples[0].inputs) {
+        assert!(actual.copy_to_host_bytes().unwrap() == original.storage_bytes());
+    }
+    let (catalog, contract) = prepare_uploads(&program.upload_session(), &case);
+    let selected = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
+    let uploads = [None, Some(selected.program())];
+    // Cross each wait with both upload orders. Within six rounds every combination occupies each
+    // position once and follows each other combination once within a round.
+    let mut fresh = budgets.map(|_| [false, true].map(|_| Vec::with_capacity(48)));
+    for round in 0..54 {
+        for policy in transfer_order(round, reverse) {
+            let (index, upload) = (policy / 2, policy % 2);
+            let timings = program.execute_with_transfers(&case, &case.samples[1], uploads[upload], budgets[index]);
+            if round >= 6 {
+                fresh[index][upload].push(timings);
+            }
+        }
+    }
+    for (index, budget) in budgets.into_iter().enumerate() {
+        let mut record = json!({
+            "tiles": TILES, "reverse": reverse, "poll_ns": budget.map(|duration| duration.as_nanos()),
+            "resident_ns": resident[index],
+        });
+        for (name, times) in ["serial", "together"].into_iter().zip(&fresh[index]) {
+            record[name] = json!({
+                "upload_ns": times.iter().map(|time| time.upload.as_nanos()).collect::<Vec<_>>(),
+                "execution_ns": times.iter().map(|time| time.execution.as_nanos()).collect::<Vec<_>>(),
+                "readback_ns": times.iter().map(|time| time.readback.as_nanos()).collect::<Vec<_>>(),
+                "total_ns": times.iter().map(|time| time.total.as_nanos()).collect::<Vec<_>>(),
+            });
+        }
+        eprintln!("\nmatrix_completion {record}");
+    }
+}
+
+/// A balanced Latin square for the six combinations of wait and upload order.
+fn transfer_order(round: usize, reverse: bool) -> [usize; 6] {
+    let mut order = [0, 1, 5, 2, 4, 3].map(|index| (index + round) % 6);
+    if reverse {
+        order.reverse();
+    }
+    order
+}
+
+#[test]
+fn test_transfer_order() {
+    for reverse in [false, true] {
+        let mut positions = [[0; 6]; 6];
+        let mut successors = [[0; 6]; 6];
+        for round in 0..6 {
+            let order = transfer_order(round, reverse);
+            for (position, policy) in order.into_iter().enumerate() {
+                positions[position][policy] += 1;
+            }
+            for [first, second] in order.array_windows() {
+                successors[*first][*second] += 1;
+            }
+        }
+        assert_eq!(positions, [[1; 6]; 6]);
+        for (index, row) in successors.into_iter().enumerate() {
+            assert_eq!(row, std::array::from_fn(|other| i32::from(index != other)));
+        }
+    }
+}
+
+#[test]
+fn test_completion_on_cuda() {
+    let Some(reverse) = reverse_order("RYFT_KERNEL_MATRIX_COMPLETION") else { return };
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        measure_completion::<2>(runner, reverse);
+        measure_completion::<24>(runner, reverse);
         launched = true;
     });
     assert!(launched, "enable RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 for matrix timings");

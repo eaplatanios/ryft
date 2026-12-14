@@ -30,7 +30,7 @@
 ### Changed
 
 - Report the native kernel's dynamic shared memory requirement and the configured limit when it exceeds the budget.
-- Include the shared private scratch analysis in the compiler configuration digest.
+- Include the shared kernel analyses in the compiler configuration digest.
 - Updated ROCm PJRT platform admission to HIP 7.17 from TheRock 10.2.0.
 - Updated CUDA 13 compiler and PJRT platform admission to CUDA 13.4, retaining PTX 9.0 for assembler 13.0.88.
 - Compile through the standard `ryft-xla-sys` C ABI using a cloned typed MLIR module instead of a standalone executable.

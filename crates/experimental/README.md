@@ -41,7 +41,7 @@ verify that artifact. Worker failures and timeouts retain diagnostics without re
 The [shared kernels](src/kernels/mod.rs) use `#[kernel]` to express vector addition, reductions, tiled matrix
 multiplication and a copy through aligned scratch, among other operations. The reference interpreter checks the
 definitions against independent calculations. A native test stages the kernel in an XLA trace and selects a
-compiler explicitly. If the selected adapter fails, the test fails. The handwritten ABI probes above use a
+compiler explicitly. If the selected compiler fails, the test fails. The handwritten ABI probes above use a
 different source path and separate environment variables.
 
 The [additional cases](src/kernels/qualification.rs) cover a loop independent of private scratch, the same loop
@@ -51,14 +51,14 @@ have six distinct semantic keys. The attention tests compare the three F32 outpu
 with a scalar calculation. They exercise 16, 32 and 64 tokens per page, indirect and repeated pages, empty splits
 and NaNs outside the live tokens. For the remaining cases, every output bit must match.
 
-Run the host checks from the repository root. The last command also constructs the adapter modules for compute
+Run the host checks from the repository root. The last command also checks lowering by each compiler for compute
 capability 12.1. No CUDA device is required.
 
 ```sh
 timeout 600 cargo test -p ryft-experimental --lib kernels::test_macro_kernels_interpretation
 timeout 600 cargo test -p ryft-experimental --lib kernels::qualification::
 timeout 600 cargo test -p ryft-experimental --lib --features triton,cutile,mosaic-gpu \
-  test_adapter_admission -- --nocapture
+  test_compiler_admission -- --nocapture
 ```
 
 The admission probes verify and serialize Mosaic GPU modules. They deliberately use a missing `tileiras` to
@@ -90,7 +90,7 @@ sources uses independent scalar oracles.
 ```sh
 RYFT_KERNEL_MATRIX=1 RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test --locked --release \
   -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu --lib -- --nocapture --test-threads=1 \
-  kernels::adapters::test_adapter_admission kernels::qualification:: kernels::precision::test_f16_on_cuda \
+  kernels::compilers::test_compiler_admission kernels::qualification:: kernels::precision::test_f16_on_cuda \
   kernels::precision::test_f16_compiler kernels::gpu::test_native_products_on_cuda
 ```
 
@@ -118,7 +118,7 @@ axis, interior and nested batch axes, copies from a shared input, updates to two
 with 19 tokens in one split. These checks and the separate merge kernels fall outside the eight source cases used
 for the admission count.
 
-### Selecting and reloading a family
+### Selecting and reloading an implementation
 
 Run the [attention comparison](src/kernels/selection.rs) with the three adapter switches above and the
 [projection comparison](../ryft-experiments/src/inkling2_decode/benchmark.rs) with cuTile. Build the test
@@ -255,6 +255,45 @@ launch counts, resource use and the rotating order of calls. It excludes three v
 warmups from the median and nearest-rank p95 of 32 calls per variant. An explicit `matrix_limit` records the
 first allocation that exceeded the target's shared memory budget. Rejected variants have no timing rows.
 
+Run the other matrix tests with the same device settings. They check the final index of an empty or clipped
+loop, simultaneous updates, cancellation between large products, partial windows and the shared memory limit.
+
+```bash
+timeout 600 "$test_binary" kernels::matrix::test_ --skip kernels::matrix::test_scaling_on_cuda \
+  --skip kernels::matrix::test_completion_on_cuda --test-threads=1
+```
+
+### Comparing completion waits
+
+With the same device settings, compare waits for the ordinary loop at two and 24 tiles. Each process rotates
+through all six orders of three policies on one reloaded executable per size. The `matrix_completion` records
+use `poll_ns` to distinguish the ordinary call (`null`), asynchronous submission followed by an immediate
+blocking wait (`0`) and a one-millisecond [polling budget](../ryft-kernels/README.md#waiting-for-a-short-kernel).
+All three wait for the output buffers before returning.
+
+```sh
+for order in forward reverse; do
+  RYFT_KERNEL_MATRIX_COMPLETION=$order timeout 600 "$test_binary" --exact kernels::matrix::test_completion_on_cuda \
+    --nocapture --test-threads=1 > "completion-$order.log" 2>&1
+done
+```
+
+After 12 warmups, `resident_ns` records 384 synchronized calls per policy with resident inputs. Cross each wait
+with two upload orders. The `serial` control waits after each input. The `together` path calls
+[`PreparedKernel::upload`](../ryft-xla/README.md#uploading-inputs-for-a-prepared-kernel) to submit both first.
+Before timing fresh requests, the benchmark prepares an ordinary XLA matrix product with the loop's input
+contract and device mesh and checks it against the oracle. Only its upload method runs in the comparison.
+Both paths wait for all uploads and launch the same reloaded loop.
+
+In each group of six rounds, each combination occupies each position once and follows each other combination
+once within a round. After six warmups, each `total_ns` records 48 requests including fresh uploads, execution
+and readback. Calculate percentiles from those totals. The individual phase samples describe the same requests.
+Comparisons with the oracle and copies to check that inputs survived take place outside the measured interval.
+
+For a separate process per policy, repeat the [scaling experiment](#scaling-a-matrix-reduction) with
+`RYFT_KERNEL_MATRIX_POLL_US=1000` or `0`. Unset it for ordinary calls. Repeat with and without CPU affinity
+and keep the profiled runs separate from host timings.
+
 ### Comparing Schedules
 
 Set `RYFT_KERNEL_COMPARE_SCHEDULES=1` together with at least one adapter flag. For example, use the following
@@ -276,7 +315,7 @@ The [comparison](src/kernels/benchmarks.rs) measures the following five workload
 
 Each comparison starts with the default schedule. The alternatives change one setting at a time. They request
 one, two or three pipeline stages, a buffering depth of two, or a scratch budget of zero or 49,152 bytes. One
-more candidate changes the adapter settings to eight warps for Triton, optimization level two for cuTile or
+more candidate changes the compiler settings to eight warps for Triton, optimization level two for cuTile or
 64 threads per block for Mosaic GPU. The runner reports rejected configurations and skips duplicate keys.
 
 Each accepted configuration runs twice before timing. The runner checks the outputs again in each of 11 rounds,
@@ -545,7 +584,7 @@ Run the [transfer test](src/kernels/pages.rs) with the same binary and adapter s
 - `Upload` packs into two alternating [host slots](../ryft-kernels/src/inputs.rs). PJRT retains the packet
   until it finishes reading. Dispatch can consume the pending device array immediately.
 - `Readback` also [queues the copy](src/kernels/readback.rs) into one reusable host vector before awaiting
-  the kernel. The [submission](../ryft-kernels/src/profiles.rs) waits for both operations before publication.
+  the kernel. The [submission](../ryft-kernels/src/contracts.rs) waits for both operations before publication.
 
 ```sh
 export XLA_FLAGS=--xla_gpu_enable_command_buffer=

@@ -146,7 +146,7 @@ unsafe extern "C" {
     /// # Safety
     ///
     /// The returned assembler version must be released with [`RYFT_XLA_Triton_Versions_Destroy`]. The remaining strings
-    /// borrow process-lifetime storage. This function exposes native build and toolchain identity to compiler adapters.
+    /// borrow process-lifetime storage. This function exposes native build and toolchain identity to kernel compilers.
     pub fn RYFT_XLA_Triton_Get_Versions() -> RYFT_XLA_Triton_Versions;
 
     /// Releases the owned assembler version and resets all version fields.

@@ -497,8 +497,8 @@ fn test_qualification() {
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
-fn test_adapter_admission() {
-    use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
+fn test_compiler_admission() {
+    use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 
     let mut lowered = 0;
     for case in cases() {

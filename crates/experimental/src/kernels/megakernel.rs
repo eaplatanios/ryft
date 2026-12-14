@@ -14,11 +14,11 @@ use ryft_kernels::{KernelCallContext, KernelSchedule};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_xla::Session;
 
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
 use super::attention::fused_paged_decode;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::attention_xla;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::execution::{Backend, DeviceRunner, Program, run};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
@@ -102,7 +102,7 @@ fn test_implementations() {
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
-fn test_adapter_admission() {
+fn test_compiler_admission() {
     for size in [16, 32, 64] {
         // The existing qualification suite covers the parallel kernel and the shared merge.
         for case in implementations(size).into_iter().skip(1) {
