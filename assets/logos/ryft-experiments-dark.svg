@@ -1,0 +1,51 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>ryft-experiments</title>
+<desc>A satin wave and two rising bubbles inside a flask.</desc>
+<g transform="translate(0 0) scale(0.5)">
+<clipPath id="experimentsbody">
+<path d="M84 44C64 44 60 12 84 12H172C196 12 192 44 172 44V84Q172 95 179 106L236 193C253 222 237 244 206 244H50C19 244 3 222 20 193L77 106Q84 95 84 84Z"/>
+</clipPath>
+<defs>
+<linearGradient id="experimentsp1" gradientUnits="userSpaceOnUse" x1="40" y1="171" x2="183" y2="17">
+<stop offset="0" stop-color="#3610A7"/>
+<stop offset="0.29" stop-color="#7845FB"/>
+<stop offset="0.7" stop-color="#246BFF"/>
+<stop offset="1" stop-color="#09DFEC"/>
+</linearGradient>
+<linearGradient id="experimentsp2" gradientUnits="userSpaceOnUse" x1="86" y1="141" x2="137" y2="205">
+<stop offset="0" stop-color="#B65DFC"/>
+<stop offset="0.33333" stop-color="#CE53E3"/>
+<stop offset="0.66667" stop-color="#743AF6"/>
+<stop offset="1" stop-color="#4729CB"/>
+</linearGradient>
+<linearGradient id="experimentsp3" gradientUnits="userSpaceOnUse" x1="48" y1="236" x2="207" y2="164">
+<stop offset="0" stop-color="#803AF3"/>
+<stop offset="0.27" stop-color="#AC58F4"/>
+<stop offset="0.65" stop-color="#FC66A5"/>
+<stop offset="1" stop-color="#FFA484"/>
+</linearGradient>
+<radialGradient id="experimentsp4" gradientUnits="userSpaceOnUse" cx="212" cy="245" r="103">
+<stop offset="0" stop-color="#FF638F" stop-opacity="0.78"/>
+<stop offset="1" stop-color="#FF638F" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="experimentsp5" gradientUnits="userSpaceOnUse" x1="110" y1="115" x2="128" y2="136">
+<stop offset="0" stop-color="#FFA082"/>
+<stop offset="1" stop-color="#FF638F"/>
+</linearGradient>
+<linearGradient id="experimentsp6" gradientUnits="userSpaceOnUse" x1="143" y1="94" x2="142" y2="106">
+<stop offset="0" stop-color="#FFA082"/>
+<stop offset="1" stop-color="#FF638F"/>
+</linearGradient>
+</defs>
+<g fill-rule="evenodd">
+<path fill="url(#experimentsp1)" d="M84 44C64 44 60 12 84 12H172C196 12 192 44 172 44V84Q172 95 179 106L236 193C253 222 237 244 206 244H50C19 244 3 222 20 193L77 106Q84 95 84 84ZM110 44H146V83C146 100 151 107 162 124L209 199Q214 213 197 213H59Q42 213 51 199L95 124Q110 102 110 84Z"/>
+</g>
+<g clip-path="url(#experimentsbody)">
+<path fill="url(#experimentsp2)" d="M0 142C97 104 109 198 234 141L260 253H0Z"/>
+<path fill="url(#experimentsp3)" d="M5 193C76 254 151 102 232 160L255 250H0Z"/>
+<path fill="url(#experimentsp4)" d="M5 193C76 254 151 102 232 160L255 250H0Z"/>
+</g>
+<circle cx="122" cy="120" r="11" fill="url(#experimentsp5)"/>
+<circle cx="134" cy="91" r="6.5" fill="url(#experimentsp6)"/>
+</g>
+</svg>
