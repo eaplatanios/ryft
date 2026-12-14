@@ -21,8 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `KernelCustomCallAdapter` now requires `Extension: ryft_kernels::KernelExtension`, matching the verified kernel passed
-  to `custom_call`.
+- `KernelCustomCall` and `KernelCustomCallAdapter` now require `Extension: ryft_kernels::KernelExtension`, matching the
+  source definition and the verified kernel passed to `custom_call`. Converting a `ryft_kernels::KernelOperation` into
+  an XLA `KernelOperation` requires the same bound on the source family.
+- For XLA operation regions, use `RegionRef::reference_view_analysis` to check reference lifetimes and access paths.
+  Kernel validation and swap classification operate on the reconstructed `ryft_kernels::KernelOperation` body.
 - Region selection verifies each portable call once and reuses its compiler report for the code generation key.
   Both tuners use `KernelCompilerReport::tuning_key` to identify requests that can share one measurement.
 - Renamed `KernelExecutionFacts::configuration_key` to `execution_key`. It now returns a `KernelExecutionKey`.

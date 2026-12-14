@@ -35,7 +35,6 @@ use ryft_core::{
     TransferToMemoryOperation, TransposeOperation, UnavailableCustomRules, UpdateSliceOperation, Value,
     ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
 };
-use ryft_kernels::KernelReferenceOperation;
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{
@@ -637,18 +636,6 @@ where
             _ => Err(ProgramError::UnsupportedOperation {
                 message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
             }),
-        }
-    }
-}
-
-impl<Payload> KernelReferenceOperation for Operation<Payload>
-where
-    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-{
-    fn swap_output_index(&self) -> Option<usize> {
-        match self {
-            Self::Kernel(operation) => operation.operation().swap_output_index(),
-            _ => matches!(self, Self::ReferenceSwap(_)).then_some(0),
         }
     }
 }
@@ -2942,13 +2929,6 @@ mod tests {
             Err(ProgramError::UnsupportedOperation { message })
                 if message == "`add` cannot replace the reference transforms at input 0",
         ));
-    }
-
-    #[test]
-    fn test_operation_swap_output_index() {
-        // A swap returns the previous referent value as its only output, and other operations swap nothing.
-        assert_eq!(Operation::<Constant>::ReferenceSwap(ReferenceSwapOperation::new()).swap_output_index(), Some(0));
-        assert_eq!(Operation::<Constant>::ReferenceRead(ReferenceReadOperation::new()).swap_output_index(), None);
     }
 
     #[test]

@@ -7,7 +7,6 @@
 //! its own compiler binding. [`KernelTuner::prepare_contract`] takes the gate once and runs all trials under one
 //! deadline. [`KernelCatalog::select`] subsequently needs neither the tuner nor the tracing closures.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::panic::Location;
@@ -19,14 +18,15 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
-    Array as HostArray, ArrayOperation, ArrayType, CompilationCacheDomain, CompilationTracer, DeviceMesh,
-    ExecutableFunction, Execution, LoweredFunction, ProgramError, RegionKey, StagedFunction, Typed,
+    Array as HostArray, ArrayOperation, CompilationCacheDomain, CompilationTracer, DeviceMesh, ExecutableFunction,
+    Execution, LoweredFunction, ProgramError, RegionKey, StagedFunction, Typed,
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
-    KernelExecutionKey, KernelNumerics, KernelOperation, KernelTuningKey, KernelVariant, NoKernelExtension,
+    KernelExecutionKey, KernelOperation, KernelTuningKey, KernelVariant, NoKernelExtension,
 };
 
+use crate::arrays::host::dense_host_value_bytes;
 use crate::kernels::staging::{KernelExecutionFacts, definition_from_body};
 use crate::kernels::tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, MAXIMUM_IDENTITY_BYTES, MAXIMUM_RECORD_BYTES,
@@ -34,8 +34,6 @@ use crate::kernels::tuning::{
 };
 use crate::kernels::{CustomCallOperationKernelExtension, validate_kernel_effects};
 use crate::{Array, CompilationOptions, Constant, Error, Operation, Session, Type, Value};
-
-// TODO(eaplatanios): A lot of the function implementations in this module are lacking code comments explaining non-trivial steps, as per our conventions.
 
 impl Session {
     /// Returns the [`KernelEnvironment`] for a [`KernelContract`] on `mesh`. The returned environment retains the
@@ -112,7 +110,7 @@ impl KernelTuner {
         let _guard = self.enter()?;
 
         if generation <= catalog.generation() {
-            return Err(invalid("replacement generation must increase"));
+            return Err(KernelTuningError::Invalid { message: "replacement generation must increase".into() });
         }
 
         if alternatives.len() >= options.budget.maximum_candidates()
@@ -124,13 +122,19 @@ impl KernelTuner {
             || options.environment.is_empty()
             || options.environment.len() > MAXIMUM_IDENTITY_BYTES
         {
-            return Err(invalid("invalid contract search limits, seeds, or environment"));
+            return Err(KernelTuningError::Invalid {
+                message: "invalid contract search limits, seeds, or environment".into(),
+            });
         }
 
-        contract.validate_comparison().map_err(invalid)?;
+        contract
+            .validate_comparison()
+            .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
         let KernelEnvironment::Device { mesh, execution } = contract.environment() else {
-            return Err(invalid("contract selection requires a device environment"));
+            return Err(KernelTuningError::Invalid {
+                message: "contract selection requires a device environment".into(),
+            });
         };
 
         let facts = KernelExecutionFacts::from_target(
@@ -139,7 +143,9 @@ impl KernelTuner {
         )?;
 
         if mesh.devices().len() != 1 || facts.execution_key()? != *execution {
-            return Err(invalid("contract requires one device matching the live execution facts"));
+            return Err(KernelTuningError::Invalid {
+                message: "contract requires one device matching the live execution facts".into(),
+            });
         }
 
         let mut search = Search {
@@ -158,14 +164,18 @@ impl KernelTuner {
         let mut lowerings = Vec::new();
         for region in std::iter::once(reference).chain(alternatives) {
             if region.name.trim().is_empty() || candidates.iter().any(|candidate| candidate.name == region.name) {
-                return Err(invalid("empty or duplicate contract implementation name"));
+                return Err(KernelTuningError::Invalid {
+                    message: "empty or duplicate contract implementation name".into(),
+                });
             }
 
             search.check()?;
 
             let (report, lowering) = search.stage(region, &candidates)?;
             if lowering.is_some() && candidates.iter().any(|candidate| candidate.identity == report.identity) {
-                return Err(invalid("duplicate contract implementation identity"));
+                return Err(KernelTuningError::Invalid {
+                    message: "duplicate contract implementation identity".into(),
+                });
             }
 
             candidates.push(report);
@@ -185,7 +195,7 @@ impl KernelTuner {
         let cache_hit = cached.is_some();
         if let Some(bytes) = cached {
             if bytes.len() > MAXIMUM_RECORD_BYTES {
-                return Err(invalid("contract record exceeds size limit"));
+                return Err(KernelTuningError::Invalid { message: "contract record exceeds size limit".into() });
             }
 
             let mut stored: Record = serde_json::from_slice(&bytes)?;
@@ -203,7 +213,7 @@ impl KernelTuner {
         if !cache_hit && let Some(cache) = self.cache() {
             let bytes = serde_json::to_vec(&record)?;
             if bytes.len() > MAXIMUM_RECORD_BYTES {
-                return Err(invalid("contract record exceeds size limit"));
+                return Err(KernelTuningError::Invalid { message: "contract record exceeds size limit".into() });
             }
 
             search.check()?;
@@ -212,7 +222,7 @@ impl KernelTuner {
 
         // The generation check above remains valid through the exclusive borrow. No failed preparation or cache write
         // can expose a partly populated replacement or displace an older executable.
-        catalog.replace(next).map_err(invalid)?;
+        catalog.replace(next).map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
         Ok(KernelSelectionReport { record, cache_hit })
     }
@@ -589,12 +599,14 @@ impl Record {
                 (report.median().unwrap().as_nanos() + whole, remainder, report.p95())
             })
             .map(|(index, _)| index)
-            .ok_or_else(|| invalid("no qualified implementation satisfies the deployment limits"))
+            .ok_or_else(|| KernelTuningError::Invalid {
+                message: "no qualified implementation satisfies the deployment limits".into(),
+            })
     }
 
     /// Validate the complete record before indexing any winner or reusing its measurements.
     fn validate(&self, live: &Self, options: &KernelSelectionOptions) -> Result<(), KernelTuningError> {
-        let stale = || invalid("stale or inconsistent contract record");
+        let stale = || KernelTuningError::Invalid { message: "stale or inconsistent contract record".into() };
         if self.identity != live.identity || self.candidates.len() != live.candidates.len() {
             return Err(stale());
         }
@@ -694,10 +706,38 @@ impl PreparedKernel {
     ///
     /// Returns a type, placement or transfer error. On submission failure, stops queuing transfers and waits for all
     /// previous uploads. If several inputs fail, returns the first error in argument order.
-    #[inline]
     pub fn upload(&self, inputs: &[HostArray]) -> Result<Vec<Array>, Error> {
         let program = self.executable.compiled_program();
-        upload(&self.session, program.input_types(), inputs)
+        let types = program.input_types();
+        if types.len() != inputs.len() {
+            return Err(ProgramError::InvalidArgument { message: "incorrect contract input count".into() }.into());
+        }
+
+        // Queue independent transfers before waiting. The executable determines placement, so only the logical
+        // shape and element type have to match the host array.
+        let mut buffers = Vec::with_capacity(inputs.len());
+        let submitted = types.iter().zip(inputs).try_for_each(|(r#type, input)| {
+            let host = input.r#type();
+            if host.data_type() != r#type.data_type() || host.static_shape() != r#type.static_shape() {
+                return Err(ProgramError::InvalidArgument {
+                    message: "contract seed type differs from its input".into(),
+                }
+                .into());
+            }
+            let bytes = dense_host_value_bytes(input)?;
+            buffers.push(Array::from_host_buffer(&self.session, r#type.clone(), None, None, bytes)?);
+            Ok::<_, Error>(())
+        });
+
+        // Every queued transfer precedes a possible submission failure in argument order. Eagerly wait for all
+        // of them even after an error, retaining the first failure.
+        let mut completed = Ok(());
+        for buffer in &buffers {
+            completed = completed.and(buffer.block_until_ready());
+        }
+        completed.and(submitted)?;
+
+        Ok(buffers)
     }
 
     /// Runs this program once with fresh host inputs. Pass this function to
@@ -769,7 +809,7 @@ impl Search<'_> {
             .compilations
             .checked_add(count)
             .filter(|&total| total <= self.options.compilation_limit)
-            .ok_or_else(|| invalid("contract compilation limit exceeded"))?;
+            .ok_or_else(|| KernelTuningError::Invalid { message: "contract compilation limit exceeded".into() })?;
         Ok(())
     }
 
@@ -779,7 +819,8 @@ impl Search<'_> {
         &mut self,
         region: KernelRegion<'_>,
         candidates: &[KernelCandidateReport],
-    ) -> Result<(KernelCandidateReport, Option<Lowering>), KernelTuningError> {
+    ) -> Result<(KernelCandidateReport, Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>), KernelTuningError>
+    {
         let reference = candidates.is_empty();
         let start = Instant::now();
         let mut report = KernelCandidateReport {
@@ -797,18 +838,24 @@ impl Search<'_> {
         };
 
         let result = (|| {
-            let (options, trace) = region.implementation.map_err(invalid)?;
+            let (options, trace) = region.implementation.map_err(|message| KernelTuningError::Invalid { message })?;
             if options.profile_guided_optimization().is_some() {
-                return Err(invalid("contract execution requires a fixed executable without background optimization"));
+                return Err(KernelTuningError::Invalid {
+                    message: "contract execution requires a fixed executable without background optimization".into(),
+                });
             }
 
             let contract = self.contract;
             if let Some(definition) = region.definition {
-                contract.validate_kernel(&definition.verify().map_err(invalid)?).map_err(invalid)?;
+                let verified =
+                    definition.verify().map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+                contract
+                    .validate_kernel(&verified)
+                    .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
             }
 
             if options.mesh() != self.session.device_mesh().map_err(KernelTuningError::from_execution_error)? {
-                return Err(invalid("region uses a different device mesh"));
+                return Err(KernelTuningError::Invalid { message: "region uses a different device mesh".into() });
             }
 
             let inputs = contract.input_types().iter().cloned().map(Type::Array).collect();
@@ -819,7 +866,9 @@ impl Search<'_> {
                         *donated && !contract.aliases().iter().any(|&(_, input)| input == index)
                     }))
             {
-                return Err(invalid("donation outside the declared state updates"));
+                return Err(KernelTuningError::Invalid {
+                    message: "donation outside the declared state updates".into(),
+                });
             }
 
             let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
@@ -835,16 +884,21 @@ impl Search<'_> {
                 .iter()
                 .map(|output| match output {
                     Type::Array(array) => Ok(array.clone()),
-                    _ => Err(invalid("contract regions require array outputs")),
+                    _ => Err(KernelTuningError::Invalid { message: "contract regions require array outputs".into() }),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
-            contract.validate_region(contract.input_types(), &outputs, &region.aliases).map_err(invalid)?;
+            contract
+                .validate_region(contract.input_types(), &outputs, &region.aliases)
+                .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
-            let program = staged.lifted_program().map_err(invalid)?;
+            let program =
+                staged.lifted_program().map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
             let effects = program.effects();
             if effects.has_deferred_work() {
-                return Err(invalid("region has unresolved transformation obligations"));
+                return Err(KernelTuningError::Invalid {
+                    message: "region has unresolved transformation obligations".into(),
+                });
             }
 
             validate_kernel_effects(effects)?;
@@ -861,34 +915,47 @@ impl Search<'_> {
                         instruction.operation()
                         && call.has_kernel_attribute()
                     {
-                        return Err(invalid("expected a portable definition before kernel selection"));
+                        return Err(KernelTuningError::Invalid {
+                            message: "expected a portable definition before kernel selection".into(),
+                        });
                     }
 
                     let Operation::Kernel(operation) = instruction.operation() else { continue };
                     let KernelOperation::Call(call) = operation.operation() else { continue };
 
                     if reference {
-                        return Err(invalid("the ordinary reference contains a kernel call"));
+                        return Err(KernelTuningError::Invalid {
+                            message: "the ordinary reference contains a kernel call".into(),
+                        });
                     }
 
-                    let [body] = instruction.regions() else { return Err(invalid("expected one kernel body")) };
-                    let body = program.region_ref(*body).map_err(invalid)?;
-                    let definition = definition_from_body(call, body).map_err(invalid)?;
+                    let [body] = instruction.regions() else {
+                        return Err(KernelTuningError::Invalid { message: "expected one kernel body".into() });
+                    };
+                    let body = program
+                        .region_ref(*body)
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+                    let definition = definition_from_body(call, body)
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     let portable = definition
                         .body()
                         .map_operations(|operation| operation.clone().map_extension(NoKernelExtension::try_from))
-                        .map_err(invalid)?;
-                    let definition =
-                        KernelDefinition::new(definition.operation().clone(), portable).map_err(invalid)?;
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+                    let definition = KernelDefinition::new(definition.operation().clone(), portable)
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
-                    let key = definition.semantic_key().map_err(invalid)?;
+                    let key = definition
+                        .semantic_key()
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     keys.push(key);
-                    report.identity = digest(&serde_json::to_vec(&keys)?);
+                    report.identity = hex::encode(Sha256::digest(serde_json::to_vec(&keys)?));
 
-                    let binding = binding.ok_or_else(|| invalid("no kernel compiler binding for this target"))?;
+                    let binding = binding.ok_or_else(|| KernelTuningError::Invalid {
+                        message: "no kernel compiler binding for this target".into(),
+                    })?;
                     let key = binding.inspect_candidate(&definition, &self.facts, &mut report.compiler_reports)?;
 
-                    report.configuration.push(digest(&key));
+                    report.configuration.push(hex::encode(Sha256::digest(&key)));
                     code_generation_keys.push(key);
                 }
             }
@@ -918,10 +985,11 @@ impl Search<'_> {
             Ok(valid) => valid,
             Err(error) if reference => return Err(error),
             Err(error) => {
+                let reason = error.to_string();
                 if report.identity.is_empty() {
-                    report.identity = digest(error.to_string().as_bytes());
+                    report.identity = hex::encode(Sha256::digest(reason.as_bytes()));
                 }
-                report.rejection = Some(error.to_string());
+                report.rejection = Some(reason);
                 report.startup = start.elapsed();
                 return Ok((report, None));
             }
@@ -934,7 +1002,9 @@ impl Search<'_> {
 
             let previous = &candidates[*index];
             if previous.configuration == report.configuration && previous.compiler_reports == report.compiler_reports {
-                return Err(invalid("duplicate contract implementation identity"));
+                return Err(KernelTuningError::Invalid {
+                    message: "duplicate contract implementation identity".into(),
+                });
             }
 
             if admission.tuning_keys.is_some() {
@@ -951,7 +1021,9 @@ impl Search<'_> {
         self.check()?;
 
         if !lowered.lowered_program().session_constants().is_empty() {
-            return Err(invalid("pass runtime constants as explicit contract inputs"));
+            return Err(KernelTuningError::Invalid {
+                message: "pass runtime constants as explicit contract inputs".into(),
+            });
         }
 
         let key = lowered
@@ -961,13 +1033,15 @@ impl Search<'_> {
 
         // Distinct scratch limits or unreported settings can produce identical lowerings. They still need independent
         // admission and measurements.
-        report.identity = digest(&serde_json::to_vec(&(
-            digest(&key),
+        let identity = serde_json::to_vec(&(
+            hex::encode(Sha256::digest(key)),
             keys,
             &report.configuration,
             &report.compiler_reports,
             self.contract.aliases(),
-        ))?);
+        ))?;
+
+        report.identity = hex::encode(Sha256::digest(identity));
         report.compile_time = start.elapsed();
 
         Ok((report, Some(lowered)))
@@ -998,7 +1072,7 @@ impl Search<'_> {
             .iter()
             .map(|output| output.encode(&mut encoder))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(invalid)?;
+            .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
         let limits = (
             options.budget,
@@ -1025,14 +1099,14 @@ impl Search<'_> {
             contract.version(),
             contract.aliases(),
             outputs,
-            policy(contract.numerics()),
-            digest(execution.as_bytes()),
-            digest(&environment),
+            contract.numerics(),
+            hex::encode(Sha256::digest(execution.as_bytes())),
+            hex::encode(Sha256::digest(environment)),
             limits,
             proposals,
         ))?;
         if metadata.len() > MAXIMUM_IDENTITY_BYTES {
-            return Err(invalid("contract identity exceeds size limit"));
+            return Err(KernelTuningError::Invalid { message: "contract identity exceeds size limit".into() });
         }
 
         let mut identity = Sha256::new();
@@ -1047,7 +1121,10 @@ impl Search<'_> {
                     let bytes = array.storage_bytes();
                     let hash = previous.entry(std::ptr::from_ref(bytes)).or_insert_with(|| Sha256::digest(bytes));
                     let mut encoder = SerializationEncoder::new();
-                    let r#type = array.r#type().encode(&mut encoder).map_err(invalid)?;
+                    let r#type = array
+                        .r#type()
+                        .encode(&mut encoder)
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     identity.update(Sha256::digest(serde_json::to_vec(&r#type)?));
                     identity.update(*hash);
                 }
@@ -1062,7 +1139,7 @@ impl Search<'_> {
     fn run(
         &mut self,
         record: &mut Record,
-        lowerings: Vec<Option<Lowering>>,
+        lowerings: Vec<Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>>,
         seeds: &[Vec<HostArray>],
         generation: u64,
         cache_hit: bool,
@@ -1075,7 +1152,9 @@ impl Search<'_> {
             self.check()?;
             let mut inputs = Vec::new();
             if seed.len() != contract.input_types().len() {
-                return Err(invalid("seed input count differs from the contract"));
+                return Err(KernelTuningError::Invalid {
+                    message: "seed input count differs from the contract".into(),
+                });
             }
 
             for (index, (array, r#type)) in seed.iter().zip(contract.input_types()).enumerate() {
@@ -1086,7 +1165,21 @@ impl Search<'_> {
                 inputs.push(match previous {
                     Some(row) => resident[row][index].clone(),
                     None => {
-                        upload_array(&self.session, r#type, array).map_err(KernelTuningError::from_execution_error)?
+                        let host = array.r#type();
+                        if host.data_type() != r#type.data_type() || host.static_shape() != r#type.static_shape() {
+                            return Err(KernelTuningError::from_execution_error(
+                                ProgramError::InvalidArgument {
+                                    message: "contract seed type differs from its input".into(),
+                                }
+                                .into(),
+                            ));
+                        }
+
+                        let bytes = dense_host_value_bytes(array).map_err(KernelTuningError::from_execution_error)?;
+                        let placed = Array::from_host_buffer(&self.session, r#type.clone(), None, None, bytes)
+                            .map_err(KernelTuningError::from_execution_error)?;
+                        placed.block_until_ready().map_err(KernelTuningError::from_execution_error)?;
+                        placed
                     }
                 });
             }
@@ -1115,13 +1208,15 @@ impl Search<'_> {
                 .session
                 .serialize_program(compiled.program())
                 .map_err(KernelTuningError::from_compilation_error)?
-                .ok_or_else(|| invalid("executable serialization is unavailable"))?
+                .ok_or_else(|| KernelTuningError::Invalid {
+                    message: "executable serialization is unavailable".into(),
+                })?
                 .len() as u64;
             self.bytes = self
                 .bytes
                 .checked_add(bytes)
                 .filter(|&bytes| bytes <= self.options.artifact_limit)
-                .ok_or_else(|| invalid("contract artifact limit exceeded"))?;
+                .ok_or_else(|| KernelTuningError::Invalid { message: "contract artifact limit exceeded".into() })?;
 
             let memory = compiled
                 .program()
@@ -1130,11 +1225,11 @@ impl Search<'_> {
                 .and_then(|value| value.memory_statistics())
                 .map_err(|error| KernelTuningError::Compiler { message: error.to_string() })?;
             let scratch = u64::try_from(memory.device_temporary_size_in_bytes)
-                .map_err(|_| invalid("missing temporary storage estimate"))?;
+                .map_err(|_| KernelTuningError::Invalid { message: "missing temporary storage estimate".into() })?;
 
             if cache_hit {
                 if scratch != report.scratch_bytes {
-                    return Err(invalid("cached temporary storage changed"));
+                    return Err(KernelTuningError::Invalid { message: "cached temporary storage changed".into() });
                 }
             } else {
                 report.compile_time += compile_time;
@@ -1151,8 +1246,12 @@ impl Search<'_> {
             let invoke = |row: usize| -> Result<Vec<Value>, KernelTuningError> {
                 let mut inputs = resident[row].clone();
                 for &(_, input) in contract.aliases() {
-                    inputs[input] = upload_array(&self.session, &contract.input_types()[input], &seeds[row][input])
+                    let bytes =
+                        dense_host_value_bytes(&seeds[row][input]).map_err(KernelTuningError::from_execution_error)?;
+                    let r#type = contract.input_types()[input].clone();
+                    inputs[input] = Array::from_host_buffer(&self.session, r#type, None, None, bytes)
                         .map_err(KernelTuningError::from_execution_error)?;
+                    inputs[input].block_until_ready().map_err(KernelTuningError::from_execution_error)?;
                 }
                 self.check()?;
                 program.submit(inputs).r#await().map_err(KernelTuningError::from_execution_error)
@@ -1164,17 +1263,19 @@ impl Search<'_> {
                     .into_iter()
                     .map(|output| match output {
                         Value::Array(array) => array.copy_to_host().map_err(KernelTuningError::from_execution_error),
-                        _ => Err(invalid("non-array contract result")),
+                        _ => Err(KernelTuningError::Invalid { message: "non-array contract result".into() }),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 if index == 0 {
                     let oracle = self.options.expected.as_ref().map_or(actual.as_slice(), |sets| &sets[row]);
-                    contract.validate_outputs(oracle, &actual).map_err(invalid)?;
+                    contract
+                        .validate_outputs(oracle, &actual)
+                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     expected.push(actual);
                 } else if let Err(error) = contract.validate_outputs(&expected[row], &actual) {
                     if cache_hit {
-                        return Err(invalid(error));
+                        return Err(KernelTuningError::Invalid { message: error.to_string() });
                     }
                     report.rejection = Some(format!("seed {row} differs from the reference: {error}"));
                     break;
@@ -1203,7 +1304,7 @@ impl Search<'_> {
         record.winner = record.best(self.options)?;
         let mut next = KernelCatalog::new(generation);
         if !programs.iter().any(|&(index, _)| index == record.winner) {
-            return Err(invalid("missing qualified winner"));
+            return Err(KernelTuningError::Invalid { message: "missing qualified winner".into() });
         }
 
         for (index, program) in programs {
@@ -1215,10 +1316,11 @@ impl Search<'_> {
                 report.median().unwrap(),
                 report.p95().unwrap(),
             )
-            .map_err(invalid)?
+            .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?
             .with_scratch_bytes(report.scratch_bytes)
             .with_fallback(index == 0);
-            next.publish(contract, variant, program).map_err(invalid)?;
+            next.publish(contract, variant, program)
+                .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
         }
 
         Ok(next)
@@ -1242,101 +1344,8 @@ struct Admission {
     tuning_keys: Option<Vec<KernelTuningKey>>,
 }
 
-// TODO(eaplatanios): Inline this type alias.
-type Lowering = LoweredFunction<Session, Vec<Type>, Vec<Type>>;
-
-// TODO(eaplatanios): Should this be moved to `KernelNumerics::policy` (or potentially renamed to `serialize` or something)?
-/// Canonical precision policy. Tolerances serialize using exact floating point bits.
-fn policy(numerics: &KernelNumerics) -> serde_json::Value {
-    match numerics {
-        KernelNumerics::Exact => serde_json::json!("exact"),
-        KernelNumerics::Approximate(tolerance) => serde_json::json!(["approximate", tolerance]),
-        KernelNumerics::Custom(name) => serde_json::json!(["custom", name.as_ref()]),
-        KernelNumerics::PerOutput(entries) => {
-            serde_json::json!(["outputs", entries.iter().map(policy).collect::<Vec<_>>()])
-        }
-    }
-}
-
-// TODO(eaplatanios): Inline this.
-/// Returns the stable digest of one fixed byte sequence.
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-// TODO(eaplatanios): Inline this.
-/// Classifies a failed admission or contract check, preserving its diagnostic.
-fn invalid(error: impl ToString) -> KernelTuningError {
-    KernelTuningError::Invalid { message: error.to_string() }
-}
-
-// TODO(eaplatanios): Inline this.
-/// Validates the arity before uploading any member of a snapshot.
-fn upload(session: &Session, types: &[ArrayType], inputs: &[HostArray]) -> Result<Vec<Array>, Error> {
-    if types.len() != inputs.len() {
-        return Err(ProgramError::InvalidArgument { message: "incorrect contract input count".into() }.into());
-    }
-    upload_kernel_inputs(
-        types.iter().zip(inputs),
-        |(r#type, input)| enqueue_array(session, r#type, input),
-        Array::block_until_ready,
-    )
-}
-
-// TODO(eaplatanios): Inline this.
-/// Stop submitting on failure, then drain every handle already returned. An earlier transfer error
-/// takes precedence over a later submission error, just as it would with one upload at a time.
-fn upload_kernel_inputs<I, T, E>(
-    inputs: impl IntoIterator<Item = I>,
-    mut submit: impl FnMut(I) -> Result<T, E>,
-    mut wait: impl FnMut(&T) -> Result<(), E>,
-) -> Result<Vec<T>, E> {
-    let mut inputs = inputs.into_iter();
-    let mut buffers = Vec::with_capacity(inputs.size_hint().0);
-    let submitted = inputs.try_for_each(|input| {
-        buffers.push(submit(input)?);
-        Ok(())
-    });
-
-    let mut completed = Ok(());
-    for buffer in &buffers {
-        completed = completed.and(wait(buffer));
-    }
-
-    completed.and(submitted)?;
-
-    Ok(buffers)
-}
-
-// TODO(eaplatanios): Inline this.
-/// The tuner checks its deadline between individual seeds and replacements.
-fn upload_array(session: &Session, r#type: &ArrayType, input: &HostArray) -> Result<Array, Error> {
-    let placed = enqueue_array(session, r#type, input)?;
-    placed.block_until_ready()?;
-    Ok(placed)
-}
-
-// TODO(eaplatanios): Inline this.
-/// The host copy may have a different physical layout. Its logical type must match before any upload.
-fn enqueue_array(session: &Session, r#type: &ArrayType, input: &HostArray) -> Result<Array, Error> {
-    if input.r#type().data_type() != r#type.data_type() || input.r#type().static_shape() != r#type.static_shape() {
-        return Err(
-            ProgramError::InvalidArgument { message: "contract seed type differs from its input".into() }.into()
-        );
-    }
-    let bytes = if input.r#type().layout().is_none() {
-        Cow::Borrowed(input.storage_bytes())
-    } else {
-        Cow::Owned(input.logical_bytes())
-    };
-    Array::from_host_buffer(session, r#type.clone(), None, None, bytes)
-}
-
-// TODO(eaplatanios): I have reordered some of the code in this module. Make sure that the tests appear in the right order and are named appropriately.
-
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1346,8 +1355,8 @@ mod tests {
     use tempfile::tempdir;
 
     use ryft_core::{
-        Add, Array, ArrayType, DataType, Device, DeviceMesh, DiskCache, FillLike, MeshAxis, MeshAxisType,
-        ParameterProjection, ProgramError, Typed,
+        Add, Array, ArrayType, DataType, Device, DeviceMesh, DiskCache, FillLike, Layout, MeshAxis, MeshAxisType,
+        ParameterProjection, ProgramError, TiledLayout, Typed,
     };
     use ryft_kernels::{
         KernelCallContext, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelExecutionKey,
@@ -1362,21 +1371,29 @@ mod tests {
     use crate::tests::{ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered};
     use crate::{CompilationOptions, Error, KernelCallError, Session};
 
-    use super::{
-        KernelRegion, KernelSelectionOptions, NAMESPACE, PreparedKernel, Record, upload, upload_kernel_inputs,
-    };
+    use super::{KernelRegion, KernelSelectionOptions, NAMESPACE, PreparedKernel, Record};
 
     /// One CPU program and two exact snapshots. The ordinary computation adds two, which also admits two
     /// consecutive calls to the registered add-one handler without making the first output public.
     struct Fixture {
+        /// CPU session shared by the reference and its alternatives.
         session: Session,
+
+        /// Placed signature and comparison policy for adding two.
         contract: KernelContract,
+
+        /// Options for the reference before attaching any kernel compiler.
         compilation: CompilationOptions,
+
+        /// Host input snapshots in qualification order.
         seeds: Vec<Vec<Array>>,
+
+        /// Limits for a search with the reference and up to five alternatives.
         options: KernelSelectionOptions,
     }
 
     impl Fixture {
+        /// Creates an independent single-device contract and search budget.
         fn new() -> Self {
             let session = Session::builder().client(cpu_client(1)).build().unwrap();
             let mesh = session.mesh([]).unwrap();
@@ -1400,6 +1417,7 @@ mod tests {
             Self { session, contract, compilation, seeds, options }
         }
 
+        /// Traces the reference using ordinary array operations.
         fn ordinary(&self, name: &str) -> KernelRegion<'static> {
             KernelRegion::new(name, self.compilation.clone(), |inputs| {
                 let inputs = inputs.project_parameters::<ArrayType>()?;
@@ -1407,6 +1425,7 @@ mod tests {
             })
         }
 
+        /// Qualifies the proposed regions for the next generation of the catalog.
         fn prepare<'o>(
             &self,
             tuner: &KernelTuner,
@@ -1425,6 +1444,48 @@ mod tests {
                 catalog.generation() + 1,
             )
         }
+    }
+
+    /// Implements the reference with two calls to the same native kernel under the supplied compiler binding.
+    fn split_region<'o>(name: &str, options: CompilationOptions, add_one: &'o KernelDefinition) -> KernelRegion<'o> {
+        KernelRegion::new(name, options, move |inputs| {
+            let context = inputs[0].context();
+            let intermediate = context.call_kernel(add_one, &inputs)?;
+            context.call_kernel(add_one, &intermediate)
+        })
+    }
+
+    /// Prepares a pass-through program whose arguments can be inspected independently after upload.
+    fn identity(inputs: &[Array]) -> PreparedKernel {
+        let fixture = Fixture::new();
+        let types = inputs.iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
+        let contract = KernelContract::new(
+            "identity",
+            1,
+            fixture.contract.environment().clone(),
+            KernelNumerics::Exact,
+            types.clone(),
+            types,
+            vec![],
+        )
+        .unwrap();
+        let mut catalog = KernelCatalog::new(0);
+        KernelTuner::new(None)
+            .prepare_contract(
+                &fixture.session,
+                &contract,
+                KernelRegion::new("ordinary", fixture.compilation, Ok),
+                vec![],
+                &[inputs.to_vec()],
+                &fixture.options,
+                &AtomicBool::new(false),
+                &mut catalog,
+                1,
+            )
+            .unwrap();
+        let selected = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
+        let program = selected.program();
+        PreparedKernel { session: program.session.clone(), executable: program.executable.clone() }
     }
 
     #[test]
@@ -1456,48 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepared_kernel_upload() {
-        let fixture = Fixture::new();
-        let mut catalog = KernelCatalog::new(0);
-        fixture.prepare(&KernelTuner::new(None), vec![], &mut catalog).unwrap();
-        let selected = catalog.select(&fixture.contract, KernelRequest::new(1, 1)).unwrap();
-        let program = selected.program();
-        let resident = program.upload(&fixture.seeds[0]).unwrap();
-        let expected = Array::vector(vec![3f32, 4.0]).unwrap();
-        for _ in 0..2 {
-            let result = program.submit(resident.clone()).r#await().unwrap();
-            assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), expected);
-        }
-        assert_eq!(resident[0].copy_to_host().unwrap(), fixture.seeds[0][0]);
-    }
-
-    #[test]
-    fn test_prepared_kernel_submit_host() {
-        let fixture = Fixture::new();
-        let mut catalog = KernelCatalog::new(0);
-        fixture.prepare(&KernelTuner::new(None), vec![], &mut catalog).unwrap();
-        let selected = catalog.select(&fixture.contract, KernelRequest::new(1, 1)).unwrap();
-        let program = selected.program();
-        assert_eq!(
-            program.submit_host(Vec::new()).r#await().unwrap_err(),
-            Error::from(ProgramError::InvalidArgument { message: "incorrect contract input count".into() }),
-        );
-        let submission = selected.submit(fixture.seeds[1].clone(), PreparedKernel::submit_host).unwrap();
-        let result = submission.r#await().unwrap();
-        assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), Array::vector(vec![1f32, 2.0]).unwrap());
-    }
-
-    /// Implements the reference with two calls to the same native kernel under the supplied compiler binding.
-    fn split_region<'o>(name: &str, options: CompilationOptions, add_one: &'o KernelDefinition) -> KernelRegion<'o> {
-        KernelRegion::new(name, options, move |inputs| {
-            let context = inputs[0].context();
-            let intermediate = context.call_kernel(add_one, &inputs)?;
-            context.call_kernel(add_one, &intermediate)
-        })
-    }
-
-    #[test]
-    fn test_prepare_contract() {
+    fn test_kernel_tuner_prepare_contract() {
         let fixture = Fixture::new();
         ensure_add_one_handler_registered(fixture.session.client()).unwrap();
         let add_one = add_one_definition();
@@ -1545,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_tuning_keys() {
+    fn test_kernel_tuner_prepare_contract_tuning_keys() {
         let fixture = Fixture::new();
         ensure_add_one_handler_registered(fixture.session.client()).unwrap();
         let add_one = add_one_definition();
@@ -1587,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_cache() {
+    fn test_kernel_tuner_prepare_contract_cache() {
         let directory = tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(directory.path()).unwrap());
         let tuner = KernelTuner::new(Some(cache.clone()));
@@ -1620,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_cache_compiler_configuration() {
+    fn test_kernel_tuner_prepare_contract_cache_compiler_configuration() {
         let directory = tempdir().unwrap();
         let tuner = KernelTuner::new(Some(Arc::new(DiskCache::open(directory.path()).unwrap())));
         let fixture = Fixture::new();
@@ -1649,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_failure_preserves_generation() {
+    fn test_kernel_tuner_prepare_contract_failure_preserves_generation() {
         let mut fixture = Fixture::new();
         let tuner = KernelTuner::new(None);
         let mut catalog = KernelCatalog::new(0);
@@ -1695,7 +1715,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_execution_failure() {
+    fn test_kernel_tuner_prepare_contract_execution_failure() {
         let fixture = Fixture::new();
         let tuner = KernelTuner::new(None);
         let mut catalog = KernelCatalog::new(0);
@@ -1741,41 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_ranking() {
-        let mut fixture = Fixture::new();
-        let mut record = fixture.prepare(&KernelTuner::new(None), vec![], &mut KernelCatalog::new(0)).unwrap().record;
-        let ordinary = &mut record.candidates[0];
-        ordinary.samples = [10, 10, 15].map(Duration::from_micros).to_vec();
-        ordinary.startup = Duration::from_micros(2);
-        let mut alternative = ordinary.clone();
-        alternative.name = "alternative".into();
-        record.candidates.push(alternative);
-
-        // An exact tie and a performance miss both preserve the ordinary implementation.
-        assert_eq!(record.best(&fixture.options), Ok(0));
-        record.candidates[1].samples = [10, 11, 12].map(Duration::from_micros).to_vec();
-        assert_eq!(record.best(&fixture.options), Ok(0));
-        record.candidates[1].samples = [10, 10, 12].map(Duration::from_micros).to_vec();
-        assert_eq!(record.best(&fixture.options), Ok(1));
-
-        // Saving a microsecond per call pays off only after amortizing the extra preparation.
-        record.candidates[1].samples = [9, 9, 12].map(Duration::from_micros).to_vec();
-        record.candidates[1].startup = Duration::from_micros(13);
-        fixture.options = fixture.options.with_call_count(10);
-        assert_eq!(record.best(&fixture.options), Ok(0));
-        fixture.options = fixture.options.with_call_count(12);
-        assert_eq!(record.best(&fixture.options), Ok(1));
-
-        // A faster median cannot compensate for a missed p95 limit.
-        fixture.options = fixture.options.with_latency_limit(Duration::from_micros(16));
-        record.candidates[1].samples[2] = Duration::from_micros(17);
-        record.candidates[1].rejection = record.candidates[1].limit(&fixture.options).map(str::to_owned);
-        assert_eq!(record.candidates[1].rejection(), Some("95th percentile exceeds the limit"));
-        assert_eq!(record.best(&fixture.options), Ok(0));
-    }
-
-    #[test]
-    fn test_prepare_contract_reference_and_state() {
+    fn test_kernel_tuner_prepare_contract_reference_and_state() {
         let mut fixture = Fixture::new();
         let tuner = KernelTuner::new(None);
         let mut catalog = KernelCatalog::new(0);
@@ -1835,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_custom_comparison() {
+    fn test_kernel_tuner_prepare_contract_custom_comparison() {
         let mut fixture = Fixture::new();
         let original = &fixture.contract;
         fixture.contract = KernelContract::new(
@@ -1859,7 +1845,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_contract_rejects_environment_drift() {
+    fn test_kernel_tuner_prepare_contract_rejects_environment_drift() {
         let mut fixture = Fixture::new();
         let original = &fixture.contract;
         let environment = KernelEnvironment::Device {
@@ -1885,70 +1871,122 @@ mod tests {
     }
 
     #[test]
-    fn test_upload() {
-        let session = Session::builder().client(cpu_client(1)).build().unwrap();
+    fn test_record_best() {
+        let mut fixture = Fixture::new();
+        let mut record = fixture.prepare(&KernelTuner::new(None), vec![], &mut KernelCatalog::new(0)).unwrap().record;
+        let ordinary = &mut record.candidates[0];
+        ordinary.samples = [10, 10, 15].map(Duration::from_micros).to_vec();
+        ordinary.startup = Duration::from_micros(2);
+        let mut alternative = ordinary.clone();
+        alternative.name = "alternative".into();
+        record.candidates.push(alternative);
+
+        // An exact tie and a performance miss both preserve the ordinary implementation.
+        assert_eq!(record.best(&fixture.options), Ok(0));
+        record.candidates[1].samples = [10, 11, 12].map(Duration::from_micros).to_vec();
+        assert_eq!(record.best(&fixture.options), Ok(0));
+        record.candidates[1].samples = [10, 10, 12].map(Duration::from_micros).to_vec();
+        assert_eq!(record.best(&fixture.options), Ok(1));
+
+        // Saving a microsecond per call pays off only after amortizing the extra preparation.
+        record.candidates[1].samples = [9, 9, 12].map(Duration::from_micros).to_vec();
+        record.candidates[1].startup = Duration::from_micros(13);
+        fixture.options = fixture.options.with_call_count(10);
+        assert_eq!(record.best(&fixture.options), Ok(0));
+        fixture.options = fixture.options.with_call_count(12);
+        assert_eq!(record.best(&fixture.options), Ok(1));
+
+        // A faster median cannot compensate for a missed p95 limit.
+        fixture.options = fixture.options.with_latency_limit(Duration::from_micros(16));
+        record.candidates[1].samples[2] = Duration::from_micros(17);
+        record.candidates[1].rejection = record.candidates[1].limit(&fixture.options).map(str::to_owned);
+        assert_eq!(record.candidates[1].rejection(), Some("95th percentile exceeds the limit"));
+        assert_eq!(record.best(&fixture.options), Ok(0));
+    }
+
+    #[test]
+    fn test_prepared_kernel_upload() {
         let inputs = [Array::scalar(7u32).unwrap(), Array::vector(vec![1f32, -2.0]).unwrap()];
-        let types = inputs.each_ref().map(|input| input.r#type().into_owned());
-        let placed = upload(&session, &types, &inputs).unwrap();
-        assert_eq!(placed.len(), 2);
+        let program = identity(&inputs);
+        let placed = program.upload(&inputs).unwrap();
+        assert_eq!(placed.len(), inputs.len());
         for (array, input) in placed.iter().zip(&inputs) {
+            let buffer = array.addressable_shards().next().unwrap().buffer().unwrap();
+            assert_eq!(buffer.ready().unwrap().ready(), Ok(true));
             assert_eq!(array.copy_to_host().unwrap(), *input);
         }
+    }
+
+    #[test]
+    fn test_prepared_kernel_upload_empty() {
+        assert!(identity(&[]).upload(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_prepared_kernel_upload_layout() {
+        let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
+        let elements = [1f32, 2., 3., 4., 5., 6.];
+        let dense = Array::from_elements(matrix.clone(), &elements).unwrap();
+        let program = identity(std::slice::from_ref(&dense));
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
+        let input = Array::from_elements(matrix.with_layout(layout), &elements).unwrap();
+        assert_ne!(input.storage_bytes(), dense.storage_bytes());
+        let placed = program.upload(&[input]).unwrap();
+        assert_eq!(placed[0].copy_to_host().unwrap(), dense);
+    }
+
+    #[test]
+    fn test_prepared_kernel_upload_invalid_inputs() {
+        let inputs = [Array::scalar(7u32).unwrap(), Array::vector(vec![1f32, -2.0]).unwrap()];
+        let program = identity(&inputs);
         assert_eq!(
-            upload(&session, &types, &inputs[..1]).unwrap_err(),
+            program.upload(&inputs[..1]).unwrap_err(),
             Error::from(ProgramError::InvalidArgument { message: "incorrect contract input count".into() }),
         );
-        let wrong = [types[0].clone(), types[0].clone()];
-        assert_eq!(
-            upload(&session, &wrong, &inputs).unwrap_err(),
-            Error::from(ProgramError::InvalidArgument { message: "contract seed type differs from its input".into() }),
-        );
-    }
 
-    #[test]
-    fn test_upload_kernel_inputs() {
-        let submitted = Cell::new(0);
-        let mut waited = Vec::new();
-        let buffers = upload_kernel_inputs(
-            [3, 7, 1],
-            |input| {
-                submitted.set(submitted.get() + 1);
-                Ok::<_, ProgramError>(input * 2)
-            },
-            |&buffer| {
-                assert_eq!(submitted.get(), 3);
-                waited.push(buffer);
-                Ok(())
-            },
-        );
-        assert_eq!(buffers, Ok(vec![6, 14, 2]));
-        assert_eq!(waited, [6, 14, 2]);
-        assert_eq!(upload_kernel_inputs([], Ok::<u8, ()>, |_| panic!("empty upload")), Ok(Vec::new()));
-    }
-
-    #[test]
-    fn test_upload_kernel_inputs_drains_on_error() {
-        for (transfers, expected) in [
-            ([Ok(()), Ok(())], "submission"),
-            ([Err("first"), Ok(())], "first"),
-            ([Ok(()), Err("second")], "second"),
-            ([Err("first"), Err("second")], "first"),
-        ] {
-            let mut waited = Vec::new();
-            let result = upload_kernel_inputs(
-                0..4,
-                |index| match index {
-                    0 | 1 => Ok(index),
-                    2 => Err("submission"),
-                    _ => panic!("submitted after failure"),
-                },
-                |&buffer| {
-                    waited.push(buffer);
-                    transfers[buffer]
-                },
+        // The first transfer has already been queued when the second argument fails validation.
+        for wrong in [Array::vector(vec![1u32, 2]).unwrap(), Array::scalar(1f32).unwrap()] {
+            assert_eq!(
+                program.upload(&[inputs[0].clone(), wrong]).unwrap_err(),
+                Error::from(ProgramError::InvalidArgument {
+                    message: "contract seed type differs from its input".into()
+                }),
             );
-            assert_eq!(result, Err(expected));
-            assert_eq!(waited, [0, 1]);
         }
+        let placed = program.upload(&inputs).unwrap();
+        assert_eq!(placed[0].copy_to_host().unwrap(), inputs[0]);
+        assert_eq!(placed[1].copy_to_host().unwrap(), inputs[1]);
+    }
+
+    #[test]
+    fn test_prepared_kernel_submit_host() {
+        let fixture = Fixture::new();
+        let mut catalog = KernelCatalog::new(0);
+        fixture.prepare(&KernelTuner::new(None), vec![], &mut catalog).unwrap();
+        let selected = catalog.select(&fixture.contract, KernelRequest::new(1, 1)).unwrap();
+        let program = selected.program();
+        assert_eq!(
+            program.submit_host(Vec::new()).r#await().unwrap_err(),
+            Error::from(ProgramError::InvalidArgument { message: "incorrect contract input count".into() }),
+        );
+        let submission = selected.submit(fixture.seeds[1].clone(), PreparedKernel::submit_host).unwrap();
+        let result = submission.r#await().unwrap();
+        assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), Array::vector(vec![1f32, 2.0]).unwrap());
+    }
+
+    #[test]
+    fn test_prepared_kernel_submit() {
+        let fixture = Fixture::new();
+        let mut catalog = KernelCatalog::new(0);
+        fixture.prepare(&KernelTuner::new(None), vec![], &mut catalog).unwrap();
+        let selected = catalog.select(&fixture.contract, KernelRequest::new(1, 1)).unwrap();
+        let program = selected.program();
+        let resident = program.upload(&fixture.seeds[0]).unwrap();
+        let expected = Array::vector(vec![3f32, 4.0]).unwrap();
+        for _ in 0..2 {
+            let result = program.submit(resident.clone()).r#await().unwrap();
+            assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), expected);
+        }
+        assert_eq!(resident[0].copy_to_host().unwrap(), fixture.seeds[0][0]);
     }
 }

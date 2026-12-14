@@ -4620,13 +4620,13 @@ mod tests {
         DotDimensionNumbers, EffectClass, FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max,
         MaxOperation, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike,
         PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder, Placement, PlacementRequest, Print, PrintOperation,
-        ProgramBuilder, Provenance, ProvenanceScope, ReferenceFreezeOperation, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWriteOperation, ReshapeOperation, Reshard,
-        SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation, Shape, ShardMapOptions, Sharding, ShardingDimension,
-        Sin, StopGradient, StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose, TypeError, Typed,
-        ValueProjection, ZeroLike, differentiate_in_parent_at, shard_map,
+        ProgramBuilder, Provenance, ProvenanceScope, ReferenceAccessMode, ReferenceFreezeOperation,
+        ReferenceNewOperation, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
+        ReferenceWriteOperation, ReshapeOperation, Reshard, SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation,
+        Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout,
+        TransferToMemory, Transpose, TypeError, Typed, ValueProjection, ZeroLike, differentiate_in_parent_at,
+        shard_map,
     };
-    use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, RegionRefKernelValidationExtension};
     use ryft_pjrt::{
         BufferType, Client, ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput,
         Program as PjrtProgram, load_cpu_plugin,
@@ -5278,10 +5278,11 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![snapshot], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        // The program is a valid kernel body with a read-only reference input, which ordinary XLA lowering still
-        // rejects.
-        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadOnly)]);
-        program.entry_region_ref().validate_kernel_body(&contract).unwrap();
+
+        // The reference is valid and only read, but ordinary XLA lowering requires it to be discharged first.
+        let analysis = program.entry_region_ref().reference_view_analysis(0).unwrap();
+        let root = ReferenceRoot::RegionInput { region: program.entry(), input_index: 0 };
+        assert_eq!(analysis.analysis().access_modes_for(root).collect::<Vec<_>>(), vec![ReferenceAccessMode::Read]);
         assert_eq!(
             program
                 .to_mlir(

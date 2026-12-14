@@ -333,7 +333,7 @@ impl KernelOperation {
     #[inline]
     pub fn new<Extension>(operation: PortableKernelOperation<Extension>) -> Self
     where
-        Extension: CoreOperation<Type = Type> + Into<KernelExtension>,
+        Extension: PortableKernelExtension + Into<KernelExtension>,
     {
         Self::from(operation)
     }
@@ -358,7 +358,7 @@ impl Display for KernelOperation {
     }
 }
 
-impl<Extension: CoreOperation<Type = Type> + Into<KernelExtension>> From<PortableKernelOperation<Extension>>
+impl<Extension: PortableKernelExtension + Into<KernelExtension>> From<PortableKernelOperation<Extension>>
     for KernelOperation
 {
     #[inline]

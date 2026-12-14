@@ -336,10 +336,13 @@ where
 /// as an unverified kernel. Binding emits the selected custom call only after validating the exact logical inputs. Its
 /// attributes participate in existing compilation and persistence keys based on StableHLO.
 ///
+/// The retained [`KernelDefinition`] determines the [extension family](ryft_kernels::KernelExtension) of the call.
+/// Portable kernels use [`NoKernelExtension`].
+///
 /// [`Self::bind`] stages the custom call inside a program that XLA still needs to compile. To compile a standalone
 /// executable and retain it in a [`CompiledKernel`], use [`Session::compile_kernel`](crate::Session::compile_kernel).
 #[derive(Clone, Debug)]
-pub struct KernelCustomCall<Extension: Operation<Type = Type> = NoKernelExtension> {
+pub struct KernelCustomCall<Extension: PortableKernelExtension = NoKernelExtension> {
     /// Immutable body and boundary verified before compilation and custom call construction.
     definition: KernelDefinition<Extension>,
 
@@ -396,9 +399,7 @@ impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
         let operation = kernel.build_custom_call(configuration, output, adapter, &adapter_configuration)?;
         Ok(Self { definition: kernel.definition().clone(), operation })
     }
-}
 
-impl<Extension: Operation<Type = Type>> KernelCustomCall<Extension> {
     /// Returns the immutable source retained when the custom call was built.
     #[inline]
     pub fn definition(&self) -> &KernelDefinition<Extension> {
