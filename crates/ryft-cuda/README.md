@@ -107,8 +107,8 @@ streams, optional null pointers, by-value aggregates, cooperative launches, and 
 supported.
 
 A launch rejects a capturing stream before changing the cache. Callers must exclude capture on other streams in the
-context during module loading and unloading, including cleanup from a destructor. Captured graphs must release all
-references to modules before the launcher retires them. These requirements apply across host threads.
+context during module loading and unloading, including cleanup from a destructor. Graphs must never reference
+modules owned by the ordinary launcher. These requirements apply across host threads.
 
 The launcher bounds the number and total image bytes of the modules it owns per context and device. Launches may
 retire idle modules when their partition reaches a limit. A capacity error means the launcher could not make
@@ -125,6 +125,30 @@ cleanup errors are recorded for `Error::take_cleanup_errors()`.
 
 The XLA handler validates and caches each call site's metadata, image, and digest at FFI instantiation when the PJRT
 plugin exposes staged GPU custom calls, falling back to stateless per-invocation verification otherwise.
+
+### Direct CUDA Graphs
+
+Use `CudaKernelGraph` when a sequence of kernel launches repeats on one explicit stream. For example,
+`unsafe { CudaKernelGraph::capture(version, &[(&gather, &read), (&update, &write)]) }?` records a gather
+followed by an update. Both launch frames must use that stream and device memory from its current context.
+Each kernel must satisfy the ordinary launcher's image, ABI, memory access and ordering contracts.
+
+Capture prepares a private set of modules and all argument storage before starting stream capture. It records
+only the kernel launches, checks the node count, instantiates the graph, uploads it and waits on the stream.
+The original artifacts and launch frames can then be released. Clearing the ordinary module cache leaves the
+graph intact. The XLA provider continues to use the ordinary launcher and cannot replay this graph.
+
+Each `unsafe { graph.launch() }?` checks the context, stream and allocation identities before enqueuing work.
+Change metadata in place in stream order. The caller must validate the contents, including indirect indices.
+Wait with `graph.synchronize()?` before reading results on the host. Capture a replacement graph for new
+addresses, scalar arguments or weights. Keep both generations alive until the old graph finishes its work.
+
+Call `graph.shutdown()?` with the owning context current before releasing the stream or any allocations.
+This waits for pending work, destroys the executable and source graph, then unloads their modules. A failed
+wait leaves that work outstanding and disables replay. Retry the wait or shutdown without resubmitting the
+commands. A failed destroy or unload leaves reclamation to the context owner. If shutdown or drop cannot
+confirm completion, retain the resources through context teardown. Check `Error::take_cleanup_errors()` for
+failures during drop.
 
 ## Optional cuTile Compiler
 
@@ -302,6 +326,16 @@ Select the real driver cases and show their prerequisite messages with the follo
 
 ```sh
 timeout 600 cargo test -p ryft-cuda --lib _gpu -- --nocapture
+```
+
+To compare ordinary launches, a captured gather followed by an ordinary update, and a two-kernel graph on
+Linux, set `RYFT_CUTILE_TILEIRAS` to the path of the compatible Tile IR assembler. This opt-in test changes
+the selected rows, weights and device addresses, checks the state after each timed replay, and exercises
+graph cleanup with work outstanding.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile-compiler --lib \
+  launchers::tests::graphs::test_cuda_kernel_graph_launch_gpu -- --exact --ignored --nocapture --test-threads=1
 ```
 
 On the CUDA 13 DGX Spark, select the plugin before running XLA and cuTile execution tests. Set `CUDA_NVCC` to

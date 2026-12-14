@@ -13,7 +13,7 @@ use ryft_cuda::kernels::cutile::{Compiler, Options, Target};
 use ryft_cuda::xla::CuTileCustomCallAdapter;
 use ryft_kernels::KernelSchedule;
 use ryft_macros::kernel;
-use ryft_xla::{ArrayCompilationTracer, KernelCompilerBinding, stage_kernel};
+use ryft_xla::{ArrayCompilationTracer, KernelCompilerBinding, KernelStagingContext};
 
 #[cfg(test)]
 mod benchmark;
@@ -79,7 +79,7 @@ pub fn append(
         &active.r#type(),
     )
     .map_err(ProgramError::custom)?;
-    let outputs = stage_kernel(keys.value().context(), &definition, &inputs.map(|input| input.value().clone()))?;
+    let outputs = keys.value().context().stage_kernel(&definition, &inputs.map(|input| input.value().clone()))?;
     let [keys, values] = <[_; 2]>::try_from(outputs)
         .map_err(|_| ProgramError::MalformedProgram("expected two cache outputs".to_owned()))?;
     Ok((keys.into_projected()?, values.into_projected()?))

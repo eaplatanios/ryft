@@ -90,6 +90,31 @@ Both adapters return a GPU artifact through `compiled.artifact()`. Replace the M
 The [cuTile example][cutile-example] shows how to launch a compiled kernel and compare its output with the reference
 result.
 
+### Reusing a Specialization
+
+For repeated calls, trace the definition once and keep its binder alongside the compiled executable. The example below
+uses the interpreter to show the input and result checks. Insert it before `Ok(())` in the first example.
+
+```rust
+use ryft::Typed;
+
+let (definition, binder) = square_samples::specialize(&samples.r#type())?;
+let next = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0, 5.0])?;
+let (input, finish) = binder.bind(&next)?;
+let result = finish(definition.interpret(vec![input], 3)?)?;
+assert_eq!(result.elements::<f32>()?, vec![1.0, 4.0, 9.0, 16.0, 25.0]);
+```
+
+The five values may change. A different shape, layout, memory or sharding needs a different specialization. For several
+arguments, pass them to `bind` in declaration order. It returns the arrays in executable order, with scalar prefetch
+values last. Keep lengths and page tables in those inputs when the capacity stays fixed.
+
+Use a [`KernelCatalog`](src/profiles.rs) when multiple warmed implementations cover the same computation. Publish only
+measured variants for the target and numerical policy. An ordinary implementation can cover a membership change that a
+faster kernel cannot handle. Selection never compiles or retries work. The selected program can own its weights and
+compiled modules. A submitted call keeps that program alive through completion even when the catalog changes.
+Discarding a result waits for completion and cannot undo writes to shared storage.
+
 ## How a Kernel Works
 
 ### One Program per Tile

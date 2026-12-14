@@ -52,6 +52,30 @@ pub(crate) struct CUevent_st {
     _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
+// We represent opaque C types as structs with a particular structure that is following the convention
+// suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+#[repr(C)]
+pub(crate) struct CUgraph_st {
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+// We represent opaque C types as structs with a particular structure that is following the convention
+// suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+#[repr(C)]
+pub(crate) struct CUgraphExec_st {
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+// We represent opaque C types as structs with a particular structure that is following the convention
+// suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+#[repr(C)]
+pub(crate) struct CUgraphNode_st {
+    _data: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
 /// `CUDA_SUCCESS` from the CUDA Driver API result enumeration.
 pub(crate) const SUCCESS: i32 = 0;
 
@@ -80,6 +104,27 @@ pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 
 /// `CU_STREAM_CAPTURE_STATUS_NONE` from `CUstreamCaptureStatus`.
 pub(crate) const STREAM_CAPTURE_STATUS_NONE: i32 = 0;
+
+/// Restrict unsafe operations on the capturing thread until it ends capture.
+pub(crate) const STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
+
+/// CUDA device memory, excluding host and array storage.
+pub(crate) const MEMORY_TYPE_DEVICE: u32 = 2;
+
+/// Context that allocated a device address.
+pub(crate) const POINTER_ATTRIBUTE_CONTEXT: i32 = 1;
+
+/// Memory type of a CUDA allocation.
+pub(crate) const POINTER_ATTRIBUTE_MEMORY_TYPE: i32 = 2;
+
+/// Process-unique identity of an allocation, independent of address reuse.
+pub(crate) const POINTER_ATTRIBUTE_BUFFER_ID: i32 = 7;
+
+/// Whether an allocation can migrate between host and device.
+pub(crate) const POINTER_ATTRIBUTE_IS_MANAGED: i32 = 8;
+
+/// Ordinal of the device that owns a CUDA allocation.
+pub(crate) const POINTER_ATTRIBUTE_DEVICE_ORDINAL: i32 = 9;
 
 /// `CU_EVENT_DISABLE_TIMING` for events that observe completion only.
 pub(crate) const EVENT_DISABLE_TIMING: u32 = 2;
@@ -296,6 +341,53 @@ driver_api! {
     module_get_function: CuModuleGetFunction = "cuModuleGetFunction",
     /// Enqueues a function with explicit dimensions and host argument storage.
     launch_kernel: CuLaunchKernel = "cuLaunchKernel",
+}
+
+/// Additional CUDA 12.0 entry points resolved only for direct graph execution. The owning [`Api`] retains
+/// the library. Ordinary launches and the XLA provider have no dependency on these entry points.
+pub(crate) struct GraphApi {
+    /// Queries the attributes of a single `CUdeviceptr` on the supported 64-bit hosts.
+    pub(crate) pointer_get_attributes: unsafe extern "C" fn(u32, *mut i32, *mut *mut c_void, u64) -> i32,
+    /// Starts recording commands on one explicit stream.
+    pub(crate) stream_begin_capture: unsafe extern "C" fn(*mut CUstream_st, i32) -> i32,
+    /// Ends capture and returns the source graph.
+    pub(crate) stream_end_capture: unsafe extern "C" fn(*mut CUstream_st, *mut *mut CUgraph_st) -> i32,
+    /// Queries the number of captured nodes when passed a null node array.
+    pub(crate) graph_get_nodes: unsafe extern "C" fn(*mut CUgraph_st, *mut *mut CUgraphNode_st, *mut usize) -> i32,
+    /// Instantiates the source graph with flags.
+    pub(crate) graph_instantiate: unsafe extern "C" fn(*mut *mut CUgraphExec_st, *mut CUgraph_st, u64) -> i32,
+    /// Prepares the executable for later submissions.
+    pub(crate) graph_upload: unsafe extern "C" fn(*mut CUgraphExec_st, *mut CUstream_st) -> i32,
+    /// Enqueues the executable on the bound stream.
+    pub(crate) graph_launch: unsafe extern "C" fn(*mut CUgraphExec_st, *mut CUstream_st) -> i32,
+    /// Waits for prior work in one stream.
+    pub(crate) stream_synchronize: unsafe extern "C" fn(*mut CUstream_st) -> i32,
+    /// Releases an instantiated graph.
+    pub(crate) graph_exec_destroy: unsafe extern "C" fn(*mut CUgraphExec_st) -> i32,
+    /// Releases a captured source graph.
+    pub(crate) graph_destroy: unsafe extern "C" fn(*mut CUgraph_st) -> i32,
+}
+
+impl Api {
+    /// Resolves graph operations from the same library as the ordinary driver calls.
+    pub(crate) fn graph_api(&self) -> Result<GraphApi, Error> {
+        // SAFETY: These signatures match the CUDA 12.0 Driver API. Resolve the explicit three-argument
+        // symbol used by CUDA's cuGraphInstantiate macro, avoiding the older five-argument ABI.
+        unsafe {
+            Ok(GraphApi {
+                pointer_get_attributes: self.bootstrap.resolve("cuPointerGetAttributes")?,
+                stream_begin_capture: self.bootstrap.resolve("cuStreamBeginCapture")?,
+                stream_end_capture: self.bootstrap.resolve("cuStreamEndCapture")?,
+                graph_get_nodes: self.bootstrap.resolve("cuGraphGetNodes")?,
+                graph_instantiate: self.bootstrap.resolve("cuGraphInstantiateWithFlags")?,
+                graph_upload: self.bootstrap.resolve("cuGraphUpload")?,
+                graph_launch: self.bootstrap.resolve("cuGraphLaunch")?,
+                stream_synchronize: self.bootstrap.resolve("cuStreamSynchronize")?,
+                graph_exec_destroy: self.bootstrap.resolve("cuGraphExecDestroy")?,
+                graph_destroy: self.bootstrap.resolve("cuGraphDestroy")?,
+            })
+        }
+    }
 }
 
 /// Resolves entry points with legacy default stream behavior while explicit streams retain their own semantics.

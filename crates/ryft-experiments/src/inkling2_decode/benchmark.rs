@@ -13,7 +13,7 @@ use std::time::Instant;
 use pretty_assertions::assert_eq;
 use ryft_core::{
     Add, Array as HostArray, ArrayType, Compare, ConvertElementType, DataType, Div, FillLike, Iota, MeshAxis,
-    MeshAxisType, Mul, ProgramError, Reduce, Rem, Reshape, Select, Sub, Typed, Value, bf16,
+    MeshAxisType, Mul, ProgramError, Reduce, ReductionKind, Rem, Reshape, Select, Sub, Typed, Value, bf16,
 };
 use ryft_cuda::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
 use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
@@ -32,6 +32,15 @@ enum Fixture {
     Grouped,
     GateUp,
     Down,
+}
+
+/// The decoder widens the grouped results and sums them over experts. Compiling just the
+/// widening can retain a BF16 round trip that XLA eliminates when it can see the reduction.
+#[derive(Copy, Clone)]
+enum Consumer {
+    Standalone,
+    Widened,
+    Summed,
 }
 
 /// The ordinary GPU dot can round products to BF16 before reducing them. Keep every product
@@ -233,35 +242,40 @@ fn compare(
     let routes = [upload(&HostArray::vector(indices[0].clone())?)?, upload(&HostArray::vector(indices[1].clone())?)?];
     let arguments = |route: usize| (resident.clone(), stack.clone(), routes[route].clone());
     let types = (resident.r#type().into_owned(), stack.r#type().into_owned(), routes[0].r#type().into_owned());
-    let compile =
-        |projector: &dyn ExpertProjector<ArrayCompilationTracer>, options: CompilationOptions, widen: bool| {
-            let start = Instant::now();
-            let executable = CompiledFunction::<(ArrayType, ArrayType, ArrayType), ArrayType>::compile(
-                |_, _, (input, weights, indices)| {
-                    let output = if grouped {
-                        projector.project_selected_grouped(0, &input, &weights, &indices)?
-                    } else {
-                        projector.project_selected_shared(0, &input, &weights, &indices)?
-                    };
-                    Ok(if widen { output.convert_element_type(DataType::F32)? } else { output })
-                },
-                vec![],
-                types.clone(),
-                session,
-                options,
-            )?
-            .into_executable();
-            let elapsed = start.elapsed();
-            let memory = executable.compiled_program().executable().executable()?.memory_statistics()?;
-            let report = json!({
-                "compile_ns": elapsed.as_nanos() as u64,
-                "input_bytes": memory.device_input_size_in_bytes,
-                "temporary_bytes": memory.device_temporary_size_in_bytes,
-                "output_bytes": memory.device_output_size_in_bytes,
-                "alias_bytes": memory.device_alias_size_in_bytes,
-            });
-            Ok::<_, Box<dyn Error>>((executable, report))
-        };
+    let compile = |projector: &dyn ExpertProjector<ArrayCompilationTracer>,
+                   options: CompilationOptions,
+                   consumer: Consumer| {
+        let start = Instant::now();
+        let executable = CompiledFunction::<(ArrayType, ArrayType, ArrayType), ArrayType>::compile(
+            |_, _, (input, weights, indices)| {
+                let output = if grouped {
+                    projector.project_selected_grouped(0, &input, &weights, &indices)?
+                } else {
+                    projector.project_selected_shared(0, &input, &weights, &indices)?
+                };
+                Ok(match consumer {
+                    Consumer::Standalone => output,
+                    Consumer::Widened => output.convert_element_type(DataType::F32)?,
+                    Consumer::Summed => output.convert_element_type(DataType::F32)?.reduce(&[1], ReductionKind::Sum)?,
+                })
+            },
+            vec![],
+            types.clone(),
+            session,
+            options,
+        )?
+        .into_executable();
+        let elapsed = start.elapsed();
+        let memory = executable.compiled_program().executable().executable()?.memory_statistics()?;
+        let report = json!({
+            "compile_ns": elapsed.as_nanos() as u64,
+            "input_bytes": memory.device_input_size_in_bytes,
+            "temporary_bytes": memory.device_temporary_size_in_bytes,
+            "output_bytes": memory.device_output_size_in_bytes,
+            "alias_bytes": memory.device_alias_size_in_bytes,
+        });
+        Ok::<_, Box<dyn Error>>((executable, report))
+    };
     let mut mismatches = 0;
     let mut outputs = [Vec::new(), Vec::new()];
     let mut check = |output: &Array, variant: usize, route: usize| {
@@ -274,14 +288,14 @@ fn compare(
         }
     };
     let reference = FloatingExpertProjector::new(DataType::BF16);
-    let (ordinary, ordinary_report) = compile(&reference, options.clone(), false)?;
+    let (ordinary, ordinary_report) = compile(&reference, options.clone(), Consumer::Standalone)?;
     assert!(ordinary.compiled_program().invocation().runtime_requirements().is_empty());
     let initial = ordinary.execute_async(session, arguments(0)).r#await()?;
     check(&initial, 0, 0)?;
     if cuda {
         let direct_options = options.clone().with_kernel_compiler_binding(binding(session.client())?);
         let projector = DirectExpertProjector::new(true);
-        let (direct, direct_report) = compile(&projector, direct_options.clone(), false)?;
+        let (direct, direct_report) = compile(&projector, direct_options.clone(), Consumer::Standalone)?;
         assert_eq!(
             direct.compiled_program().invocation().runtime_requirements(),
             &[RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)],
@@ -327,23 +341,25 @@ fn compare(
             mismatches = rounding_differences(&outputs, &indices, rows, &mut report);
         }
         if fixture == Fixture::Down {
-            // The decoder immediately widens the projection for the sum over experts. XLA can
-            // eliminate the BF16 round trip here even when the standalone BF16 outputs agree.
-            let (ordinary, _) = compile(&reference, options.clone(), true)?;
-            let (direct, _) = compile(&projector, direct_options, true)?;
-            let mut differences = 0;
-            for route in 0..routes.len() {
-                let expected = ordinary.execute_async(session, arguments(route)).r#await()?.copy_to_host()?;
-                let actual = direct.execute_async(session, arguments(route)).r#await()?.copy_to_host()?;
-                let expected = expected.elements::<f32>()?;
-                let actual = actual.elements::<f32>()?;
-                assert_eq!(expected.len(), selected * rows);
-                assert_eq!(actual.len(), expected.len());
-                assert!(expected.iter().all(|value| value.is_finite()));
-                differences += expected.iter().zip(actual).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            for (consumer, name, count) in
+                [(Consumer::Widened, "widened", selected * rows), (Consumer::Summed, "summed", rows)]
+            {
+                let (ordinary, _) = compile(&reference, options.clone(), consumer)?;
+                let (direct, _) = compile(&projector, direct_options.clone(), consumer)?;
+                let mut differences = 0;
+                for route in 0..routes.len() {
+                    let expected = ordinary.execute_async(session, arguments(route)).r#await()?.copy_to_host()?;
+                    let actual = direct.execute_async(session, arguments(route)).r#await()?.copy_to_host()?;
+                    let expected = expected.elements::<f32>()?;
+                    let actual = actual.elements::<f32>()?;
+                    assert_eq!(expected.len(), count);
+                    assert_eq!(actual.len(), count);
+                    assert!(expected.iter().all(|value| value.is_finite()));
+                    differences += expected.iter().zip(actual).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                }
+                report[name] = json!({"compared": routes.len() * count, "mismatches": differences});
+                mismatches += differences;
             }
-            report["widened"] = json!({"compared": routes.len() * selected * rows, "mismatches": differences});
-            mismatches += differences;
         }
         eprintln!("{report}");
     } else {

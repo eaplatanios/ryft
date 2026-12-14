@@ -312,7 +312,7 @@ pub(crate) fn merge_projection(
 
 /// Applies the mask before either reduction. All kernels stage these operations directly in their page loops.
 #[kernel(inline)]
-fn attend_page(
+pub(crate) fn attend_page(
     query: &Array,
     key: &Array,
     value: &Array,

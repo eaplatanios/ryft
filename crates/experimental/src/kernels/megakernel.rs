@@ -10,7 +10,7 @@ use ryft_core::{Operation, TypeIdentityRenaming, Typed};
 use ryft_kernels::KernelSchedule;
 use ryft_kernels::{Grid, GridExecution, KernelCallOperation, KernelDefinition};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_xla::stage_kernel;
+use ryft_xla::KernelStagingContext;
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
@@ -112,9 +112,9 @@ pub(super) fn compile(runner: &DeviceRunner, cases: &[Case; 3]) -> Vec<(&'static
         let program = runner
             .compile_program(case.name, case, Some(binding), |inputs| {
                 let context = inputs[0].context();
-                let outputs = stage_kernel(context, &case.definition, &inputs)?;
+                let outputs = context.stage_kernel(&case.definition, &inputs)?;
                 match &case.merge {
-                    Some(merge) => stage_kernel(context, merge, &outputs),
+                    Some(merge) => context.stage_kernel(merge, &outputs),
                     None => Ok(outputs),
                 }
             })

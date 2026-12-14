@@ -853,7 +853,7 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, OperationResultRef, Value, WalkOrder, WalkResult};
     #[cfg(feature = "xla")]
-    use ryft_xla::{Constant, Operation as XlaOperation, Tracer, stage_kernel};
+    use ryft_xla::{Constant, KernelStagingContext, Operation as XlaOperation, Tracer};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, with_tmem_accumulator};
     use crate::kernels::gpu::lowering::module;
@@ -1250,7 +1250,7 @@ mod tests {
         )
         .unwrap();
         let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
-            |inputs: Vec<Tracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
+            |inputs: Vec<Tracer>| inputs[0].context().stage_kernel(&definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap();

@@ -72,7 +72,7 @@
 //! ```
 //!
 //! By default, the [`kernel`](ryft_macros::kernel) macro replaces the annotated function with a callable of the same
-//! name and a module with `definition` and `prepare` functions. The callable accepts any [`KernelCall`] type.
+//! name and a module with `definition`, `specialize` and `prepare`. The callable accepts any [`KernelCall`] type.
 //! It interprets concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
 //! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
@@ -84,6 +84,13 @@
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
 //! execute a definition while retaining its signature checks.
+//!
+//! To reuse an executable, call `specialize` once with the placed argument types in declaration order. Keep the
+//! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again.
+//! It checks the exact input types and returns the inputs in binding order and a new result checker for each call.
+//! A [`KernelProfile`] describes the fixed signature and numerical contract of a verified kernel or a larger
+//! region. A [`KernelCatalog`] selects a warmed implementation for the current occupancy, weight generation,
+//! scratch budget and replay mode. See [`profiles`] for selection, cancellation and retirement.
 //!
 //! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
 //! When staging into `ryft-xla`, `stage_kernel` in the `kernels` module of `ryft-xla` also accepts an explicit
@@ -454,6 +461,7 @@ pub mod interpretation;
 pub mod mappings;
 pub mod memory;
 pub mod operations;
+pub mod profiles;
 pub mod scheduling;
 pub mod serialization;
 pub mod transforms;
@@ -494,6 +502,10 @@ pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
     KernelOperationKey, KernelReferenceOperation, NoKernelExtension, SerializedKernelOperation,
 };
+pub use profiles::{
+    KernelCatalog, KernelProfile, KernelProfileError, KernelReplay, KernelRequest, KernelSelection, KernelSubmission,
+    KernelVariant,
+};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
 pub use transforms::{KernelBatch, KernelTransformError};
@@ -513,14 +525,14 @@ pub use validation::{
 /// staged arrays leave their scope. Each unrolled iteration calls
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 /// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
-/// [`kernel_results`](authoring::kernel_results) validates the placed signature of a prepared call.
+/// [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel specialization.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_results, kernel_unroll_iteration,
+        KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;
 }

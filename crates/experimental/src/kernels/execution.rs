@@ -1,5 +1,6 @@
 //! Compile a staged program once, reload it in a fresh session and check complete, synchronized results.
 
+use std::borrow::Cow;
 use std::env;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use ryft_cuda::kernels::cutile;
 use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
 use ryft_mosaic::kernels::gpu;
 use ryft_triton::kernels as triton;
-use ryft_xla::{KernelCustomCallAdapter, KernelTarget, Session, Value, stage_kernel};
+use ryft_xla::{KernelCustomCallAdapter, KernelStagingContext, KernelTarget, Session, Value};
 
 use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -154,9 +155,9 @@ impl DeviceRunner {
     pub(super) fn compile(&self, case: &Case, binding: KernelCompilerBinding) -> Result<Program, ryft_xla::Error> {
         self.compile_program(case.name, case, Some(binding), |inputs| {
             let context = inputs[0].context();
-            let mut outputs = stage_kernel(context, &case.definition, &inputs)?;
+            let mut outputs = context.stage_kernel(&case.definition, &inputs)?;
             if let Some(merge) = &case.merge {
-                outputs.extend(stage_kernel(context, merge, &outputs)?);
+                outputs.extend(context.stage_kernel(merge, &outputs)?);
             }
             Ok(outputs)
         })
@@ -182,9 +183,21 @@ impl DeviceRunner {
         donation_flags: Option<Vec<bool>>,
         function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
     ) -> Result<Program, ryft_xla::Error> {
-        // SAFETY: The producer compiles only the selected local fixture with its verified buffer ABI. These tests
-        // run serially without capturing graphs, including during teardown.
-        let producer = unsafe { kernel_session(self.client) }.unwrap();
+        // Ordinary XLA and the native Mosaic handler never need the Ryft CUDA launcher.
+        let needs_launcher = binding.is_some() && matches!(self.backend, Backend::Triton | Backend::CuTile);
+        let session = || {
+            let builder = Session::builder().client(self.client);
+            if !needs_launcher {
+                return builder.build();
+            }
+            // SAFETY: Both sessions use the same verified local images and matching buffer ABI. The serial replay
+            // test allows only ordinary XLA fusions in command buffers around these calls. No capture overlaps
+            // launcher execution or module cleanup, and no graph can reference these modules. Other tests run
+            // uncaptured. The shared client and its context outlive both sessions.
+            let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+            builder.runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(provider)?).build()
+        };
+        let producer = session()?;
         let mut options = CompilationOptions::new(self.mesh.clone());
         if let Some(binding) = binding {
             options = options.with_kernel_compiler_binding(binding);
@@ -208,8 +221,7 @@ impl DeviceRunner {
         let compilation = start.elapsed();
         let start = Instant::now();
         let bytes = producer.serialize_program(compiled.program()).unwrap().expect("PJRT executable serialization");
-        // SAFETY: This session reloads only bytes from the local producer under the same runtime constraints.
-        let session = unsafe { kernel_session(self.client) }.unwrap();
+        let session = session()?;
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
         let reload = start.elapsed();
         let statistics = restored.executable().executable().and_then(|executable| executable.memory_statistics());
@@ -243,6 +255,12 @@ pub(super) struct Timings {
 }
 
 impl Program {
+    /// Temporary device storage reported for the whole reloaded executable.
+    pub(super) fn scratch_bytes(&self) -> u64 {
+        let executable = self.executable.compiled_program().executable().executable().unwrap();
+        executable.memory_statistics().unwrap().device_temporary_size_in_bytes as u64
+    }
+
     /// Uploads one complete set of buffers and waits for every transfer.
     pub(super) fn upload(&self, sample: &Sample) -> Vec<XlaArray> {
         self.upload_inputs(&sample.inputs)
@@ -254,9 +272,15 @@ impl Program {
         arrays
             .iter()
             .map(|array| {
-                let input =
-                    XlaArray::from_host_buffer(&placed, array.r#type().into_owned(), None, None, array.logical_bytes())
-                        .unwrap();
+                // A dense input, including a packed byte vector, is already in upload order. The
+                // backend checks the element encodings before submitting the transfer.
+                let r#type = array.r#type().into_owned();
+                let bytes = if r#type.layout().is_none() {
+                    Cow::Borrowed(array.storage_bytes())
+                } else {
+                    Cow::Owned(array.logical_bytes())
+                };
+                let input = XlaArray::from_host_buffer(&placed, r#type, None, None, bytes).unwrap();
                 input.block_until_ready().unwrap();
                 input
             })

@@ -43,12 +43,22 @@ mod cache;
 mod execution;
 mod leases;
 mod megakernel;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod page_kernel;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod page_program;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod pages;
 mod projections;
 mod qualification;
 mod queue;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod replay;
 mod sweep;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod timeline;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod traffic;
 mod workers;
 mod workloads;
 
@@ -1234,7 +1244,7 @@ mod gpu {
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
-        KernelCompilerBinding, KernelExtension, Session, compile, stage_kernel,
+        KernelCompilerBinding, KernelExtension, KernelStagingContext, Session, compile,
     };
     use sha2::{Digest, Sha256};
 
@@ -1334,7 +1344,9 @@ mod gpu {
         let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
             |inputs: Vec<ArrayCompilationTracer>| {
                 let values = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                stage_kernel(values[0].context(), definition, &values)
+                values[0]
+                    .context()
+                    .stage_kernel(definition, &values)
                     .unwrap()
                     .into_iter()
                     .map(|value| {
@@ -1943,7 +1955,7 @@ mod cutile {
     };
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
-        KernelCompilerBinding, Session, Value, compile, stage_kernel,
+        KernelCompilerBinding, KernelStagingContext, Session, Value, compile,
     };
     use sha2::{Digest, Sha256};
 
@@ -2051,7 +2063,7 @@ mod cutile {
         let producer = unsafe { kernel_session(client) }?;
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
+                Ok(inputs[0].context().stage_kernel(&case.definition, &inputs)?)
             },
             vec![],
             case.definition.operation().input_types(),
@@ -2293,7 +2305,7 @@ mod cutile {
                                 )
                                 .unwrap();
                                 let value = local.into_value();
-                                let output = stage_kernel(value.context(), &definition, &[value.clone()])?.remove(0);
+                                let output = value.context().stage_kernel(&definition, &[value.clone()])?.remove(0);
                                 let ArrayIrType::Array(output_type) = output.r#type().into_owned() else {
                                     unreachable!("kernel results are arrays");
                                 };
@@ -2836,8 +2848,8 @@ mod tuning {
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_xla::{
-        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter, KernelTarget,
-        KernelTuner, KernelTuningBudget, Session, SessionKernelTuningRunner, Value, stage_kernel,
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter,
+        KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget, Session, SessionKernelTuningRunner, Value,
     };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -2912,7 +2924,7 @@ mod tuning {
         let binding = KernelCompilerBinding::new(compiler, target, options, winning_schedule, adapter, 1024).unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
+                Ok(inputs[0].context().stage_kernel(&case.definition, &inputs)?)
             },
             vec![],
             case.definition.operation().input_types(),
@@ -3325,7 +3337,7 @@ mod triton {
     use ryft_triton::xla::TritonCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, FromPjrt, KernelCallError, KernelCompilerBinding,
-        KernelCustomCallAdapter, Session, Value, stage_kernel,
+        KernelCustomCallAdapter, KernelStagingContext, Session, Value,
     };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -3444,7 +3456,9 @@ mod triton {
         // capture.
         let producer = unsafe { kernel_session(client) }.unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-            |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(stage_kernel(inputs[0].context(), definition, &inputs)?),
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                Ok(inputs[0].context().stage_kernel(definition, &inputs)?)
+            },
             vec![],
             definition.operation().input_types(),
             CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),

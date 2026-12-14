@@ -101,12 +101,12 @@ impl CudaContext {
     }
 
     /// Returns the borrowed context handle.
-    fn handle(self) -> *mut ffi::CUctx_st {
+    pub(super) fn handle(self) -> *mut ffi::CUctx_st {
         self.handle
     }
 }
 
-/// Loaded CUDA module and kernel function owned by the launcher cache.
+/// Loaded CUDA module and kernel function owned by the launcher cache or a private graph.
 ///
 /// A host submission keeps a reference through enqueue and recording of its completion event. After the final host
 /// reference is released, eviction can query every event. Explicit cleanup skips context synchronization when every
@@ -115,7 +115,7 @@ pub(super) struct CudaLoadedKernel {
     /// Context that owns the module and its completion events.
     context: CudaContext,
 
-    /// Module handle released only by the owning cache.
+    /// Module handle released only by its owner.
     module: *mut ffi::CUmod_st,
 
     /// Kernel entry point within the module.
@@ -132,7 +132,7 @@ pub(super) struct CudaLoadedKernel {
 }
 
 impl CudaLoadedKernel {
-    /// Transfers ownership of a fully configured module to the launcher.
+    /// Transfers ownership of a fully configured module to its caller.
     pub(super) fn new(
         context: CudaContext,
         module: *mut ffi::CUmod_st,
@@ -248,6 +248,56 @@ impl CudaDriver {
     /// Loads the driver at the minimum CUDA version requested by the integration.
     pub(super) fn load(cuda_version: CudaVersion) -> Result<Self, Error> {
         Ok(Self { api: ffi::Api::load(cuda_version)? })
+    }
+
+    /// Borrows the driver table that retains the graph entry points.
+    pub(super) fn api(&self) -> &ffi::Api {
+        &self.api
+    }
+
+    /// Reads the process-unique identity of a stream, independent of handle reuse.
+    ///
+    /// # Safety
+    ///
+    /// `stream` must be live in the current context.
+    pub(super) unsafe fn stream_id(&self, stream: *mut ffi::CUstream_st) -> Result<u64, Error> {
+        let mut stream_id = 0;
+        // SAFETY: The caller guarantees the stream lifetime and `&mut stream_id` is a valid output slot.
+        self.api
+            .validate_status(unsafe { (self.api.stream_get_id())(stream, &mut stream_id) }, "cuStreamGetId")?;
+        Ok(stream_id)
+    }
+
+    /// Submits exactly one prepared command. Leave diagnostics and completion tracking to the caller so the
+    /// same primitive can run between the beginning and end of stream capture without allocating an event.
+    ///
+    /// # Safety
+    ///
+    /// The kernel and stream must belong to the current context. The caller must validate launch resources,
+    /// uphold the parameter ABI, and retain all bindings and the module through completion or graph destruction.
+    pub(super) unsafe fn submit(
+        &self,
+        kernel: &CudaLoadedKernel,
+        dimensions: CudaKernelLaunchDimensions,
+        stream: *mut ffi::CUstream_st,
+        parameters: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: The caller guarantees the kernel, stream, dimensions and argument storage contracts above.
+        unsafe {
+            (self.api.launch_kernel())(
+                kernel.function,
+                dimensions.grid()[0],
+                dimensions.grid()[1],
+                dimensions.grid()[2],
+                dimensions.block()[0],
+                dimensions.block()[1],
+                dimensions.block()[2],
+                dimensions.dynamic_shared_memory_bytes(),
+                stream,
+                parameters,
+                std::ptr::null_mut(),
+            )
+        }
     }
 
     /// Queries the process-unique identity and device ordinal of a validated current context handle.
@@ -513,10 +563,8 @@ impl CudaDriverApi for CudaDriver {
                 kernel.configured_dynamic_shared_memory_bytes,
             )));
         }
-        let mut stream_id = 0;
-        // SAFETY: The caller guarantees `stream` is live in the current context and `&mut stream_id` is valid.
-        self.api
-            .validate_status(unsafe { (self.api.stream_get_id())(stream, &mut stream_id) }, "cuStreamGetId")?;
+        // SAFETY: The caller guarantees `stream` is live in the current context.
+        let stream_id = unsafe { self.stream_id(stream)? };
         let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Events are keyed by CUDA's permanent stream ID because the caller may destroy and replace a borrowed stream.
         // The lock covers submission and record so that a later submitter cannot overwrite its stream's evidence early.
@@ -535,24 +583,9 @@ impl CudaDriverApi for CudaDriver {
         }
         // SAFETY: `kernel.function` belongs to the current context, `stream` is validated and non-capturing, and the
         // caller upholds the kernel ABI and parameter buffer validity contracts through launch submission.
-        let launch = self.api.validate_status(
-            unsafe {
-                (self.api.launch_kernel())(
-                    kernel.function,
-                    dimensions.grid()[0],
-                    dimensions.grid()[1],
-                    dimensions.grid()[2],
-                    dimensions.block()[0],
-                    dimensions.block()[1],
-                    dimensions.block()[2],
-                    dimensions.dynamic_shared_memory_bytes(),
-                    stream,
-                    parameters,
-                    std::ptr::null_mut(),
-                )
-            },
-            "cuLaunchKernel",
-        );
+        let launch = self
+            .api
+            .validate_status(unsafe { self.submit(kernel, dimensions, stream, parameters) }, "cuLaunchKernel");
         // `cuLaunchKernel` can report an earlier asynchronous error. Record the stream even on failure so the event
         // covers any work this call may have enqueued as well as previous launches of this module on the stream.
         let event = state.events[&stream_id];
@@ -739,7 +772,7 @@ impl Drop for CudaCurrentContextGuard<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::c_char;
@@ -880,7 +913,7 @@ mod tests {
     }
 
     /// Records a C entry point and consumes one injected failure, if configured.
-    fn record(operation: &'static str) -> i32 {
+    pub(crate) fn record(operation: &'static str) -> i32 {
         STATE.with_borrow_mut(|state| {
             state.calls.push(operation);
             state.results.get_mut(operation).and_then(VecDeque::pop_front).unwrap_or(ffi::SUCCESS)
@@ -888,7 +921,7 @@ mod tests {
     }
 
     /// Supplies an exact failure schedule for a test entry point.
-    fn fail(operation: &'static str, results: impl IntoIterator<Item = i32>) {
+    pub(crate) fn fail(operation: &'static str, results: impl IntoIterator<Item = i32>) {
         STATE.with_borrow_mut(|state| {
             state.results.insert(operation, results.into_iter().collect());
         });
@@ -898,6 +931,29 @@ mod tests {
     fn test_driver() -> CudaDriver {
         STATE.with_borrow_mut(|state| *state = TestDriverState::default());
         CudaDriver { api: ffi::tests::stub_api(resolve, get_error_name, get_error_string) }
+    }
+
+    /// Configures this driver for graph tests using the shared synthetic SM 100 cubin.
+    pub(crate) fn graph_driver(image_length: usize) -> CudaDriver {
+        let driver = test_driver();
+        STATE.with_borrow_mut(|state| {
+            state.image_length = Some(image_length);
+            state.capability = [10, 0];
+        });
+        driver
+    }
+
+    /// Returns a snapshot of all driver calls for checking cross-resource ordering.
+    pub(crate) fn calls() -> Vec<&'static str> {
+        STATE.with_borrow(|state| state.calls.clone())
+    }
+
+    /// Simulates capture or handle reuse on the test stream.
+    pub(crate) fn set_stream(capture_status: i32, generation: u32) {
+        STATE.with_borrow_mut(|state| {
+            state.capture_status = capture_status;
+            state.stream_generation = generation;
+        });
     }
 
     /// Negotiates each test entry point with its actual CUDA function type.
@@ -928,7 +984,10 @@ mod tests {
             b"cuModuleUnload" => module_unload as ffi::CuModuleUnload as *mut c_void,
             b"cuModuleGetFunction" => module_get_function as ffi::CuModuleGetFunction as *mut c_void,
             b"cuLaunchKernel" => launch_kernel as ffi::CuLaunchKernel as *mut c_void,
-            _ => return 1,
+            name => match crate::graphs::tests::resolve(name) {
+                Some(pointer) => pointer,
+                None => return 1,
+            },
         };
         unsafe {
             *function = pointer;

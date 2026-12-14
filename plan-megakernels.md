@@ -19,20 +19,24 @@ ran on the host and on a DGX Spark through Triton, cuTile and Mosaic GPU.
 Keep `--fused` and `--append-kernel` opt-in. The [host timeline](#where-the-host-time-goes) shows why a
 shorter GPU interval alone cannot predict single-call latency. A [full Mini step](#incremental-inkling-2-mini)
 now runs on one Spark with bounded dense state. A [separate paged comparison](#stateful-paged-attention-and-completion)
-qualifies cache mutation and dependent attention across three adapters. Cross-worker synchronization, graph
-replay, a serving allocator and traffic qualification remain open.
+qualifies cache mutation and dependent attention across three adapters. The
+[warmed catalog and replay tests](#warmed-profiles-and-replay) now cover changing assignments, in-flight
+weight replacement and bounded CUDA graphs. General cross-worker synchronization, a serving allocator
+and client and learner qualification remain open.
 The [static assignment](#flat-workers-and-resource-use) now runs through all three adapters even for
 more than 10,000 tasks. The [queue comparison](#independent-task-scheduling)
 stopped at the first performance gate. The
 [revised gate and up projection](#matching-the-ordinary-gate-and-up-projection) matches the ordinary
 Mini step on the measured Spark profile and removes the selected weight gather.
-Keep it opt-in because the numerical result depends on the chosen library algorithm. The combined
-path through down has yet to pass the state check. Preparing the vocabulary once is an independent control.
+The [grouped down projection](#matching-the-ordinary-grouped-down-projection) also matches. It
+preserved a 27% median gain over ordinary but cost more than keeping XLA's fused down projection
+with direct gate and up. Keep both direct variants opt-in because the numerical result depends on
+the compiled program. Preparing the vocabulary once is an independent control.
 
 | Mechanism                  | What it controls                               | Status here                |
 |----------------------------|------------------------------------------------|----------------------------|
 | XLA fusion                 | Compiler groups ordinary operations.           | Measured reference         |
-| Command-buffer replay      | Host resubmits recorded device operations.     | Disabled in the experiment |
+| Command-buffer replay      | Host resubmits recorded device operations.     | Measured by region         |
 | Bounded static workers     | Each worker processes a finite list of tasks.  | Measured for paged decode  |
 | Dynamic device scheduling  | Workers claim independent tasks.              | CUDA experiment only       |
 | Long-lived serving workers | Workers accept new requests across steps.      | Separate future protocol   |
@@ -290,7 +294,8 @@ The 48 custom appends together took 0.074 ms p50. Keeping the prefix immutable a
 16,384 bytes each, or 1.5 MiB per step. Total copy time rose from 0.087 to 0.198 ms. Eliminating **all**
 ordinary gaps would remove only about 0.6% of a 100 ms step with kernel times held fixed. Even removing the
 whole inter-call interval would recover about 5% in this benchmark. CUDA graph capture is unsupported for the
-custom launcher. We have no qualified replay variant. Hardware counter profiling requires admin access on
+custom launcher used here. [Stage 4](#warmed-profiles-and-replay) tests a separate graph owner and
+command buffers around unsupported calls. Hardware counter profiling requires admin access on
 this Spark. Nsight Systems measures launch gaps and explicit transfers, leaving DRAM traffic and warp stalls
 unresolved.
 
@@ -325,8 +330,7 @@ The first implementation projected eight rows of a matrix selected by a runtime 
 It accumulated 128 partial sums per row in F32 across successive tiles, reduced within each row and
 rounded each output once to BF16. The revised [gate and up](#matching-the-ordinary-gate-and-up-projection)
 and [down](#matching-the-ordinary-grouped-down-projection) reductions retain the same interface.
-The shared projection uses one
-activation vector. The grouped projection uses one per selected slot.
+The shared projection uses one activation vector. The grouped projection uses one per selected slot.
 The original activation, routing weights and final expert sum remain in the model. No host routing,
 packing, input donation or waiting between blocks is required.
 
@@ -504,7 +508,7 @@ terms identified the following order for all 301 pairs of columns tested on Mini
 1. Assign four adjacent products to each of 96 partial sums. Add them from left to right, then
    continue the same sum 384 and 768 columns later. This covers all 1,152 columns.
 2. Reduce three groups of 32 partial sums independently. Pair lanes at distances 16, 8, 4, 2 and 1.
-3. Add the first and third group totals, then the second. Round the result to BF16.
+3. Add the first and third group totals, then the second. Return the F32 sum to XLA.
 
 The tiny and reduced profiles need one group. Tiny assigns one product per lane and reduced assigns
 four, with the unused lanes zeroed. The same probe matched 119 and 126 pairs respectively.
@@ -513,7 +517,58 @@ These groups describe the addition order. cuTile chooses the physical thread lay
 As a negative control, the original Mini reduction differed from the ordinary result on 8,366 of
 18,432 cancellation rows and 5,838 of 18,432 dense rows. The revised reduction matched at one,
 two, four and eight rows per block. In a preliminary trace their median GPU durations were 184.48,
-181.60, 216.56 and 184.80 µs. Two rows gave the shortest time in this sweep.
+181.60, 216.56 and 184.80 µs. Compiling two rows cost 3.72 s versus 0.41 s for one row.
+At 48 call sites, the two-row step took 221 s just to compile and reached the run limit before
+validation finished. Use one row per block for Mini down.
+
+The first version rounded the final sum to BF16 inside the kernel. It passed the isolated BF16
+tests but changed all 500 logits and 283 state leaves in the reduced step. The standalone projection
+returns BF16. In the decoder, the next operation converts back to F32 for the sum over experts.
+The optimized ordinary Mini program removed this round trip at all 48 sites.
+
+Widening without summing produced a third behavior. XLA kept the rounding on the ordinary path
+but discarded it when the direct projection already returned token-first data. This changed 986
+reduced and 18,395 Mini outputs even though the step matched. The
+[kernel](crates/ryft-experiments/src/inkling2_decode/experts.rs) now stores the F32 sums in
+`[expert, token, row]` order. XLA sees the same BF16 conversion followed by a singleton transpose
+as in the ordinary grouped dot. It can keep or remove the rounding for the same consumers.
+
+The unprofiled test, the trace and a separate resource run each matched **38,912 BF16 results**,
+**38,912 widened F32 results** and **4,864 F32 sums** across two routes on reduced and Mini.
+The integer controls and the gate and up rounding checks also passed. The latter used cuBLASLt
+algorithm 13, custom option 75.
+
+For standalone Mini down the median GPU interval across 32 alternating pairs was 178.32 µs ordinary
+and 187.98 µs direct, including a separate conversion to BF16. The direct kernel used 18,432 blocks
+of 128 threads, 45 registers per thread, 140 bytes of shared memory and no local memory. The CUDA
+occupancy estimate was 83.3%. The standalone direct executable used 73,728 temporary bytes for the
+F32 sums versus zero ordinary. The reduced comparison took 1.02 µs ordinary and 11.55 µs direct,
+including the gap between the kernel and the conversion.
+
+Tiny matched the ordinary step at prefix lengths 0, 3 and 127. The 48-visit reduced model matched at
+length 1. These comparisons overlapped checkpoint import. Use them only for correctness.
+
+The pinned Mini checkpoint ran in two fresh processes with opposite execution orders, one prefix
+token, capacity eight and 16 resident calls per variant. Each built its own prefix. Neither prepared
+the vocabulary or ran the separate full-sequence diagnostic. No other benchmark overlapped the
+resident timings. The table gives p50/p95 in ms, compilation in seconds and one cancellation drain
+in ms per process. Forward runs ordinary first and reverse runs direct through down first.
+
+| Projection          | Forward p50/p95 | Reverse p50/p95 | Compile     | Cancel drain |
+|---------------------|----------------:|----------------:|------------:|-------------:|
+| Ordinary            |   100.81/103.11 |   101.37/103.15 | 33.03/34.63 |  42.94/41.36 |
+| Direct gate and up  |     71.83/73.28 |     70.95/72.81 | 36.46/38.62 |  31.40/31.69 |
+| Direct through down |     73.01/74.48 |     73.69/74.60 | 53.38/55.12 |  34.24/34.27 |
+
+Both direct variants matched all **200,058 F32 logits**, the greedy choice and every prefix and
+returned state byte. Cancellation preserved the prefix. The ordinary programs each used algorithm 13,
+option 75 for all 48 gate and up products. The combined programs each had 96 direct calls, including
+48 F32 down results. Recheck exactness if the selected algorithms or precision policy change.
+
+Direct through down reduced median latency by **27.57% and 27.30%** against ordinary. It passed the
+10% median and 100 ms p95 screens in both orders. Relative to direct gate and up alone, adding direct
+down **increased** the median by 1.65% and 3.86% and added about 17 s of compilation. The gains
+come from replacing gate and up. Keep XLA's fused down projection for this profile.
 
 #### Paged attention and output projection
 
@@ -766,6 +821,143 @@ control by even 1% in both processes. The comparison included 17 tasks on 768 bl
 empty-work correctness check. Retain direct and static assignments. This result applies to this payload
 and hardware. A different region would need its own comparison.
 
+### Warmed profiles and replay
+
+A portable [`#[kernel]`](crates/ryft-macros/src/lib.rs) can trace once and bind multiple sets of values
+with `name::specialize` and `binder.bind`. Each binding owns a separate result checker. This amortizes
+tracing while leaving verification, compilation and the choice of program explicit. The
+[`KernelCatalog`](crates/ryft-kernels/src/profiles.rs) holds already warmed implementations of a
+verified kernel or a multi-kernel region. Static identity includes the computation, complete placed
+input and output types, target environment and numerical contract. Bind occupancy, scratch and p95
+limits, membership changes, graph permissions and weight generation separately. A graph request must
+match the published mode exactly, including for fallback. An implementation that requires fixed
+addresses must check them again at launch.
+
+The Spark trials used one GB10, driver 580.173.02, CUDA 13 and Nsight Systems 2025.3.2.
+The frozen source manifest has SHA-256
+`24781bfccb1af3f25784f5340d11dbbbcd8da2900918d2ee5ced01b646f2ed73`.
+[Reproduction instructions](crates/experimental/README.md#selecting-warmed-kernels-under-changing-load)
+cover both the timed and profiled processes. These tests qualify kernel contracts independently of any
+model. Mini provides a separate check on how a faster region affects a full decoder step.
+
+#### Changing assignments
+
+The [traffic fixture](crates/experimental/src/kernels/traffic.rs) compiles and reloads two executables
+once per adapter. Both weight the queries, append to two BF16 pools and read the updated values.
+One uses ordinary XLA and the other uses two explicit kernels. Each publishes a measured startup cost,
+scratch usage and nine warm completion samples. Both admit one or two active rows in the same physical
+shape. A third policy reserves the pair for full batches with stable membership. It chose the pair on
+nine calls and ordinary XLA on the other 30. A validation pass checks the whole cache including untouched
+bytes, the original inputs and every attention output against a scalar oracle. The measured pass checks
+the resulting streams and final pools. All variants use private replacements so cancellation and rejected
+speculation can discard their results without rolling back shared writes.
+
+Three 13-step cohorts use a shared prefix, private tails and a changing per-head weight vector. The
+trace mixes single-token prefill and decode, replaces prefixes, pauses a stream, rejects one speculative
+step, cancels a sibling and retries it. Each policy submits 66 active rows and masks 12 of 78 physical
+slots. Of the 66, it discards 21 including abandoned attempts and stale work. The local consumer takes
+two complete pairs and 12 distinct actions at a maximum lag of one update. It excludes six stale actions
+and three duplicates. Jobs wait at most four ticks. Success requires the first local delivery and every
+subsequent gap within 100 ms and the whole session within 250 ms. The host clocks include selection,
+upload, execution, waits, publication and local streaming. Arrivals follow step boundaries.
+
+Across two fresh orders, all 18 trials completed, with 107 of 108 local sessions meeting all three
+deadlines. The reverse cuTile direct run missed first delivery at 101.28 ms. Local session rates
+ranged from 12.36 to 335.92 per worker-second and accepted actions from 25.86 to 671.84 per second.
+Jain's index on interactive delivery rates ranged from 0.818 to 0.972. There were no waits beyond four
+ticks. At 32 of 36 policy updates the old call was still pending. The largest observed cancellation
+drain was 1.59 ms and publication took up to 2.46 ms. All 648 attention tensors checked during
+validation had zero observed error. The contract allows relative BF16 error up to 1/128 for
+nonzero outputs and requires exact cache bytes and masked zeros.
+
+| Policy    | Step p50 ms | Step p95 ms | Step p99 ms | First p95 ms | Gap p95 ms | End p95 ms |
+|-----------|------------:|------------:|------------:|-------------:|-----------:|-----------:|
+| Ordinary  |  0.45–10.90 |  0.49–16.37 |  0.85–16.70 |   3.12–89.29 | 0.93–29.87 | 4.50–116.15 |
+| Direct    |  4.27–12.38 | 11.02–19.94 | 11.53–20.98 | 52.29–101.28 | 21.64–30.23 | 81.47–141.02 |
+| Mixed     |  7.25–10.86 | 11.30–16.81 | 11.60–17.29 |  55.92–88.38 | 18.19–26.60 | 81.09–123.13 |
+
+These are ranges of within-trial percentiles across adapters and orders. Selection and seven blocking
+input uploads per step took 68–76% of the timed interval. The two orders restricted to the ten faster
+CPU cores met all 108 local deadlines but retained substantial variability. For example, direct cuTile
+had step medians of 0.44 and 8.96 ms in those orders. The ordering is too unstable to select a default.
+
+Startup through first completion ranged from 215 to 2,196 ms. Temporary storage fell from 306,528 to
+16,640 bytes with the explicit pair. The shared client reported 262,208 bytes after each trial and a
+cumulative peak of 302,139,904 bytes. In the [independent trace](crates/experimental/tools/megakernel_traffic.py)
+the ordinary, direct and mixed policies issued 546, 117 and 447 kernels per 39 steps, respectively.
+All explicit kernel choices matched the catalog. However, each direct call added two 131,072-byte
+device copies to preserve both input pools. Across the nine trials, 98.23–99.82% of each profiled
+window had no traced GPU kernels, transfers or fills. Those intervals include host and profiler overhead.
+The setup misses the idle and copy budgets. Measure batched metadata uploads and ownership of touched
+pages before extending the fused region.
+
+#### Replay by execution path
+
+The [two-pool test](crates/experimental/src/kernels/replay.rs) ran with command buffers disabled
+and enabled in separate processes. Each run uses four initial calls, four warmups and 32
+measured calls with changing pages, lengths, weights and addresses. It retains all 96 outputs through
+the measured window, checks every result and the original inputs, rejects an incomplete input set and
+drops the program before waiting for the final call. The extra retained outputs occupy 8,912,896 bytes.
+Only ordinary fusions can enter graphs around Triton or cuTile. The native Mosaic handler uses its own
+command-buffer support in a session without the Ryft CUDA provider.
+
+| Region      | Control p50 µs | Replay p50 µs | Control p95 µs | Replay p95 µs | Verified per call     |
+|-------------|---------------:|--------------:|---------------:|--------------:|-----------------------|
+| XLA         |      752–1,118 |       623–891 |    1,480–2,021 |   1,031–1,614 | One graph, 8 kernels  |
+| Triton      |      936–1,076 |     418–1,498 |    1,650–1,717 |   1,207–2,257 | Graph, kernel, graph  |
+| cuTile      |      856–1,509 |     104–1,115 |    1,421–2,196 |     229–2,082 | Graph, kernel, graph  |
+| Mosaic      |    1,396–1,422 |       644–671 |    1,678–2,357 |   1,223–1,755 | One graph, 3 kernels  |
+
+These are resident host completion intervals across two unprofiled process orders. Only Mosaic improved
+in both orders. The other three comparisons changed direction. A [separate Nsight
+analysis](crates/experimental/tools/megakernel_replay.py) matched successful graph submissions to GPU
+node IDs and launch correlations. The controls had no graph nodes. Mosaic ran its first validation call
+uncaptured, then replayed the other 40 calls. It still copied both pools on each call. The measured
+regions had no host transfers. Recorded graph instantiation calls took 75–112 µs in aggregate per
+replay process. The ordinary process reported a 101.06 MB cumulative allocator peak and the three
+explicit variants reported 9.64 MB each. These totals include preparation and retained outputs.
+PJRT did not expose a graph-only byte count.
+
+The [driver test](crates/ryft-cuda/src/launchers.rs) separately captured two macro-authored cuTile kernels
+with fixed buffers and changing row indices. It validated the full integer state, queued three dependent
+updates, evicted the ordinary module cache, replaced the weights and addresses, and retired the prior graph.
+Each mode used 20 calls with 16 timed completions. In two unprofiled runs, median latency was 7.69–7.91 µs
+uncaptured, 7.80–8.12 µs with one node captured and 6.29–6.30 µs with both captured. The latter saved
+18–20% at the median. Its p95 ranged from 7.01 to 9.20 µs versus 8.51 to 11.73 µs uncaptured and regressed
+in one run. Recording both after the first capture cost 75–83 µs through upload and synchronization.
+Replacement took 123–154 µs. The first, single-node graph cost 280–299 µs and device free memory fell
+by 2,293,760 bytes. The subsequent whole graph showed no additional decrease at the reported resolution.
+Replacement used up to 909,312 additional bytes. These deltas include module and allocator effects.
+Both sets of bindings together use 12,320 logical bytes. The trace showed no CUDA allocation or context
+synchronization inside the capture intervals. Driver failure tests cover rollback, uncertain submissions,
+asynchronous errors, repeated shutdown and failed destruction. No graph can retain ordinary cache entries.
+
+#### Evolving full-checkpoint control
+
+A separate temporary diagnostic used the pinned [Mini release](#incremental-inkling-2-mini) with BF16,
+one row, capacity 40, three prefix tokens, command buffers off and both complete executables warmed.
+It advanced the cache at every position. The first stream used 32 preloaded continuation tokens and
+no per-step readback. The second copied all logits to the host, chose a greedy token and uploaded it
+before the next step for eight positions. Both orders agreed exactly at all 40 positions on all logits,
+cache bytes, lengths and greedy choices. Each program also cancelled one step without changing the
+prefix. Both ordinary programs again used cuBLASLt algorithm 13, option 75 for the 48 products.
+The direct programs replaced those gathers and products with 48 explicit calls.
+
+| Stream   | Program        | First ms      | Ready p50 ms  | Ready p95 ms  | Gap p95 ms    | Total ms    |
+|----------|----------------|--------------:|--------------:|--------------:|--------------:|------------:|
+| Resident | Ordinary       | 411.13–412.67 | 101.67–101.70 | 102.36–102.62 | 102.59–102.89 | 3,571–3,572 |
+| Resident | Direct gate/up | 292.31–292.57 |   71.66–72.01 |   73.43–73.94 |   73.64–74.16 | 2,523–2,540 |
+| Feedback | Ordinary       | 414.04–422.59 | 101.02–102.62 | 102.95–103.86 | 109.32–109.84 | 1,166–1,173 |
+| Feedback | Direct gate/up | 301.10–301.62 |   73.04–74.20 |   73.61–74.87 |   82.75–83.27 |     857–860 |
+
+Ranges span two fresh processes in opposite orders. First delivery and elapsed time include prefix
+execution. Ready times run from submission through device completion. The feedback gaps additionally
+charge readback, selection and upload. The resident median gain was 29.2–29.5%. Every direct step
+completed within 100 ms. Neither path delivered the first result within 100 ms. Cancellation drained in 31.9–33.2 ms
+for direct and 41.4–42.4 ms for ordinary. The client reported 55.60 GB committed and 56.85 GB peak
+including retained comparison buffers. This is the existing gate/up improvement on a longer stream.
+The diagnostic uses one fixed generation and no graph. It provides no evidence for a graph speedup.
+
 ## 3. Contracts to preserve
 
 - **Authoring.** Use [`#[kernel]`](crates/ryft-macros/README.md), ordinary capability-based helpers and
@@ -780,6 +972,13 @@ and hardware. A different region would need its own comparison.
   depth or scratch budgets. Changes to worker membership, synchronization, atomics or precision require explicit
   semantics, a distinct definition and fresh verification. Admit each variant before artifact lookup. Include
   lowering, target, options, schedule, ABI and execution requirements in the appropriate configuration keys.
+- **Deployment.** A portable kernel's `specialize` takes placed types in declaration order. Keep the binder
+  with the executable. Its `bind` method validates values and moves prefetch inputs to the end without tracing.
+  Use [`KernelProfile::from_kernel`](crates/ryft-kernels/src/profiles.rs) with the verified definition and
+  types in binding order. For several kernels, name the whole computation and supply both signatures.
+  Publication certifies the implementation against that contract. The caller owns numerical qualification,
+  resource measurements and checks on data-dependent metadata. A catalog miss must be resolved before enqueue.
+  Do not retry an uncertain write on the fallback.
 - **Staging.** [XLA](crates/ryft-xla/src/kernels/mod.rs) retains the body until lowering to a custom call.
   Keep the reference for fallback, transformations and diagnostics. Supply explicit
   [projected composites](crates/ryft-core/src/operations/composites/projections.rs) or a pure fallback. Reject
@@ -792,9 +991,9 @@ and hardware. A different region would need its own comparison.
 ## 4. Implementation sequence and gates
 
 The bounded experiments cover Stages 0, 1 and 2A, the independent scheduling gate in Stage 2B and
-the [projection comparisons](#projection-boundaries) in Stage 3.
-A check mark records evidence for the stated workload. Replay, distribution and outlining each need
-a separate measured reason. None blocks the inference plan's minimal engine.
+the [projection comparisons](#projection-boundaries) in Stage 3. [Stage 4](#warmed-profiles-and-replay)
+covers kernel deployment and replay on a single GPU. A check mark records evidence for the stated workload.
+Distribution and outlining each need a separate measured reason. Neither blocks the inference plan's minimal engine.
 
 ### Stage 0 — locate a bottleneck in an actual decode step
 
@@ -811,8 +1010,7 @@ a separate measured reason. None blocks the inference plan's minimal engine.
 - [x] Trace the ordinary single-rank XLA step and compare the smaller cuTile update. Attribute major
       kernels, measure launch gaps and explicit copies, account for logical traffic and bound the possible
       full-step gain. No qualified graph variant is available for this launcher.
-- [ ] Where counters are available, measure physical traffic and warp stalls. Reassess replay when the
-      [deployment prerequisites](#stage-4--deploy-by-profile-and-qualify-replay-independently) hold.
+- [ ] Where counters are available, measure physical traffic and warp stalls.
 
 **Decision.** Stop expanding the KV update. The [whole-step profile](#cost-of-the-whole-step) identifies
 the next region and its budget. Qualify longer released contexts, packed release workloads and production
@@ -850,7 +1048,7 @@ serving traffic still belong to the inference plan.
 - [x] Sweep rows, head groups, one through four physical splits, live splits, slot counts, tails, shared
       pages, permutations and skew. Check extreme logits, repeated rescaling and BF16 rounding. Compare
       guarded, bounded, sequential, fused, single-split and ordinary XLA with balanced measurements.
-      [Replay](#stage-4--deploy-by-profile-and-qualify-replay-independently) still lacks a qualified launcher.
+      [Stage 4](#warmed-profiles-and-replay) qualifies replay separately on a fixed stateful region.
 - [x] Prove flat assignments with a masked tail beyond the default 10,000-program enumeration budget.
       Share the [block proof](crates/ryft-kernels/src/mappings.rs) between
       [initialization](crates/ryft-kernels/src/initialization.rs) and
@@ -903,42 +1101,46 @@ inter-worker dependencies. Keep the following requirements for reopening this st
       follow-up for physical bandwidth and stalls. Preserve the measurements of rejected candidates.
 - [x] Match the ordinary gate and up reduction on the Spark. Require exact projection bits in the
       isolated tests and exact logits and cache bytes in both execution orders of the Mini step.
+- [x] Match grouped down for standalone, widened and summed results. Measure the incremental cost
+      against direct gate and up with ordinary down. Keep both controls in the step comparison.
 - [x] Apply the stop rule. Keep the decode step as the publication boundary. Qualify this projection
       before extending through residuals, normalization, loop control, whole blocks or more layers.
       Keeping workers alive across steps would require separate admission, backpressure and shutdown rules.
 
 **Decision.** Take the direct gate and up projection forward for profile qualification on one-row
 Mini. Record the ordinary algorithm with the device and software versions, recheck exactness when
-any changes and measure more contexts and routing decisions before enabling it in serving. Keep
-the ordinary down projection. Repeating attention for each projection tile still loses the smaller
+any changes and measure more contexts and routing decisions before enabling it in serving. The
+direct grouped projection passes the numerical checks but adds latency in both orders. Keep the
+ordinary down projection. Repeating attention for each projection tile still loses the smaller
 decomposition's advantage.
 
 ### Stage 4 — deploy by profile and qualify replay independently
 
-- [ ] Publish validated shapes, layouts, numerical policy, hardware, occupancy range, graph mode, scratch
-      limits, startup and measured costs in the
-      [warmed catalog](plan-inference.md#profile-selection-for-serving-and-rollouts).
-      Select only compatible variants and revalidate actual bindings before submission. Logical lengths, page
-      numbers, request identities and prefix contents stay out of compilation keys within a profile. Test
-      transitions, misses, invalidation and fallback without per-token compilation.
-- [ ] Start uncaptured. The [CUDA driver](crates/ryft-cuda/src/drivers.rs) rejects stream capture and the
-      [runtime](crates/ryft-cuda/src/xla/mod.rs) excludes graph references to cached modules. This affects
-      Triton and cuTile. Qualify native Mosaic separately. Compare ordinary XLA replay, segmented replay around
-      unsupported calls and whole-step replay only where the actual path supports them.
-- [ ] For capture, initialize modules and stable workspace beforehand, retain modules and bindings through
-      graph destruction and prohibit eviction, allocation and context-wide synchronization in the captured
-      launch. Verify emitted commands, metadata and address changes, cache mutation, repeated replay, graph
-      eviction, new weights, session teardown and failure. Include graph memory and capture costs.
-- [ ] Introduce changing batch membership, mixed prefill and decode, speculative rollback, shared-prefix
-      churn, cancellation, streaming, dynamic arrivals and policy updates incrementally. Pin each weight
-      generation through completion. Measure starvation, drain time, fairness and delay to publish new weights.
+The [Spark measurements](#warmed-profiles-and-replay) cover a bounded workload on one device.
+The [inference plan](plan-inference.md#profile-selection-for-serving-and-rollouts) owns fleet scheduling,
+client transport, full policy lifecycles and external comparisons.
 
-**Exit.** Meet the [full-checkpoint criteria](plan-inference.md#18-benchmark-and-acceptance-strategy) on the
-same hardware and workload. Separate controlled numerics from quality-constrained comparisons. Report time to
-first token, inter-token gaps, full-step and end-to-end tails, SLO goodput per GPU-second, peak and steady
-memory, GPU idle time and discarded work. For rollouts measure
-[complete groups and useful actions](plan-inference.md#counting-useful-work), including retries and lag.
-An isolated attention speedup cannot establish an engine improvement.
+- [x] Publish verified kernel or region profiles, occupancy ranges, graph modes, scratch, startup and
+      measured costs in a [warmed catalog](crates/ryft-kernels/src/profiles.rs). Select compatible variants
+      by median and then tail latency. Validate the placed bindings before dispatch. Test misses, fallback,
+      invalidation and generation changes without per-token compilation.
+- [x] Start uncaptured. Compare ordinary XLA command buffers, replay around unsupported Triton and cuTile
+      calls, native Mosaic and a [direct CUDA graph](crates/ryft-cuda/src/graphs.rs). The ordinary CUDA
+      launcher still rejects capturing streams. Its cached modules never belong to the graph.
+- [x] Preload private modules and prepare fixed bindings. Verify capture, repeated mutation, new metadata,
+      changed addresses and weights, module eviction, teardown and failure. Check the emitted commands
+      and charge capture, storage and uncovered time. Whole replay applies only to the profiled region.
+- [x] Exercise mixed prefill and decode, changing arrivals and membership, speculative rollback, prefix
+      reuse and turnover, streaming, cancellation, retries and publication. Pin old resources until completion.
+      Count useful and discarded work, separate waiting from service time and check fairness and starvation.
+- [ ] Meet the [full-checkpoint service criteria](plan-inference.md#18-benchmark-and-acceptance-strategy).
+      Compare the same sessions and policy updates on the same hardware, including the external baselines.
+      Measure delivery at the client and acknowledged complete groups and distinct actions at the learner.
+      Include serving allocation, transport, model turnover, grading, retries and drain in the budgets.
+
+**Decision.** Keep selection explicit and retain the ordinary fallback. The kernel tests qualify a path
+for further measurement. A local sink, per-head weight changes and a short single-stream Mini benchmark
+cannot establish service goodput, rollout throughput, model quality or an engine win.
 
 ### Stage 5 — optional distribution and automatic outlining
 

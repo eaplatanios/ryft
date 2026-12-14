@@ -11,13 +11,13 @@ use ryft_core::{Array, ArrayType, DataType, Typed};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_core::{
     ArrayIrType, Broadcast, BroadcastLike, Compare, CompilationTracer, Concatenate, Gather, GatherMode, Iota,
-    ProgramError, Select, Slice, Transpose, Value, ValueProjection,
+    ParameterProjection, ProgramError, Select, Slice, Transpose, Value, ValueProjection,
 };
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_kernels::KernelSchedule;
 use ryft_kernels::{KernelDefinition, KernelTransformError};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_xla::{Array as XlaArray, Session, Value as XlaValue, stage_kernel};
+use ryft_xla::{Array as XlaArray, KernelStagingContext, Session, Value as XlaValue};
 
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::adapters::{TritonResult, check_cutile, check_mosaic, check_triton};
@@ -31,10 +31,10 @@ use super::leases::Pages;
 use super::qualification::{Sample, compare_attention};
 
 /// Row zero finishes page one and continues on page three. Row one uses page two.
-const TABLE: [[u32; 4]; 2] = [[0, 1, 3, 0], [0, 2, 0, 0]];
+pub(super) const TABLE: [[u32; 4]; 2] = [[0, 1, 3, 0], [0, 2, 0, 0]];
 
 /// Each entry specifies the lengths before the call and the rows that receive a new token.
-const STEPS: [([usize; 2], [bool; 2]); 4] = [
+pub(super) const STEPS: [([usize; 2], [bool; 2]); 4] = [
     ([31, 16], [true, true]),
     ([32, 17], [true, true]),
     ([33, 18], [false, true]),
@@ -44,7 +44,7 @@ const STEPS: [([usize; 2], [bool; 2]); 4] = [
 
 /// A checked assignment of logical rows to physical pages for this fixed capacity.
 #[derive(Debug)]
-struct Step {
+pub(super) struct Step {
     /// Page numbers for the two pairs of slots consumed by each query.
     table: [[u32; 4]; 2],
 
@@ -60,7 +60,11 @@ struct Step {
 
 impl Step {
     /// Protects every occupied page against writes by another row. The first page is always read-only.
-    fn new(mut table: [[u32; 4]; 2], mut lengths: [usize; 2], active: [bool; 2]) -> Result<Self, &'static str> {
+    pub(super) fn new(
+        mut table: [[u32; 4]; 2],
+        mut lengths: [usize; 2],
+        active: [bool; 2],
+    ) -> Result<Self, &'static str> {
         let mut rows = [0; 4];
         let mut offsets = [16; 4];
         let mut uses = [0; 4];
@@ -94,7 +98,7 @@ impl Step {
 
     /// Builds the active tokens, including different data for the two rows, and updates a separate host oracle
     /// using logical positions rather than the kernel's physical-page map.
-    fn sample(&self, state: &[Array; 2], iteration: usize) -> Sample {
+    pub(super) fn sample(&self, state: &[Array; 2], iteration: usize) -> Sample {
         let mut queries = vec![bf16::ZERO; 2 * 32 * 128];
         for (head, query) in queries.chunks_mut(128).enumerate() {
             query[0] = bf16::from_f32((head % 4 + 1) as f32);
@@ -145,7 +149,7 @@ impl Step {
     /// Only channel zero contributes to each score. Each active row starts with a complete page of zero keys
     /// and appends strictly negative keys. The first split's maximum stays zero, so its weights are rounded to BF16
     /// relative to zero. The second split here contains at most one token and rescales a unit weight in F32.
-    fn attention(&self, queries: &[bf16], state: &[Vec<bf16>; 2]) -> Array {
+    pub(super) fn attention(&self, queries: &[bf16], state: &[Vec<bf16>; 2]) -> Array {
         let mut output = vec![bf16::ZERO; 2 * 32 * 128];
         for (row, &length) in self.lengths.iter().enumerate() {
             assert!(length == 0 || (16..=33).contains(&length));
@@ -179,7 +183,7 @@ fn pool(elements: &[bf16]) -> Array {
 }
 
 /// Initializes the shared prefix and row zero's partial page. Every unused lane is poisoned.
-fn initial_state() -> [Array; 2] {
+pub(super) fn initial_state() -> [Array; 2] {
     let mut keys = vec![bf16::NAN; 8 * 4 * 16 * 128];
     let mut values = keys.clone();
     for head in 0..8 {
@@ -220,7 +224,7 @@ fn append(
 }
 
 /// Verifies both definitions for the precise physical contract before either is submitted.
-fn definitions() -> (KernelDefinition, KernelDefinition) {
+pub(super) fn definitions() -> (KernelDefinition, KernelDefinition) {
     let cache = ArrayType::new_static(DataType::BF16, [8, 4, 16, 128]);
     let token = ArrayType::new_static(DataType::BF16, [2, 8, 128]);
     let pages = ArrayType::new_static(DataType::U32, [4]);
@@ -239,22 +243,20 @@ fn definitions() -> (KernelDefinition, KernelDefinition) {
 }
 
 /// Reports the first differing byte, including padding and pages unrelated to the append.
-fn check_bytes(actual: &[u8], expected: &Array) {
+pub(super) fn check_bytes(actual: &[u8], expected: &Array) {
     let expected = expected.logical_bytes();
     assert_eq!(actual.len(), expected.len());
     assert_eq!(actual.iter().zip(expected.iter()).position(|(a, b)| a != b), None);
 }
 
-/// The same append and dependent attention expressed entirely with ordinary Ryft operations. Each page selects
-/// the row assigned to it, then only the selected token within that page replaces the previous value.
+/// Each page selects its assigned row and replaces only the selected token within that page.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-fn ordinary(inputs: Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
-    let inputs = inputs
-        .into_iter()
-        .map(ValueProjection::<ArrayType>::into_projected)
-        .collect::<Result<Vec<_>, _>>()?;
-    let [keys, values, key, value, rows, offsets, queries, table, lengths] = inputs.as_slice() else {
-        return Err(ProgramError::InvalidInputCount { expected: 9, actual: inputs.len() });
+pub(super) fn ordinary_append(
+    inputs: &[CompilationTracer<Session>],
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    let inputs = inputs.to_vec().project_parameters::<ArrayType>()?;
+    let [keys, values, key, value, rows, offsets] = inputs.as_slice() else {
+        return Err(ProgramError::InvalidInputCount { expected: 6, actual: inputs.len() });
     };
     let shape = ArrayType::new_static(DataType::U32, [4, 16]);
     let positions = offsets.domain().iota(&shape, 1)?;
@@ -263,12 +265,26 @@ fn ordinary(inputs: Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTr
     let value = value.gather_axis(rows, 0, GatherMode::Clip)?.transpose([1, 0, 2])?;
     let keys = selected.select(&key.broadcast_like(keys, &[0, 1, 3])?, keys)?;
     let values = selected.select(&value.broadcast_like(values, &[0, 1, 3])?, values)?;
+    Ok(vec![keys.into_value(), values.into_value()])
+}
+
+/// The same append and dependent attention expressed entirely with ordinary Ryft operations.
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+pub(super) fn ordinary(
+    inputs: Vec<CompilationTracer<Session>>,
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    if inputs.len() != 9 {
+        return Err(ProgramError::InvalidInputCount { expected: 9, actual: inputs.len() });
+    }
+    let mut result = ordinary_append(&inputs[..6])?;
+    let tail = inputs[6..].to_vec().project_parameters::<ArrayType>()?;
+    let [queries, table, lengths] = &tail[..] else { unreachable!() };
     let mut outputs = Vec::new();
     for row in 0..2 {
         let inputs = vec![
             queries.slice_axis(0, row, row + 1, 1)?.into_value(),
-            keys.clone().into_value(),
-            values.clone().into_value(),
+            result[0].clone(),
+            result[1].clone(),
             table.slice_axis(0, row, row + 1, 1)?.into_value(),
             lengths.slice_axis(0, row, row + 1, 1)?.into_value(),
         ];
@@ -276,12 +292,13 @@ fn ordinary(inputs: Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTr
         outputs.push(ValueProjection::<ArrayType>::into_projected(output)?);
     }
     let output = outputs[0].concatenate_with([&outputs[1]], 0)?;
-    Ok(vec![keys.into_value(), values.into_value(), output.into_value()])
+    result.push(output.into_value());
+    Ok(result)
 }
 
 /// Compares the device addresses before and after a call without retaining a handle that would prevent donation.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-fn address(array: &XlaArray) -> usize {
+pub(super) fn address(array: &XlaArray) -> usize {
     array.block_until_ready().unwrap();
     let [shard] = array.shards() else { panic!("expected a single cache shard") };
     let buffer = shard.buffer().unwrap();
@@ -371,7 +388,7 @@ fn concurrent(name: &str, program: &Program) {
 /// Reports allocator high water marks for the client. These include other programs that used the same device.
 /// Resetting the counters here would affect other sessions sharing this client.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-fn report_memory(name: &str, session: &Session) {
+pub(super) fn report_memory(name: &str, session: &Session) {
     for (device, statistics) in session.device_memory_statistics().unwrap() {
         if let Some(statistics) = statistics {
             eprintln!(
@@ -454,10 +471,10 @@ fn qualify(runner: &DeviceRunner) {
     let kernels = runner
         .compile_inputs("cache_kernels", types, Some(binding), donation, |inputs| {
             let context = inputs[0].context();
-            let mut outputs = stage_kernel(context, &append, &inputs[..6])?;
+            let mut outputs = context.stage_kernel(&append, &inputs[..6])?;
             let decode_inputs =
                 [inputs[6].clone(), outputs[0].clone(), outputs[1].clone(), inputs[7].clone(), inputs[8].clone()];
-            outputs.extend(stage_kernel(context, &decode, &decode_inputs)?);
+            outputs.extend(context.stage_kernel(&decode, &decode_inputs)?);
             Ok(outputs)
         })
         .unwrap();

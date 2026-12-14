@@ -1248,7 +1248,7 @@ mod tests {
         Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Value,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelTarget, stage_kernel};
+    use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelStagingContext, KernelTarget};
 
     use crate::launchers::tests::test_launcher_for_version;
     use crate::tests::{test_artifact, test_fatbin};
@@ -2644,7 +2644,7 @@ mod tests {
         .unwrap();
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                Ok(stage_kernel(inputs[0].context(), &definition, &inputs)?)
+                Ok(inputs[0].context().stage_kernel(&definition, &inputs)?)
             },
             vec![],
             definition.operation().input_types(),

@@ -8,8 +8,8 @@
 //! The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4
 //! runtime and PTX 9.0. These target names are checked against actual device facts rather than silently normalized.
 //!
-//! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier, so that kernels with GPU
-//! extension operations can be staged with [`ryft_xla::stage_kernel`] and compiled through a binding made with
+//! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier. Stage kernels that use GPU
+//! extensions with [`ryft_xla::KernelStagingContext::stage_kernel`] and compile them with a binding created by
 //! [`ryft_xla::KernelCompilerBinding::new_with_extensions`] for that family.
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};

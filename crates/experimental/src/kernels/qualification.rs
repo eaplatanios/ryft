@@ -142,6 +142,9 @@ impl Case {
     }
 }
 
+/// Relative error limit used for both BF16 result checks and qualification of warmed variants.
+pub(super) const BF16_ATTENTION_RELATIVE_TOLERANCE: f32 = 1.0 / 128.0;
+
 /// Applies the same numerical contract to a separate merge, a fused worker and ordinary XLA.
 pub(super) fn compare_attention(name: &str, actual: &[u8], expected: &Array) {
     let actual = Array::from_logical_bytes(expected.r#type().into_owned(), actual).unwrap();
@@ -150,7 +153,8 @@ pub(super) fn compare_attention(name: &str, actual: &[u8], expected: &Array) {
         DataType::BF16 => array.elements::<bf16>().unwrap().into_iter().map(f32::from).collect(),
         other => panic!("unexpected attention result {other:?}"),
     };
-    let tolerance = if expected.r#type().data_type() == DataType::BF16 { 0.0078125 } else { 0.00002 };
+    let tolerance =
+        if expected.r#type().data_type() == DataType::BF16 { BF16_ATTENTION_RELATIVE_TOLERANCE } else { 0.00002 };
     let mut maximum_error = 0.0f32;
     for (index, (value, reference)) in decode(&actual).into_iter().zip(decode(expected)).enumerate() {
         let error = (value - reference).abs();

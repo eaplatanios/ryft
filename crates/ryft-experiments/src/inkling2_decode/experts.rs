@@ -3,13 +3,13 @@
 //! output. It never writes the weights or allocates storage for a gathered matrix.
 
 use ryft_core::{
-    ArrayElement, ArrayType, ConvertElementType, DataType, Memory, ProgramError, Reshape, TypeError, Typed,
+    ArrayElement, ArrayType, ConvertElementType, DataType, Memory, ProgramError, Reshape, Transpose, TypeError, Typed,
     ValueProjection, bf16,
 };
 use ryft_kernels::{KernelDefinition, KernelError};
 use ryft_macros::kernel;
 use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
-use ryft_xla::{ArrayCompilationTracer, stage_kernel};
+use ryft_xla::{ArrayCompilationTracer, KernelStagingContext};
 
 /// Four rows let Mini gate and up issue four consecutive loads per lane with a small register footprint.
 const MINI_ROWS: usize = 4;
@@ -171,14 +171,13 @@ fn stage(
     let definition =
         definition(&input.r#type(), &weights.r#type(), &indices.r#type(), grouped).map_err(ProgramError::custom)?;
     let inputs = [input.value().clone(), weights.value().clone(), indices.value().clone()];
-    let outputs = stage_kernel(input.value().context(), &definition, &inputs)?;
+    let outputs = input.value().context().stage_kernel(&definition, &inputs)?;
     let [output] = <[_; 1]>::try_from(outputs)
         .map_err(|_| ProgramError::MalformedProgram("expected one projection output".to_owned()))?;
-    // The standalone down projection returns BF16. In the decoder the next operation widens it
-    // to F32 for the sum over experts. Keep both conversions visible to XLA so it can remove the
-    // round trip under the same precision policy as the ordinary dot.
     let output: ArrayCompilationTracer = output.into_projected()?;
-    if output.r#type().data_type() == DataType::F32 { output.convert_element_type(DataType::BF16) } else { Ok(output) }
+    // The ordinary grouped dot rounds in [expert, token, row] order. Keep the conversion
+    // before the singleton transpose so XLA can simplify it together with the expert sum.
+    output.convert_element_type(DataType::BF16)?.transpose([1, 0, 2])
 }
 
 /// Match the XLA contraction for each measured Spark profile. Mini gate and up uses cuBLASLt.
@@ -224,9 +223,9 @@ fn project<T: ArrayElement, const ROWS: usize, const DEPTH: usize, const UNROLL:
     #[input(data_type = I32, rank = 1, block = [1], index = [slot])] indices: &Array,
     #[output(
         data_type = T,
-        shape = [1, indices.shape()[0], weights.shape()[1]],
+        shape = [indices.shape()[0], 1, weights.shape()[1]],
         block = [1, 1, ROWS],
-        index = [0, slot, tile],
+        index = [slot, 0, tile],
         boundary = masked,
     )]
     output: &mut Array,
@@ -299,7 +298,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         Array, ArrayIrType, ArrayType, DataType, Device, DeviceMesh, EffectClass, EffectClasses, Layout, LogicalMesh,
-        Memory, TiledLayout, TypeError, Typed, bf16,
+        Memory, TiledLayout, Transpose, TypeError, Typed, bf16,
     };
     use ryft_cuda::kernels::cutile::{Compiler, Options, Target};
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
@@ -466,7 +465,7 @@ mod tests {
             };
             let definition = definition(&input.r#type(), &weights.r#type(), &indices.r#type(), rows > 1).unwrap();
             let actual = definition.interpret(vec![input, weights.clone(), indices.clone()], 10).unwrap();
-            assert_eq!(actual, vec![expected]);
+            assert_eq!(actual, vec![expected.transpose([1, 0, 2]).unwrap()]);
         }
     }
 

@@ -2554,4 +2554,362 @@ pub(crate) mod tests {
         assert!(state.has_capacity(huge_limits, 10));
         assert!(!state.has_capacity(huge_limits, 11));
     }
+
+    #[cfg(feature = "cutile-compiler")]
+    mod graphs {
+        //! Compare ordinary submission, a captured gather followed by an ordinary update, and the full pair.
+        //! The two kernels have distinct grids so a device trace can identify their order even though both
+        //! compiled artifacts use the same entry point name.
+
+        use std::ffi::c_void;
+        use std::time::Instant;
+
+        use pretty_assertions::assert_eq;
+        use ryft_core::{Array, ArrayType, DataType};
+        use ryft_kernels::{KernelDefinition, KernelSchedule};
+        use ryft_macros::kernel;
+
+        use crate::kernels::cutile::tests::fixture_output_for;
+        use crate::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
+        use crate::tests::CLEANUP_ERROR_TEST_LOCK;
+        use crate::{
+            CudaDevicePointer, CudaKernelArgument, CudaKernelGraph, CudaKernelLaunch, CudaKernelLauncher,
+            CudaKernelParameterBinding, CudaVersion, Error,
+        };
+
+        use super::{TestContext, load};
+
+        /// Four rows of 128 integers in each of the weight, intermediate and state buffers.
+        const WORDS: usize = 4 * 128;
+
+        /// Device storage of one fixed-size integer array, owned until every graph that borrows it has retired.
+        struct Buffer<'o, const N: usize> {
+            /// Isolated CUDA context that owns this allocation.
+            context: &'o TestContext,
+
+            /// Device address returned by `cuMemAlloc_v2`.
+            address: u64,
+        }
+
+        impl<'o, const N: usize> Buffer<'o, N> {
+            /// Allocates one array in the fixture's current context.
+            fn new(context: &'o TestContext) -> Self {
+                let mut address = 0;
+                unsafe {
+                    let allocate =
+                        load::<unsafe extern "C" fn(*mut u64, usize) -> i32>(&context.library, c"cuMemAlloc_v2");
+                    assert_eq!(allocate(&mut address, size_of::<[i32; N]>()), 0);
+                }
+                Self { context, address }
+            }
+
+            /// Borrows this allocation for an explicit launch or capture.
+            fn pointer(&self) -> CudaDevicePointer<'_> {
+                unsafe { CudaDevicePointer::from_c_api(self.address as usize as *mut c_void) }.unwrap()
+            }
+
+            /// Writes between completed steps. Wait for any staged copy on the default stream before submitting
+            /// work on the fixture's independent nonblocking stream.
+            fn write(&self, values: &[i32; N]) {
+                unsafe {
+                    let copy = load::<unsafe extern "C" fn(u64, *const c_void, usize) -> i32>(
+                        &self.context.library,
+                        c"cuMemcpyHtoD_v2",
+                    );
+                    assert_eq!(copy(self.address, values.as_ptr().cast(), size_of_val(values)), 0);
+                    let wait =
+                        load::<unsafe extern "C" fn(*mut c_void) -> i32>(&self.context.library, c"cuStreamSynchronize");
+                    assert_eq!(wait(std::ptr::null_mut()), 0);
+                }
+            }
+
+            /// Reads a prefix only after the stream has completed. Distinct short copies bracket trace intervals.
+            fn read(&self, words: usize) -> Vec<i32> {
+                assert!(words <= N);
+                let mut values = vec![0i32; words];
+                unsafe {
+                    let query =
+                        load::<unsafe extern "C" fn(*mut c_void) -> i32>(&self.context.library, c"cuStreamQuery");
+                    assert_eq!(query(self.context.stream), 0);
+                    let copy = load::<unsafe extern "C" fn(*mut c_void, u64, usize) -> i32>(
+                        &self.context.library,
+                        c"cuMemcpyDtoH_v2",
+                    );
+                    assert_eq!(copy(values.as_mut_ptr().cast(), self.address, size_of_val(values.as_slice())), 0);
+                }
+                values
+            }
+        }
+
+        impl<const N: usize> Drop for Buffer<'_, N> {
+            fn drop(&mut self) {
+                // The fixture destroys the context and its allocations on panic, including on a sticky CUDA error.
+                if !std::thread::panicking() {
+                    unsafe {
+                        let free = load::<unsafe extern "C" fn(u64) -> i32>(&self.context.library, c"cuMemFree_v2");
+                        assert_eq!(free(self.address), 0);
+                    }
+                }
+            }
+        }
+
+        impl TestContext {
+            /// Returns device-wide free bytes. Changes also include module loads and unrelated device activity.
+            fn free_bytes(&self) -> usize {
+                let (mut free, mut total) = (0, 0);
+                unsafe {
+                    let info =
+                        load::<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>(&self.library, c"cuMemGetInfo_v2");
+                    assert_eq!(info(&mut free, &mut total), 0);
+                }
+                free
+            }
+
+            /// Uses the compiler's physical argument order, including any scalar descriptors.
+            fn frame<'o>(&'o self, kernel: &CompiledKernel, arrays: &[CudaDevicePointer<'o>]) -> CudaKernelLaunch<'o> {
+                assert_eq!(kernel.parameter_types().len(), arrays.len());
+                let arguments = kernel.arguments().iter().map(|binding| match *binding {
+                    CudaKernelParameterBinding::Array(index) => CudaKernelArgument::from(arrays[index]),
+                    CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::from(value),
+                });
+                CudaKernelLaunch::new(self.stream(), arguments.collect::<Vec<_>>())
+            }
+
+            /// External capture must prevent both replay and destruction without invalidating the graph.
+            fn check_capture_rejection(&self, graph: &mut CudaKernelGraph<'_>) {
+                unsafe {
+                    let begin = load::<unsafe extern "C" fn(*mut c_void, i32) -> i32>(
+                        &self.library,
+                        c"cuStreamBeginCapture_v2",
+                    );
+                    let end = load::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(
+                        &self.library,
+                        c"cuStreamEndCapture",
+                    );
+                    let destroy = load::<unsafe extern "C" fn(*mut c_void) -> i32>(&self.library, c"cuGraphDestroy");
+                    let mut external = std::ptr::null_mut();
+                    assert_eq!(begin(self.stream, 0), 0);
+                    let launch = graph.launch();
+                    let shutdown = graph.shutdown();
+                    // End capture before asserting or dropping any CUDA resources.
+                    assert_eq!(end(self.stream, &mut external), 0);
+                    assert_eq!(destroy(external), 0);
+                    for result in [launch, shutdown] {
+                        assert!(matches!(
+                            result,
+                            Err(Error::Unavailable { message, .. })
+                                if message == "CUDA kernel launches on capturing streams are unsupported",
+                        ));
+                    }
+                }
+            }
+        }
+
+        /// Returns a gather controlled by resident row indices and an in-place update of the running state.
+        fn definitions() -> [KernelDefinition; 2] {
+            #[kernel(crate = "ryft_kernels", grid(i = 4))]
+            fn gather(
+                #[input(data_type = I32, rank = 1, block = [1], index = [i])] rows: &Array,
+                #[input(data_type = I32, rank = 2)] weights: &Array,
+                #[output(data_type = I32, shape = [4, 128], block = [1, 128], index = [i, 0])] output: &mut Array,
+            ) {
+                let row = rows.index(0, 0).load();
+                output.index(0, 0).store(weights.dynamic_index(0, row).load());
+            }
+
+            #[kernel(crate = "ryft_kernels", grid(i = 2))]
+            fn update(
+                #[input(data_type = I32, rank = 2, block = [2, 128], index = [i, 0])] values: &Array,
+                #[inout(data_type = I32, rank = 2, block = [2, 128], index = [i, 0])] state: &mut Array,
+            ) {
+                state.store(state.load() + values.load());
+            }
+
+            let rows = ArrayType::new_static(DataType::I32, [4]);
+            let matrix = ArrayType::new_static(DataType::I32, [4, 128]);
+            [gather::definition(&rows, &matrix).unwrap(), update::definition(&matrix, &matrix).unwrap()]
+        }
+
+        /// Changes row indices and includes two readers of the same row.
+        fn routes(step: usize) -> [i32; 4] {
+            let row = (step % 4) as i32;
+            [row, 3 - row, row, (row + 1) % 4]
+        }
+
+        /// Distinguishes every row, column and weight generation using exactly representable values.
+        fn weights(generation: i32) -> [i32; WORDS] {
+            std::array::from_fn(|index| generation * 1000 + index as i32)
+        }
+
+        /// Computes the reference without using the kernel bodies or a device readback.
+        fn advance(state: &mut [i32; WORDS], weights: &[i32; WORDS], rows: [i32; 4]) {
+            for (index, value) in state.iter_mut().enumerate() {
+                *value += weights[rows[index / 128] as usize * 128 + index % 128];
+            }
+        }
+
+        #[test]
+        fn test_cuda_kernel_graph_workload() {
+            let [gather, update] = definitions();
+            let first = fixture_output_for(&gather.verify().unwrap());
+            let second = fixture_output_for(&update.verify().unwrap());
+            assert_eq!(first.artifact().launch_dimensions().grid(), [4, 1, 1]);
+            assert_eq!(second.artifact().launch_dimensions().grid(), [2, 1, 1]);
+            let weights = weights(1);
+            let matrix = Array::matrix(4, 128, weights.to_vec()).unwrap();
+            let mut state = Array::matrix(4, 128, vec![0i32; WORDS]).unwrap();
+            let mut expected = [0; WORDS];
+            for step in 0..4 {
+                let rows = routes(step);
+                let inputs = vec![Array::vector(rows.to_vec()).unwrap(), matrix.clone()];
+                let values = gather.interpret(inputs, 4).unwrap().remove(0);
+                state = update.interpret(vec![values, state], 2).unwrap().remove(0);
+                advance(&mut expected, &weights, rows);
+                assert_eq!(state.elements::<i32>().unwrap(), expected.to_vec());
+            }
+        }
+
+        #[test]
+        #[ignore = "requires a CUDA device and tileiras"]
+        fn test_cuda_kernel_graph_launch_gpu() {
+            let _guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+            drop(Error::take_cleanup_errors());
+            let context = TestContext::new().expect("CUDA device required for the graph execution test");
+            let target = Target::new(context.capability / 10, context.capability % 10).unwrap();
+            let compiler = Compiler::from_env();
+            let [gather, update] = definitions().map(|definition| {
+                definition
+                    .verify()
+                    .unwrap()
+                    .compile(&compiler, &target, &Options::default(), &KernelSchedule::default())
+                    .unwrap()
+            });
+            let version = CudaVersion::CUDA_12_0;
+            let mut launcher = CudaKernelLauncher::new(version).unwrap();
+            // Resolve the ordinary stream wait once so timed submissions exclude dynamic symbol lookup.
+            let wait =
+                unsafe { load::<unsafe extern "C" fn(*mut c_void) -> i32>(&context.library, c"cuStreamSynchronize") };
+            // Keep both generations live so the allocator cannot recycle any of the original addresses.
+            let rows = [0, 1].map(|_| Buffer::<4>::new(&context));
+            let matrices = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
+            let values = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
+            let states = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
+            let mut previous: Option<CudaKernelGraph<'_>> = None;
+            let mut retired_state = [0; WORDS];
+            println!("replay_mode native replay");
+            for (phase, marker, captured, generation) in
+                [("uncaptured", 257, 0, 0), ("segmented", 258, 1, 0), ("whole", 259, 2, 0), ("replacement", 260, 2, 1)]
+            {
+                let rows = &rows[generation];
+                let matrix = &matrices[generation];
+                let values = &values[generation];
+                let state = &states[generation];
+                let weights = weights(generation as i32 + 1);
+                let mut expected = [0; WORDS];
+                rows.write(&routes(0));
+                matrix.write(&weights);
+                state.write(&expected);
+                let first = context.frame(&gather, &[rows.pointer(), matrix.pointer(), values.pointer()]);
+                let second = context.frame(&update, &[values.pointer(), state.pointer()]);
+                let commands = [(gather.artifact(), &first), (update.artifact(), &second)];
+
+                // The original launcher and the graph must own separate module lifetimes. Warm the ordinary
+                // cache before measuring capture, then clear it between two whole-region replays.
+                for (artifact, _) in commands {
+                    assert_eq!(unsafe { launcher.preload(artifact, context.stream()) }, Ok(()));
+                }
+                println!("replay_begin native {phase} {} 20", marker * size_of::<i32>());
+                assert_eq!(state.read(marker), expected[..marker]);
+                let before = context.free_bytes();
+                let start = Instant::now();
+                // SAFETY: Both frames follow the verified definitions and physical compiler bindings. The
+                // context, stream and four distinct arrays per generation outlive all replays and graph cleanup.
+                let mut graph = (captured > 0)
+                    .then(|| unsafe { CudaKernelGraph::capture(version, &commands[..captured]).unwrap() });
+                let capture_ns = if captured > 0 { start.elapsed().as_nanos() } else { 0 };
+                let after = context.free_bytes();
+                if let Some(graph) = &graph {
+                    assert_eq!(graph.kernel_count(), captured);
+                }
+                if let Some(mut previous) = previous.take() {
+                    assert_eq!(previous.shutdown(), Ok(()));
+                    assert_eq!(previous.shutdown(), Ok(()));
+                    assert!(matches!(
+                        unsafe { previous.launch() },
+                        Err(Error::Unavailable { message, .. }) if message == "CUDA kernel graph has been shut down",
+                    ));
+                }
+
+                // Warm up once, time 16 completed steps with changing metadata, then queue three more steps
+                // without waiting or changing bindings. Exclude host copies and reference work from the timings.
+                let mut samples = Vec::with_capacity(16);
+                for step in 0..20 {
+                    let routes = routes(step.min(16));
+                    if step <= 16 {
+                        rows.write(&routes);
+                    }
+                    let start = Instant::now();
+                    if let Some(graph) = &mut graph {
+                        assert_eq!(unsafe { graph.launch() }, Ok(()));
+                    }
+                    for (artifact, frame) in &commands[captured..] {
+                        assert_eq!(unsafe { launcher.launch(artifact, frame) }, Ok(()));
+                    }
+                    if step <= 16 {
+                        if captured == 2 {
+                            assert_eq!(graph.as_mut().unwrap().synchronize(), Ok(()));
+                        } else {
+                            assert_eq!(unsafe { wait(context.stream) }, 0);
+                        }
+                        if step != 0 {
+                            samples.push(start.elapsed().as_nanos());
+                        }
+                    }
+                    advance(&mut expected, &weights, routes);
+                    if step <= 16 {
+                        assert_eq!(state.read(WORDS), expected.to_vec());
+                    }
+                    if step == 0 && captured == 2 {
+                        assert_eq!(unsafe { launcher.clear() }, Ok(()));
+                    }
+                }
+
+                match phase {
+                    "uncaptured" => assert_eq!(unsafe { wait(context.stream) }, 0),
+                    "segmented" => {
+                        assert_eq!(graph.as_mut().unwrap().shutdown(), Ok(()));
+                        assert_eq!(unsafe { wait(context.stream) }, 0);
+                    }
+                    "whole" => {
+                        assert_eq!(graph.as_mut().unwrap().synchronize(), Ok(()));
+                        retired_state = expected;
+                        previous = graph.take();
+                    }
+                    // Destructor cleanup must drain the outstanding graph launches. The following read checks
+                    // readiness with a stream query before issuing any transfer or synchronization.
+                    "replacement" => {
+                        drop(graph);
+                        assert!(Error::take_cleanup_errors().is_empty());
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(state.read(WORDS), expected.to_vec());
+                assert_eq!(state.read(marker), expected[..marker]);
+                println!("replay_end native {phase}");
+                println!("replay_ns native {phase} {samples:?}");
+                println!(
+                    "native_graph phase={phase} generation={generation} capture_ns={capture_ns} free_before={before} \
+                     free_after={after} binding_bytes={} artifact_bytes={}",
+                    (3 * WORDS + 4) * size_of::<i32>(),
+                    gather.artifact().bytes().len() + update.artifact().bytes().len(),
+                );
+                if let Some(graph) = &mut previous {
+                    context.check_capture_rejection(graph);
+                }
+            }
+            assert!(previous.is_none());
+            assert_eq!(states[0].read(WORDS), retired_state.to_vec());
+            assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+        }
+    }
 }

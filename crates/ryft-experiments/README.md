@@ -98,7 +98,8 @@ For a single row, replace `--compare-projections` in both runs with one of the f
 
 - `--compare-gate-up` runs `ordinary` and `direct_shared`.
 - `--compare-down` also runs `direct_grouped`. Compare its `total_ns` with `direct_shared` to isolate
-  the cost of direct down. Compare it with `ordinary` to measure the combined change.
+  the cost of direct down. The `timing_screen` compares each variant with `ordinary` and therefore
+  measures the combined change for `direct_grouped`.
 
 Both comparisons skip vocabulary preparation. Every F32 logit must match the ordinary step bit for bit,
 including the sign of zero. Inspect `ordinary_comparison.mismatched_logits`, `first_mismatch` and
@@ -110,7 +111,10 @@ series in `variants`. The ordinary step gathers the matrices for the sorted expe
 model's usual contractions. For eligible single rows, [direct_shared](src/inkling2_decode/experts.rs)
 reads the resident BF16 gate and up matrices in the contraction. `direct_grouped` extends this through
 the down projection, where each selected slot has a separate activation vector. Both projections
-accumulate in F32 and store BF16.
+accumulate in F32 and return BF16. For the measured down profiles the kernel returns its F32 sum
+to XLA. As in the ordinary grouped dot, conversion to BF16 precedes the transpose from expert-first
+to token-first order. XLA can then retain the rounding for a standalone result and omit it when
+the decoder sums over experts in F32.
 
 The direct kernels follow the product precision and addition order observed on the Spark. Mini gate
 and up uses 32 interleaved partial sums per row. Mini down rounds each product to BF16 and accumulates
@@ -136,8 +140,9 @@ For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the follo
 assembler and command buffer settings. Each case uses two runtime routes, four warmup pairs and 32
 measured pairs with alternating order. The first test checks both outputs against an exact integer
 contraction. The other two compare BF16 bits against the ordinary projector for cancellation triples
-and dense products on the reduced and Mini shapes. All three check that weights, activations and
-indices remain unchanged.
+and dense products on the reduced and Mini shapes. The down test also compares the F32 bits in
+two more cases, widening the results and summing the widened results over experts. All three tests
+check that weights, activations and indices remain unchanged.
 
 ```sh
 export XLA_FLAGS=--xla_gpu_enable_command_buffer=

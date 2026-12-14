@@ -15,3 +15,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added dynamic reference indices, clipped tile updates and checked tile coordinates with provable bounds.
 - Extended cuTile copies into private scratch to handle read-only windows projected along singleton batch axes.
 - Preserved the failing instruction and its source scopes in cuTile diagnostics when available.
+- Added `CudaKernelGraph` for direct single-stream replay with private modules, fixed bindings, stream completion
+  and explicit teardown. The ordinary launcher and XLA provider continue to reject capturing streams.

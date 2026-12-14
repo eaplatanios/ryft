@@ -315,11 +315,102 @@ inside a complete decoder step. It keeps immutable prefixes for timing and does 
 
 See the [megakernel plan](../../plan-megakernels.md) for the measured envelope, limitations and next experiments.
 
+### Selecting warmed kernels under changing load
+
+The [traffic test](src/kernels/traffic.rs) compares ordinary XLA, two explicit kernels and a catalog that selects
+the kernels for a full batch with stable membership. Use the [GPU switches](#checking-gpu-results) for the
+adapters to test. Run both orders in fresh processes.
+
+```sh
+for order in forward reverse; do
+  RYFT_KERNEL_TRAFFIC=$order XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu \
+    --lib kernels::traffic::test_traffic_on_cuda -- --exact --nocapture --test-threads=1
+done
+```
+
+Each trial replays 39 steps across three sets of weights and two physical rows. One-token prefill chunks
+share a step with decode. The trace includes prefix replacement, masked slots, speculative rejection,
+cancellation, a retry and a paused stream. A separate validation pass checks all cache bytes against a scalar
+reference. The measured pass includes selection, uploads, waits, publication and delivery to a local sink.
+Each `traffic` JSON record reports which calls used the kernels, actual work, local session deadlines, group
+consumption, queueing, fairness, drain times, scratch and allocator readings. The arrivals are step-relative.
+The sink and group consumer stand in for a client and learner.
+
+Run `python3 crates/experimental/tools/megakernel_traffic.py traffic.log` on the combined standard output
+and error of one run. To check the recorded selections against actual CUDA launches, collect a separate trace
+as below with the traffic test and capture disabled. Supply `--trace traffic.sqlite` to the traffic analyzer.
+It verifies the input transfers, weight replacements, output readbacks and explicit kernels of each step.
+The reported uncovered interval includes host stalls. It cannot attribute their cause.
+
+### Batching inputs and replacing pages
+
+The [page test](src/kernels/pages.rs) repeats the same 39 ticks with three storage and submission policies.
+`Direct` uploads seven inputs separately. `Batched` uses one [input batch](../ryft-kernels/src/inputs.rs)
+with the same two kernels and whole-pool results. `Paged` selects active rows on the host, packs four inputs
+through the [kernel binder](src/kernels/page_kernel.rs) and binds independent prefix and tail pairs through
+the [page pool](../ryft-kernels/src/pages.rs). It fuses append and attention per active row. Only the touched
+tails have replacement outputs. This comparison includes both the change in ownership and the kernel fusion.
+
+Use the [GPU switches](#checking-gpu-results) above. Build the release test binary with
+`--features cuda-13,triton,cutile,mosaic-gpu` and set `test_binary` to its path. Run from the repository root.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+for order in forward reverse; do
+  RYFT_KERNEL_PAGES=$order timeout 600 "$test_binary" --exact kernels::pages::test_pages_on_cuda \
+    --nocapture --test-threads=1 > "pages-$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_pages.py "pages-$order.log" --samples "steps-$order.csv"
+done
+
+RYFT_KERNEL_PAGES=forward timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node \
+  --cuda-memory-usage=true --sample=none --cpuctxsw=none --export=sqlite -o pages \
+  "$test_binary" --exact kernels::pages::test_pages_on_cuda --nocapture --test-threads=1 > pages.log 2>&1
+python3 crates/experimental/tools/megakernel_pages.py pages.log --trace pages.sqlite --samples steps.csv
+```
+
+Each policy warms its executables before validation and timing. Validation checks the original pages, every
+published byte and generation, replacement tails, attention results and unchanged addresses on rejected steps.
+Step times include selection, packing, upload, dispatch, waiting, output readback and publication. The wait
+interval includes the two policy changes while earlier calls are outstanding. Use the separate profiled process
+to count explicit transfers and launches. The [analyzer](tools/megakernel_pages.py) checks their order, byte
+sizes and grids and rejects a whole-pool copy on the paged path. Kernel memory accesses are outside those counts.
+
+### Checking graph replay
+
+The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,
+weights and buffer addresses change. Build the test binary with the features above, then run it directly so
+the profiler only sees the test process. Use the matching adapter switch. The ordinary XLA control uses
+`RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for the plain CUDA client. Run each row once with
+`XLA_FLAGS=--xla_gpu_enable_command_buffer=` and again with the specified command types.
+
+| `RYFT_KERNEL_REPLAY` | Command types        | Region                                              |
+|----------------------|----------------------|-----------------------------------------------------|
+| `xla`                | `FUSION`             | Ordinary append, attention and weighting             |
+| `triton`, `cutile`   | `FUSION`             | Ordinary work around one uncaptured attention kernel |
+| `mosaic`             | `FUSION,CUSTOM_CALL` | Native append and attention with ordinary weighting  |
+
+```sh
+export RYFT_KERNEL_REPLAY=mosaic RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1
+export XLA_FLAGS="--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL --xla_gpu_graph_min_graph_size=1"
+timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node --cuda-memory-usage=true \
+  --sample=none --cpuctxsw=none --export=sqlite -o replay \
+  "$test_binary" --exact kernels::replay::test_replay_on_cuda --nocapture --test-threads=1 > replay.log 2>&1
+python3 crates/experimental/tools/megakernel_replay.py replay.log --trace replay.sqlite \
+  --export reduced.sqlite --kernels kernels.csv --api api.csv > phases.csv
+```
+
+Repeat without the profiler to time completion. The [analyzer](tools/megakernel_replay.py) uses readback
+markers and associates CUDA graph launches with actual kernel nodes. Check the `observed` and `order` fields.
+Uppercase letters mean graph nodes and lowercase letters mean ordinary launches. The letters X and R denote XLA
+and explicit Ryft kernels, respectively. Use the same analyzer on the [direct CUDA test](../ryft-cuda/README.md).
+That test owns private modules and fixed bindings. It does not enable capture in either PJRT launcher.
+
 ### Mosaic GPU
 
 After building the CUDA plugin, run the original native cases with
 `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 cargo test -p ryft-experimental --features mosaic-gpu,cuda-13 kernels::gpu`.
-The adapter tests use the generated definition, `stage_kernel` and an explicit Mosaic compiler binding. An
+The adapter tests use the generated definition, `context.stage_kernel` and an explicit Mosaic compiler binding. An
 additional explicit trace exercises asynchronous copies separately from the macro. The handwritten ABI probes
 use `RYFT_PJRT_RUN_MOSAIC_GPU_SEAM_PROBE`.
 

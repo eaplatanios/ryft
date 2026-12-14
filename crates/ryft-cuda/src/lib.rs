@@ -29,6 +29,9 @@
 //!   [`CudaComputeCapability`] of the current device on every [`CudaKernelLauncher::preload`] and
 //!   [`CudaKernelLauncher::launch`], caches loaded modules per context and device, and exposes cumulative
 //!   [`CudaKernelCacheStatistics`]. It never owns external CUDA contexts, streams, or device allocations.
+//! - [`CudaKernelGraph`] records a sequence of commands on one stream. It privately owns the loaded modules,
+//!   source graph and uploaded executable. Device addresses and scalar values are fixed for its lifetime.
+//!   The integration owns the context, stream and device allocations through graph teardown.
 //!
 //! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll` on
 //! 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
@@ -51,6 +54,10 @@
 //! cluster configuration are outside this API. The launcher rejects a capturing stream before cache mutation. Callers
 //! must exclude graph references to launcher-managed modules and exclude stream capture across any context that
 //! requires synchronization during explicit or destructor cleanup.
+//!
+//! For direct CUDA graph replay, use [`CudaKernelGraph::capture`] with a non-capturing stream. It validates
+//! and prepares every launch before it begins its own capture. [`CudaKernelGraph::launch`] submits the sequence
+//! again without touching the launcher cache. The XLA provider uses only the ordinary launcher.
 //!
 //! # Resource Lifetime and Completion
 //!
@@ -102,6 +109,7 @@ mod artifacts;
 mod drivers;
 mod errors;
 mod ffi;
+mod graphs;
 mod launchers;
 mod launches;
 mod versions;
@@ -113,6 +121,7 @@ pub use artifacts::{
     CudaKernelParameterType, CudaScalarType,
 };
 pub use errors::Error;
+pub use graphs::CudaKernelGraph;
 pub use launchers::{CudaKernelCacheLimits, CudaKernelCacheStatistics, CudaKernelLauncher};
 pub use launches::{CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaScalarValue, CudaStream};
 pub use versions::CudaVersion;

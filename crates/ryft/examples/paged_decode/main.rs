@@ -164,8 +164,8 @@ pub(crate) mod cuda {
     use ryft::kernels::KernelSchedule;
     use ryft::pjrt::Value as PjrtValue;
     use ryft::xla::{
-        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session,
-        Type, Value, stage_kernel,
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext, Platform,
+        RuntimeExtensions, Session, Type, Value,
     };
     use ryft::{
         Array, CompilationTracer, Device, DeviceMesh, ExecutableFunction, LogicalMesh, MeshAxis, MeshAxisType,
@@ -233,9 +233,9 @@ pub(crate) mod cuda {
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
                 let context = inputs[0].context();
-                let outputs = stage_kernel(context, &definition, &inputs)?;
+                let outputs = context.stage_kernel(&definition, &inputs)?;
                 match &combine {
-                    Some(combine) => Ok(stage_kernel(context, combine, &outputs)?),
+                    Some(combine) => Ok(context.stage_kernel(combine, &outputs)?),
                     None => Ok(outputs),
                 }
             },
