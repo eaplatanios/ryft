@@ -2,7 +2,7 @@
 //!
 //! A [`Grid`] has an ordered list of logical axes. Each [`GridAxis`] has an extent, an optional name, and a
 //! [`GridExecution`] policy. A grid point has one coordinate per axis. The kernel body runs once per point, and the
-//! block mappings of its parameters turn those coordinates into the windows the program accesses. A compiler adapter
+//! block mappings of its parameters turn those coordinates into the windows the program accesses. A compiler
 //! chooses the physical launch dimensions independently of the logical grid axes.
 //!
 //! # Extents and Names

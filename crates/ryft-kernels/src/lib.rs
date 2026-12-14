@@ -7,11 +7,11 @@
 //! program that runs once per point of a logical grid.
 //!
 //! This crate defines what a kernel means, checks that a kernel is well formed, and interprets kernels on the host.
-//! It compiles nothing itself. Compiler adapters (e.g., `ryft-mosaic`, `ryft-triton`, and cuTile in `ryft-cuda`)
-//! implement [`KernelCompiler`], and execution integrations (e.g., the `kernels` module of `ryft-xla`) embed the
-//! outputs of those adapters into executable programs. Using this crate therefore requires no XLA, CUDA, PJRT, or
-//! Python installation. Adapter APIs and extensions specific to a target remain experimental, and this documentation
-//! promises neither a stable upstream Application Binary Interface (ABI) nor that every kernel lowers on every target.
+//! It compiles nothing itself. Compilers (e.g., `ryft-mosaic`, `ryft-triton`, and cuTile in `ryft-cuda`) implement
+//! [`KernelCompiler`], and execution integrations (e.g., the `kernels` module of `ryft-xla`) embed the outputs of those
+//! compilers into executable programs. Using this crate therefore requires no XLA, CUDA, PJRT, or Python installation.
+//! Compiler APIs and extensions specific to a target remain experimental, and this documentation promises neither a
+//! stable upstream Application Binary Interface (ABI) nor that every kernel lowers on every target.
 //!
 //! # Kernels
 //!
@@ -76,10 +76,10 @@
 //! It interprets concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
 //! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
-//! tracers in `ryft-xla`, where the compilation options of the XLA session select the compiler adapter that compiles
-//! the kernel). Use [`KernelCallContext::call_projected_kernel`] to stage a zero-input kernel in an explicit context.
-//! The `definition` function takes the logical types of the inputs, checks them against the input annotations and
-//! the `requires` constraint, and returns the inspectable [`KernelDefinition`] that the body traces into.
+//! tracers in `ryft-xla`, where the compilation options of the XLA session select the kernel compiler). Use
+//! [`KernelCallContext::call_projected_kernel`] to stage a zero-input kernel in an explicit context. The `definition`
+//! function takes the logical types of the inputs, checks them against the input annotations and the `requires`
+//! constraint, and returns the inspectable [`KernelDefinition`] that the body traces into.
 //!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
@@ -152,7 +152,7 @@
 //! take explicit masks. Allocate local storage with `scratch` or `scratch_aligned`. To copy between views, write
 //! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region
 //! before accessing the destination or modifying the source. The [initialization analysis](initialization) tracks
-//! the selected storage through aliases. An adapter can impose further restrictions on copies.
+//! the selected storage through aliases. A compiler can impose further restrictions on copies.
 //!
 //! `left.dot(right)` uses [`Dot`](ryft_core::Dot) with
 //! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). It contracts axis 1 of `left` with axis 0
@@ -231,9 +231,11 @@
 //!
 //! Both [schedules](KernelSchedule) allow up to 4,096 bytes of scratch and request different pipeline stage counts.
 //! Pass either to [`VerifiedKernel::compile`] for the same definition. A compiler can require shared memory even
-//! without an explicit `scratch` allocation. Changing the schedule leaves the semantic key unchanged. The adapter's
-//! [configuration key](KernelCompiler::configuration_key) captures the choices it honors. Changing `WIDTH` above
-//! changes the grid and the semantic key.
+//! without an explicit `scratch` allocation. Changing the schedule leaves the semantic key unchanged. The compiler's
+//! [configuration key](KernelCompiler::configuration_key) identifies the configuration for artifact reuse.
+//! For this addition, Mosaic GPU ignores the stage count and returns the same
+//! [code generation key](KernelCompiler::code_generation_key) for both schedules.
+//! Changing `WIDTH` above changes the grid and the semantic key.
 //!
 //! ## Declaring a Grid
 //!
@@ -411,10 +413,10 @@
 //! can stay local to one program. It must still check target support, alignment and the scratch budget.
 //! Include [`PRIVATE_SCRATCH_SHA256`] in the compiler's configuration key when relying on this analysis.
 //!
-//! A [`KernelExtension`] adds target-specific operations whose semantics an adapter owns. Select a
-//! family `E` with `#[kernel(extension = E)]` to generate only the definition module. A helper can then bind a
-//! [`KernelOperation::Extension`] in the trace. Verify the resulting `KernelDefinition<E>` and compile it with
-//! a compatible adapter. For `ryft-xla`, use [`KernelCallContext::call_kernel`] and select the adapter with
+//! A [`KernelExtension`] adds target-specific operations whose semantics a compiler owns.
+//! Select a family `E` with `#[kernel(extension = E)]` to generate only the definition module. A helper can then
+//! bind a [`KernelOperation::Extension`] in the trace. Verify the resulting `KernelDefinition<E>` and compile it
+//! with a compatible compiler. For `ryft-xla`, use [`KernelCallContext::call_kernel`] and select the compiler with
 //! `KernelCompilerBinding::new_with_extensions`. The ordinary [`KernelCall`] interface uses the portable family.
 //! Asynchronous producers, commits, and waits declare a [`KernelExtensionCompletionProtocol`] in their
 //! [`KernelExtensionMemorySemantics`]. For example, `ryft_mosaic::kernels::gpu::tmem_matmul` allocates tensor memory,
@@ -506,7 +508,7 @@ pub use calls::{
     KernelParameter, KernelTracer,
 };
 pub use compilation::{
-    KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelInstructionLocation, KernelSchedule,
+    KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelInstructionLocation, KernelSchedule,
     KernelSetting, PRIVATE_SCRATCH_SHA256, VerifiedKernel,
 };
 pub use families::{KernelFamily, KernelFamilyError};

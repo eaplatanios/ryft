@@ -1103,7 +1103,7 @@ pub const ASYNC_COPY_OPERATION_NAME: &str = "async_copy";
 ///
 /// Until that wait, the source may be read but not changed, and the destination may not be accessed. The destination
 /// becomes initialized only after the wait. Qualification rejects overlapping source and destination selections,
-/// conflicting pending copies, escaped tokens, and exits with outstanding copies. Target adapters decide which memory
+/// conflicting pending copies, escaped tokens, and exits with outstanding copies. Target compilers decide which memory
 /// placements support asynchronous transfer, and the reference interpreter preserves these ordering rules.
 ///
 /// This operation must run inside a kernel call, which tracks pending copies and their reference reservations.

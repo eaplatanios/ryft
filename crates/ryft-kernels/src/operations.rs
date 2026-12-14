@@ -12,7 +12,7 @@
 //!
 //! # Extensions
 //!
-//! Adapters supply one typed extension family for their target-specific operations by implementing [`KernelExtension`].
+//! Compilers supply a typed family of target-specific operations by implementing [`KernelExtension`].
 //! Its [`KernelExtensionMemorySemantics`] classification specifies when the reference accesses of an extension
 //! operation complete, and its semantic key identifies the operation exactly. [`NoKernelExtension`] makes the extension
 //! branch uninhabited for portable kernels, and [`KernelOperation::map_extension`] converts only the extension payload
@@ -91,7 +91,7 @@ pub enum KernelExtensionMemorySemantics {
     },
 
     /// Observes a pending completion token of the declared protocol. The token and its writes remain pending until
-    /// the wait. The adapter enforces hardware group counts and any additional commit ordering.
+    /// the wait. The compiler enforces hardware group counts and any additional commit ordering.
     Commit {
         /// Index of the input that holds the observed completion reference.
         completion_input_index: usize,
@@ -122,7 +122,7 @@ pub enum KernelExtensionMemorySemantics {
 /// requirement. The verifier and the host interpreter both enforce this agreement. A protocol created with
 /// [`with_required_commit`](Self::with_required_commit) requires exactly one commit before the wait.
 ///
-/// Use a name scoped to the adapter (e.g., `mosaic_gpu.tmem`) for its own protocol. Selecting [`Default`] explicitly
+/// Use a name scoped to the compiler (e.g., `mosaic_gpu.tmem`) for its own protocol. Selecting [`Default`] explicitly
 /// opts into the shared `extension` protocol, which allows any number of commits before a wait, including zero.
 /// Portable [`AsyncCopyOperation`] tokens can only be consumed by the portable [`WaitOperation`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -149,7 +149,7 @@ impl KernelExtensionCompletionProtocol {
     /// Returns the name of this protocol, which is what identifies it. An asynchronous operation tags the completion
     /// token that it returns with its protocol, and a commit or a wait only accepts a token whose protocol has the same
     /// name as its own (and the same commit requirement). The name is therefore what stops the commits and waits of one
-    /// adapter from completing the tokens of another, which is why it starts with the namespace of the adapter that
+    /// compiler from completing the tokens of another, which is why it starts with the namespace of the compiler that
     /// owns the protocol (e.g., `mosaic_gpu.tmem`). It is also the text that this protocol is displayed as.
     pub const fn name(&self) -> &'static str {
         self.name
@@ -176,12 +176,11 @@ impl Display for KernelExtensionCompletionProtocol {
 }
 
 /// Family of extra operations that a kernel body may use in addition to the portable ones. Every target shares the
-/// portable operations of [`KernelOperation`]. An adapter (i.e., the code that compiles kernels for one specific
-/// target) implements this trait when its target has instructions that the portable operations cannot express, such
-/// as the tensor memory and tensor core instructions of recent NVIDIA GPUs. The implementing type is typically an enum
-/// with one variant per such instruction, and a kernel body uses its operations through [`KernelOperation::Extension`].
-/// A kernel that only uses portable operations needs no implementation, because [`NoKernelExtension`], which has no
-/// operations at all, is the default extension.
+/// portable operations of [`KernelOperation`]. A compiler can supply an extension family for instructions that the
+/// portable operations cannot express, such as the tensor memory and tensor core instructions of recent NVIDIA GPUs.
+/// The implementing type is typically an enum with one variant per instruction. A kernel body uses these operations
+/// through [`KernelOperation::Extension`]. A kernel that only uses portable operations needs no implementation,
+/// because [`NoKernelExtension`], which has no operations at all, is the default extension.
 ///
 /// This crate verifies, interprets, and identifies kernels without knowing anything about the target, so an
 /// implementation has to describe each of its operations to it:
@@ -365,7 +364,7 @@ impl<V: Value<Type = ArrayType>> KernelReferenceOperation for ArrayIrOperation<V
     }
 }
 
-/// Kernel body operation with a canonical portable family and an extension family that an adapter owns.
+/// Kernel body operation with a canonical portable family and an extension family that a compiler owns.
 ///
 /// All variants use [`ArrayIrType`] and retain their payload's effects, reference identities, region contracts, and
 /// diagnostics. The extension has no implicit conversion into portable operations and no fallback interpretation.
@@ -441,7 +440,7 @@ impl KernelOperation<NoKernelExtension> {
 }
 
 impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
-    /// Converts only the extension payload that the adapter owns, preserving every canonical portable and kernel
+    /// Converts only the extension payload that the compiler owns, preserving every canonical portable and kernel
     /// operation unchanged. The conversion can reject an extension family unavailable to the destination execution
     /// integration.
     ///
@@ -905,7 +904,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Models adapter operations with different interpretation, replay, and memory contracts. Variants without
+    /// Models compiler operations with different interpretation, replay, and memory contracts. Variants without
     /// a semantic key or memory contract report the corresponding [`KernelExtension`] default error.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub(crate) enum TestExtension {
@@ -1586,7 +1585,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_kernel_extension_completion_protocol_display() {
-        // The displayed name identifies the adapter even when the commit requirement changes.
+        // The displayed name identifies the compiler even when the commit requirement changes.
         let protocol = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem");
         assert_eq!(protocol.to_string(), "mosaic_gpu.tmem");
         assert_eq!(protocol.with_required_commit().to_string(), "mosaic_gpu.tmem");

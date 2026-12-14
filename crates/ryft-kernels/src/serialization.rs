@@ -102,7 +102,7 @@ pub const KERNEL_SOURCE_VERSION: u32 = 1;
 /// Version of the encoding of kernel semantic keys, which [`KernelDefinition::semantic_key`] writes in its header and
 /// in its JSON key envelope. The version stays at 1 until the first release of `ryft-kernels`, and unreleased encoding
 /// changes reuse it. After that release, every incompatible change to the encoded semantics increments it. This
-/// version is independent of [`KERNEL_SOURCE_VERSION`] and of adapter artifact and executable persistence versions.
+/// version is independent of [`KERNEL_SOURCE_VERSION`] and of compiler artifact and executable persistence versions.
 pub const KERNEL_KEY_VERSION: u32 = 1;
 
 /// Versioned wire representation of one [`KernelDefinition`]. [`KernelDefinition::to_source`] produces a source.
@@ -198,7 +198,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// by their defaults. Mesh axis names remain significant.
     ///
     /// The key preserves dimension constants in mappings, the exact logical bytes of array literals in body atoms
-    /// and operation payloads, and the IEEE bits of floating-point metadata. Adapter options, schedules, and
+    /// and operation payloads, and the IEEE bits of floating-point metadata. Compiler options, schedules, and
     /// invocation values are external to the definition.
     ///
     /// This one-way encoding ignores transport budgets. Nested kernel calls, calls without a device mesh, custom

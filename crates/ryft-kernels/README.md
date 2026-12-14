@@ -14,7 +14,7 @@
 
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
 that the kernel writes every output element and that parallel blocks can run without data races. You can run the same
-kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler adapter][compiler]
+kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler][compiler]
 such as cuTile, Mosaic GPU or Triton.
 
 ## Example
@@ -24,7 +24,7 @@ step. It squares the samples in blocks of two, called _tiles_. With five samples
 
 The only dependency is [`ryft`][ryft]. Set `default-features = false` in its Cargo dependency entry to run the example
 without XLA or a GPU. The host examples below use the same dependency. Examples that compile kernels name the additional
-adapter or feature they need.
+compiler or feature they need.
 
 ```rust
 use ryft::{Array, kernel};
@@ -76,13 +76,13 @@ assert!(!compiled.module().is_empty());
 
 The macro generates `square_samples::definition` in a module named after your kernel. It needs only the input type,
 a vector of five 32-bit floats. You can change the five values without changing the compiled kernel. You choose the
-compiler, target, options and schedule. Ryft's `verify` checks the definition, then `compile` asks the adapter whether
-it supports the operations and target. The default schedule leaves choices such as buffering to the adapter.
+compiler, target, options and schedule. Ryft's `verify` checks the definition, then `compile` asks the compiler whether
+it supports the operations and target. The default schedule leaves choices such as buffering to the compiler.
 
 Here, `Target::new(12, 1)?` selects NVIDIA compute capability 12.1. Mosaic GPU produces a binary MLIR module for the
 native compiler. The assertion checks that the module contains data. The GPU hasn't run the kernel yet.
 
-To compile for the same target with another adapter, keep the kernel, verification and `verified.compile` call.
+To compile for the same target with another compiler, keep the kernel, verification and `verified.compile` call.
 Change the module in the last `use` statement and the values of `compiler` and `target` as shown below.
 
 | Replace                                   | cuTile                        | Triton                                 |
@@ -96,7 +96,7 @@ Change the module in the last `use` statement and the values of `compiler` and `
 - **Triton** requires `ryft-triton` and a native archive with the CUDA compiler. On Linux, enable `cuda-13` on `ryft`
   to select one for this target.
 
-Both adapters return a GPU artifact through `compiled.artifact()`. Replace the Mosaic assertion with
+Both compilers return a GPU artifact through `compiled.artifact()`. Replace the Mosaic assertion with
 `assert_eq!(compiled.parameter_types().len(), 2);` to check that the kernel takes one input and one output buffer.
 The [cuTile example][cutile-example] shows how to launch a compiled kernel and compare its output with the reference
 result.
@@ -558,14 +558,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Mosaic GPU reported 3,104 bytes of shared memory for each schedule even though the kernel declares no scratch.
 The 4,096-byte budget permits both compilations. A budget of zero rejects them. The two schedules keep the kernel
-semantic key and produce different Mosaic GPU configuration keys. If you change `WIDTH` from 256 to 128, the grid
-grows from four programs to eight, changing the semantic key.
+semantic key. If you change `WIDTH` from 256 to 128, the grid grows from four programs to eight, changing that key.
 
-Use `KernelCompiler::report` with the verified body, target, options and schedule to inspect the adapter's choices.
-In this example, neither stage count affects the addition because Mosaic GPU uses pipeline stages for WGMMA.
-Both choices have the same `effective_configuration_key` for tuning. To require a particular hint, call
-`report.require_applied("pipeline_stages")?` before accepting the candidate. This check rejects both schedules
-for the addition. Check `KernelCompiler::admit` separately for target support and resource limits.
+The compiler provides two keys for different decisions:
+
+- `KernelCompiler::configuration_key` identifies the compiler, target, options and schedule. The two stage counts
+  give different keys. After admission, use this key together with the kernel's semantic key and the runtime's ABI
+  and plugin requirements to check whether you can reuse a compiled artifact.
+- `KernelCompiler::code_generation_key` also takes the verified kernel. Mosaic GPU uses pipeline stages for WGMMA,
+  so neither stage count affects this addition. Both schedules give the same key and a tuner can measure just one.
+  Compilers that cannot prove two choices equivalent return the full configuration key by default.
+
+Call `KernelCompiler::report` to inspect the settings in a `KernelCompilerReport`. If the stage count is mandatory,
+call `report.require_applied("pipeline_stages")?` before accepting a candidate. This check rejects both schedules
+for the addition. Call `KernelCompiler::admit` separately to check target support and resource limits.
 
 Pipeline stages and buffering depth both take a `NonZeroUsize`. On Mosaic GPU, `with_buffering_depth` limits the number
 of outstanding `cp.async` groups per thread to a value from 1 to 8. The default is one. This limit has no effect on
@@ -596,7 +602,7 @@ a [`ryft::kernels::KernelDefinition`][calls] you can inspect without running the
                                   │
                  ┌────────────────┴────────────────┐
                  ▼                                 ▼
-         Host Interpreter              `KernelCompiler` Adapter
+         Host Interpreter                  `KernelCompiler`
                  │                                 │
                  ▼                                 ▼
            Result Arrays             Device Code or Compiler Input
@@ -742,7 +748,7 @@ for i in 0..matrix.shape()[0] {
 Use `(i, row)` to access the static row index in a pipeline. Supply a read-only input or a static view of one.
 Every copy needs a fully valid tile. For a padded window, select the valid prefix and read the tail separately with
 `load_or`. The [explicit tracing API][authoring] offers the same operation as `KernelContextExtension::tile_pipeline`.
-Both forms issue and wait in the current program and region. An adapter may serialize these operations, so measure
+Both forms issue and wait in the current program and region. A compiler may serialize these operations, so measure
 the effect of buffering on the intended device.
 
 ### Carrying State Across Tile Windows
@@ -768,7 +774,7 @@ buffer is available again when the window repeats. Use a masked load for a parti
 consists of complete tiles.
 
 Both settings take positive static integers. The `stages` argument controls how many scratch buffers rotate within each
-window, capped at its row count. It defaults to two and also works without `window`. The adapter's `buffering_depth`
+window, capped at its row count. It defaults to two and also works without `window`. The compiler's `buffering_depth`
 setting independently limits how many copy groups the device can leave outstanding. The corresponding tracing methods
 are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled form,
 `KernelContextExtension::tile_pipeline_with_stages`.
@@ -797,10 +803,10 @@ are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled for
   writes columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched
   and cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
-- To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. Replace
-  `E` with the adapter's operation type, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your kernel
+- To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace
+  `E` with the compiler's operation type, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your kernel
   `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile it
-  with a compatible adapter. For XLA, use `context.call_kernel` with
+  with a compatible compiler. For XLA, use `context.call_kernel` with
   [`KernelCompilerBinding::new_with_extensions`][xla-staging].
   The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
   nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
@@ -811,14 +817,14 @@ are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled for
 
 ### Diagnosing a Compiler Rejection
 
-If verification passes but an adapter rejects an operation, inspect [`KernelCompilationError::Unsupported`][compiler].
-It names the adapter, operation, requested behavior and missing capability. When `location` is present,
+If verification passes but a compiler rejects an operation, inspect [`KernelCompilationError::Unsupported`][compiler].
+It names the compiler, operation, requested behavior and missing capability. When `location` is present,
 `location.instruction()` identifies the failing instruction even if the same operation occurs several times.
 `location.provenance()` gives the recorded source locations, including enclosing helper calls. Locations can be
 unknown and never change the kernel's semantic key. A target or schedule rejection can have no instruction at all.
-Inspect the error's source for the original adapter diagnostic when available.
+Inspect the error's source for the original compiler diagnostic when available.
 
-A missing native compiler is a separate `Unavailable` error. An adapter can verify its intermediate representation on
+A missing native compiler is a separate `Unavailable` error. A compiler can verify its intermediate representation on
 a host with no device compiler. To check an end-to-end result, compare the device outputs with the interpreter or an
 independent calculation after the launch completes.
 

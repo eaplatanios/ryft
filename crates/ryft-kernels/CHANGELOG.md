@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added `KernelAdapterReport` and `KernelSetting` to inspect adapter decisions and require individual settings.
-  `KernelCompiler::effective_configuration_key` identifies equivalent choices for the same admitted body.
+- Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.
+- Added `KernelCompiler::code_generation_key` to identify equivalent choices when tuning the same verified kernel.
+  `KernelCompiler::configuration_key` still identifies the full configuration for artifact compatibility checks.
 - Added `KernelFamily` to check the placed signature, allowed updates and per-output agreement of a kernel or region
   against a versioned reference computation.
 - Added `KernelContextExtension::tile_pipeline` to stage bounded sequences of tile copies, waits and consumers in

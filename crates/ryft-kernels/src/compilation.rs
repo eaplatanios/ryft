@@ -1,46 +1,46 @@
-//! Verifies kernel definitions and defines how compiler adapters admit and compile them.
+//! Verifies kernel definitions and defines how compilers admit and compile them.
 //!
-//! A compiler adapter (e.g., for Mosaic, Triton, or cuTile) implements [`KernelCompiler`] and owns its target, options,
+//! A kernel compiler (e.g., Mosaic GPU, Triton, or cuTile) implements [`KernelCompiler`] and owns its target, options,
 //! errors, and output representations. Execution integrations load the resulting artifacts and manage executables and
 //! caches through their compilation domains.
 //!
 //! # Verification
 //!
-//! An adapter compiles only a [`VerifiedKernel`]. [`KernelDefinition::verify`] calls
+//! A compiler compiles only a [`VerifiedKernel`]. [`KernelDefinition::verify`] calls
 //! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to check reference accesses, definite
 //! initialization, window bounds, full output coverage and races between grid points. The returned [`VerifiedKernel`]
-//! borrows its definition immutably. Its body and call metadata cannot change while an adapter holds it, and a
+//! borrows its definition immutably. Its body and call metadata cannot change while a compiler holds it, and a
 //! semantic rewrite requires a new definition and verification. Support for a kernel on a particular compiler,
 //! target or device remains a separate check.
 //!
-//! # Adapter Contract
+//! # Compiler Contract
 //!
 //! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target
-//! compatibility, the compiler installation, and the options and schedule. Each adapter converts its errors into
+//! compatibility, the compiler installation, and the options and schedule. Each compiler converts its errors into
 //! [`KernelCompilationError`]. For unsupported operations, [`KernelCompilationError::unsupported`] records which
-//! compiler or target capability the operation requires. An adapter rejecting a specific instruction should include
+//! compiler or target capability the operation requires. A compiler rejecting a specific instruction should include
 //! its [location](KernelInstructionLocation) and underlying cause in [`KernelCompilationError::Unsupported`]. Preserve
 //! the innermost failing instruction when unwinding through control flow, since its enclosing operation and other
 //! instructions with the same name may have different source locations.
 //!
 //! Execution integrations combine [`KernelDefinition::semantic_key`] with [`KernelCompiler::configuration_key`] and
-//! their own execution requirements to identify reusable artifacts. An adapter can include the digest computed by
+//! their own execution requirements to identify reusable artifacts. A compiler can include the digest computed by
 //! [`sources_sha256!`] in its configuration key to invalidate cached artifacts when its lowering changes.
 //!
 //! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::compile`], which checks admission as part of compilation.
-//! This lets an adapter reuse the plan it builds during admission. Callers that bypass the cache can compile directly
+//! This lets a compiler reuse the plan it builds during admission. Callers that bypass the cache can compile directly
 //! without a separate admission check. Compilation never falls back to another compiler implicitly.
 //!
 //! # Schedules
 //!
 //! A [`KernelSchedule`] carries optional hints (i.e., pipeline stages, buffering depth, and a scratch budget) that may
-//! influence performance and resource use but never kernel results. An adapter may ignore a performance hint or reject
+//! influence performance and resource use but never kernel results. A compiler may ignore a performance hint or reject
 //! an unavailable resource budget. A schedule cannot change execution agent membership, synchronization, atomics, or
 //! numerical precision, which remain semantic operations of the body, and schedules take no part in the semantic key.
 //!
 //! Inspect [`KernelCompiler::report`] before selecting a candidate. For example, a kernel requiring native copy groups
 //! can check `report.require_applied("buffering_depth")?` after requesting a depth. The effective schedule records what
-//! the adapter uses. It does not measure how many transfers the hardware executes concurrently.
+//! the compiler uses. It does not measure how many transfers the hardware executes concurrently.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -65,7 +65,7 @@ use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
 /// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::private_scratch`], the
-/// [block mapping proofs](crate::BlockMapping) and their memory, reference and initialization contracts. Adapters
+/// [block mapping proofs](crate::BlockMapping) and their memory, reference and initialization contracts. Compilers
 /// relying on these analyses should include this digest in their [configuration key](KernelCompiler::configuration_key)
 /// alongside their own lowering revision.
 pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
@@ -79,7 +79,7 @@ pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
 /// Compiler admission and invocation failures, distinct from invalid core semantics. Rejections distinguish unsupported
 /// semantic contracts in [`Self::Unsupported`], missing compiler installations in [`Self::Unavailable`], version or
 /// calling convention mismatches in [`Self::Incompatible`], and concrete tool, lowering, or artifact failures in
-/// [`Self::Compiler`], which transparently preserves the adapter's own error and source chain.
+/// [`Self::Compiler`], which transparently preserves the compiler's own error and source chain.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelCompilationError<E: std::error::Error> {
     #[error(
@@ -107,11 +107,11 @@ pub enum KernelCompilationError<E: std::error::Error> {
 }
 
 impl<E: std::error::Error> KernelCompilationError<E> {
-    /// Constructs a [`Self::Unsupported`] error for an operation whose contract the adapter cannot implement.
+    /// Constructs a [`Self::Unsupported`] error for an operation whose contract the compiler cannot implement.
     ///
     /// # Parameters
     ///
-    ///   - `owner`: Name of the compiler adapter reporting the failure.
+    ///   - `owner`: Name of the compiler reporting the failure.
     ///   - `operation`: Canonical name of the operation requiring the capability.
     ///   - `requested`: Exact behavior requested by the kernel.
     ///   - `capability`: Compiler or target capability needed to implement that behavior.
@@ -175,10 +175,10 @@ impl Display for KernelInstructionLocation {
     }
 }
 
-/// Optional compilation hints that preserve kernel results. Absence leaves the choice to the adapter. These hints
+/// Optional compilation hints that preserve kernel results. Absence leaves the choice to the compiler. These hints
 /// never define execution agent membership, synchronization, atomics, or numerical precision. Those remain semantic
-/// operations and cannot be erased with a schedule. Adapters may ignore a performance hint or reject an unavailable
-/// resource budget, but must not change kernel results. Layouts specific to a target belong to adapter options.
+/// operations and cannot be erased with a schedule. Compilers may ignore a performance hint or reject an unavailable
+/// resource budget, but must not change kernel results. Layouts specific to a target belong to compiler options.
 /// Portable [`Layout`](ryft_core::Layout) and [`Memory`](ryft_core::Memory) constraints use the existing
 /// [`ArrayType`](ryft_core::ArrayType) metadata, including scratch types, so no parallel placement or layout
 /// descriptor is introduced. Those type constraints retain their ordinary meaning when hints are erased.
@@ -191,12 +191,12 @@ pub struct KernelSchedule {
     /// Requested number of reusable buffers within a pipeline.
     buffering_depth: Option<NonZeroUsize>,
 
-    /// Maximum scratch bytes available to the adapter, with zero explicitly forbidding scratch.
+    /// Maximum scratch bytes available to the compiler, with zero explicitly forbidding scratch.
     maximum_scratch_bytes: Option<usize>,
 }
 
 impl KernelSchedule {
-    /// Creates an empty schedule that leaves pipeline stages, buffering depth, and scratch budget to the adapter.
+    /// Creates an empty schedule that leaves pipeline stages, buffering depth, and scratch budget to the compiler.
     pub const fn new() -> Self {
         Self { pipeline_stages: None, buffering_depth: None, maximum_scratch_bytes: None }
     }
@@ -206,7 +206,7 @@ impl KernelSchedule {
         Self { pipeline_stages: Some(stages), ..self }
     }
 
-    /// Returns this schedule without an explicit pipeline stage count, leaving the choice to the adapter.
+    /// Returns this schedule without an explicit pipeline stage count, leaving the choice to the compiler.
     pub const fn without_pipeline_stages(self) -> Self {
         Self { pipeline_stages: None, ..self }
     }
@@ -216,17 +216,17 @@ impl KernelSchedule {
         Self { buffering_depth: Some(depth), ..self }
     }
 
-    /// Returns this schedule without an explicit buffering depth, leaving the choice to the adapter.
+    /// Returns this schedule without an explicit buffering depth, leaving the choice to the compiler.
     pub const fn without_buffering_depth(self) -> Self {
         Self { buffering_depth: None, ..self }
     }
 
-    /// Limits adapter scratch allocation. A budget of zero is valid and forbids scratch allocation.
+    /// Limits compiler scratch allocation. A budget of zero is valid and forbids scratch allocation.
     pub const fn with_maximum_scratch_bytes(self, bytes: usize) -> Self {
         Self { maximum_scratch_bytes: Some(bytes), ..self }
     }
 
-    /// Returns this schedule without an explicit scratch budget, leaving the choice to the adapter.
+    /// Returns this schedule without an explicit scratch budget, leaving the choice to the compiler.
     pub const fn without_maximum_scratch_bytes(self) -> Self {
         Self { maximum_scratch_bytes: None, ..self }
     }
@@ -247,11 +247,11 @@ impl KernelSchedule {
     }
 }
 
-/// How an adapter handles one requested setting, conditional on successful [admission](KernelCompiler::admit).
+/// How a compiler handles one requested setting, conditional on successful [admission](KernelCompiler::admit).
 /// Values describe compiler choices. They do not certify a particular machine instruction or measured overlap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KernelSetting {
-    /// Uses the specified value, including an adapter default if the caller omitted it.
+    /// Uses the specified value, including a compiler default if the caller omitted it.
     Applied(String),
 
     /// The request has no effect on this body or target.
@@ -262,11 +262,11 @@ pub enum KernelSetting {
         /// Requested operation or value.
         requested: String,
 
-        /// Implementation selected by the adapter.
+        /// Implementation selected by the compiler.
         effective: String,
     },
 
-    /// The adapter cannot satisfy this requirement.
+    /// The compiler cannot satisfy this requirement.
     Rejected {
         /// Requested operation or value.
         requested: String,
@@ -275,29 +275,29 @@ pub enum KernelSetting {
         reason: String,
     },
 
-    /// The adapter does not report how it handles this request.
+    /// The compiler does not report how it handles this request.
     Unreported(String),
 }
 
-/// Adapter decisions for one verified body, target, options and schedule. Consult [admission](KernelCompiler::admit)
-/// separately for target availability, resource checks and support for the full body. A report alone never authorizes
-/// compilation or artifact reuse.
+/// Decisions from [`KernelCompiler::report`] for one verified kernel, target, set of options and schedule.
+/// Check [admission](KernelCompiler::admit) separately for target availability, resource limits and support for
+/// the full body. A report alone never authorizes compilation or artifact reuse.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct KernelAdapterReport {
+pub struct KernelCompilerReport {
     /// Original schedule, including hints that have no effect on this body.
     requested: KernelSchedule,
 
-    /// Settings used by the adapter, including defaults it selects.
+    /// Settings used by the compiler, including defaults it selects.
     effective: KernelSchedule,
 
     /// Decisions keyed by setting name in deterministic order.
     settings: BTreeMap<String, KernelSetting>,
 }
 
-impl KernelAdapterReport {
-    /// Compares the caller's schedule with the one the adapter uses. A missing effective hint is ignored.
-    /// Adapters use [`Self::with_setting`] to record unsupported requirements and additional settings.
+impl KernelCompilerReport {
+    /// Compares the caller's schedule with the one the compiler uses. A missing effective hint is ignored.
+    /// Compilers use [`Self::with_setting`] to record unsupported requirements and additional settings.
     pub fn new(requested: KernelSchedule, effective: KernelSchedule) -> Self {
         let mut settings = BTreeMap::new();
         for (name, request, value) in [
@@ -333,9 +333,9 @@ impl KernelAdapterReport {
         self
     }
 
-    /// Records the Application Binary Interface (ABI) layout and element precision for each input and result of an
-    /// adapter requiring contiguous row-major buffers. Records dot precision, accumulation type and adapter-specific
-    /// instruction decisions in body traversal order, including nested regions. The adapter can omit operations with
+    /// Records the Application Binary Interface (ABI) layout and element precision for each input and result of a
+    /// compiler requiring contiguous row-major buffers. Records dot precision, accumulation type and compiler-specific
+    /// instruction decisions in body traversal order, including nested regions. The compiler can omit operations with
     /// no special handling.
     pub fn with_dense_body<Extension: KernelExtension>(
         mut self,
@@ -401,14 +401,14 @@ impl KernelAdapterReport {
     }
 
     /// Returns decisions by name. Schedule names match the [`KernelSchedule`] accessors. Other names belong to
-    /// the adapter. [`Self::with_dense_body`] uses `layout[i]` and `element_type[i]` for ABI slots and
+    /// the compiler. [`Self::with_dense_body`] uses `layout[i]` and `element_type[i]` for ABI slots and
     /// `precision[i]` and `instruction[i]` for body instructions.
     #[inline]
     pub fn settings(&self) -> &BTreeMap<String, KernelSetting> {
         &self.settings
     }
 
-    /// Requires the adapter to apply a named setting before accepting a candidate for admission.
+    /// Requires the compiler to apply a named setting before accepting a candidate for admission.
     ///
     /// # Errors
     ///
@@ -416,10 +416,10 @@ impl KernelAdapterReport {
     pub fn require_applied(&self, name: &str) -> Result<(), ProgramError> {
         let reason = match self.settings.get(name) {
             Some(KernelSetting::Applied(_)) => return Ok(()),
-            Some(KernelSetting::Ignored(_)) => "the adapter ignored it".to_owned(),
-            Some(KernelSetting::Emulated { effective, .. }) => format!("the adapter used {effective}"),
+            Some(KernelSetting::Ignored(_)) => "the compiler ignored it".to_owned(),
+            Some(KernelSetting::Emulated { effective, .. }) => format!("the compiler used {effective}"),
             Some(KernelSetting::Rejected { reason, .. }) => reason.clone(),
-            Some(KernelSetting::Unreported(_)) | None => "the adapter did not report it".to_owned(),
+            Some(KernelSetting::Unreported(_)) | None => "the compiler did not report it".to_owned(),
         };
         Err(ProgramError::UnsupportedOperation { message: format!("kernel requires `{name}` but {reason}") })
     }
@@ -471,7 +471,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 }
 
 /// Immutable kernel borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`].
-/// The borrow prevents replacing its body or call metadata while an adapter holds this proof. Semantic rewrites require
+/// The borrow prevents replacing its body or call metadata while a compiler holds this proof. Semantic rewrites require
 /// a new definition and a new validation. This is a core proof only, so compiler admission must still check the exact
 /// target and options before artifact lookup or compilation. No hardware capability is implied.
 #[derive(Debug)]
@@ -490,8 +490,8 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// excluding the effects of its body. These classes cover the effects of the mapping programs and any grid
     /// or window checks that can still fail after verification.
     ///
-    /// Use this function to check whether a compiler adapter can preserve the call's effects independently of
-    /// the body. For example, an adapter that cannot enforce a required window check must reject the call even
+    /// Use this function to check whether a compiler can preserve the call's effects independently of
+    /// the body. For example, a compiler that cannot enforce a required window check must reject the call even
     /// if it supports assertions in the body. Use [`Self::effects`] for the complete kernel.
     #[inline]
     pub fn call_effect_classes(&self) -> EffectClasses {
@@ -513,7 +513,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// Returns the allocation at `instruction` if a single program can represent its contents as a local value.
     /// The scratch must be statically shaped and used directly in the entry region through whole reads, writes,
     /// or copies from in-bounds read-only parameter windows. A copy may drop singleton axes by selecting index zero
-    /// on the source. The adapter must apply those selections to the mapped window before publishing its contents
+    /// on the source. The compiler must apply those selections to the mapped window before publishing its contents
     /// at the matching wait. The snapshot is taken at issue. The verifier already rules out conflicting accesses
     /// and repeated waits.
     ///
@@ -638,40 +638,40 @@ impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Exte
     }
 }
 
-/// A compiler adapter that checks whether it supports a [`VerifiedKernel`] and compiles it for a specific target.
+/// A compiler that checks support for a [`VerifiedKernel`] and compiles it for a specific target.
 ///
 /// Implementations are trusted compiler code. Before looking up a cached artifact, callers must invoke
-/// [`Self::admit`] to check that the adapter supports every operation in the kernel, including the exact semantics
+/// [`Self::admit`] to check that the compiler supports every operation in the kernel, including the exact semantics
 /// of any extensions. Compilation never falls back to another compiler implicitly.
 ///
-/// Each adapter defines its own [`Self::Output`] format. It can return a platform artifact ready to load or versioned
+/// Each compiler defines its own [`Self::Output`] format. It can return a platform artifact ready to load or versioned
 /// input for a later compilation step. The execution integration manages runtime buffers, pointers, streams, and
 /// synchronization with other work.
 pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
-    /// Normalized target facts that the adapter owns, including required architecture and compiler compatibility.
+    /// Normalized target facts that the compiler owns, including required architecture and compiler compatibility.
     type Target;
 
-    /// Typed adapter options, independent of the portable semantic definition.
+    /// Typed compiler options, independent of the portable semantic definition.
     type Options;
 
-    /// Ready artifact or deferred compiler payload that the adapter owns, with its physical argument mapping.
+    /// Ready artifact or deferred compiler input, along with its physical argument mapping.
     type Output;
 
     /// Concrete error of a tool, a compiler, or artifact validation.
     type Error: std::error::Error;
 
-    /// Describes how this adapter handles requested settings without emitting code. The default reports no
-    /// guarantees. Call [`KernelAdapterReport::require_applied`] for mandatory settings and [`Self::admit`] for
-    /// semantic, target and installation checks.
+    /// Describes how this compiler handles requested settings without emitting code. The default reports no guarantees.
+    /// Call [`KernelCompilerReport::require_applied`] for mandatory settings and [`Self::admit`] for semantic, target
+    /// and installation checks.
     fn report(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Self::Target,
         options: &Self::Options,
         schedule: &KernelSchedule,
-    ) -> KernelAdapterReport {
+    ) -> KernelCompilerReport {
         let _ = (kernel, target, options);
-        let mut report = KernelAdapterReport::new(*schedule, KernelSchedule::new());
+        let mut report = KernelCompilerReport::new(*schedule, KernelSchedule::new());
         for setting in report.settings.values_mut() {
             if let KernelSetting::Ignored(requested) = setting {
                 *setting = KernelSetting::Unreported(std::mem::take(requested));
@@ -680,10 +680,15 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         report
     }
 
-    /// Returns deterministic bytes covering every choice that depends on the compiler, target, options, or schedule.
-    /// Implementations must include the adapter and schema versions and the native compiler versions, even when
-    /// defaults choose them implicitly. Execution integrations combine this key with the core semantic key and their
-    /// own ABI and plugin facts.
+    /// Returns the deterministic compiler configuration key used to check artifact compatibility. It covers the
+    /// compiler, target, options and schedule independently of any kernel body. Record the lowering and schema
+    /// versions, native compiler versions even when selected by default, and every setting that can affect
+    /// admission or compilation.
+    ///
+    /// After [admission](Self::admit), combine this key with the [semantic key](KernelDefinition::semantic_key)
+    /// and the execution environment's ABI and plugin requirements when looking up a compiled artifact. Different
+    /// configurations can generate equivalent code for a particular body. Use [`Self::code_generation_key`] to
+    /// avoid measuring those choices twice during tuning.
     ///
     /// # Errors
     ///
@@ -696,15 +701,21 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>>;
 
-    /// Identifies equivalent code generation choices for tuning the same verified body. Adapters may remove settings
-    /// proven inert for this body. Before admission, compare only schedules with the same mandatory constraints and
-    /// known, supported decisions. Retain [`Self::configuration_key`] for artifact compatibility.
+    /// Returns a deterministic key for deduplicating code generation choices when tuning the same verified kernel.
+    /// The default returns [`Self::configuration_key`]. A compiler may omit settings it can prove have no effect on
+    /// the generated code for this body, such as the copy depth for a kernel without asynchronous copies.
+    ///
+    /// Equal keys do not establish that both requests are admissible. For example, two scratch budgets may lead
+    /// to the same code while only one permits it. Before [admission](Self::admit), compare only requests with
+    /// identical mandatory constraints and known, supported [settings](Self::report). Always use
+    /// [`Self::configuration_key`] for artifact compatibility.
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::configuration_key`].
+    /// Returns a [`KernelCompilationError`] if the compiler cannot identify its code generation choices, including
+    /// errors from [`Self::configuration_key`].
     #[inline]
-    fn effective_configuration_key(
+    fn code_generation_key(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Self::Target,
@@ -722,7 +733,7 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     ///
     /// Returns [`KernelCompilationError::Unsupported`] for an unsupported semantic contract,
     /// [`KernelCompilationError::Unavailable`] when a required compiler installation is missing,
-    /// [`KernelCompilationError::Incompatible`] when installed tool or target versions do not match the adapter
+    /// [`KernelCompilationError::Incompatible`] when installed tool or target versions do not match the compiler
     /// contract, and [`KernelCompilationError::Compiler`] for any other target, option, or lowering failure.
     fn admit(
         &self,
@@ -1082,9 +1093,9 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_adapter_report_new() {
+    fn test_kernel_compiler_report_new() {
         let effective = SCHEDULE.without_buffering_depth();
-        let report = KernelAdapterReport::new(SCHEDULE, effective);
+        let report = KernelCompilerReport::new(SCHEDULE, effective);
         assert_eq!(report.requested(), SCHEDULE);
         assert_eq!(report.effective(), effective);
         assert_eq!(
@@ -1096,16 +1107,16 @@ mod tests {
             ]),
         );
         let bytes = serde_json::to_vec(&report).unwrap();
-        assert_eq!(serde_json::from_slice::<KernelAdapterReport>(&bytes).unwrap(), report);
+        assert_eq!(serde_json::from_slice::<KernelCompilerReport>(&bytes).unwrap(), report);
         assert_eq!(
-            KernelAdapterReport::default(),
-            KernelAdapterReport::new(KernelSchedule::new(), KernelSchedule::new())
+            KernelCompilerReport::default(),
+            KernelCompilerReport::new(KernelSchedule::new(), KernelSchedule::new())
         );
     }
 
     #[test]
-    fn test_kernel_adapter_report_require_applied() {
-        let report = KernelAdapterReport::new(SCHEDULE, SCHEDULE.without_buffering_depth())
+    fn test_kernel_compiler_report_require_applied() {
+        let report = KernelCompilerReport::new(SCHEDULE, SCHEDULE.without_buffering_depth())
             .with_setting("copy", KernelSetting::Emulated { requested: "async".into(), effective: "snapshot".into() })
             .with_setting("mma", KernelSetting::Rejected { requested: "native".into(), reason: "target".into() })
             .with_setting("warp_count", KernelSetting::Unreported("4".into()));
@@ -1127,7 +1138,7 @@ mod tests {
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));
         assert!(report.require_applied("pipeline_stages").is_err());
         assert_eq!(
-            compiler.effective_configuration_key(&kernel, &true, &1, &SCHEDULE),
+            compiler.code_generation_key(&kernel, &true, &1, &SCHEDULE),
             compiler.configuration_key(&true, &1, &SCHEDULE),
         );
         assert!(compiler.events.borrow().is_empty());

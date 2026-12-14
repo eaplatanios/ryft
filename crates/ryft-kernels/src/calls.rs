@@ -6,7 +6,7 @@
 //! [`KernelParameter`] declares the full array type of one parameter, its [`KernelParameterAccess`], and the
 //! [`BlockMapping`] that selects its window for every grid point, and it derives the logical block reference type
 //! through which the body accesses that window. Compiler, launch, and schedule metadata are intentionally absent,
-//! so one definition serves every compiler adapter and the interpreter.
+//! so one definition serves every compiler and the interpreter.
 //!
 //! # Call Boundary
 //!
@@ -45,7 +45,7 @@
 //! A definition holds its body in simplified form. [`KernelDefinition::new`] removes dead work with
 //! [`Program::into_simplified`](ryft_core::Program::into_simplified) before it validates the body, so an instruction
 //! that has no observable consequence and whose results nothing uses is never part of a kernel. Validation,
-//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler adapter therefore
+//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler therefore
 //! see the same instructions, and none of them depends on whether a caller simplified the body first.
 //!
 //! # Semantic Keys
@@ -56,7 +56,7 @@
 //! transport schema. The key numbers nominal dimension identities in occurrence order and retains exact constant bytes
 //! and floating-point bits. It omits diagnostic provenance, nominal dimension names, and grid axis names. Operations
 //! whose identity is local to the process cannot participate. Execution integrations combine this key with the complete
-//! configuration key of the compiler adapter before reusing compiled work.
+//! configuration key of the compiler before reusing compiled work.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1438,7 +1438,7 @@ where
 /// Immutable simplified body and its validated logical call boundary. Rewrites produce a new [`FlatProgram`] and must
 /// construct a new definition so reference validation cannot remain attached to changed semantics. Before execution,
 /// [`Self::verify`] checks initialization, output coverage, bounds, and parallel races. The body remains an ordinary
-/// Ryft program, with no adapter dependencies.
+/// Ryft program, with no compiler dependencies.
 #[derive(Clone, Debug)]
 pub struct KernelDefinition<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
     /// Full logical call metadata.

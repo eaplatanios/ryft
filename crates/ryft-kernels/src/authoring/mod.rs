@@ -160,7 +160,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 /// Array IR [`Context`] that can bind or execute a [`KernelDefinition`]. Every context over [`ArrayIrType`] implements
 /// this trait for each `Extension` that its operation family supports through [`KernelCallOperationFamily`]. The
 /// default [`NoKernelExtension`] covers portable calls in eager interpretation, kernel tracing, program transforms
-/// and backend domains. For a kernel with adapter-specific operations, the definition determines the extension family.
+/// and backend domains. For a kernel with compiler-specific operations, the definition determines the extension family.
 /// Both ordinary and projected calls use the same validation and binding path.
 pub trait KernelCallContext<Extension: KernelExtension = NoKernelExtension>: Context<Type = ArrayIrType> {
     /// Binds or executes `definition` on `inputs` in this context, staging it through
@@ -222,7 +222,7 @@ where
 /// Functional kernel invocation capability for array values. Concrete host arrays use the qualified reference
 /// interpreter, and projected symbolic arrays bind the [`KernelCallOperation`] of the definition with its immutable
 /// body into their [`KernelCallContext`]. Backend array families may implement this capability through their own
-/// compilation domain and selected adapter. A definition remains independently inspectable and compilable through
+/// compilation domain and selected compiler. A definition remains independently inspectable and compilable through
 /// [`KernelDefinition`].
 ///
 /// Host arrays are interpreted through [`KernelDefinition::interpret`] with
