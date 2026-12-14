@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Enhanced the `#[kernel]` macro:
+  - Added `name::Binder::family` to check alternative implementations against a versioned reference using the
+    specialization's placed signature and `inout` aliases.
+  - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.
+  - Added `Binder::group` to pack a fixed number of prepared requests into one reusable transfer buffer and
+    recover their typed inputs in request order.
+  - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues
+    copies into alternating scratch buffers and waits for each tile before making it available to the body.
+
+### Added
+
 - Added the `#[derive(Operation)]` macro, which implements `Operation` for enums whose variants each wrap one operation
   payload, so that the enum behaves like the payload of its active variant. Along with `Operation`, it generates the
   interpretation, partial evaluation, and projection implementations and the payload conversions (i.e., owned
