@@ -127,50 +127,61 @@ values last. Keep lengths and page tables in those inputs when the capacity stay
 
 ### Checking Alternative Implementations
 
-Use the same binder to describe a `KernelFamily` when several implementations can produce the same result. Add this
-check after the [specialization example](#reusing-a-specialization). The ordinary Rust calculation supplies the
-reference result, and the kernel uses the same inputs.
+A [`KernelContract`][contracts] describes one version of a computation in a given environment. For example, a fused
+attention kernel can compete with a sequence of kernels that produces the same outputs and state updates. The contract
+fixes the placed input and output types, allowed updates and numerical policy. Supply the implementations separately
+when tuning. Use a separate contract for each environment.
+
+Use the binder from the [specialization example](#reusing-a-specialization) to check a candidate on the host.
+The ordinary Rust calculation supplies the reference result, and the kernel uses the same inputs.
 
 ```rust
-use ryft::kernels::{KernelNumerics, KernelProfileTarget};
+use ryft::kernels::{KernelEnvironment, KernelNumerics};
 
-let family = binder.family("square", 1, KernelProfileTarget::Interpreter, KernelNumerics::Exact)?;
+let contract = binder.contract("square", 1, KernelEnvironment::Interpreter, KernelNumerics::Exact)?;
 let reference = Array::vector(next.elements::<f32>()?.into_iter().map(|x| x * x).collect())?;
-family.validate_kernel(&definition.verify()?)?;
-family.validate_outputs(&[reference], &[result])?;
+contract.validate_kernel(&definition.verify()?)?;
+contract.validate_outputs(&[reference], &[result])?;
 ```
 
 Change the version when the reference computation changes. Check each candidate's placed signature and updates
-before running it. For multiple launches, use `family.validate_region` with just the public inputs, outputs and
+before running it. For multiple launches, use `contract.validate_region` with just the public inputs, outputs and
 pairs of output and input positions that share storage. Compare all returned arrays, including updated state, using
 fresh copies of the same initial inputs. State must match bit for bit. Keep the ordinary implementation available
 when no candidate qualifies.
 
 ### Selecting a Warmed Program
 
-Use a [`KernelCatalog`][profiles] when multiple warmed implementations cover the same computation. Your application
-creates the catalog, describes the workload in a `KernelProfile` and records each implementation's requirements and
-measured latencies in a `KernelVariant`. All three types come from `ryft::kernels`. Check each program against the
-profile's numerical policy before registering it with `catalog.publish(&profile, variant, program)?`. A fallback
-variant can cover changes in request membership that a faster kernel cannot handle.
+Use a [`KernelCatalog`][contracts] to select among warmed implementations. For each program, check its results against
+the reference, record its requirements and measured latencies in a `KernelVariant` and register it with
+`catalog.publish(&contract, variant, program)?`. A fallback variant can cover changes in request
+membership that a faster kernel cannot handle.
+
+Use the same contract for qualification, publication and selection. Changing the reference version or an output's
+alias to an input prevents a match even when every array type stays the same. Reordering the alias pairs preserves
+the contract. The catalog generation tracks the published programs and weights independently of the reference version.
 
 For each request, supply a `KernelRequest` with the generation and occupancy. The call
-`let selection = catalog.select(&profile, request)?;` chooses a compatible program without compiling or retrying work.
+`let selection = catalog.select(&contract, request)?;` chooses a compatible program without compiling or retrying work.
 Pass your input vector and launch callback to `selection.submit`. The callback receives the program and the inputs
 and returns a [`ryft::Execution`][execution] covering the submitted work. Ryft returns a `KernelSubmission` that keeps
 the program, including its weights and compiled modules, alive through completion even when the catalog changes.
 Discarding a result waits for completion and cannot undo writes to shared storage.
 
-Use `KernelProfileTarget::Interpreter` for host interpretation. For a device, supply the ordered device mesh and the
-runtime and compiler configuration keys in `KernelProfileTarget::Device`. With the `xla` feature, `ryft::xla` provides
-`KernelExecutionFacts` and `KernelCompilerBinding`. Obtain the keys from `facts.configuration_key()?` and
-`binding.configuration()` on the instances for your target.
+Use `KernelEnvironment::Interpreter` for host interpretation. For `KernelEnvironment::Device`, supply the ordered
+device mesh and stable keys for the runtime and the compiler configuration shared by all candidates. With XLA,
+obtain the runtime key from `facts.configuration_key()?` on the session's `KernelExecutionFacts`. If all native
+kernels use one `KernelCompilerBinding`, you can use `binding.configuration()` for the compiler key. Changing this
+key prevents a catalog match. Candidates competing under one contract can still use different compilers.
 
 Choose `KernelNumerics::Exact` for bitwise agreement or `KernelNumerics::Approximate` with a checked
 `ryft::Tolerance`. When a kernel writes a cache and returns attention, use `KernelNumerics::PerOutput` to require
 exact cache bits and allow a relative error on attention. A zero absolute tolerance and zero ULP allowance require
-numerical equality at zero. Use `KernelNumerics::Custom` for a versioned application policy. The catalog compares
-the declared contracts for equality.
+numerical equality at zero. An output that updates an input always requires `KernelNumerics::Exact`. For other
+outputs, use `KernelNumerics::Custom` to identify a versioned application policy and check the results with your
+own validator before publication. The built-in comparison and XLA tuner reject custom policies.
+
+For a prepared XLA program, see [how to submit fresh host inputs or reuse device arrays][xla-uploads].
 
 ### Sending Changing Inputs Together
 
@@ -242,6 +253,24 @@ errors. If `enqueue_readback` returns that execution, `let readback = pending.r#
 In a Ryft checkout, see `crates/experimental/src/kernels/readback.rs` for the PJRT adapter and
 `crates/experimental/src/kernels/pages.rs` for the transfer comparison.
 
+### Waiting for a Short Kernel
+
+When waking the caller takes longer than executing a short kernel, you can spend CPU time checking for completion.
+For example, to check the submission above for up to one millisecond before blocking, use the following wait:
+
+```rust
+use std::time::Duration;
+
+use ryft::kernels::KernelPending;
+
+let result = pending.await_with_polling(Duration::from_millis(1))?;
+```
+
+This also works with a [`ryft::Execution`][execution] returned by `execute_async`. The calling thread yields between
+checks but can occupy a full core. A zero budget waits immediately. The budget limits polling, and the final wait
+still drains all work and reports failures. Measure the whole request on the intended host before choosing a budget.
+Ordinary waits and the compiled kernel are unchanged.
+
 ### Overlapping Independent Requests
 
 Use a [`KernelPipeline`][pipeline] when several requests can run independently. Create it once for a batch signature.
@@ -298,6 +327,10 @@ For short kernels, per-request allocation can be faster.
 Use `try_complete()` to collect a ready result without waiting. `complete()` also checks for ready results first,
 then waits for the oldest request if necessary. Both return the key even on failure. To abandon just one request,
 `cancel(&id)` drains it and discards its output. Dropping the pipeline drains all remaining requests.
+
+For a [short kernel](#waiting-for-a-short-kernel), `complete_with_polling(budget)` checks the entire queue for ready
+results during one shared polling interval. A later request can finish first. After the interval expires, the pipeline
+falls back to `complete()`.
 
 If submission takes longer than the kernel itself, independent callbacks can run on scoped host workers. In this
 alternative, Ryft dispatches calls to your `enqueue` function across two workers. The callback and the submission
@@ -868,6 +901,7 @@ independent calculation after the launch completes.
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[contracts]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/src/contracts.rs
 [cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#optional-cutile-compiler
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
@@ -888,7 +922,6 @@ independent calculation after the launch completes.
 [paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
-[profiles]: https://docs.rs/crate/ryft-kernels/latest/source/src/profiles.rs
 [readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
 [rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
@@ -899,6 +932,8 @@ independent calculation after the launch completes.
 [xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
 [xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
+[xla-uploads]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#uploading-inputs-for-a-prepared-kernel
 
 #### License
 

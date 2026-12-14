@@ -88,9 +88,9 @@
 //! To reuse an executable, call `specialize` once with the placed argument types in declaration order. Keep the
 //! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again.
 //! It checks the exact input types and returns the inputs in binding order and a new result checker for each call.
-//! A [`KernelContract`] describes a versioned computation, its [`KernelContractTarget`], placed input and output
-//! types, permitted updates and required [`KernelNumerics`]. A [`KernelCatalog`] matches the full contract and selects
-//! a warmed implementation for the current occupancy, weight generation, scratch budget and replay mode. See
+//! A [`KernelContract`] describes a versioned computation, its [`KernelEnvironment`], placed input and output types,
+//! permitted updates and required [`KernelNumerics`]. A [`KernelCatalog`] matches the full contract and selects a
+//! warmed implementation for the current occupancy, weight generation, scratch budget and replay mode. See
 //! [`contracts`] for selection, cancellation and retirement.
 //!
 //! Use `#[kernel(batch(...))]` to declare read-only arguments that travel together. The binder's [`KernelInputBatch`]
@@ -513,8 +513,8 @@ pub use compilation::{
     KernelSchedule, KernelSetting, VerifiedKernel,
 };
 pub use contracts::{
-    KernelCatalog, KernelContract, KernelContractError, KernelContractTarget, KernelNumerics, KernelReplay,
-    KernelRequest, KernelSelection, KernelSubmission, KernelVariant,
+    KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelNumerics, KernelReplay, KernelRequest,
+    KernelSelection, KernelSubmission, KernelVariant,
 };
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{

@@ -71,7 +71,7 @@ use ryft_core::{
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
-use crate::contracts::{KernelContract, KernelContractError, KernelContractTarget, KernelNumerics};
+use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::initialization::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError};
@@ -1931,7 +1931,7 @@ impl KernelSignature {
         &self,
         name: impl Into<String>,
         version: u64,
-        target: KernelContractTarget,
+        environment: KernelEnvironment,
         numerics: KernelNumerics,
     ) -> Result<KernelContract, KernelContractError> {
         let arrays = |types: &[ArrayIrType]| {
@@ -1944,7 +1944,7 @@ impl KernelSignature {
         KernelContract::new(
             name,
             version,
-            target,
+            environment,
             numerics,
             arrays(&self.inputs)?,
             arrays(&self.outputs)?,
@@ -6681,12 +6681,12 @@ mod tests {
         let input = ArrayType::new_static(DataType::I32, [2]);
         let definition = copy_definition();
         let signature = KernelSignature::new(&definition, &[&input]).unwrap();
-        let contract = signature.contract("copy", 2, KernelContractTarget::Interpreter, KernelNumerics::Exact).unwrap();
+        let contract = signature.contract("copy", 2, KernelEnvironment::Interpreter, KernelNumerics::Exact).unwrap();
         assert_eq!(contract.input_types(), std::slice::from_ref(&input));
         assert_eq!(contract.output_types(), &[input]);
         assert_eq!(contract.validate_kernel(&definition.verify().unwrap()), Ok(()));
         assert_eq!(
-            signature.contract("", 2, KernelContractTarget::Interpreter, KernelNumerics::Exact),
+            signature.contract("", 2, KernelEnvironment::Interpreter, KernelNumerics::Exact),
             Err(KernelContractError::Invalid { message: "empty computation name" }),
         );
     }

@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `KernelCompiler::configuration_key` still identifies the full configuration for artifact compatibility checks.
 - Added `VerifiedKernel::counted_loop` so compilers can lower a proven unit-step range directly. A one-tile pipeline
   window now uses the loop index without extra multiplication or addition.
-- Added `KernelContract` for qualification, tuning and catalog selection. The contract includes the reference
-  version, placed array types, target, permitted updates and numerical policy.
+- Added `KernelContract` for qualification, tuning and catalog selection. The contract includes the reference version,
+  placed array types, environment, permitted updates and numerical policy.
 - Added `KernelContextExtension::tile_pipeline` to stage bounded sequences of tile copies, waits and consumers in
   one region with at most two scratch buffers. Use `tile_pipeline_with_stages` to choose the number of buffers or
   `tile_pipeline_loop` to carry state through bounded windows of tiles.
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Catalog publication, lookup and invalidation now distinguish reference versions and output-to-input aliases.
-  Use `KernelContractTarget` to identify the environment and `KernelContractError` for contract and catalog errors.
+  Use `KernelEnvironment` to identify where the programs were qualified and `KernelContractError` for errors.
 - Renamed the shared kernel analysis digest to `KERNEL_ANALYSIS_SHA256`. It covers private scratch, counted loops,
   block mappings and the memory, reference and initialization contracts they depend on.
 

@@ -1,11 +1,11 @@
 //! Qualification, selection and lifetime of interchangeable implementations of a computation.
 //!
-//! A [`KernelContract`] identifies a versioned reference computation, its placed array types, target, numerical
-//! policy and permitted input updates. Each candidate keeps its own definition, semantic key and compiler
-//! configuration. Check a single kernel with [`KernelContract::validate_kernel`] or the public boundary of a
-//! region with [`KernelContract::validate_region`]. Compare results with [`KernelContract::validate_outputs`]
-//! on fresh copies of the same inputs before measuring a candidate. Agreement on one case does not establish
-//! equivalence on other inputs. Qualify batched or differentiated computations separately.
+//! A [`KernelContract`] identifies a versioned reference computation, its placed array types, environment,
+//! numerical policy and permitted input updates. Each candidate keeps its own definition, semantic key and compiler
+//! configuration. Check a single kernel with [`KernelContract::validate_kernel`] or the public boundary of a region
+//! with [`KernelContract::validate_region`]. Compare results with [`KernelContract::validate_outputs`] on fresh copies
+//! of the same inputs before measuring a candidate. Agreement on one case does not establish equivalence on other
+//! inputs. Qualify batched or differentiated computations separately.
 //!
 //! A [`KernelCatalog`] holds warmed implementations for one weight generation. It matches the complete contract,
 //! including the reference version and permitted updates. A [`KernelVariant`] records the conditions under which
@@ -96,19 +96,19 @@ pub enum KernelContractError {
     Mismatch { index: usize, element: usize },
 }
 
-/// Environment in which the publisher measured the implementations of a [`KernelContract`]. A device target binds an
-/// ordered [`DeviceMesh`] to two independent backend keys. Keep the same environment for competing implementations,
-/// including an ordinary fallback measured alongside a kernel.
+/// Identifies the environment in which implementations of a [`KernelContract`] were qualified. All candidates
+/// competing under one contract share this environment, including an ordinary fallback. Each candidate can use
+/// its own compilation target, options and schedule.
 ///
-/// The keys must use stable encodings. For example, an XLA publisher can use the configuration key of its kernel
-/// execution facts and the configuration of its compiler binding. Include any additional driver or library versions
-/// that affect qualification. Debug strings do not provide stable identities.
+/// A [`KernelCatalog`] matches the entire environment when selecting a program. For a device, supply stable keys
+/// for both the runtime and the compiler configuration shared by the search. Include any driver or library
+/// versions that affect qualification. Debug strings do not provide stable identities.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum KernelContractTarget {
+pub enum KernelEnvironment {
     /// The portable host interpreter in the current process.
     Interpreter,
 
-    /// An execution environment with a fixed placement and runtime and compiler identities.
+    /// A fixed placement with known runtime and compiler configurations.
     Device {
         /// Physical device and process identifiers in logical mesh order.
         mesh: DeviceMesh,
@@ -116,14 +116,16 @@ pub enum KernelContractTarget {
         /// Platform, runtime version, plugin capabilities and ordered device facts.
         execution: Arc<[u8]>,
 
-        /// Compiler configuration shared by this qualification run.
+        /// Identifies the compiler configuration shared by the search. A publisher using a single compiler
+        /// binding can use its configuration key. For several compilers, use one stable key for the set of
+        /// configurations. The tuner records each candidate's settings separately.
         compiler: Arc<[u8]>,
     },
 }
 
 /// Required agreement with the publisher's reference results. The publisher checks the values before publishing a
 /// variant. Catalog selection compares policies by equality, without inferring that one tolerance implies another.
-/// Compiler settings such as rounding mode belong to the target configuration.
+/// Each compiler records its own settings, including the rounding mode, in its configuration.
 ///
 /// # Example
 ///
@@ -176,16 +178,16 @@ impl KernelNumerics {
     }
 }
 
-/// Defines what interchangeable implementations of one computation must agree on for a particular target.
+/// Defines what interchangeable implementations of one computation must agree on in a given environment.
 ///
 /// For example, a single fused attention kernel and a sequence of kernels that compute and merge partial results
 /// can satisfy the same contract. They may use different tile sizes, schedules or instructions. The contract fixes the
-/// target, input and output types, placement and required numerical agreement. Each alias permits mutation of one input
-/// and makes the resulting state visible at the paired output. Every other input is read-only.
+/// environment, input and output types, placement and required numerical agreement. Each alias permits mutation of
+/// one input and makes the resulting state visible at the paired output. Every other input is read-only.
 ///
 /// Supply the reference computation and candidates separately to the tuner. It can compare their results, measure
 /// eligible implementations and publish warmed programs in a [`KernelCatalog`]. Use a separate contract for each
-/// target. Changing the reference version or the aliases also requires independent qualification.
+/// environment. Changing the reference version or the aliases also requires independent qualification.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelContract {
     /// Identity of the computation, including the interpretation of any state slots.
@@ -195,7 +197,7 @@ pub struct KernelContract {
     version: u64,
 
     /// Device and software environment in which the measurements are valid.
-    target: KernelContractTarget,
+    environment: KernelEnvironment,
 
     /// Required agreement with the reference results.
     numerics: KernelNumerics,
@@ -218,7 +220,7 @@ impl KernelContract {
     ///
     ///   - `name`: Stable name shared by implementations of the same computation.
     ///   - `version`: Revision of the reference semantics. Change it when the computation or state semantics change.
-    ///   - `target`: Device and software environment for which the candidates are qualified.
+    ///   - `environment`: Device and software environment for which the candidates are qualified.
     ///   - `numerics`: Required agreement with the reference, including any per-output policies.
     ///   - `inputs`: Placed array types in call order, including scalar prefetch values.
     ///   - `outputs`: Placed result types in return order, including updates to mutable inputs.
@@ -233,7 +235,7 @@ impl KernelContract {
     pub fn new(
         name: impl Into<String>,
         version: u64,
-        target: KernelContractTarget,
+        environment: KernelEnvironment,
         numerics: KernelNumerics,
         inputs: Vec<ArrayType>,
         outputs: Vec<ArrayType>,
@@ -244,7 +246,7 @@ impl KernelContract {
             return Err(KernelContractError::Invalid { message: "empty computation name" });
         }
 
-        if let KernelContractTarget::Device { execution, compiler, .. } = &target
+        if let KernelEnvironment::Device { execution, compiler, .. } = &environment
             && (execution.is_empty() || compiler.is_empty())
         {
             return Err(KernelContractError::Invalid { message: "empty execution or compiler configuration" });
@@ -269,10 +271,10 @@ impl KernelContract {
 
             if let Some(sharding) = r#type.sharding() {
                 r#type.clone().with_sharding(sharding.clone()).map_err(TypeError::from)?;
-                if let KernelContractTarget::Device { mesh, .. } = &target
+                if let KernelEnvironment::Device { mesh, .. } = &environment
                     && sharding.mesh() != mesh.logical_mesh()
                 {
-                    return Err(KernelContractError::Invalid { message: "sharding differs from target mesh" });
+                    return Err(KernelContractError::Invalid { message: "sharding differs from the device mesh" });
                 }
             }
 
@@ -316,7 +318,7 @@ impl KernelContract {
         Ok(Self {
             name: name.into(),
             version,
-            target,
+            environment,
             numerics,
             inputs: inputs.into(),
             outputs: outputs.into(),
@@ -335,7 +337,7 @@ impl KernelContract {
     pub fn from_kernel<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         version: u64,
-        target: KernelContractTarget,
+        environment: KernelEnvironment,
         numerics: KernelNumerics,
         inputs: Vec<ArrayType>,
     ) -> Result<Self, KernelContractError> {
@@ -344,7 +346,7 @@ impl KernelContract {
         Self::new(
             definition.semantic_key()?,
             version,
-            target,
+            environment,
             numerics,
             inputs,
             outputs,
@@ -364,10 +366,10 @@ impl KernelContract {
         self.version
     }
 
-    /// Returns the hardware and software identity.
+    /// Returns the environment in which implementations of this contract were qualified.
     #[inline]
-    pub fn target(&self) -> &KernelContractTarget {
-        &self.target
+    pub fn environment(&self) -> &KernelEnvironment {
+        &self.environment
     }
 
     /// Returns the numerical policy used for qualification.
@@ -1194,10 +1196,10 @@ mod tests {
     use crate::grids::Grid;
     use crate::validation::KernelParameterAccess::{ReadOnly, WriteOnly};
 
-    use super::KernelContractTarget::Interpreter;
+    use super::KernelEnvironment::Interpreter;
     use super::KernelNumerics::{Approximate, Custom, Exact, PerOutput};
     use super::{
-        KernelCatalog, KernelContract, KernelContractError, KernelContractTarget, KernelInstructionLocation,
+        KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelInstructionLocation,
         KernelNumerics, KernelReplay, KernelRequest, KernelVariant, unsupported_effect,
     };
 
@@ -1211,10 +1213,10 @@ mod tests {
     }
 
     /// One physical device with independently varied runtime and compiler identities.
-    fn device_target(id: usize, execution: &[u8], compiler: &[u8]) -> KernelContractTarget {
+    fn device_environment(id: usize, execution: &[u8], compiler: &[u8]) -> KernelEnvironment {
         let logical = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical, vec![Device::new(id, 0)]).unwrap();
-        KernelContractTarget::Device { mesh, execution: execution.into(), compiler: compiler.into() }
+        KernelEnvironment::Device { mesh, execution: execution.into(), compiler: compiler.into() }
     }
 
     /// One fixed region signature shared by the ranking and lifetime tests.
@@ -1283,17 +1285,20 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_contract_new_target() {
+    fn test_kernel_contract_new_environment() {
         let invalid = KernelContractError::Invalid { message: "empty execution or compiler configuration" };
-        for target in [device_target(0, &[], &[2]), device_target(0, &[1], &[])] {
-            assert_eq!(KernelContract::new("step", 1, target, Exact, vec![], vec![], vec![]), Err(invalid.clone()));
+        for environment in [device_environment(0, &[], &[2]), device_environment(0, &[1], &[])] {
+            assert_eq!(
+                KernelContract::new("step", 1, environment, Exact, vec![], vec![], vec![]),
+                Err(invalid.clone())
+            );
         }
         let logical = LogicalMesh::new(vec![MeshAxis::new("y", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let sharding = Sharding::new(logical, vec![]).unwrap();
         let scalar = ArrayType::scalar(DataType::I32).with_sharding(sharding).unwrap();
         assert_eq!(
-            KernelContract::new("step", 1, device_target(0, &[1], &[2]), Exact, vec![], vec![scalar], vec![]),
-            Err(KernelContractError::Invalid { message: "sharding differs from target mesh" }),
+            KernelContract::new("step", 1, device_environment(0, &[1], &[2]), Exact, vec![], vec![scalar], vec![]),
+            Err(KernelContractError::Invalid { message: "sharding differs from the device mesh" }),
         );
     }
 
@@ -1322,23 +1327,24 @@ mod tests {
     fn test_kernel_contract_new_identity() {
         let tolerance = Approximate(Tolerance::new(0.0, 1.0 / 128.0, 0).unwrap());
         let policy = PerOutput(Arc::new([Exact, tolerance.clone()]));
-        let target = device_target(0, &[1], &[2]);
+        let environment = device_environment(0, &[1], &[2]);
         let outputs = vec![ArrayType::scalar(DataType::BF16); 2];
-        let make =
-            |target, policy| KernelContract::new("step", 1, target, policy, vec![], outputs.clone(), vec![]).unwrap();
-        let contract = make(target.clone(), policy.clone());
-        assert_eq!(contract.target(), &target);
+        let make = |environment, policy| {
+            KernelContract::new("step", 1, environment, policy, vec![], outputs.clone(), vec![]).unwrap()
+        };
+        let contract = make(environment.clone(), policy.clone());
+        assert_eq!(contract.environment(), &environment);
         assert_eq!(contract.numerics(), &policy);
         let published = HashMap::from([(contract.clone(), 1)]);
         assert_eq!(published.get(&contract), Some(&1));
-        assert_eq!(published.get(&make(device_target(0, &[1], &[2]), policy.clone())), Some(&1));
-        assert_eq!(published.get(&make(device_target(1, &[1], &[2]), policy.clone())), None);
-        assert_eq!(published.get(&make(device_target(0, &[1, 2], &[2]), policy.clone())), None);
-        assert_eq!(published.get(&make(device_target(0, &[1], &[2, 2]), policy)), None);
-        assert_eq!(published.get(&make(target.clone(), PerOutput(Arc::new([tolerance, Exact])))), None);
+        assert_eq!(published.get(&make(device_environment(0, &[1], &[2]), policy.clone())), Some(&1));
+        assert_eq!(published.get(&make(device_environment(1, &[1], &[2]), policy.clone())), None);
+        assert_eq!(published.get(&make(device_environment(0, &[1, 2], &[2]), policy.clone())), None);
+        assert_eq!(published.get(&make(device_environment(0, &[1], &[2, 2]), policy)), None);
+        assert_eq!(published.get(&make(environment.clone(), PerOutput(Arc::new([tolerance, Exact])))), None);
         let tighter = Approximate(Tolerance::new(0.0, 1.0 / 256.0, 0).unwrap());
-        assert_eq!(published.get(&make(target.clone(), PerOutput(Arc::new([Exact, tighter])))), None);
-        assert_ne!(make(target.clone(), Exact), make(target, Custom("exact".into())));
+        assert_eq!(published.get(&make(environment.clone(), PerOutput(Arc::new([Exact, tighter])))), None);
+        assert_ne!(make(environment.clone(), Exact), make(environment, Custom("exact".into())));
     }
 
     #[test]
@@ -1355,7 +1361,7 @@ mod tests {
     #[test]
     fn test_kernel_contract_new_shard_layout() {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let target = KernelContractTarget::Device {
+        let environment = KernelEnvironment::Device {
             mesh: DeviceMesh::new(mesh.clone(), vec![Device::new(0, 0), Device::new(1, 0)]).unwrap(),
             execution: Arc::new([1]),
             compiler: Arc::new([2]),
@@ -1365,7 +1371,7 @@ mod tests {
         let matrix = ArrayType::new_static(DataType::F32, [4, 4]).with_sharding(columns).unwrap();
         let local = matrix.clone().with_layout(Layout::Strided(StridedLayout::new(vec![8, 4])));
         let contract =
-            KernelContract::new("step", 1, target.clone(), Exact, vec![local.clone()], vec![], vec![]).unwrap();
+            KernelContract::new("step", 1, environment.clone(), Exact, vec![local.clone()], vec![], vec![]).unwrap();
         assert_eq!(contract.input_types(), std::slice::from_ref(&local));
         let unplaced = local.clone().with_sharding(None).unwrap();
         assert_eq!(
@@ -1374,12 +1380,12 @@ mod tests {
         );
         let error = unplaced.validate_layout().unwrap_err();
         assert_eq!(
-            KernelContract::new("step", 1, target.clone(), Exact, vec![], vec![unplaced], vec![]),
+            KernelContract::new("step", 1, environment.clone(), Exact, vec![], vec![unplaced], vec![]),
             Err(KernelContractError::Type(error)),
         );
         let stale = matrix.with_shape(Shape::new(vec![]));
         assert_eq!(
-            KernelContract::new("step", 1, target, Exact, vec![stale], vec![], vec![]),
+            KernelContract::new("step", 1, environment, Exact, vec![stale], vec![], vec![]),
             Err(KernelContractError::Type(
                 ShardingError::ShardingRankMismatch { sharding_rank: 2, array_rank: 0 }.into()
             )),
@@ -1438,7 +1444,7 @@ mod tests {
         let verified = definition.verify().unwrap();
         let contract = KernelContract::from_kernel(&verified, 1, Interpreter, Exact, vec![vector.clone()]).unwrap();
         assert_eq!(contract.name(), definition.semantic_key().unwrap());
-        assert_eq!(contract.target(), &Interpreter);
+        assert_eq!(contract.environment(), &Interpreter);
         assert_eq!(contract.numerics(), &Exact);
         assert_eq!(
             KernelContract::from_kernel(&verified, 1, Interpreter, PerOutput(Arc::new([])), vec![vector.clone()]),
@@ -1476,8 +1482,8 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_contract_target() {
-        assert_eq!(contract().target(), &Interpreter);
+    fn test_kernel_contract_environment() {
+        assert_eq!(contract().environment(), &Interpreter);
     }
 
     #[test]
@@ -1949,7 +1955,7 @@ mod tests {
         let contract = contract();
         catalog.publish(&contract, variant("x", 2, 3), ()).unwrap();
         let mut changed = contract.clone();
-        changed.target = device_target(0, &[1], &[2]);
+        changed.environment = device_environment(0, &[1], &[2]);
         let mut precision = contract.clone();
         precision.numerics = Approximate(Tolerance::new(0.0, 0.01, 0).unwrap());
         let mut signature = contract.clone();

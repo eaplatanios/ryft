@@ -29,7 +29,7 @@
 //! # use std::time::Duration;
 //! #
 //! # use ryft_core::{Array, ArrayType, DataType, Execution, ProgramError};
-//! # use ryft_kernels::{KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics, KernelPipeline};
+//! # use ryft_kernels::{KernelCatalog, KernelContract, KernelEnvironment, KernelNumerics, KernelPipeline};
 //! # use ryft_kernels::{KernelRequest, KernelVariant};
 //! # use ryft_macros::kernel;
 //! #
@@ -47,7 +47,7 @@
 //! # let scalar = ArrayType::scalar(DataType::I32);
 //! let (definition, binder) = square::specialize(&scalar)?;
 //! # let contract = KernelContract::from_kernel(
-//! #     &definition.verify()?, 1, KernelContractTarget::Interpreter, KernelNumerics::Exact, vec![scalar],
+//! #     &definition.verify()?, 1, KernelEnvironment::Interpreter, KernelNumerics::Exact, vec![scalar],
 //! # )?;
 //! # let mut catalog = KernelCatalog::new(1);
 //! # let variant = KernelVariant::new("square", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO)?;
@@ -722,7 +722,7 @@ mod tests {
     use ryft_core::{ArrayType, DataType, ReferenceCompletion, ReferenceCompletionBackend, TypeError};
 
     use crate::contracts::{
-        KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics, KernelRequest, KernelVariant,
+        KernelCatalog, KernelContract, KernelEnvironment, KernelNumerics, KernelRequest, KernelVariant,
     };
     use crate::pages::{KernelPageAccess, KernelPagePool};
 
@@ -787,7 +787,7 @@ mod tests {
         let contract = KernelContract::new(
             "step",
             1,
-            KernelContractTarget::Interpreter,
+            KernelEnvironment::Interpreter,
             KernelNumerics::Exact,
             vec![scalar.clone(); inputs],
             vec![scalar],
@@ -805,9 +805,7 @@ mod tests {
         let (catalog, contract) = catalog(1);
         let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let input = Array::scalar(packet[0])?;
-        Ok(selection
-            .submit(vec![input], |_, _| Execution::pending(Ok(packet[0]), completion, |error| error))
-            .unwrap())
+        Ok(selection.submit(vec![input], |_, _| Execution::pending(Ok(packet[0]), completion, |error| error))?)
     }
 
     /// Synchronously finishes reading the packet.

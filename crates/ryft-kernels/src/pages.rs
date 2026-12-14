@@ -24,13 +24,13 @@
 //! # use std::time::Duration;
 //! #
 //! # use ryft_core::{Add, Array, ArrayType, DataType, Execution};
-//! # use ryft_kernels::{KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics};
+//! # use ryft_kernels::{KernelCatalog, KernelContract, KernelEnvironment, KernelNumerics};
 //! # use ryft_kernels::{KernelPageAccess, KernelPagePool, KernelRequest, KernelVariant};
 //! #
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! # let scalar = ArrayType::scalar(DataType::I32);
 //! # let contract = KernelContract::new(
-//! #     "sum", 1, KernelContractTarget::Interpreter, KernelNumerics::Exact, vec![scalar.clone(); 2], vec![scalar],
+//! #     "sum", 1, KernelEnvironment::Interpreter, KernelNumerics::Exact, vec![scalar.clone(); 2], vec![scalar],
 //! #     vec![],
 //! # )?;
 //! # let mut catalog = KernelCatalog::new(1);
@@ -433,7 +433,7 @@ mod tests {
     use ryft_core::{Array, DataType, ReferenceCompletion, ReferenceCompletionBackend};
 
     use crate::contracts::{
-        KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics, KernelRequest, KernelVariant,
+        KernelCatalog, KernelContract, KernelEnvironment, KernelNumerics, KernelRequest, KernelVariant,
     };
 
     use super::KernelPageAccess::{Read, Replace};
@@ -478,7 +478,7 @@ mod tests {
         let contract = KernelContract::new(
             "step",
             1,
-            KernelContractTarget::Interpreter,
+            KernelEnvironment::Interpreter,
             KernelNumerics::Exact,
             vec![scalar.clone(); inputs],
             vec![scalar; outputs],
