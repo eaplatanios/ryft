@@ -1,0 +1,274 @@
+error: unknown kernel constructor `zeross`
+  --> tests/kernels/error_helpers.rs:19:18
+   |
+19 |     output.store(zeross::<f32>([4]));
+   |                  ^^^^^^
+
+error: kernel functions require at least one staged argument
+  --> tests/kernels/error_helpers.rs:24:18
+   |
+24 |     output.store(empty());
+   |                  ^^^^^
+
+error: kernel helpers require a function path
+  --> tests/kernels/error_helpers.rs:29:18
+   |
+29 |     output.store(factory()(1));
+   |                  ^^^^^^^^^^^^
+
+error: kernel helpers require a function path
+  --> tests/kernels/error_helpers.rs:34:18
+   |
+34 |     output.store((|value| value)(1));
+   |                  ^^^^^^^^^^^^^^^^^^
+
+error: kernel bodies cannot use reserved `__kernel_` names
+  --> tests/kernels/error_helpers.rs:39:24
+   |
+39 |     output.store(self::__kernel_function(1));
+   |                        ^^^^^^^^^^^^^^^^^
+
+error: kernel binding `duplicate` hides the function, use `self::duplicate` to call it
+  --> tests/kernels/error_helpers.rs:45:22
+   |
+45 |     let (value, _) = duplicate(duplicate);
+   |                      ^^^^^^^^^
+
+error: duplicate kernel tuple binding `r#value`
+  --> tests/kernels/error_helpers.rs:62:17
+   |
+62 |     let (value, r#value) = duplicate(1);
+   |                 ^^^^^^^
+
+error: kernel tuple bindings require names or `_`
+  --> tests/kernels/error_helpers.rs:68:17
+   |
+68 |     let (value, (_, _)) = duplicate(1);
+   |                 ^^^^^^
+
+error: kernel locals cannot shadow an existing binding
+  --> tests/kernels/error_helpers.rs:75:13
+   |
+75 |     let (_, value) = duplicate(value);
+   |             ^^^^^
+
+error: duplicate kernel tuple assignment target
+  --> tests/kernels/error_helpers.rs:82:13
+   |
+82 |     (value, value) = duplicate(value);
+   |             ^^^^^
+
+error: cannot assign to immutable kernel binding `second`
+  --> tests/kernels/error_helpers.rs:89:13
+   |
+89 |     (first, second) = duplicate(first);
+   |             ^^^^^^
+
+error: kernel assignment requires a local name
+  --> tests/kernels/error_helpers.rs:96:13
+   |
+96 |     (first, (second, _)) = duplicate(first);
+   |             ^^^^^^^^^^^
+
+error: kernel `zeros` produces a single value
+   --> tests/kernels/error_helpers.rs:102:22
+    |
+102 |     let (first, _) = zeros::<i32>([]);
+    |                      ^^^^^
+
+error: cannot mutably borrow kernel input `x`
+   --> tests/kernels/error_helpers.rs:108:12
+    |
+108 |     change(&mut x);
+    |            ^^^^^^
+
+error: cannot mutably borrow kernel input `x`
+   --> tests/kernels/error_helpers.rs:115:12
+    |
+115 |     change(&mut first);
+    |            ^^^^^^^^^^
+
+error: a copy token is not a kernel helper argument, complete the copy with `token.wait()`
+   --> tests/kernels/error_helpers.rs:122:11
+    |
+122 |     read(&token);
+    |           ^^^^^
+
+error: kernel tuples require at least two results
+   --> tests/kernels/error_helpers.rs:141:9
+    |
+141 |     let (value,) = duplicate(1);
+    |         ^^^^^^^^
+
+error: kernel tuples require at least two results
+   --> tests/kernels/error_helpers.rs:148:5
+    |
+148 |     (value,) = duplicate(value);
+    |     ^^^^^^^^
+
+error: kernel helper argument is an output reference, borrow it with `&mut output`
+   --> tests/kernels/error_helpers.rs:180:14
+    |
+180 |     identity(output);
+    |              ^^^^^^
+
+error: kernel helper argument is a reference, use `alias.load()` or borrow it with `&alias`
+   --> tests/kernels/error_helpers.rs:191:30
+    |
+191 |         let value = identity(alias);
+    |                              ^^^^^
+
+error: kernel helper argument is a reference, use `input.load_or(fill)` or borrow it with `&input`
+   --> tests/kernels/error_helpers.rs:201:14
+    |
+201 |     identity(input);
+    |              ^^^^^
+
+error: kernel helper arguments must borrow views explicitly, as in `&view`
+   --> tests/kernels/error_helpers.rs:207:14
+    |
+207 |     identity(first);
+    |              ^^^^^
+
+error: kernel helper argument is a scratch reference, borrow it with `&temporary` or `&mut temporary`
+   --> tests/kernels/error_helpers.rs:213:14
+    |
+213 |     identity(temporary);
+    |              ^^^^^^^^^
+
+error: bind the scratch allocation and pass `&scratch` or `&mut scratch`
+   --> tests/kernels/error_helpers.rs:218:14
+    |
+218 |     identity(scratch::<i32>([]));
+    |              ^^^^^^^^^^^^^^^^^^
+
+error: a copy token is not a kernel helper argument, complete the copy with `pending.wait()`
+   --> tests/kernels/error_helpers.rs:227:14
+    |
+227 |     identity(pending);
+    |              ^^^^^^^
+
+error: kernel helper argument is a dimension, cast it to a scalar array with `i as i64`
+   --> tests/kernels/error_helpers.rs:233:14
+    |
+233 |     identity(i);
+    |              ^
+
+error[E0425]: cannot find function `duplciate` in this scope
+  --> tests/kernels/error_helpers.rs:14:18
+   |
+14 |     output.store(duplciate(1));
+   |                  ^^^^^^^^^ not found in this scope
+   |
+note: similarly named function `duplicate` defined here
+  --> tests/kernels/error_helpers.rs:4:1
+   |
+ 4 | fn duplicate<V: Clone>(value: &V) -> Result<(V, V), ProgramError> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+   |
+14 -     output.store(duplciate(1));
+14 +     output.store(duplicate(1));
+   |
+
+error[E0308]: mismatched types
+  --> tests/kernels/error_helpers.rs:51:29
+   |
+51 |     output.store(infallible(1));
+   |                  ---------- ^ expected `&Result<_, ProgramError>`, found `&ProjectedValue<ArrayType, Tracer<_>>`
+   |                  |
+   |                  arguments to this function are incorrect
+   |
+   = note: expected reference `&Result<_, ProgramError>`
+              found reference `&ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>`
+note: function defined here
+  --> tests/kernels/error_helpers.rs:8:4
+   |
+ 8 | fn infallible<V: Clone>(value: &V) -> V {
+   |    ^^^^^^^^^^           ---------
+
+error[E0308]: mismatched types
+  --> tests/kernels/error_helpers.rs:56:25
+   |
+54 | #[kernel(crate = "ryft_kernels")]
+   | --------------------------------- this expression has type `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
+55 | fn wrong_count(#[output(data_type = I32, shape = [])] output: &mut Array) {
+56 |     let (value, _, _) = duplicate(1);
+   |                         ^^^^^^^^^ expected a tuple with 2 elements, found one with 3 elements
+   |
+   = note: expected tuple `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
+              found tuple `(_, _, _)`
+
+error[E0308]: mismatched types
+   --> tests/kernels/error_helpers.rs:135:19
+    |
+130 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- arguments to this function are incorrect
+...
+135 |     let escaped = escape(&x);
+    |                   ^^^^^^ expected `ProjectedValue<ArrayType, Tracer<_>>`, found `&KernelReference<'_, _>`
+    |
+    = note: expected struct `ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>`
+            found reference `&ryft_kernels::authoring::references::KernelReference<'_, TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>`
+note: function defined here
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | pub fn kernel_output<C: StagingContext<Type = ArrayIrType>>(
+    |        ^^^^^^^^^^^^^
+
+error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+   --> tests/kernels/error_helpers.rs:154:5
+    |
+152 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+153 | fn discarded_tuple(#[output(data_type = I32, shape = [])] output: &mut Array) {
+154 |     duplicate(1);
+    |     ^^^^^^^^^ unsatisfied trait bound
+    |
+    = note: destructure multiple results explicitly, using `_` for discarded array results
+help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
+      but it is implemented for `()`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for that trait implementation, expected `()`, found `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
+
+error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+   --> tests/kernels/error_helpers.rs:160:5
+    |
+158 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+159 | fn discarded_borrow(#[output(data_type = I32, shape = [])] output: &mut Array) {
+160 |     escape(&output);
+    |     ^^^^^^ unsatisfied trait bound
+    |
+    = help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `&ryft_kernels::authoring::references::KernelReference<'_, TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>`
+    = note: destructure multiple results explicitly, using `_` for discarded array results
+help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`
+
+error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+   --> tests/kernels/error_helpers.rs:170:5
+    |
+168 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+169 | fn discarded_host_number(#[output(data_type = I32, shape = [])] output: &mut Array) {
+170 |     host_number(1);
+    |     ^^^^^^^^^^^ the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `i32`
+    |
+    = note: destructure multiple results explicitly, using `_` for discarded array results
+help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for () {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`

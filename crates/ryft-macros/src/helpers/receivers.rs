@@ -3,19 +3,16 @@ use quote::ToTokens;
 
 use crate::helpers::spans::with_span;
 
-/// Replaces instances of the `Self` type in the provided [`DeriveInput`] with the corresponding fully-qualified
-/// "receiver" type. This is necessary in order to be able to handle recursive types when deriving trait
-/// implementations.
+/// Replaces `Self` in a [`syn::DeriveInput`] with the type being derived, including its generic arguments. This
+/// lets generated trait implementations refer to the original type when a field is recursive.
 ///
-/// Relevant issues that provide more information as to why and when this is necessary:
-///   - https://github.com/serde-rs/serde/issues/1506
-///   - https://github.com/serde-rs/serde/issues/1565
+/// See [Serde issue #1506](https://github.com/serde-rs/serde/issues/1506) and
+/// [Serde issue #1565](https://github.com/serde-rs/serde/issues/1565) for examples.
 ///
 /// # Parameters
 ///
-///   - `input`: [`DeriveInput`] for which to replace instances of the `Self` type. Note that this function
-///     will mutate this [`DeriveInput`] instance directly. Note also that only structs and enums are supported.
-///     [`DeriveInput`] instances that correspond to unions will be ignored by this function.
+///   - `input`: Derive input to update in place. The visitor processes generic bounds and the fields of structs
+///     and enums. It skips union fields.
 pub fn replace_self_type(input: &mut syn::DeriveInput) {
     let receiver_type = {
         let ident = &input.ident;
@@ -28,23 +25,23 @@ pub fn replace_self_type(input: &mut syn::DeriveInput) {
 
 /// Private helper struct that is used to implement [`replace_self_type`].
 struct ReplaceSelf<'p> {
-    /// Fully-qualified "receiver" [`TypePath`] to use when replacing `Self`.
+    /// [`syn::TypePath`] of the receiver to substitute for `Self`.
     receiver_type: &'p syn::TypePath,
 }
 
 impl ReplaceSelf<'_> {
-    /// Returns a copy of the fully-qualified `Self` [`TypePath`] using the provided [`Span`].
+    /// Returns a copy of the receiver's [`syn::TypePath`] using the provided [`Span`].
     fn receiver_type(&self, span: Span) -> syn::TypePath {
         syn::parse2(with_span(self.receiver_type.to_token_stream(), span)).unwrap()
     }
 
-    /// Replaces all instances of `Self` in the provided [`DeriveInput`] with [`Self::receiver_type`].
+    /// Replaces `Self` in the generics and fields of a [`syn::DeriveInput`] with [`Self::receiver_type`].
     fn process_derive_input(&self, derive_input: &mut syn::DeriveInput) {
         self.process_generics(&mut derive_input.generics);
         self.process_data(&mut derive_input.data);
     }
 
-    /// Replaces all instances of `Self` in the provided [`Generics`] with [`Self::receiver_type`].
+    /// Replaces `Self` in type parameter bounds and `where` predicates of the given [`syn::Generics`].
     fn process_generics(&self, generics: &mut syn::Generics) {
         // Process generic parameters.
         generics.params.iter_mut().for_each(|param| match param {
@@ -70,7 +67,7 @@ impl ReplaceSelf<'_> {
         }
     }
 
-    /// Replaces all instances of `Self` in the provided [`Data`] with [`Self::receiver_type`].
+    /// Replaces `Self` in struct and enum field types in the given [`syn::Data`].
     fn process_data(&self, data: &mut syn::Data) {
         match data {
             syn::Data::Struct(data) => data.fields.iter_mut().for_each(|field| self.process_type(&mut field.ty)),
@@ -83,7 +80,7 @@ impl ReplaceSelf<'_> {
         }
     }
 
-    /// Replaces all instances of `Self` in the provided [`Type`] with [`Self::receiver_type`].
+    /// Replaces `Self` in the given [`syn::Type`] with [`Self::receiver_type`].
     fn process_type(&self, ty: &mut syn::Type) {
         match ty {
             syn::Type::Array(ty) => {
@@ -116,12 +113,8 @@ impl ReplaceSelf<'_> {
         }
     }
 
-    /// Replaces all instances of `Self` in the provided [`Expr`] with [`Self::receiver_type`].
-    ///
-    /// Note that this function is not general-purpose. It assumes that it is being called in the context of a
-    /// [`ReplaceSelf`] instance and thus only processes expression types that can appear in the context of the types
-    /// that such an instance processes. This means that it only processes constant expressions that compute the
-    /// length of arrays (and is only ever called in that context, though it also recurses into such expressions).
+    /// Replaces `Self` in a [`syn::Expr`] that computes an array length. [`Self::process_type`] only needs the
+    /// subset of constant expressions handled here, including their nested expressions.
     fn process_expression(&self, expr: &mut syn::Expr) {
         match expr {
             syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) => {}
@@ -176,7 +169,7 @@ impl ReplaceSelf<'_> {
         }
     }
 
-    /// Replaces all instances of `Self` in the provided [`ReturnType`] with [`Self::receiver_type`].
+    /// Replaces `Self` in the output type of an explicit [`syn::ReturnType`].
     fn process_return_type(&self, return_type: &mut syn::ReturnType) {
         match return_type {
             syn::ReturnType::Default => {}
@@ -184,7 +177,7 @@ impl ReplaceSelf<'_> {
         }
     }
 
-    /// Replaces all instances of `Self` in the provided [`TypeParamBound`] with [`Self::receiver_type`].
+    /// Replaces `Self` in trait paths and precise captures in the given [`syn::TypeParamBound`].
     fn process_type_param_bound(&self, bound: &mut syn::TypeParamBound) {
         match bound {
             syn::TypeParamBound::Trait(bound) => self.process_path(&mut bound.path),
@@ -204,11 +197,8 @@ impl ReplaceSelf<'_> {
         }
     }
 
-    /// Replaces all instances of `Path` in the provided [`TypeParamBound`] with [`Self::receiver_type`].
-    ///
-    /// Note that this function is not general-purpose. It assumes that it is being called in the context of a
-    /// [`ReplaceSelf`] instance. This means that it only processes the argument types that appear in path segments
-    /// as, at this point, `Self` cannot appear as an identifier in a path segment.
+    /// Replaces `Self` in the type arguments of a [`syn::Path`]. Callers handle a leading `Self` segment with
+    /// [`Self::self_to_qself`] before visiting the arguments.
     fn process_path(&self, path: &mut syn::Path) {
         path.segments.iter_mut().for_each(|segment| match &mut segment.arguments {
             syn::PathArguments::None => {}

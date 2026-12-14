@@ -1,0 +1,149 @@
+error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `inline`, `inline_helpers(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)
+ --> tests/kernels/error_signatures.rs:3:34
+  |
+3 | #[kernel(crate = "ryft_kernels", schedule = [1])]
+  |                                  ^^^^^^^^
+
+error: kernel functions must be safe, synchronous, and return through output parameters
+ --> tests/kernels/error_signatures.rs:7:1
+  |
+7 | fn escaping_reference(#[output(data_type = F32, shape = [])] output: &mut Array) -> &mut Array {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: kernel parameters must use the canonical non-generic `Array`
+  --> tests/kernels/error_signatures.rs:12:70
+   |
+12 | fn generic_array(#[output(data_type = F32, shape = [])] output: &mut Array<f32>) {}
+   |                                                                      ^^^^^^^^^^
+
+error: each kernel parameter requires exactly one `input`, `output`, `inout`, or `prefetch` annotation
+  --> tests/kernels/error_signatures.rs:15:16
+   |
+15 | fn unannotated(input: &Array, #[output(data_type = F32, shape = [])] output: &mut Array) {}
+   |                ^^^^^^^^^^^^^
+
+error: kernel `input` and `prefetch` parameters must use `&Array`, and kernel `output` and `inout` parameters must use `&mut Array`
+  --> tests/kernels/error_signatures.rs:19:48
+   |
+19 |     #[input(data_type = F32, rank = 1)] input: &mut Array,
+   |                                                ^^^^^^^^^^
+
+error: kernels require at least one `output` or `inout` parameter
+  --> tests/kernels/error_signatures.rs:25:1
+   |
+25 | fn missing_output(#[input(data_type = F32, rank = 1)] input: &Array) {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: kernel grid axis names must be unique
+  --> tests/kernels/error_signatures.rs:27:46
+   |
+27 | #[kernel(crate = "ryft_kernels", grid(i = 2, i = 3))]
+   |                                              ^
+
+error: kernel grid axis names cannot collide with parameter names
+  --> tests/kernels/error_signatures.rs:30:39
+   |
+30 | #[kernel(crate = "ryft_kernels", grid(output = 2))]
+   |                                       ^^^^^^
+
+error: `grid` cannot be combined with output `tile` metadata
+  --> tests/kernels/error_signatures.rs:34:64
+   |
+34 | fn grid_and_tile(#[output(data_type = F32, shape = [4], tile = [2], boundary = masked)] output: &mut Array) {}
+   |                                                                ^^^
+
+error: output `tile` metadata requires a single result, whole array inputs, and no `prefetch` parameters
+  --> tests/kernels/error_signatures.rs:39:51
+   |
+39 |     #[output(data_type = F32, shape = [4], tile = [2], boundary = masked)] output: &mut Array,
+   |                                                   ^^^
+
+error: kernel `input` and `prefetch` parameters must use `&Array`, and kernel `output` and `inout` parameters must use `&mut Array`
+  --> tests/kernels/error_signatures.rs:44:63
+   |
+44 | fn immutable_inout(#[inout(data_type = F32, rank = 1)] state: &Array) {}
+   |                                                               ^^^^^^
+
+error: kernel `input` and `prefetch` parameters must use `&Array`, and kernel `output` and `inout` parameters must use `&mut Array`
+  --> tests/kernels/error_signatures.rs:48:42
+   |
+48 |     #[prefetch(data_type = I32)] offset: &mut Array,
+   |                                          ^^^^^^^^^^
+
+error: unsupported `input` metadata `ranks` (expected `data_type`, `rank`, `block`, `index`, `start`, or `boundary`)
+  --> tests/kernels/error_signatures.rs:55:30
+   |
+55 |     #[input(data_type = F32, ranks = 1)] input: &Array,
+   |                              ^^^^^
+
+error: unsupported `output` metadata `shapes` (expected `data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`)
+  --> tests/kernels/error_signatures.rs:56:31
+   |
+56 |     #[output(data_type = F32, shapes = [1])] output: &mut Array,
+   |                               ^^^^^^
+
+error: kernel type parameters require a single `ArrayElement` bound
+  --> tests/kernels/error_signatures.rs:54:23
+   |
+54 | fn independent_errors<T>(
+   |                       ^
+
+error: kernel functions cannot declare lifetime parameters
+  --> tests/kernels/error_signatures.rs:61:13
+   |
+61 | fn lifetime<'a>(#[output(data_type = I32, shape = [])] output: &mut Array) {}
+   |             ^^
+
+error: kernel const parameters must have type `usize`
+  --> tests/kernels/error_signatures.rs:64:29
+   |
+64 | fn signed_size<const WIDTH: i32>(#[output(data_type = I32, shape = [WIDTH])] output: &mut Array) {}
+   |                             ^^^
+
+error: kernel const parameters cannot have defaults
+  --> tests/kernels/error_signatures.rs:67:38
+   |
+67 | fn default_size<const WIDTH: usize = 4>(#[output(data_type = I32, shape = [WIDTH])] output: &mut Array) {}
+   |                                      ^
+
+error: kernel type parameters cannot have defaults
+  --> tests/kernels/error_signatures.rs:70:38
+   |
+70 | fn default_element<T: ArrayElement = f32>(#[output(data_type = T, shape = [])] output: &mut Array) {}
+   |                                      ^^^
+
+error: kernel generic parameters cannot use `__KernelValue` or the `__kernel_` prefix
+  --> tests/kernels/error_signatures.rs:73:20
+   |
+73 | fn generated_names<__KernelValue: ArrayElement, const __kernel_width: usize>(
+   |                    ^^^^^^^^^^^^^
+
+error: kernel generic parameters cannot use `__KernelValue` or the `__kernel_` prefix
+  --> tests/kernels/error_signatures.rs:73:55
+   |
+73 | fn generated_names<__KernelValue: ArrayElement, const __kernel_width: usize>(
+   |                                                       ^^^^^^^^^^^^^^
+
+error: kernel generic parameters cannot shadow built-in types
+  --> tests/kernels/error_signatures.rs:79:18
+   |
+79 | fn built_in_name<F32: ArrayElement>(#[output(data_type = F32, shape = [])] output: &mut Array) {}
+   |                  ^^^
+
+error: kernel type parameters require a single `ArrayElement` bound
+  --> tests/kernels/error_signatures.rs:82:21
+   |
+82 | fn invalid_bound<T: Clone>(#[output(data_type = T, shape = [])] output: &mut Array) {}
+   |                     ^^^^^
+
+error: kernel `where` clauses may only bound declared element type parameters
+  --> tests/kernels/error_signatures.rs:87:5
+   |
+87 |     Array: Clone,
+   |     ^^^^^^^^^^^^
+
+error: kernel generic parameters cannot shadow kernel parameters or grid axes
+  --> tests/kernels/error_signatures.rs:92:28
+   |
+92 | fn generic_grid_axis<const i: usize>(#[output(data_type = I32, shape = [i])] output: &mut Array) {}
+   |                            ^

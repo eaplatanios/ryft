@@ -1,0 +1,77 @@
+error: kernel `while` loops require `#[bound(...)]`
+ --> tests/kernels/error_while.rs:5:5
+  |
+5 |     while true {}
+  |     ^^^^^
+
+error: kernel `#[bound(...)]` requires one static extent
+  --> tests/kernels/error_while.rs:10:5
+   |
+10 |     #[bound()]
+   |     ^^^^^^^^^^
+
+error: use a single `#[bound(...)]` on a `while` loop
+  --> tests/kernels/error_while.rs:17:5
+   |
+17 |     #[bound(2)]
+   |     ^^^^^^^^^^^
+
+error: use a single `#[unroll]` on a `for` loop
+  --> tests/kernels/error_while.rs:24:5
+   |
+24 |     #[unroll]
+   |     ^^^^^^^^^
+
+error: use a single `#[bound(...)]` on a `while` loop
+  --> tests/kernels/error_while.rs:30:5
+   |
+30 |     #[bound(2)]
+   |     ^^^^^^^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+  --> tests/kernels/error_while.rs:37:13
+   |
+37 |     #[bound(n + 1)]
+   |             ^
+
+error: kernel grid coordinate cannot be used as static shape metadata
+  --> tests/kernels/error_while.rs:43:13
+   |
+43 |     #[bound(i)]
+   |             ^
+
+error: kernel `while` loops cannot have labels
+  --> tests/kernels/error_while.rs:50:5
+   |
+50 |     'outer: while false {}
+   |     ^^^^^^^
+
+error: kernel `while` loops require a Boolean predicate
+  --> tests/kernels/error_while.rs:56:11
+   |
+56 |     while let Some(x) = data {}
+   |           ^^^^^^^^^^^^^^^^^^
+
+error: kernel control flow does not support `break`, `continue`, or `return`
+  --> tests/kernels/error_while.rs:63:9
+   |
+63 |         break;
+   |         ^^^^^
+
+error: kernel control flow does not support `break`, `continue`, or `return`
+  --> tests/kernels/error_while.rs:71:9
+   |
+71 |         continue;
+   |         ^^^^^^^^
+
+error: kernel control flow does not support `break`, `continue`, or `return`
+  --> tests/kernels/error_while.rs:79:9
+   |
+79 |         return;
+   |         ^^^^^^
+
+error: a kernel copy token cannot cross a staged region boundary
+  --> tests/kernels/error_while.rs:91:9
+   |
+91 |         token.wait();
+   |         ^^^^^

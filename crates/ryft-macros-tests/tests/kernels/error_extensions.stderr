@@ -1,0 +1,7 @@
+error[E0423]: cannot find function `typed` in this scope
+  --> tests/kernels/error_extensions.rs:10:13
+   |
+10 |     let _ = typed::<ryft_core::Array>();
+   |             ^^^^^ not found in this scope
+   |
+   = note: a module named `typed` exists in another namespace

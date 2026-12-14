@@ -1451,6 +1451,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
+name = "ra-ap-rustc_lexer"
+version = "0.189.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cef9737e3e7114ce2d7471421f341b3009b63c8e365098dce694c950a75ef98"
+dependencies = [
+ "memchr",
+ "ra-ap-rustc_unicode",
+]
+
+[[package]]
+name = "ra-ap-rustc_unicode"
+version = "0.189.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1637438de85505a805f65b1d22d79d595278a2a767025e71239971c1455327e1"
+dependencies = [
+ "unicode-ident",
+ "unicode-normalization",
+ "unicode-properties",
+ "unicode-script",
+ "unicode-security",
+ "unicode-width",
+]
+
+[[package]]
 name = "rand"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1687,6 +1711,7 @@ name = "ryft"
 version = "0.0.3"
 dependencies = [
  "ryft-core",
+ "ryft-kernels",
  "ryft-macros",
  "ryft-mlir",
  "ryft-pjrt",
@@ -1716,13 +1741,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryft-kernels"
+version = "0.0.1"
+dependencies = [
+ "indoc",
+ "pretty_assertions",
+ "ryft-core",
+ "ryft-macros",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ryft-macros"
 version = "0.0.3"
 dependencies = [
+ "hex",
  "indoc",
  "pretty_assertions",
  "proc-macro2",
  "quote",
+ "ra-ap-rustc_lexer",
+ "sha2",
  "syn 3.0.10",
 ]
 
@@ -1734,6 +1775,8 @@ dependencies = [
  "pretty_assertions",
  "ryft",
  "ryft-core",
+ "ryft-kernels",
+ "ryft-macros",
  "trybuild",
 ]
 
@@ -2324,10 +2367,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+
+[[package]]
+name = "unicode-security"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a23f3d0a5f302dbfdc8c5303c943c325e67cb478611bf1f44fb4c1520c64eb7"
+dependencies = [
+ "unicode-normalization",
+ "unicode-script",
+]
+
+[[package]]
 name = "unicode-segmentation"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6ccf251212114b54433ec949fd6a7841275f9ada20dddd2f29e9ceea4501493"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unicode-xid"

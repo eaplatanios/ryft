@@ -1,3 +1,4 @@
+use syn::ext::IdentExt;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 
@@ -25,30 +26,24 @@ mod private {
     impl Sealed for syn::Signature {}
 }
 
-/// Defines helper functions for working with [`syn::Ident`]s.
+/// Defines helper functions for working with [`syn::Ident`](struct@syn::Ident)s.
 pub trait IdentHelpers: private::Sealed {
-    /// Returns the [`syn::Ident`] of this instance. Note that if this instance is not equivalent to a single
-    /// [`syn::Ident`] (e.g., if we have a [`syn::Path`] with multiple segments), then this function will return
-    /// [`None`]. Otherwise, it will return the [`syn::Ident`] that is equivalent to this instance (e.g., when
-    /// converted to code using [`quote::quote`]).
+    /// Returns the [`syn::Ident`](struct@syn::Ident) represented by this syntax node, or [`None`] if it has no
+    /// single identifier (e.g., a [`syn::Path`] with multiple segments).
     fn ident(&self) -> Option<&syn::Ident>;
 
-    /// Returns [`true`] if the provided [`syn::Ident`] matches this instance. This function will only return
-    /// [`true`] for instances that match the provided [`syn::Ident`] *exactly*. For example, a [`syn::TypePath`]
-    /// will match only if it has no [`syn::TypePath::qself`] and contains a single segment that matches the
-    /// provided [`syn::Ident`].
+    /// Returns `true` if [`Self::ident`] matches the given [`syn::Ident`](struct@syn::Ident) exactly. For example,
+    /// a [`syn::TypePath`] matches only if it has no [`syn::TypePath::qself`] and consists of a single matching
+    /// identifier.
     fn matches_ident(&self, ident: &syn::Ident) -> bool {
         self.ident() == Some(ident)
     }
 
-    /// Returns [`true`] if this instance references the provided [`syn::Ident`]. Note that this function specifically
-    /// checks for references of the [`syn::Ident`] that are not ambiguous. For example, if a [`syn::PathSegment`] in
-    /// the middle of a long [`syn::Path`] matches the provided [`syn::Ident`], then that will not be counted as a
-    /// reference. Typically, `ident` will be the [`syn::Ident`] of a [`syn::GenericParam`] and this function can be
-    /// used to determine whether e.g., a specific [`syn::Type`] references that [`syn::GenericParam`].
+    /// Returns `true` if this syntax node references the given [`syn::Ident`](struct@syn::Ident). For example, when
+    /// checking whether a [`syn::Type`] references a [`syn::GenericParam`] named `T`, the leading segment in
+    /// `T::Item` counts as a reference. A [`syn::PathSegment`] in the middle of a [`syn::Path`] does not.
     ///
-    /// Note that macro paths are not going to be considered by this function and so any type parameters that appear
-    /// in macro paths will be ignored. For example, `T!()` in the following structure will be ignored:
+    /// The check ignores macro paths, including `T!()` in the following example.
     ///
     /// ```no_run
     /// # use std::marker::PhantomData;
@@ -61,8 +56,8 @@ pub trait IdentHelpers: private::Sealed {
     /// ```
     fn references_ident(&self, ident: &syn::Ident) -> bool;
 
-    /// Replaces [`syn::Ident`] in this instance with [`syn::Path`]. This is meant to be used
-    /// for replacing generic parameter identifiers in [`syn::Generic`]s and [`syn::Type`]s.
+    /// Replaces references to the given [`syn::Ident`](struct@syn::Ident) with a [`syn::Path`], for example when
+    /// substituting a generic parameter in [`syn::Generics`] or a [`syn::Type`].
     fn replace_ident(&mut self, ident: &syn::Ident, replacement: &syn::Path);
 }
 
@@ -270,6 +265,18 @@ impl<'s> ReferencesIdentVisitor<'s> {
 }
 
 impl Visit<'_> for ReferencesIdentVisitor<'_> {
+    fn visit_captured_param(&mut self, node: &syn::CapturedParam) {
+        if self.referenced {
+            return;
+        }
+
+        match node {
+            syn::CapturedParam::Lifetime(lifetime) => self.visit_lifetime(lifetime),
+            syn::CapturedParam::Ident(ident) if ident == self.ident => self.referenced = true,
+            _ => {}
+        }
+    }
+
     fn visit_lifetime(&mut self, node: &syn::Lifetime) {
         if self.referenced {
             return;
@@ -301,16 +308,13 @@ impl Visit<'_> for ReferencesIdentVisitor<'_> {
         }
     }
 
-    fn visit_captured_param(&mut self, node: &syn::CapturedParam) {
+    fn visit_type_fn_ptr(&mut self, node: &syn::TypeFnPtr) {
         if self.referenced {
             return;
         }
 
-        match node {
-            syn::CapturedParam::Lifetime(lifetime) => self.visit_lifetime(lifetime),
-            syn::CapturedParam::Ident(ident) if ident == self.ident => self.referenced = true,
-            _ => {}
-        }
+        node.inputs.iter().for_each(|input| self.visit_type(&input.ty));
+        self.visit_return_type(&node.output);
     }
 
     fn visit_type_param_bound(&mut self, node: &syn::TypeParamBound) {
@@ -325,15 +329,6 @@ impl Visit<'_> for ReferencesIdentVisitor<'_> {
             syn::TypeParamBound::Verbatim(_) => {}
             _ => {}
         }
-    }
-
-    fn visit_type_fn_ptr(&mut self, node: &syn::TypeFnPtr) {
-        if self.referenced {
-            return;
-        }
-
-        node.inputs.iter().for_each(|input| self.visit_type(&input.ty));
-        self.visit_return_type(&node.output);
     }
 }
 
@@ -350,6 +345,14 @@ impl<'s> ReplaceIdentVisitor<'s> {
 }
 
 impl VisitMut for ReplaceIdentVisitor<'_> {
+    fn visit_lifetime_mut(&mut self, node: &mut syn::Lifetime) {
+        if &node.ident == self.ident {
+            self.replacement.get_ident().into_iter().for_each(|replacement_ident| {
+                node.ident = replacement_ident.clone();
+            });
+        }
+    }
+
     fn visit_path_mut(&mut self, node: &mut syn::Path) {
         if node.leading_colon.is_none() && node.segments.first().iter().all(|s| &s.ident == self.ident) {
             *node = {
@@ -367,14 +370,6 @@ impl VisitMut for ReplaceIdentVisitor<'_> {
         }
     }
 
-    fn visit_lifetime_mut(&mut self, node: &mut syn::Lifetime) {
-        if &node.ident == self.ident {
-            self.replacement.get_ident().into_iter().for_each(|replacement_ident| {
-                node.ident = replacement_ident.clone();
-            });
-        }
-    }
-
     fn visit_type_param_mut(&mut self, node: &mut syn::TypeParam) {
         if &node.ident == self.ident {
             self.replacement.get_ident().into_iter().for_each(|replacement_ident| {
@@ -388,6 +383,15 @@ impl VisitMut for ReplaceIdentVisitor<'_> {
     }
 }
 
+/// Returns `true` if `left` and `right` are the same name. Rust treats the raw spelling of an identifier (e.g.,
+/// `r#source`) as the same name as its ordinary spelling. The kernel macro and the token rule of the `access`
+/// dispatcher compare names with this function. [`IdentHelpers`] compares spellings instead, because its searches do
+/// not tell the namespace of lifetimes from the namespace of types, and so the lifetime `'r#P` would otherwise be
+/// taken for a type parameter `P`.
+pub(crate) fn same_name(left: &syn::Ident, right: &syn::Ident) -> bool {
+    left.unraw() == right.unraw()
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
@@ -396,7 +400,7 @@ mod tests {
     use crate::helpers::generics::GenericsHelpers;
     use crate::helpers::tokens::TokensHelpers;
 
-    use super::IdentHelpers;
+    use super::{IdentHelpers, same_name};
 
     #[test]
     fn test_matches_ident() {
@@ -435,6 +439,11 @@ mod tests {
 
         let non_referencing_path: syn::Path = syn::parse_quote!(crate::T);
         assert!(!non_referencing_path.references_ident(&ident_t));
+
+        // A raw spelling is a different spelling, so that a lifetime `'r#T` is not taken for a type parameter `T`.
+        let lifetime_type: syn::Type = syn::parse_quote!(&'r#T str);
+        assert!(!lifetime_type.references_ident(&ident_t));
+        assert!(lifetime_type.references_ident(&syn::parse_quote!(r#T)));
 
         let field: syn::Field = syn::Field::parse_named.parse2(quote!(value: Option<T>)).unwrap();
         assert!(field.references_ident(&ident_t));
@@ -482,5 +491,16 @@ mod tests {
             signature.to_compact_string(),
             "fnf<A:Into<ryft::Placeholder>>(&self,value:&ryft::Placeholder)->ryft::Placeholder::Output",
         );
+    }
+
+    #[test]
+    fn test_same_name() {
+        let source: syn::Ident = syn::parse_quote!(source);
+        let raw_source: syn::Ident = syn::parse_quote!(r#source);
+        let raw_target: syn::Ident = syn::parse_quote!(r#target);
+        assert!(same_name(&source, &source));
+        assert!(same_name(&source, &raw_source));
+        assert!(same_name(&raw_source, &source));
+        assert!(!same_name(&source, &raw_target));
     }
 }
