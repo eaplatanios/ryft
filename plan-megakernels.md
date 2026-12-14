@@ -21,8 +21,9 @@ shorter GPU interval alone cannot predict single-call latency. A [full Mini step
 now runs on one Spark with bounded dense state. A [separate paged comparison](#stateful-paged-attention-and-completion)
 qualifies cache mutation and dependent attention across three adapters. The
 [warmed catalog and replay tests](#warmed-profiles-and-replay) now cover changing assignments, in-flight
-weight replacement and bounded CUDA graphs. General cross-worker synchronization, a serving allocator
-and client and learner qualification remain open.
+weight replacement and bounded CUDA graphs. [Concurrent dispatch](#dispatching-short-kernels-concurrently)
+lets independent requests overlap short kernels with packet uploads on all three adapters. General
+cross-worker synchronization, a serving allocator and client and learner qualification remain open.
 The [static assignment](#flat-workers-and-resource-use) now runs through all three adapters even for
 more than 10,000 tasks. The [queue comparison](#independent-task-scheduling)
 stopped at the first performance gate. The
@@ -998,10 +999,145 @@ Paged in eight of 12 trials, with ratios from 0.33× to 4.51×. Keep the policie
 comparisons include both the host storage change and a different PJRT submission path. They cannot
 isolate the benefit of buffer reuse alone or establish a serving throughput improvement.
 
-The idle budget remains open. Measure the cost of unpacking and assembling the dense output before
-expanding the fused region. For larger batches, test a fixed set of reusable row groups. To measure
-actual device overlap, queue work for independent, already arrived requests with disjoint writable
-pages. Keep backpressure and drain time inside the comparison.
+#### Overlapping independent requests
+
+The generated `#[kernel(batch(...))]` binder can submit directly to a bounded
+[`KernelPipeline`](crates/ryft-kernels/src/pipeline.rs). An outstanding key serializes a chain of
+dependent steps. The caller commits or rejects the previous update before issuing a dependent step.
+Shared page reservations enforce the actual access constraints across keys. A full queue, duplicate
+key or unavailable upload slot prevents enqueue. Ready results and failures can pass a pending request.
+Cancellation drains one key and rejects its update. Dropping the queue drains the remaining work.
+
+The [Spark comparison](crates/experimental/README.md#overlapping-independent-requests) uses the same
+warmed executable at depths one and four. Both include packing, waiting for capacity, submission,
+completion, consumption and drain. Only validation copies intermediate state back to the host.
+
+- **Pages** admits four requests together at each of 39 ticks. They share two read-only prefixes and
+  keep eight separate writable tails. A tick drains before the next one arrives. Each trial includes
+  two policy updates, 12 cancellations without readback and 12 rejected speculative results.
+- **Vector** admits 24 independent requests at once. Each uploads and reads back four MiB and runs one
+  [macro-authored kernel](crates/experimental/src/kernels/overlap.rs) with 8,192 dependent arithmetic
+  steps. The host checks every result bit against an integer reference before reusing the destination.
+  This workload probes sustained overlap independently of the model and the short attention kernels.
+
+The [analyzer](crates/experimental/tools/megakernel_overlap.py) checks queue depth, markers, transfer
+sizes, explicit symbols, grids and counts. A request's own explicit kernels consume its upload and
+produce its readback. Any intersection with an explicit kernel therefore involves another request.
+Combined overlap divides the time spent copying packets or results during explicit kernels by the
+total time spent on those copies. Each interval counts once even when copies run concurrently.
+Both weight updates count toward total traffic and elapsed time but stay out of the overlap fraction.
+
+The first two profiles used individual uploads. The host submitted ahead of execution, yet no upload
+overlapped a kernel. Reserving groups of device inputs with PJRT's transfer manager changed that.
+On the same 2,048-step vector control, seven cuTile and 18 Mosaic uploads out of 24 overlapped an
+explicit kernel. The shorter Triton calls still finished first. Extending the arithmetic chain exposed
+upload overlap on Triton too. Allocate destinations in groups of up to the pipeline depth for this
+control. Keep one upload per attention call. Both paths reuse host allocations and both charge
+device allocation and transfer completion to the trial.
+
+For the 24,592-byte attention packets, the median depth-four trial across the first 12 unprofiled
+comparisons took 122.80 ms with individual uploads. A separate build reserving destinations together
+took 251.87 ms. Neither of its two profiles showed any packet upload or readback overlapping an
+explicit attention kernel. The first build had 49 such readbacks across the same 864 copies. These
+are separate process sets. Keep the allocation choice in the callback and measure it on the intended
+workload before choosing a policy.
+
+The final build used source manifest `60b3db871f88f34850d3e19fcf10392a97a4336a9c5e95c70a15247e87158a33`.
+It ran both depth orders on all three adapters, once with unrestricted CPU placement and once on
+cores `5-9,15-19`. The table shows medians of 12 unprofiled trials at each depth. Request latency
+begins at arrival, including backpressure. Service begins just before packing the admitted request.
+Each trial computes its own percentiles. Speedup uses paired elapsed times within an adapter and
+process. Depth four was faster in all 24 pairs.
+
+| Workload | Depth | Trial ms | Requests/s | Latency p50 ms | Latency p95 ms | Service p95 ms | Speedup |
+|----------|------:|---------:|-----------:|---------------:|---------------:|---------------:|--------:|
+| Pages    |     1 |   343.70 |     454.74 |           4.85 |          10.36 |           3.38 |       — |
+| Pages    |     4 |   124.43 |   1,253.70 |           2.27 |           4.51 |           3.35 |   2.63× |
+| Vector   |     1 |   299.37 |      80.17 |         151.33 |         286.04 |          14.35 |       — |
+| Vector   |     4 |   167.91 |     142.94 |          90.36 |         161.32 |          29.61 |   1.76× |
+
+Two separate CUDA profiles covered both depth orders and CPU settings. Depth one showed no overlap.
+At depth four, 92 of 144 vector uploads and 96 of 144 readbacks overlapped explicit kernels.
+Together they spent 13.28 of 21.13 ms copying during compute (62.85%). Both directions overlapped on
+every adapter. Median paired vector speedups ranged from 1.07× on Mosaic to 2.33× on Triton. The
+backlog cleared sooner, but p95 service time more than doubled once admitted.
+
+For Pages, no packet upload and just 34 of 864 readbacks overlapped explicit kernels. The combined
+intersection was 24.48 µs out of 2.16 ms (1.14%). The GPU had no recorded kernel, copy or fill for
+89.70–98.56% of these depth-four windows, including host and profiler overhead. The queue reduced
+waiting on the host. The attention speedup cannot be attributed to hiding transfers alone.
+All profiled page trials retained the same 264 explicit launches, 156 packet uploads, two weight uploads,
+312 device copies and 144 readbacks. None copied the whole pool.
+
+Across the six processes, attention readbacks matched byte for byte between depths, including rejected
+speculation. Of 5,184 comparisons with the scalar oracle, 5,148 had zero error and 36 had maximum
+absolute error 0.015625, within the existing BF16 relative tolerance of 1/128. Page bytes, generations,
+rollback, streamed outputs and all 864 vector results passed their exact checks.
+
+#### Dispatching short kernels concurrently
+
+A short kernel can finish while the caller is still submitting its successor. The generated
+`#[kernel(batch(...))]` binder now exposes `try_dispatch`. The caller validates and packs the packet.
+A bounded set of [scoped workers](crates/ryft-kernels/src/pipeline.rs) runs independent callbacks.
+Each can start another callback as soon as it returns a pending submission. The pipeline retains the
+key until collection or cancellation and drains both the callback and device work. Bind the intended
+program generation before handing off the request. Workers can start in any order.
+
+The [Spark comparison](crates/experimental/README.md#dispatching-short-kernels-concurrently) holds the
+page workload at depth four. Each process compares zero and four workers with ordinary typed readback,
+then repeats both with a raw copy of the same dense result. Reverse order flips all four policies.
+The measured source manifest was `7a2483d9a578db684ded8e08966f921e4f2bb9131aa9020d529c916abf15b025`.
+Each adapter uses the same three warmed programs across policies. The clock includes host packing,
+dispatch, both policy replacements, publication and drain. Worker creation is timed separately.
+
+Each timing row gives the median across 12 unprofiled trials, covering all three adapters and both
+orders with unrestricted CPU placement and with affinity to cores `5-9,15-19`. Latency starts at arrival.
+Service starts just before packing. Compute percentiles per trial and speedups within each adapter and
+process relative to inline typed readback. Throughput counts all requests, including discarded work.
+
+| Readback | Workers | Trial ms | Requests/s | Latency p50 ms | Latency p95 ms | Service p95 ms | Speedup |
+|----------|--------:|---------:|-----------:|---------------:|---------------:|---------------:|--------:|
+| Typed    |       0 |   126.49 |   1,233.96 |           2.35 |           4.69 |           3.19 |       — |
+| Typed    |       4 |    89.30 |   1,747.10 |           1.86 |           4.14 |           4.14 |   1.43× |
+| Raw      |       0 |   121.64 |   1,282.56 |           2.37 |           4.33 |           3.07 |   1.02× |
+| Raw      |       4 |    85.49 |   1,825.58 |           1.85 |           4.09 |           4.08 |   1.58× |
+
+With typed copies, workers reduced elapsed time in 11 of 12 pairs. Median paired speedups were
+1.48× on Triton, 1.63× on cuTile and 1.22× on Mosaic. The unrestricted reverse cuTile trial took
+30.19 ms inline and 91.21 ms with workers. Keep this loss in the comparison. Worker creation took
+87 µs at the median. Median queue time fell from 675 to 11 µs. Latency p95 improved in eight pairs
+while service p95 improved in only two. Earlier admission moves some waiting into service.
+
+The direct readback required a full static shard in dense row-major order with no extra storage.
+All 144 raw transfers per trial met the layout check. Compared with typed copies on four workers,
+raw copies improved eight of 12 pairs with a median speedup of 1.04× and a range of 0.53–2.45×.
+Keep this experiment in the fixture and leave the readback choice with the application.
+
+Two separate Nsight Systems profiles covered forward order without affinity and reverse order with
+affinity. The table pools six windows per policy. Counts indicate a nonempty intersection with an
+explicit kernel. The fraction uses the union of copy intervals in each window, as above.
+
+| Readback | Workers | Uploads / 936 | Readbacks / 864 | Shared µs |  Copy µs | Overlap |
+|----------|--------:|--------------:|----------------:|----------:|---------:|--------:|
+| Typed    |       0 |             0 |              38 |     29.89 | 2,187.17 |   1.37% |
+| Typed    |       4 |            44 |              31 |     80.22 | 2,169.41 |   3.70% |
+| Raw      |       0 |             0 |              28 |     19.90 | 2,278.98 |   0.87% |
+| Raw      |       4 |            29 |              16 |     49.02 | 2,229.34 |   2.20% |
+
+With four workers and typed copies, packet uploads overlapped execution in all six windows. Nine
+uploads overlapped on Triton, nine on cuTile and 26 on Mosaic. Fewer readbacks overlapped overall.
+Even together, packet and result copies occupied just 0.24–0.44% of the profiled typed windows.
+Hiding the transfers alone cannot explain the host gain. No kernel, fill or transfer appeared in
+89.33–98.46% of the typed worker windows, which also include host work and profiler overhead.
+
+Each of the 24 profiled trials retained 576 launches including 264 explicit kernels, 156 packets, two
+weight uploads, 312 device copies and 144 readbacks. None copied the whole pool. All six processes
+matched attention bytes across policies, including rejected speculation. Of 10,368 validation readbacks,
+10,296 matched the scalar reference exactly. The other 72 had maximum absolute error 0.015625 within
+the BF16 relative tolerance of 1/128. Page contents, generations, rollback and delivered streams passed.
+
+Keep concurrent dispatch opt-in. Prioritize host submission, packet unpacking and dense result assembly
+before increasing worker count. Compare fixed groups of rows for larger batches.
 
 #### Replay by execution path
 
@@ -1251,6 +1387,11 @@ client transport, full policy lifecycles and external comparisons.
 - [x] Compare [asynchronous transfers](#asynchronous-transfers-and-reusable-host-buffers) on the same
       warmed programs with reusable host storage. Check ownership, backpressure, failure propagation,
       exact output and measured overlap on all three adapters.
+- [x] [Overlap transfers and execution](#overlapping-independent-requests) across independent requests.
+      Check actual copy intervals separately from host queue depth. Include cancellation, policy replacement,
+      backpressure and drain in the comparison. Verify identical results across depths on all three adapters.
+      At fixed depth, [compare concurrent dispatch](#dispatching-short-kernels-concurrently) with inline
+      submission on short paged kernels. Check upload and readback overlap separately.
 - [ ] Meet the [full-checkpoint service criteria](plan-inference.md#18-benchmark-and-acceptance-strategy).
       Compare the same sessions and policy updates on the same hardware, including the external baselines.
       Measure delivery at the client and acknowledged complete groups and distinct actions at the learner.

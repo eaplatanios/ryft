@@ -1,4 +1,4 @@
-//! Read back just the attention result of the page fixture. The enclosing submission joins this copy
+//! Read back a kernel result through a single owned PJRT transfer. The enclosing submission joins this copy
 //! with its producer, including on cancellation. A shard copy alone cannot report every producer failure.
 
 use std::sync::Arc;
@@ -15,15 +15,24 @@ pub(super) type Readback = KernelReadback<Vec<u8>>;
 
 /// Queues a single device-to-host transfer without first waiting on the pending kernel outputs.
 pub(super) fn readback(values: Vec<Value>, bytes: Vec<u8>) -> Execution<(Vec<Value>, Readback), Error> {
-    let event = match copy(&values, bytes) {
+    readback_with_layout(values, bytes, false).and_then(|(values, result, _)| Ok((values, result)))
+}
+
+/// Optionally copy raw bytes for a verified dense result. Report the path actually taken.
+pub(super) fn readback_with_layout(
+    values: Vec<Value>,
+    bytes: Vec<u8>,
+    direct: bool,
+) -> Execution<(Vec<Value>, Readback, bool), Error> {
+    let (event, raw) = match copy(&values, bytes, direct) {
         Ok(event) => event,
         Err(error) => return Execution::ready(Err(error)),
     };
-    transfer(event).and_then(|readback| Ok((values, readback)))
+    transfer(event).and_then(|readback| Ok((values, readback, raw)))
 }
 
 /// A failed readiness query cannot establish completion. Retain the event for a subsequent wait.
-fn transfer(event: Event<Vec<u8>>) -> Execution<Readback, Error> {
+pub(super) fn transfer(event: Event<Vec<u8>>) -> Execution<Readback, Error> {
     KernelReadback::pending(
         event,
         |event| matches!(event.ready(), Ok(true)),
@@ -33,7 +42,7 @@ fn transfer(event: Event<Vec<u8>>) -> Execution<Readback, Error> {
 }
 
 /// A single local shard must cover the entire result. Request row-major bytes independently of its layout.
-fn copy(values: &[Value], bytes: Vec<u8>) -> Result<Event<Vec<u8>>, Error> {
+fn copy(values: &[Value], bytes: Vec<u8>, direct: bool) -> Result<(Event<Vec<u8>>, bool), Error> {
     let Some(Value::Array(attention)) = values.last() else {
         return Err(TypeError::invalid("expected an attention array as the last page result").into());
     };
@@ -50,7 +59,16 @@ fn copy(values: &[Value], bytes: Vec<u8>) -> Result<Event<Vec<u8>>, Error> {
     if buffer.dimensions()? != [2, 32, 128] || !buffer.dynamic_dimensions()?.is_empty() {
         return Err(TypeError::invalid("expected one full static attention buffer").into());
     }
-    Ok(buffer.copy_to_host_buffer(Some(Layout::dense_major_to_minor(3)), bytes)?)
+    let layout = Layout::dense_major_to_minor(3);
+    // Raw transfers preserve physical order. Request the ordinary layout conversion unless all bytes
+    // of the full static result are already in the required order with no extra storage.
+    if direct
+        && buffer.specification().is_ok_and(|specification| specification.layout == layout)
+        && buffer.on_device_size_in_bytes().is_ok_and(|size| size == bytes.len())
+    {
+        return Ok((buffer.copy_raw_to_host_buffer(bytes, 0)?, true));
+    }
+    Ok((buffer.copy_to_host_buffer(Some(layout), bytes)?, false))
 }
 
 #[cfg(test)]
@@ -63,7 +81,7 @@ mod tests {
 
     use crate::tests::test_for_each_platform;
 
-    use super::{BYTE_COUNT, readback, transfer};
+    use super::{BYTE_COUNT, readback, readback_with_layout, transfer};
 
     #[test]
     fn test_readback() {
@@ -77,13 +95,16 @@ mod tests {
                 readback(values.clone(), vec![0; BYTE_COUNT + 1]).r#await().err(),
                 Some(Error::from(TypeError::invalid("expected 16384 attention readback bytes"))),
             );
-            let bytes = vec![0; BYTE_COUNT];
-            let destination = bytes.as_ptr();
-            let (values, result) = readback(values, bytes).r#await().unwrap();
-            assert_eq!(values.len(), 1);
-            let bytes = result.into_buffer().unwrap();
-            assert_eq!(bytes.as_ptr(), destination);
-            assert_eq!(bytes, expected);
+            for direct in [false, true] {
+                let bytes = vec![0; BYTE_COUNT];
+                let destination = bytes.as_ptr();
+                let (values, result, raw) = readback_with_layout(values.clone(), bytes, direct).r#await().unwrap();
+                assert!(!raw || direct);
+                assert_eq!(values.len(), 1);
+                let bytes = result.into_buffer().unwrap();
+                assert_eq!(bytes.as_ptr(), destination);
+                assert_eq!(bytes, expected);
+            }
         });
     }
 

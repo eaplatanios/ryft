@@ -261,6 +261,11 @@ fn initial_state() -> [Array; 2] {
 /// Generates the trace and the scalar oracle before timing. A released private tail starts again at offset
 /// zero. Unwritten slots retain the old request's bytes, making stale reads and incomplete overwrites visible.
 pub(super) fn trace() -> Vec<Frame> {
+    trace_with_offset(0)
+}
+
+/// Vary the appended keys and values across independent traces while preserving arrivals and retries.
+pub(super) fn trace_with_offset(offset: usize) -> Vec<Frame> {
     let mut state = initial_state();
     let mut frames = Vec::new();
     let mut previous = [None; 2];
@@ -283,7 +288,8 @@ pub(super) fn trace() -> Vec<Frame> {
             });
             let before = owners.map(|owner| owner.map_or(0, |id| lengths[id]));
             let step = Step::new(table, before, requests.map(|request| request.is_some())).unwrap();
-            let mut sample = step.sample(&state, if tick >= 9 { tick - 3 } else { tick });
+            let iteration = if tick >= 9 { tick - 3 } else { tick };
+            let mut sample = step.sample(&state, offset + iteration);
             let mut queries = sample.inputs[6].elements::<bf16>().unwrap();
             for (head, query) in queries.as_chunks_mut::<128>().0.iter_mut().enumerate() {
                 query[0] = bf16::from_f32(query[0].to_f32() * weights[head % 32].to_f32());
@@ -338,6 +344,18 @@ pub(super) fn types(arrays: &[DeviceArray]) -> Vec<ArrayType> {
     arrays.iter().map(|array| array.r#type().into_owned()).collect()
 }
 
+/// Target identity shared by the attention profiles and the independent vector control.
+pub(super) fn target(runner: &DeviceRunner, input: &DeviceArray) -> KernelProfileTarget {
+    let mesh = input.mesh();
+    let facts = KernelExecutionFacts::from_target(input.session().target().unwrap(), mesh).unwrap();
+    let binding = runner.binding_for(&[], KernelSchedule::default(), false).unwrap();
+    KernelProfileTarget::Device {
+        mesh: mesh.clone(),
+        execution: facts.configuration_key().unwrap().into(),
+        compiler: binding.configuration().into(),
+    }
+}
+
 /// Qualifies each KV result by its bits and the final attention result by the same tolerance as the
 /// host oracle. Competing programs share the adapter configuration of the run, including the XLA control.
 pub(super) fn profile(
@@ -346,14 +364,7 @@ pub(super) fn profile(
     inputs: &[DeviceArray],
     outputs: &[DeviceArray],
 ) -> KernelProfile {
-    let mesh = inputs[0].mesh();
-    let facts = KernelExecutionFacts::from_target(inputs[0].session().target().unwrap(), mesh).unwrap();
-    let binding = runner.binding_for(&[], KernelSchedule::default(), false).unwrap();
-    let target = KernelProfileTarget::Device {
-        mesh: mesh.clone(),
-        execution: facts.configuration_key().unwrap().into(),
-        compiler: binding.configuration().into(),
-    };
+    let target = target(runner, &inputs[0]);
     let mut policies = vec![KernelNumerics::Exact; outputs.len()];
     let tolerance = Tolerance::new(0.0, f64::from(BF16_ATTENTION_RELATIVE_TOLERANCE), 0).unwrap();
     *policies.last_mut().unwrap() = KernelNumerics::Approximate(tolerance);

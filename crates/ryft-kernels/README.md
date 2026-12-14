@@ -165,6 +165,90 @@ adapt the event to an execution. After a successful wait, `readback.into_buffer(
 See the [PJRT adapter](../experimental/src/kernels/readback.rs) and the
 [transfer comparison](../experimental/src/kernels/pages.rs) for an example with both directions.
 
+### Overlapping Independent Requests
+
+Use a [`KernelPipeline`][pipeline] when several requests can run independently. Create it once for a batch signature.
+With capacity four, at most four requests can be outstanding and uploads share four packet buffers. Pass one stable key
+per chain of dependent steps. The generated binder checks admission before packing the inputs.
+
+```rust
+let mut pipeline = KernelPipeline::new(binder.batch(), 4)?;
+
+for request in arrived {
+    let accepted = binder.try_submit(
+        &mut pipeline,
+        request.id,
+        &request.key,
+        &request.value,
+        &request.queries,
+        &request.lengths,
+        |packet| enqueue(request.id, packet),
+    )?;
+    if !accepted {
+        deferred.push(request);
+    }
+}
+
+while let Some((id, result)) = pipeline.complete() {
+    publish(id, result?)?;
+}
+```
+
+Here `enqueue` transfers the packet and returns a submission covering the kernel and any readback. It runs only if the
+key is free, the queue has room and a packet is writable. Retry deferred work when the limiting resource becomes
+available. An upload callback can retain a packet even after the corresponding request completes.
+
+The callback decides how to allocate device inputs. A backend can reserve a group of destinations before the first
+launch and transfer one packet into each. This lets a later upload start while an earlier kernel runs when allocating
+a new destination would otherwise wait for that kernel. Include allocation and drain time when comparing policies.
+For short kernels, per-request allocation can be faster.
+
+Use `try_complete()` to collect a ready result without waiting. `complete()` also checks for ready results first,
+then waits for the oldest request if necessary. Both return the key even on failure. To abandon just one request,
+`cancel(&id)` drains it and discards its output. Dropping the pipeline drains all remaining requests.
+
+If submission takes longer than the kernel itself, independent callbacks can run on scoped host workers.
+For example, a pipeline of depth four can share two workers across many arrivals:
+
+```rust
+std::thread::scope(|scope| {
+    let mut pipeline = KernelPipeline::new(binder.batch(), 4)?;
+    let workers = pipeline.dispatcher(scope, 2)?;
+
+    for request in arrived {
+        let id = request.id;
+        let accepted = binder.try_dispatch(
+            &mut pipeline,
+            &workers,
+            id,
+            &request.key,
+            &request.value,
+            &request.queries,
+            &request.lengths,
+            move |packet| enqueue(id, packet),
+        )?;
+        if !accepted {
+            deferred.push(request);
+        }
+    }
+
+    while let Some((id, result)) = pipeline.complete() {
+        publish(id, result?)?;
+    }
+
+    Ok(())
+})
+```
+
+Packing stays on the caller. The workers can start in any order and become available when they return a pending
+submission. Put shared resources outside the scope and bind the intended program generation before handing off a
+request. Keep the transport's reference to each packet until its last read. The pipeline returns callback errors with
+the accepted key and drains both the callback and device work on cancellation. Cancellation can still run a queued
+callback. Use private outputs for changes that might be rejected.
+
+Use zero workers for the same error and completion contract with inline execution. Compare whole-request latency and the
+amount of simultaneous GPU work before enabling concurrent dispatch for a given backend.
+
 ### Publishing Independent Pages
 
 Use [`KernelPagePool`](src/pages.rs) to own state in independently replaceable groups of arrays. For example, one page
@@ -524,6 +608,7 @@ independent calculation after the launch completes.
 [mosaic-helpers]: https://crates.io/crates/ryft-mosaic#staging-gpu-operations
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
 [paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
 [rules]: https://crates.io/crates/ryft-xla#kernel-rules
 [ryft]: https://crates.io/crates/ryft
 [ryft-core]: https://crates.io/crates/ryft-core

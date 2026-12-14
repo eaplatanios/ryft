@@ -44,6 +44,8 @@ mod execution;
 mod leases;
 mod megakernel;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod overlap;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod page_kernel;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod page_program;

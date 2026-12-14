@@ -685,6 +685,7 @@ impl KernelCodeGenerator {
     fn generate_batch_methods(&self) -> TokenStream {
         let Self { batch, kernels, core, .. } = self;
         let fields = (0..batch.len()).map(|index| format_ident!("__kernel_field_{index}")).collect::<Vec<_>>();
+        let packet = quote!(::std::sync::Arc<[::core::primitive::u8]>);
         let (result, results) = Self::result_tuple(&fields);
         let unpack = self.unpack_results(&fields);
         quote! {
@@ -730,11 +731,65 @@ impl KernelCodeGenerator {
                 &self,
                 __kernel_buffers: &mut #kernels::KernelInputBuffers,
                 #(#batch: &#core::Array),*
-            ) -> ::core::result::Result<
-                ::core::option::Option<::std::sync::Arc<[::core::primitive::u8]>>,
-                #core::ProgramError,
-            > {
+            ) -> ::core::result::Result<::core::option::Option<#packet>, #core::ProgramError> {
                 self.batch.try_pack(__kernel_buffers, &[#(#batch),*])
+            }
+
+            /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)`
+            /// without invoking the callback if the key is pending, the pipeline is full or every buffer is in
+            /// use. Give the transport ownership of the bytes until the transfer finishes reading them.
+            ///
+            /// # Errors
+            ///
+            /// Propagates input validation and submission errors. The callback must drain any work it enqueued
+            /// before returning an error. The pipeline reports the outcome of accepted requests with their keys.
+            #[allow(clippy::too_many_arguments)]
+            pub fn try_submit<__KernelKey, __KernelSubmission, __KernelError>(
+                &self,
+                __kernel_pipeline: &mut #kernels::KernelPipeline<__KernelKey, __KernelSubmission>,
+                __kernel_key: __KernelKey,
+                #(#batch: &#core::Array,)*
+                __kernel_submit: impl ::core::ops::FnOnce(#packet)
+                    -> ::core::result::Result<__KernelSubmission, __KernelError>,
+            ) -> ::core::result::Result<::core::primitive::bool, __KernelError>
+            where
+                __KernelKey: ::core::cmp::Eq,
+                __KernelSubmission: #kernels::KernelPending,
+                __KernelError: ::core::convert::From<#core::ProgramError>,
+            {
+                __kernel_pipeline.try_submit(&self.batch, __kernel_key, &[#(#batch),*], __kernel_submit)
+            }
+
+            /// Packs the inputs in batch order and hands the callback to the scoped dispatcher. Returns
+            /// `Ok(false)` without invoking the callback when the key, pipeline, packet or queue is busy.
+            /// The pipeline returns callback and device errors with the request key.
+            ///
+            /// # Errors
+            ///
+            /// Propagates input validation and dispatch errors. The callback must drain any work it enqueued
+            /// before returning an error.
+            #[allow(clippy::too_many_arguments)]
+            pub fn try_dispatch<'__kernel_thread, __KernelKey, __KernelSubmission>(
+                &self,
+                __kernel_pipeline: &mut #kernels::KernelPipeline<
+                    __KernelKey,
+                    #kernels::KernelDispatch<__KernelSubmission>,
+                >,
+                __kernel_dispatcher: &#kernels::KernelDispatcher<'__kernel_thread>,
+                __kernel_key: __KernelKey,
+                #(#batch: &#core::Array,)*
+                __kernel_submit: impl '__kernel_thread + ::core::marker::Send + ::core::ops::FnOnce(#packet)
+                    -> ::core::result::Result<__KernelSubmission, __KernelSubmission::Error>,
+            ) -> ::core::result::Result<::core::primitive::bool, #core::ProgramError>
+            where
+                __KernelKey: ::core::cmp::Eq,
+                __KernelSubmission: '__kernel_thread + ::core::marker::Send + #kernels::KernelPending,
+                __KernelSubmission::Error: '__kernel_thread + ::core::marker::Send
+                    + ::core::convert::From<#core::ProgramError>,
+            {
+                __kernel_pipeline.try_dispatch(
+                    __kernel_dispatcher, &self.batch, __kernel_key, &[#(#batch),*], __kernel_submit,
+                )
             }
 
             /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.

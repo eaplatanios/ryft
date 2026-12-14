@@ -10,10 +10,11 @@ use ryft_core::{
     CompilationCacheDomain, CompilationTracer, ExecutableFunction, Execution, ProgramError, StagedFunction,
 };
 use ryft_cuda::kernels::cutile;
-use ryft_kernels::{KernelCallContext, KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft_kernels::{KernelCallContext, KernelCompiler, KernelDefinition, KernelInputBatch, KernelSchedule};
 use ryft_mosaic::kernels::gpu;
+use ryft_pjrt::{BufferType, Event, HostToDeviceTransferManager};
 use ryft_triton::kernels as triton;
-use ryft_xla::{KernelCustomCallAdapter, KernelTarget, Session, Value};
+use ryft_xla::{ArrayTypeExtension, KernelCustomCallAdapter, KernelTarget, Session, Value};
 
 use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -245,6 +246,52 @@ pub(super) struct Program {
     executable: ExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>,
 }
 
+/// Reserve the next group of device inputs together. Allocating each input separately on the Spark
+/// ordered its upload behind the preceding kernel even when the host had submitted both ahead of time.
+pub(super) struct PacketUploads<'a> {
+    program: &'a Program,
+    batch: &'a KernelInputBatch,
+    depth: usize,
+    manager: Option<HostToDeviceTransferManager<'static>>,
+    pending: Vec<Event<()>>,
+}
+
+impl PacketUploads<'_> {
+    /// Allocate only on admission. Each PJRT destination accepts one complete packet. PJRT keeps the host
+    /// bytes alive through the transfer, and the pending buffer orders its consumer after the upload.
+    pub(super) fn upload(&mut self, packet: Arc<[u8]>) -> XlaArray {
+        if self.pending.len() == self.depth {
+            self.drain();
+        }
+        let Program { session, mesh, .. } = self.program;
+        let r#type = self.batch.packed_type();
+        let bytes = r#type.dense_size_in_bytes().unwrap();
+        assert_eq!(packet.len(), bytes);
+        let manager = self.manager.get_or_insert_with(|| {
+            let [device] = mesh.devices() else { panic!("expected a single device") };
+            let client = session.client();
+            let devices = client.addressable_devices().unwrap();
+            let target = devices.iter().find(|d| d.id().unwrap() == device.id()).unwrap();
+            let buffers = vec![(BufferType::U8, [bytes as u64]); self.depth];
+            client
+                .host_to_device_transfer_manager_with_default_layouts(buffers, target.default_memory().unwrap())
+                .unwrap()
+        });
+        let index = self.pending.len();
+        self.pending.push(manager.transfer_data(index, Arc::new(packet), 0, true).unwrap());
+        let buffer = manager.retrieve_buffer(index).unwrap();
+        XlaArray::from_addressable_buffers(session, r#type.clone(), mesh.clone(), None, vec![buffer]).unwrap()
+    }
+
+    /// Observe transport errors even for cancelled calls. Drop the manager before reserving the next group.
+    pub(super) fn drain(&mut self) {
+        for event in self.pending.drain(..) {
+            event.r#await().unwrap();
+        }
+        self.manager = None;
+    }
+}
+
 /// Synchronized host timings for one invocation. End-to-end includes allocation, transfers and readback.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Timings {
@@ -293,6 +340,11 @@ impl Program {
         let [device] = self.mesh.devices() else { panic!("expected a single device") };
         XlaArray::from_host_shards(&self.session, r#type.clone(), self.mesh.clone(), None, [(device.id(), packet)])
             .unwrap()
+    }
+
+    /// Group packet allocations for independent calls to this executable. Charge allocation and drain to the trial.
+    pub(super) fn packet_uploads<'a>(&'a self, batch: &'a KernelInputBatch, depth: usize) -> PacketUploads<'a> {
+        PacketUploads { program: self, batch, depth, manager: None, pending: Vec::with_capacity(depth) }
     }
 
     /// Moves input handles into the call so that an unshared state buffer can be donated.

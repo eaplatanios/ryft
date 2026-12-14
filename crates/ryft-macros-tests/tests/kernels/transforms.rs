@@ -2,15 +2,23 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use pretty_assertions::assert_eq;
+
 use ryft::xla::{ArrayTracer, Operation, trace_with_context};
 use ryft::{Parameter, Parameterized};
 use ryft_core::{
-    Array, ArrayType, DataType, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ProgramError, Sharding,
-    TiledLayout, TypeError, Typed, composite,
+    Array, ArrayType, DataType, Execution, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ProgramError,
+    ReferenceCompletion, ReferenceCompletionBackend, Sharding, TiledLayout, TypeError, Typed, composite,
 };
-use ryft_kernels::{KernelCall, KernelDefinition, KernelInputBuffers};
+use ryft_kernels::{
+    KernelCall, KernelCatalog, KernelDefinition, KernelInputBuffers, KernelNumerics, KernelPipeline, KernelProfile,
+    KernelProfileTarget, KernelRequest, KernelVariant,
+};
 use ryft_macros::kernel;
 
 use crate::kernels_alias;
@@ -153,6 +161,166 @@ fn test_kernel_input_batch_try_pack() {
     let reused = binder.try_pack(&mut buffers, &first, &second).unwrap().unwrap();
     assert_eq!(reused.as_ptr(), address);
     assert_eq!(reused.as_ref(), &[1, 0, 0, 0, 2, 0, 0, 0]);
+}
+
+#[test]
+fn test_kernel_input_batch_try_submit() {
+    /// A request completes only when explicitly drained.
+    struct Delayed(AtomicBool);
+
+    impl ReferenceCompletionBackend for Delayed {
+        fn r#await(&self) -> Result<(), Arc<str>> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_ready(&self) -> Result<bool, Arc<str>> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    // Every input has the same type. The packing order matters even when all type checks pass.
+    #[kernel(crate = "kernels_alias", batch(submit, pipeline, key))]
+    fn product(
+        #[input(data_type = I32, rank = 0)] key: &Array,
+        #[input(data_type = I32, rank = 0)] pipeline: &Array,
+        #[input(data_type = I32, rank = 0)] submit: &Array,
+        #[output(data_type = I32, shape = [])] result: &mut Array,
+    ) {
+        result.store((key.load() - pipeline.load()) * submit.load());
+    }
+
+    let scalar = ArrayType::scalar(DataType::I32);
+    let (definition, binder) = product::specialize(&scalar, &scalar, &scalar).unwrap();
+    let profile = KernelProfile::from_kernel(
+        &definition.verify().unwrap(),
+        KernelProfileTarget::Interpreter,
+        KernelNumerics::Exact,
+        vec![scalar; 3],
+    )
+    .unwrap();
+    let variant = KernelVariant::new("host", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
+    let mut catalog = KernelCatalog::new(0);
+    catalog.publish(&profile, variant, definition).unwrap();
+    let mut pipeline = KernelPipeline::new(binder.batch(), 2).unwrap();
+    let submit = |bytes: Arc<[u8]>, completion| -> Result<_, Box<ProgramError>> {
+        let packed = Array::new(binder.batch().packed_type().clone(), bytes.to_vec())?;
+        let (scale, right, left) = binder.unpack(&packed)?;
+        let ((left, right, scale), finish) = binder.bind(&left, &right, &scale)?;
+        let selection = catalog.select(&profile, KernelRequest::new(0, 1)).unwrap();
+        let pending = selection
+            .submit(vec![left, right, scale], |program, inputs| {
+                let output = finish(program.interpret(inputs, 1).unwrap()).unwrap();
+                Execution::pending(Ok(output), completion, |error| error)
+            })
+            .unwrap();
+        Ok(pending)
+    };
+    let skipped = |_| -> Result<_, Box<ProgramError>> { panic!("rejected request reached the backend") };
+    let [two, three, ten] = [2i32, 3, 10].map(|value| Array::scalar(value).unwrap());
+    let wrong = Array::scalar(10u32).unwrap();
+    assert_eq!(
+        binder.try_submit(&mut pipeline, 1, &two, &three, &wrong, skipped),
+        Err(Box::new(ProgramError::Type(TypeError::invalid(
+            "kernel input batch expected input 2 of type `i32[]` but got `u32[]`",
+        )))),
+    );
+    let error = Box::new(ProgramError::MalformedProgram("submission failed".to_string()));
+    assert_eq!(binder.try_submit(&mut pipeline, 1, &two, &three, &ten, |_| Err(error.clone())), Err(error));
+    assert!(pipeline.is_empty());
+
+    let delayed = ReferenceCompletion::new(Delayed(AtomicBool::new(false)));
+    let mut retained = Vec::new();
+    assert_eq!(
+        binder.try_submit(&mut pipeline, 1, &two, &three, &ten, |bytes| {
+            retained.push(bytes.clone());
+            submit(bytes, delayed.clone())
+        }),
+        Ok(true),
+    );
+    assert_eq!(binder.try_submit(&mut pipeline, 1, &three, &two, &ten, skipped), Ok(false));
+    assert_eq!(pipeline.try_complete(), None);
+    assert_eq!(
+        binder.try_submit(&mut pipeline, 2, &three, &two, &ten, |bytes| {
+            retained.push(bytes.clone());
+            submit(bytes, ReferenceCompletion::ready(Ok(())))
+        }),
+        Ok(true),
+    );
+    assert_eq!(binder.try_submit(&mut pipeline, 3, &two, &three, &ten, skipped), Ok(false));
+    assert_eq!(pipeline.try_complete(), Some((2, Ok(Array::scalar(24i32).unwrap()))));
+    assert_eq!(delayed.is_ready(), Ok(false));
+
+    // The key is free, but both transfers still retain their bytes.
+    assert_eq!(binder.try_submit(&mut pipeline, 2, &two, &three, &ten, skipped), Ok(false));
+    drop(retained);
+    assert_eq!(
+        binder.try_submit(&mut pipeline, 2, &two, &three, &ten, |bytes| {
+            submit(bytes, ReferenceCompletion::ready(Err("readback failed".into())))
+        }),
+        Ok(true),
+    );
+    assert_eq!(catalog.invalidate(&profile), 1);
+    assert_eq!(pipeline.try_complete(), Some((2, Err("readback failed".into()))));
+    assert_eq!(pipeline.complete(), Some((1, Ok(Array::scalar(14i32).unwrap()))));
+    assert_eq!(delayed.is_ready(), Ok(true));
+    assert!(pipeline.is_empty());
+}
+
+#[test]
+fn test_kernel_input_batch_try_dispatch() {
+    // The user arguments share names with the generated dispatch parameters. Packing reverses their order.
+    #[kernel(crate = "kernels_alias", batch(dispatcher, submit))]
+    fn difference(
+        #[input(data_type = I32, rank = 0)] submit: &Array,
+        #[input(data_type = I32, rank = 0)] dispatcher: &Array,
+        #[output(data_type = I32, shape = [])] result: &mut Array,
+    ) {
+        result.store(submit.load() - dispatcher.load());
+    }
+
+    let scalar = ArrayType::scalar(DataType::I32);
+    let (definition, binder) = difference::specialize(&scalar, &scalar).unwrap();
+    let profile = KernelProfile::from_kernel(
+        &definition.verify().unwrap(),
+        KernelProfileTarget::Interpreter,
+        KernelNumerics::Exact,
+        vec![scalar; 2],
+    )
+    .unwrap();
+    let variant = KernelVariant::new("host", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
+    let mut catalog = KernelCatalog::new(0);
+    catalog.publish(&profile, variant, definition).unwrap();
+    let caller = thread::current().id();
+    let [two, seven] = [2i32, 7].map(|value| Array::scalar(value).unwrap());
+    thread::scope(|scope| {
+        let mut pipeline = KernelPipeline::new(binder.batch(), 2).unwrap();
+        let dispatcher = pipeline.dispatcher(scope, 1).unwrap();
+        let submit = |packet: Arc<[u8]>| {
+            assert_ne!(thread::current().id(), caller);
+            let (right, left) = binder.unpack(&Array::vector(packet.to_vec())?)?;
+            let selection = catalog.select(&profile, KernelRequest::new(0, 1)).unwrap();
+            Ok(selection
+                .submit(vec![left, right], |program, inputs| Execution::ready(program.interpret(inputs, 1)))
+                .unwrap())
+        };
+        let skipped = |_| panic!("rejected request reached the worker");
+        let wrong = Array::scalar(7u32).unwrap();
+        assert_eq!(
+            binder.try_dispatch(&mut pipeline, &dispatcher, 1, &two, &wrong, skipped),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel input batch expected input 1 of type `i32[]` but got `u32[]`",
+            ))),
+        );
+        assert_eq!(binder.try_dispatch(&mut pipeline, &dispatcher, 1, &two, &seven, submit), Ok(true));
+        assert_eq!(binder.try_dispatch(&mut pipeline, &dispatcher, 1, &seven, &two, skipped), Ok(false));
+        assert_eq!(pipeline.complete(), Some((1, Ok(vec![Array::scalar(5i32).unwrap()]))));
+
+        // Input errors are synchronous. A callback failure arrives with the accepted key.
+        let fail = |_| Err(ProgramError::MalformedProgram("upload failed".to_string()));
+        assert_eq!(binder.try_dispatch(&mut pipeline, &dispatcher, 1, &seven, &two, fail), Ok(true));
+        assert_eq!(pipeline.complete(), Some((1, Err(ProgramError::MalformedProgram("upload failed".to_string())))));
+    });
 }
 
 #[test]

@@ -408,6 +408,77 @@ from timing. Queued readback moves the cost of submitting the copy into dispatch
 interval. Compare entire steps. The CUDA trace measures actual overlap separately from the gap between the last
 kernel and the readback. A negative gap alone can also indicate a copy between kernels.
 
+### Overlapping independent requests
+
+Use the same binary and adapter switches as the [page comparison](#batching-inputs-and-replacing-pages).
+The [overlap test](src/kernels/overlap.rs) runs each warmed program with a
+[`KernelPipeline`](../ryft-kernels/src/pipeline.rs) of depth one and four. Reverse the depth order in a fresh
+process. Both depths use the generated batch binder, reusable host storage and the same completion path.
+
+- `Pages` runs four [independent traces](src/kernels/pages.rs) with shared read-only prefixes and private
+  writable pages. All four requests arrive together at each of 39 ticks. Each tick drains before the next.
+  Each request uploads a single 24,592-byte packet through `Array::from_host_shards`. Validation compares
+  attention to the host reference and checks identical bytes across depths, including speculative results.
+  It also checks page contents, retained snapshots and delivery.
+  Timing includes two policy changes, 12 cancellations without readback and 12 speculative rejections.
+- `Vector` starts 24 independent requests at time zero. Each uploads four MiB, launches one kernel with 8,192
+  dependent arithmetic steps and reads back four MiB. The [PJRT transfer manager](src/kernels/execution.rs)
+  reserves a group of device inputs at the trial depth. Each accepts one packet. The trial includes allocation,
+  draining transfer events and checking every output bit against a precomputed integer reference before
+  returning the host buffer. This gives the copy engines longer intervals in which to overlap a kernel than
+  the short attention calls.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+for order in forward reverse; do
+  RYFT_KERNEL_OVERLAP=$order timeout 600 "$test_binary" --exact kernels::overlap::test_overlap_on_cuda \
+    --nocapture --test-threads=1 > "overlap-$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_overlap.py "overlap-$order.log" --samples "requests-$order.csv"
+done
+
+RYFT_KERNEL_OVERLAP=forward timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node \
+  --cuda-memory-usage=true --sample=none --cpuctxsw=none --export=sqlite -o overlap \
+  "$test_binary" --exact kernels::overlap::test_overlap_on_cuda --nocapture --test-threads=1 > overlap.log 2>&1
+python3 crates/experimental/tools/megakernel_overlap.py overlap.log --trace overlap.sqlite --samples requests.csv
+```
+
+Use unprofiled elapsed time for throughput. Every request counts, including discarded work. Latency begins at
+arrival and includes waiting for capacity. Service begins just before packing the accepted request. Both end
+after consumption or rejection. The [analyzer](tools/megakernel_overlap.py) checks the queue bound and uses
+1,324-byte marker readbacks to isolate each GPU window. It intersects packet and result copies with explicit
+kernels and separately with all kernels. Combined fractions count simultaneous copies once and exclude weight
+updates. A request's own kernel depends on its upload and precedes its readback, so intersections with explicit
+kernels measure overlap across requests. A full host queue alone gives no such guarantee.
+
+### Dispatching short kernels concurrently
+
+Hold the [independent page workload](#overlapping-independent-requests) at depth four. Compare inline
+submission with four reusable [scoped workers](../ryft-kernels/src/pipeline.rs). Repeat both policies with
+a [raw readback](src/kernels/readback.rs) in place of the typed copy. The raw path requires a single full
+static shard in dense row-major order with exactly 16,384 bytes of storage. The helper falls back to a
+typed copy on a layout mismatch. The analyzer requires all 144 copies to use the requested path.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+for order in forward reverse; do
+  RYFT_KERNEL_SHORT=$order timeout 600 "$test_binary" --exact kernels::overlap::test_short_on_cuda \
+    --nocapture --test-threads=1 > "short-$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_overlap.py "short-$order.log" --samples "steps-$order.csv"
+done
+
+RYFT_KERNEL_SHORT=forward timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node \
+  --cuda-memory-usage=true --sample=none --cpuctxsw=none --export=sqlite -o short \
+  "$test_binary" --exact kernels::overlap::test_short_on_cuda --nocapture --test-threads=1 > short.log 2>&1
+python3 crates/experimental/tools/megakernel_overlap.py short.log --trace short.sqlite --samples requests.csv
+```
+
+Use the same binary and adapter switches as above. Reverse the order of all four policies per adapter
+and repeat with fixed CPU placement. Worker creation is reported separately. The caller starts the service
+clock just before packing and records handoff when `binder.try_dispatch` returns. With zero workers this
+includes the callback. With four workers the callback can run after handoff, so pending time can include
+host dispatch. Compare arrival through delivery or discard, total elapsed time and the separate device
+intersections. Validation compares every readback byte across policies, including rejected speculation.
+
 ### Checking graph replay
 
 The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,

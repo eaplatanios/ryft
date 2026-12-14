@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     The binder checks the complete placed signature and gives each call an independent result checker.
   - Added `#[kernel(batch(...))]` to pack selected read-only arguments into one byte vector. The binder exposes the
     input batch and can unpack the vector into typed values on the host or in a staged program. Use `Binder::pack_into`
-    to reuse a byte slice or `Binder::try_pack` to reuse buffers across asynchronous transfers.
+    to reuse a byte slice or `Binder::try_pack` to reuse buffers across asynchronous transfers. With
+    `Binder::try_submit`, independent requests can share a bounded `KernelPipeline` and complete out of order.
+    `Binder::try_dispatch` can also run the upload, launch and readback callbacks on scoped host workers.
   - Kernels can specialize on `ArrayElement` types and `usize` constants, select branches with `#[specialize]`, unroll
     loops with `#[unroll]` and limit runtime `while` loops with `#[bound(limit)]`. A grid declared with `symbolic(name)`
     accepts bounded dimension variables so callers can specialize it without retracing the body.

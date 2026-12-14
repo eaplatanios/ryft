@@ -105,6 +105,12 @@
 //! page reservations alive until every stage completes. Use [`KernelReadback`] to recover a reusable destination from
 //! a single-use transfer event.
 //!
+//! To overlap work across independent requests, pass a [`KernelPipeline`] to `binder.try_submit` and give each request
+//! a key. The pipeline limits outstanding submissions and upload buffers. Collect results by key, since independent
+//! requests can finish out of order. Use a shared [`KernelPagePool`] for conflicting page accesses. For concurrent host
+//! submission, use [`KernelPipeline::dispatcher`] with `binder.try_dispatch`. See the [pipeline example](pipeline)
+//! for a complete scoped call.
+//!
 //! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
 //! To bind a [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
 //! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent.
@@ -477,6 +483,7 @@ pub mod mappings;
 pub mod memory;
 pub mod operations;
 pub mod pages;
+pub mod pipeline;
 pub mod profiles;
 pub mod readback;
 pub mod scheduling;
@@ -521,6 +528,7 @@ pub use operations::{
     KernelOperationKey, KernelReferenceOperation, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
+pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPending, KernelPipeline};
 pub use profiles::{
     KernelCatalog, KernelNumerics, KernelProfile, KernelProfileError, KernelProfileTarget, KernelReplay, KernelRequest,
     KernelSelection, KernelSubmission, KernelVariant,

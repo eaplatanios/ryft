@@ -283,6 +283,24 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// and keep them alive until it finishes reading. If all buffers are in use, the call returns `None` without
 /// waiting or allocating a replacement. Retry once a buffer is free.
 ///
+/// To keep up to two independent requests in flight, use
+/// `let mut requests = ryft::kernels::KernelPipeline::new(binder.batch(), 2)?;`. Call
+/// `binder.try_submit(&mut requests, key, &right, &left, submit)?` for each request. The `submit` callback takes the
+/// packed `Arc<[u8]>` and returns a pending kernel or page submission. The transport must keep the bytes alive while
+/// reading them. If the key is pending, the pipeline is full or all buffers are in use, `try_submit` returns `false`
+/// without calling `submit`. Keep resources needed for a retry outside the closure until it runs.
+///
+/// Use `requests.try_complete()` to poll for a ready result or `requests.complete()` to wait for one. Match each result
+/// by key because completion order can differ from submission order. For a paged kernel, commit or reject each page
+/// update before submitting work that depends on it.
+///
+/// To run submission callbacks concurrently, create the pipeline inside [`std::thread::scope`]. With
+/// `let workers = requests.dispatcher(scope, 2)?;`, use
+/// `binder.try_dispatch(&mut requests, &workers, key, &right, &left, submit)?`. Packing and input validation stay on
+/// the caller. Each worker can enqueue the next call as soon as it returns a pending submission. Callbacks may borrow
+/// resources from outside the scope and can start in any order. A callback error is reported with the accepted key at
+/// completion. Rejection drops the callback without running it.
+///
 /// Keep the binder with the packed vector because the vector carries no type information. Pass all arguments to `bind`
 /// in declaration order, including the unpacked ones. The ordinary callable, `definition` and `prepare` continue to
 /// work with separate arguments and impose no batch restrictions.

@@ -231,7 +231,13 @@ After specialization, `binder.pack(&samples, &offsets)?` packs the host arrays i
 `let (samples, offsets) = binder.unpack(&packed)?;` in the staged program and pass the values to `bind` as usual.
 The list sets the packing order. Ordinary calls still take separate arguments. To reuse storage, call
 `binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
-`KernelInputBuffers` for transfers that retain the bytes.
+`KernelInputBuffers` for transfers that retain the bytes. For independent requests, use
+`binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded `KernelPipeline`. The callback
+receives the packed bytes and returns a pending submission. Match completed results by key. For concurrent host
+dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope` and call
+`binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
+[overlapping independent requests](https://crates.io/crates/ryft-kernels#overlapping-independent-requests)
+for callback lifetimes and cancellation.
 
 ### Calling a Rust Helper
 
