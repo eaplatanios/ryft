@@ -96,30 +96,55 @@ pub enum KernelContractError {
     Mismatch { index: usize, element: usize },
 }
 
+/// Identifies the runtime capabilities of the devices in a [`KernelEnvironment`]. The backend encodes the platform,
+/// runtime version, plugin capabilities and device facts in mesh order. The [`DeviceMesh`] records device identifiers
+/// and process ownership separately. Implementations can use different compilers and schedules with the same execution
+/// key.
+///
+/// Equality and hashing use the encoded bytes. Cloning the key shares its immutable storage.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelExecutionKey(Arc<[u8]>);
+
+impl KernelExecutionKey {
+    /// Creates a key from a backend's stable encoding of its execution capabilities. The backend is responsible
+    /// for distinguishing incompatible environments and keeping the encoding consistent across processes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelContractError::Invalid`] if `bytes` is empty.
+    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Result<Self, KernelContractError> {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return Err(KernelContractError::Invalid { message: "empty execution key" });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the backend's original encoding without copying it.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Identifies the environment in which implementations of a [`KernelContract`] were qualified. All candidates
 /// competing under one contract share this environment, including an ordinary fallback. Each candidate can use
 /// its own compilation target, options and schedule.
 ///
-/// A [`KernelCatalog`] matches the entire environment when selecting a program. For a device, supply stable keys
-/// for both the runtime and the compiler configuration shared by the search. Include any driver or library
-/// versions that affect qualification. Debug strings do not provide stable identities.
+/// A [`KernelCatalog`] matches both the ordered device mesh and the [`KernelExecutionKey`] when selecting a device
+/// program. With XLA, use `Session::kernel_environment` to derive both from the same session and mesh.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KernelEnvironment {
     /// The portable host interpreter in the current process.
     Interpreter,
 
-    /// A fixed placement with known runtime and compiler configurations.
+    /// A fixed placement and runtime environment.
     Device {
         /// Physical device and process identifiers in logical mesh order.
         mesh: DeviceMesh,
 
-        /// Platform, runtime version, plugin capabilities and ordered device facts.
-        execution: Arc<[u8]>,
-
-        /// Identifies the compiler configuration shared by the search. A publisher using a single compiler
-        /// binding can use its configuration key. For several compilers, use one stable key for the set of
-        /// configurations. The tuner records each candidate's settings separately.
-        compiler: Arc<[u8]>,
+        /// Runtime capabilities of the devices in `mesh`, in the same order.
+        execution: KernelExecutionKey,
     },
 }
 
@@ -229,9 +254,8 @@ impl KernelContract {
     ///
     /// # Errors
     ///
-    /// Rejects a blank name or custom policy, empty device keys, malformed numerical policies, dynamic shapes,
-    /// invalid layouts or placements and repeated, out-of-bounds or differently typed aliases. Updated state
-    /// requires exact comparison.
+    /// Rejects a blank name or custom policy, malformed numerical policies, dynamic shapes, invalid layouts or
+    /// placements and repeated, out-of-bounds or differently typed aliases. Updated state requires exact comparison.
     pub fn new(
         name: impl Into<String>,
         version: u64,
@@ -244,12 +268,6 @@ impl KernelContract {
         let name = name.into();
         if name.trim().is_empty() {
             return Err(KernelContractError::Invalid { message: "empty computation name" });
-        }
-
-        if let KernelEnvironment::Device { execution, compiler, .. } = &environment
-            && (execution.is_empty() || compiler.is_empty())
-        {
-            return Err(KernelContractError::Invalid { message: "empty execution or compiler configuration" });
         }
 
         if let KernelNumerics::PerOutput(policies) = &numerics {
@@ -1199,8 +1217,8 @@ mod tests {
     use super::KernelEnvironment::Interpreter;
     use super::KernelNumerics::{Approximate, Custom, Exact, PerOutput};
     use super::{
-        KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelInstructionLocation,
-        KernelNumerics, KernelReplay, KernelRequest, KernelVariant, unsupported_effect,
+        KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelExecutionKey,
+        KernelInstructionLocation, KernelNumerics, KernelReplay, KernelRequest, KernelVariant, unsupported_effect,
     };
 
     /// Doubles a single vector in a verified kernel.
@@ -1212,11 +1230,11 @@ mod tests {
         output.store(input.load() + input.load());
     }
 
-    /// One physical device with independently varied runtime and compiler identities.
-    fn device_environment(id: usize, execution: &[u8], compiler: &[u8]) -> KernelEnvironment {
+    /// One physical device with the given execution key.
+    fn device_environment(id: usize, execution: &[u8]) -> KernelEnvironment {
         let logical = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical, vec![Device::new(id, 0)]).unwrap();
-        KernelEnvironment::Device { mesh, execution: execution.into(), compiler: compiler.into() }
+        KernelEnvironment::Device { mesh, execution: KernelExecutionKey::new(execution).unwrap() }
     }
 
     /// One fixed region signature shared by the ranking and lifetime tests.
@@ -1271,6 +1289,25 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_execution_key_new() {
+        assert_eq!(
+            KernelExecutionKey::new(Vec::new()),
+            Err(KernelContractError::Invalid { message: "empty execution key" })
+        );
+        let key = KernelExecutionKey::new(vec![0, 1, 255]).unwrap();
+        assert_eq!(key, KernelExecutionKey::new(&[0, 1, 255][..]).unwrap());
+        assert_ne!(key, KernelExecutionKey::new(vec![255, 1, 0]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_execution_key_as_bytes() {
+        let bytes: Arc<[u8]> = Arc::new([0, 1, 255]);
+        let key = KernelExecutionKey::new(bytes.clone()).unwrap();
+        assert_eq!(key.as_bytes(), &[0, 1, 255]);
+        assert!(std::ptr::eq(key.clone().as_bytes(), bytes.as_ref()));
+    }
+
+    #[test]
     fn test_kernel_contract_new() {
         assert_eq!(
             KernelContract::new(" ", 1, Interpreter, Exact, vec![], vec![], vec![]),
@@ -1286,18 +1323,11 @@ mod tests {
 
     #[test]
     fn test_kernel_contract_new_environment() {
-        let invalid = KernelContractError::Invalid { message: "empty execution or compiler configuration" };
-        for environment in [device_environment(0, &[], &[2]), device_environment(0, &[1], &[])] {
-            assert_eq!(
-                KernelContract::new("step", 1, environment, Exact, vec![], vec![], vec![]),
-                Err(invalid.clone())
-            );
-        }
         let logical = LogicalMesh::new(vec![MeshAxis::new("y", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let sharding = Sharding::new(logical, vec![]).unwrap();
         let scalar = ArrayType::scalar(DataType::I32).with_sharding(sharding).unwrap();
         assert_eq!(
-            KernelContract::new("step", 1, device_environment(0, &[1], &[2]), Exact, vec![], vec![scalar], vec![]),
+            KernelContract::new("step", 1, device_environment(0, &[1]), Exact, vec![], vec![scalar], vec![]),
             Err(KernelContractError::Invalid { message: "sharding differs from the device mesh" }),
         );
     }
@@ -1327,7 +1357,7 @@ mod tests {
     fn test_kernel_contract_new_identity() {
         let tolerance = Approximate(Tolerance::new(0.0, 1.0 / 128.0, 0).unwrap());
         let policy = PerOutput(Arc::new([Exact, tolerance.clone()]));
-        let environment = device_environment(0, &[1], &[2]);
+        let environment = device_environment(0, &[1]);
         let outputs = vec![ArrayType::scalar(DataType::BF16); 2];
         let make = |environment, policy| {
             KernelContract::new("step", 1, environment, policy, vec![], outputs.clone(), vec![]).unwrap()
@@ -1337,10 +1367,9 @@ mod tests {
         assert_eq!(contract.numerics(), &policy);
         let published = HashMap::from([(contract.clone(), 1)]);
         assert_eq!(published.get(&contract), Some(&1));
-        assert_eq!(published.get(&make(device_environment(0, &[1], &[2]), policy.clone())), Some(&1));
-        assert_eq!(published.get(&make(device_environment(1, &[1], &[2]), policy.clone())), None);
-        assert_eq!(published.get(&make(device_environment(0, &[1, 2], &[2]), policy.clone())), None);
-        assert_eq!(published.get(&make(device_environment(0, &[1], &[2, 2]), policy)), None);
+        assert_eq!(published.get(&make(device_environment(0, &[1]), policy.clone())), Some(&1));
+        assert_eq!(published.get(&make(device_environment(1, &[1]), policy.clone())), None);
+        assert_eq!(published.get(&make(device_environment(0, &[1, 2]), policy)), None);
         assert_eq!(published.get(&make(environment.clone(), PerOutput(Arc::new([tolerance, Exact])))), None);
         let tighter = Approximate(Tolerance::new(0.0, 1.0 / 256.0, 0).unwrap());
         assert_eq!(published.get(&make(environment.clone(), PerOutput(Arc::new([Exact, tighter])))), None);
@@ -1363,8 +1392,7 @@ mod tests {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let environment = KernelEnvironment::Device {
             mesh: DeviceMesh::new(mesh.clone(), vec![Device::new(0, 0), Device::new(1, 0)]).unwrap(),
-            execution: Arc::new([1]),
-            compiler: Arc::new([2]),
+            execution: KernelExecutionKey::new(vec![1]).unwrap(),
         };
         let columns =
             Sharding::new(mesh, vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]).unwrap();
@@ -1955,13 +1983,27 @@ mod tests {
         let contract = contract();
         catalog.publish(&contract, variant("x", 2, 3), ()).unwrap();
         let mut changed = contract.clone();
-        changed.environment = device_environment(0, &[1], &[2]);
+        changed.environment = device_environment(0, &[1]);
         let mut precision = contract.clone();
         precision.numerics = Approximate(Tolerance::new(0.0, 0.01, 0).unwrap());
         let mut signature = contract.clone();
         signature.outputs = Arc::new([]);
         for missing in [changed, precision, signature] {
             assert_eq!(catalog.select(&missing, KernelRequest::new(1, 2)).unwrap_err(), KernelContractError::Missing);
+        }
+    }
+
+    #[test]
+    fn test_kernel_catalog_select_environment() {
+        let mut catalog = KernelCatalog::new(1);
+        let contract = KernelContract { environment: device_environment(0, &[1]), ..contract() };
+        let request = KernelRequest::new(1, 1);
+        catalog.publish(&contract, variant("first", 2, 3), 1).unwrap();
+        catalog.publish(&contract, variant("second", 1, 2), 2).unwrap();
+        assert_eq!(*catalog.select(&contract, request).unwrap().program(), 2);
+        for environment in [device_environment(1, &[1]), device_environment(0, &[2])] {
+            let other = KernelContract { environment, ..contract.clone() };
+            assert_eq!(catalog.select(&other, request).unwrap_err(), KernelContractError::Missing);
         }
     }
 

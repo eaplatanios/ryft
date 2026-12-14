@@ -513,8 +513,8 @@ pub use compilation::{
     KernelSchedule, KernelSetting, VerifiedKernel,
 };
 pub use contracts::{
-    KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelNumerics, KernelReplay, KernelRequest,
-    KernelSelection, KernelSubmission, KernelVariant,
+    KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelExecutionKey, KernelNumerics,
+    KernelReplay, KernelRequest, KernelSelection, KernelSubmission, KernelVariant,
 };
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{

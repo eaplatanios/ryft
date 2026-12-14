@@ -805,7 +805,9 @@ mod tests {
         let (catalog, contract) = catalog(1);
         let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let input = Array::scalar(packet[0])?;
-        Ok(selection.submit(vec![input], |_, _| Execution::pending(Ok(packet[0]), completion, |error| error))?)
+        selection
+            .submit(vec![input], |_, _| Execution::pending(Ok(packet[0]), completion, |error| error))
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })
     }
 
     /// Synchronously finishes reading the packet.

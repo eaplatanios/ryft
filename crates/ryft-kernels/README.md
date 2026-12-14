@@ -168,11 +168,13 @@ and returns a [`ryft::Execution`][execution] covering the submitted work. Ryft r
 the program, including its weights and compiled modules, alive through completion even when the catalog changes.
 Discarding a result waits for completion and cannot undo writes to shared storage.
 
-Use `KernelEnvironment::Interpreter` for host interpretation. For `KernelEnvironment::Device`, supply the ordered
-device mesh and stable keys for the runtime and the compiler configuration shared by all candidates. With XLA,
-obtain the runtime key from `facts.configuration_key()?` on the session's `KernelExecutionFacts`. If all native
-kernels use one `KernelCompilerBinding`, you can use `binding.configuration()` for the compiler key. Changing this
-key prevents a catalog match. Candidates competing under one contract can still use different compilers.
+Use `KernelEnvironment::Interpreter` for host interpretation. With XLA, call `session.kernel_environment(&mesh)?`
+to build a `KernelEnvironment::Device`. The mesh records placement and process ownership. The `KernelExecutionKey`
+identifies the runtime and the capabilities of the devices in mesh order. Changing either prevents a catalog match.
+Implementations built by different compilers can compete under the same contract. Give each variant a distinct name.
+
+For another backend, pair the mesh with `KernelExecutionKey::new(bytes)?`. Supply a stable, nonempty encoding
+that distinguishes incompatible runtimes and devices. Use `key.as_bytes()` to borrow the original encoding.
 
 Choose `KernelNumerics::Exact` for bitwise agreement or `KernelNumerics::Approximate` with a checked
 `ryft::Tolerance`. When a kernel writes a cache and returns attention, use `KernelNumerics::PerOutput` to require
