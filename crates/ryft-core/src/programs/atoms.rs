@@ -10,15 +10,15 @@ use crate::programs::ProgramError;
 use crate::programs::types::{Type, TypeError, Typed};
 use crate::programs::values::ValueProjection;
 
-/// Represents either a [`Typed`] value or a _structural zero_ that carries only its [`Type`](crate::Type).
-/// [`MaybeZero`] is the symbolic zero representation shared by transforms like forward mode and reverse mode
-/// differentiation, where it is the tangent type carried by [`DifferentiationTracer`](crate::DifferentiationTracer)s
-/// and the cotangent type that transposition rules consume and produce. A [`MaybeZero::Zero`] means that no value
-/// exists and nothing has been staged or computed for it. In the context of differentiation, it means that the
-/// corresponding derivative is zero *by construction* (e.g., a disconnected input, a severed tangent, an unused output,
-/// etc.), and is not a runtime value that happens to contain zeros. Differentiation rules branch on the variant to skip
-/// work entirely. A rule that sees a zero tangent or cotangent emits no operations for it, and "zero-ness" propagates
-/// transitively through rules without ever inspecting a program or materializing a buffer.
+/// Represents either a [`Typed`] value or a _structural zero_ that carries only its [`Type`]. [`MaybeZero`] is the
+/// symbolic zero representation shared by transforms like forward mode and reverse mode differentiation, where it is
+/// the tangent type carried by [`DifferentiationTracer`](crate::DifferentiationTracer)s and the cotangent type that
+/// transposition rules consume and produce. A [`MaybeZero::Zero`] means that no value exists and nothing has been
+/// staged or computed for it. In the context of differentiation, it means that the corresponding derivative is zero
+/// _by construction_ (e.g., a disconnected input, a severed tangent, an unused output, etc.), and is not a runtime
+/// value that happens to contain zeros. Differentiation rules branch on the variant to skip work entirely. A rule that
+/// sees a zero tangent or cotangent emits no operations for it, and "zero-ness" propagates transitively through rules
+/// without ever inspecting a program or materializing a buffer.
 ///
 /// A structural zero becomes a value at the consumer that owns a source for its runtime extents. Callable pullbacks
 /// preserve structural zeros across their output boundary and retain, as zero sources, the primal inputs whose zeros
@@ -30,8 +30,7 @@ use crate::programs::values::ValueProjection;
 /// sources without threading extra program residuals solely for a disconnected cotangent.
 #[derive(Clone, Debug, PartialEq, Parameter)]
 pub enum MaybeZero<V: Typed> {
-    /// Structural zero of the carried [`Type`](crate::Type) (i.e., no value exists and nothing has been staged or
-    /// computed for it).
+    /// Structural zero of the carried [`Type`] (i.e., no value exists and nothing has been staged or computed for it).
     Zero(V::Type),
 
     /// Value that is not known to be structurally equal to zero.
@@ -53,8 +52,8 @@ impl<V: Typed> MaybeZero<V> {
     }
 
     /// Maps the value stored in this [`MaybeZero`] using the provided function, leaving a [`MaybeZero::Zero`] and
-    /// its carried [`Type`](crate::Type) unchanged. If this is [`MaybeZero::Zero`], then [`MaybeZero::Zero`] will be
-    /// returned irrespective of what `function` is provided.
+    /// its carried [`Type`] unchanged. If this is [`MaybeZero::Zero`], then [`MaybeZero::Zero`] will be returned
+    /// irrespective of what `function` is provided.
     #[inline]
     pub fn map<W: Typed<Type = V::Type>, F: FnOnce(V) -> W>(self, function: F) -> MaybeZero<W> {
         match self {
@@ -85,9 +84,9 @@ impl<V: Typed> MaybeZero<V> {
     /// zero value in the provided [`Context`] through its [`Zero`] capability (a staging context stages a typed
     /// [`ZeroOperation`](crate::ZeroOperation) instruction, while an eager context constructs a concrete zero value).
     ///
-    /// This is the type-only form, which requires the carried [`Type`](crate::Type) to pin everything the zero needs.
-    /// A type that names runtime quantities it does not pin (e.g., an array type with dynamic axes) has no such zero,
-    /// and its materialization is a differentiation-owned concern that reads those quantities from the values in scope.
+    /// This is the type-only form, which requires the carried [`Type`] to pin everything the zero needs. A type that
+    /// names runtime quantities it does not pin (e.g., an array type with dynamic axes) has no such zero, and its
+    /// materialization is a differentiation-owned concern that reads those quantities from the values in scope.
     /// [`materialize_zero_from_residual_sources`](crate::ResidualZeroProvider::materialize_zero_from_residual_sources)
     /// should be used instead in that case.
     #[inline]
@@ -151,13 +150,13 @@ impl Display for AtomId {
 }
 
 /// [`Atom`]s represent nodes in the [`Region`](crate::Region)s of [`Program`](crate::Program)s that represent either
-/// concrete values or variables of specific [`Type`](crate::Type)s.
+/// concrete values or variables of specific [`Type`]s.
 #[derive(Clone, Debug, PartialEq, Parameter)]
 pub enum Atom<V: Typed> {
     /// Literal constant value that appears in a [`Program`](crate::Program).
     Constant(V),
 
-    /// Non-constant variable of a specific [`Type`](crate::Type) that appears in a [`Program`](crate::Program).
+    /// Non-constant variable of a specific [`Type`] that appears in a [`Program`](crate::Program).
     Variable(V::Type),
 }
 

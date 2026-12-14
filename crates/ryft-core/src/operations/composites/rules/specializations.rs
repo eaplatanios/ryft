@@ -30,7 +30,7 @@ use crate::programs::{
     MaybeZero, Operation, Program, ProgramBuilder, ProgramError, Type, TypeError, Typed, TypedProgram, Value,
     ValueProjection,
 };
-use crate::tracing::TracingContext;
+use crate::tracing::{TracingContext, TracingScope};
 
 /// Derivation of a definition from a source definition, which is stored in the derived definition as its batching rule.
 pub(super) struct CustomRuleDerivation<V: Typed + Parameter, O> {
@@ -75,6 +75,9 @@ pub trait CustomRuleSource<V: Typed<Type: Eq + Hash> + Parameter, O>:
 
     /// Returns the human-readable label of the source's definition.
     fn name(&self) -> &str;
+
+    /// Returns the [`TracingScope`] in which the rules of the source's definition are traced.
+    fn scope(&self) -> &TracingScope;
 
     /// Returns whether the source has a retained forward mode differentiation
     /// (i.e., Jacobian-Vector Product or JVP) rule.
@@ -130,6 +133,11 @@ impl<V: Typed<Type: Eq + Hash> + Parameter, O> CustomRuleSource<V, O> for Custom
     #[inline]
     fn name(&self) -> &str {
         self.definition().name()
+    }
+
+    #[inline]
+    fn scope(&self) -> &TracingScope {
+        self.definition().scope()
     }
 
     #[inline]
@@ -866,6 +874,9 @@ pub struct UnavailableCustomRules {
     /// Human-readable label of the original definition.
     name: Cow<'static, str>,
 
+    /// [`TracingScope`] in which the rules of the original definition are traced.
+    scope: TracingScope,
+
     /// Whether the original definition has a retained forward mode differentiation (i.e., Jacobian-Vector Product
     /// or JVP) rule.
     has_jvp: bool,
@@ -900,6 +911,7 @@ impl UnavailableCustomRules {
             id: rules.id(),
             key: rules.key().cloned(),
             name: Cow::Owned(rules.name().to_owned()),
+            scope: rules.scope().clone(),
             has_jvp: rules.has_jvp(),
             derives_jvp_from_primal: rules.derives_jvp_from_primal(),
             has_vjp: rules.has_vjp(),
@@ -1099,6 +1111,14 @@ where
     #[inline]
     fn name(&self) -> &str {
         self.name_or_unavailable()
+    }
+
+    #[inline]
+    fn scope(&self) -> &TracingScope {
+        match self {
+            Self::Member(rules) => rules.definition().scope(),
+            Self::Unavailable(rules) => &rules.scope,
+        }
     }
 
     #[inline]
@@ -2846,7 +2866,8 @@ mod tests {
         assert_eq!(
             format!("{unavailable:?}"),
             format!(
-                "Unavailable(UnavailableCustomRules {{ id: {id}, key: None, name: \"cube\", has_jvp: false, \
+                "Unavailable(UnavailableCustomRules {{ id: {id}, key: None, name: \"cube\", scope: TracingScope {{ \
+                 named_axes: [], default_mesh: None, manual_axes: [], capture_placement: Preserve }}, has_jvp: false, \
                  derives_jvp_from_primal: false, has_vjp: false, defers_forward: false, batched_output_axes: None, \
                  rule_axes: None, has_batching_rule: false, has_sequential_batching: false }})",
             ),

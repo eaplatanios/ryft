@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::axes::{MeshContext, NamedAxes};
 use crate::batching::{BatchAxis, BatchableType, BatchingLevelExtent, RecursiveBatchingPolicy};
+use crate::captures::CapturePlacementContext;
 use crate::contexts::{Context, StagingContext};
 use crate::differentiation::{CotangentAccumulator, CotangentBatchingPolicy, DifferentiableType, TranspositionContext};
 use crate::operations::collectives::CollectiveOperation;
@@ -29,6 +30,7 @@ use crate::tracing::{DomainTracingContext, TracingContext, TracingScope};
 pub trait CompositeCallContext:
     NamedAxes
     + MeshContext
+    + CapturePlacementContext
     + Context<
         Type: Eq
                   + Hash
@@ -49,6 +51,7 @@ pub trait CompositeCallContext:
 impl<C> CompositeCallContext for C where
     C: NamedAxes
         + MeshContext
+        + CapturePlacementContext
         + Context<
             Type: Eq
                       + Hash
@@ -71,10 +74,10 @@ impl<C> CompositeCallContext for C where
 const NAMED_OUTPUT_STRUCTURE_CAPACITY: usize = 16;
 
 /// Retained definitions registered by a [`Composite`] in its selected operation family, one per input and output
-/// parameter structure and [`TracingScope`] (i.e., the named axes, the default mesh, and the enclosing manual axes)
-/// where the calls are made. Their handles live as long as the composite, so calls with the same structure and scope
-/// share specialization caches. The mutex synchronizes access to the registration handles, which are not themselves
-/// [`Sync`].
+/// parameter structure and [`TracingScope`] (i.e., the named axes, the default mesh, the enclosing manual axes, and
+/// the capture placement) where the calls are made. Their handles live as long as the composite, so calls with the same
+/// structure and scope share specialization caches. The mutex synchronizes access to the registration handles, which
+/// are not themselves [`Sync`].
 struct CompositeRegistrations<V: Typed + Parameter, O, InputStructure, OutputStructure> {
     /// Registrations for the selected family and parameter structure types.
     entries: Mutex<Vec<CompositeRegistration<V, O, InputStructure, OutputStructure>>>,
@@ -1577,13 +1580,11 @@ where
     /// `input`, which is exactly the context the call is staged into. It is therefore never named at a construction or
     /// call site, while the stored closures still pin the tracers that this universe must produce.
     ///
-    /// The primal and the rules are traced in fresh traces rather than in `C` itself, so each trace is seeded
-    /// with the [`TracingScope`] of `C` (i.e., the named axes, the default mesh, and the enclosing manual axes that
-    /// [`NamedAxes::named_axes`], [`MeshContext::default_mesh`], and [`MeshContext::manual_axes`] report). Code in the
-    /// closures therefore resolves the axes of enclosing transforms (e.g., an `axis_index` or a collective over the
-    /// axis of an enclosing `batch`), the mesh of an enclosing manual region, and the axes that enclosing manual
-    /// regions made manual (even when a `batch` level shadows one of them) as it would if it were inlined. Rules
-    /// traced in different scopes may differ, so calls in different scopes register separate rule definitions.
+    /// The primal and the rules are traced in fresh traces rather than in `C` itself, so each trace is seeded with the
+    /// [`TracingScope`] of `C`. The closures resolve the axes of enclosing transforms (e.g., an `axis_index` or a
+    /// collective over an enclosing `batch` axis), the default mesh, the axes marked manual by enclosing regions (even
+    /// when a `batch` level shadows one of them), and the capture placement as if they were inlined. Rules traced in
+    /// different scopes may differ, so calls in different scopes register separate definitions.
     ///
     /// # Errors
     ///
@@ -1753,9 +1754,9 @@ where
         // Only the primal is traced now. The rules are registered with the call structure and traced lazily. The primal
         // and the rules are traced in fresh traces, which are seeded with the scope of the calling context (i.e., the
         // named axes that are visible where the function is called, such as the axis of an enclosing batching level,
-        // the default mesh, and the enclosing manual axes), so that they resolve the same names, mesh, and manual axes
-        // as the function would if it were inlined. Rules traced in different scopes may differ, so the scope is part
-        // of the registration key.
+        // the default mesh, the enclosing manual axes, and the capture placement), so that they resolve the same names,
+        // mesh, manual axes, and captured types as the function would if it were inlined. Rules traced in different
+        // scopes may differ, so the scope is part of the registration key.
         let scope = TracingScope::from_context(&first.domain());
         let (output_types, primal) =
             DomainTracingContext::<C>::trace_in_scope(&*self.primal, input_types.clone(), scope.clone())?;
@@ -1845,8 +1846,69 @@ pub type VjpComposite<V, O, Input, Output, Residual> =
 pub type BatchedComposite<V, O, Input, Output> =
     Composite<V, O, Input, Output, DefaultJvp, DefaultVjp, BroadcastInvariantBatching<V, O, Input, Output>>;
 
-/// Creates a [`Composite`] from a primal closure `x ↦ y = f(x)` over values of [`DomainTracer`](crate::DomainTracer)s,
-/// without any custom rule. It is the one entry point for custom rules of every transform, and its configuration
+/// A tracer that can serve as a [`Parameter`] in the inputs and outputs of a [`composite`] function. The parameter type
+/// determines whether the primal and its rules receive full tracers or projections onto one member of the operation
+/// family. This trait is sealed. User-defined input and output trees participate through [`Parameterized`].
+///
+/// Generic callers must use [`composite`] to construct the builder.
+///
+/// ```compile_fail,E0061
+/// # use ryft_core::{Array, ArrayOperation, CompositeParameter};
+/// fn identity<P: 'static + CompositeParameter<Array, ArrayOperation<Array>, P, P>>() -> P::Builder {
+///     P::build(Ok)
+/// }
+/// ```
+pub trait CompositeParameter<V: Value, O: Operation<Type = V::Type>, Input, Output>: Parameter {
+    /// The [`Composite`] or [`ProjectedComposite`](super::ProjectedComposite) built for this parameter type.
+    type Builder;
+
+    /// Wraps the primal before any custom rules have been configured.
+    #[doc(hidden)]
+    fn build(
+        token: sealed::Token,
+        primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    ) -> Self::Builder;
+}
+
+impl<V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeParameter<V, O, Input, Output>
+    for CustomRuleTracer<V, O>
+where
+    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
+    Input: Parameterized<Self>,
+    Output: Parameterized<Self>,
+{
+    type Builder = Composite<V, O, Input, Output>;
+
+    #[inline]
+    fn build(
+        _: sealed::Token,
+        primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    ) -> Self::Builder {
+        Composite {
+            named_configuration: None,
+            primal: Arc::new(primal),
+            jvp: DefaultJvp,
+            vjp: DefaultVjp,
+            batching: DefaultBatching,
+            batched_output_axes: None,
+            rule_axes: None,
+            rule_validator: None,
+            non_differentiated_count: 0,
+            name: Cow::Borrowed(COMPOSITE_OPERATION_NAME),
+            registrations: CompositeRegistrations::default(),
+        }
+    }
+}
+
+/// Restricts implementations of [`CompositeParameter`] to the `composites` module.
+pub(super) mod sealed {
+    /// [`composite`](super::composite) supplies this token to the selected builder.
+    pub struct Token;
+}
+
+/// Creates a composite function from a primal closure `x ↦ y = f(x)`. A full tracer selects [`Composite`], while
+/// a projected tracer selects [`ProjectedComposite`](super::ProjectedComposite). Both builders start without
+/// custom rules. This is the one entry point for custom rules of every transform, and its configuration
 /// functions add them, where each configuration is the Ryft analogue of one JAX entry point: [`Composite::with_jvp`]
 /// of [`jax.custom_jvp`](https://docs.jax.dev/en/latest/_autosummary/jax.custom_jvp.html), [`Composite::with_vjp`]
 /// of [`jax.custom_vjp`](https://docs.jax.dev/en/latest/_autosummary/jax.custom_vjp.html),
@@ -1924,14 +1986,19 @@ pub type BatchedComposite<V, O, Input, Output> =
 ///
 /// # Calling Convention
 ///
-/// All closures operate on [`Parameterized`] values of [`DomainTracer`](crate::DomainTracer)s (i.e., Ryft's analogue
-/// of JAX pytrees), so inputs, outputs, and residuals may each be a single tracer, a tuple, or any other parameterized
-/// structure. Tangents and cotangents have the parameter structures of their primal values. Because this function
-/// builds a reusable function before any input is known, the primal closure must annotate the tracer type of its input
-/// (e.g., `|x: DomainTracer<C>| ...`), from which the composite's operation family `(V, O)` is inferred and which fixes
-/// the input types of the rule closures. Static configuration should be captured by the closures, while a dynamic value
-/// should remain an explicit input, either as a non-differentiated input (see below) or as an ordinary input whose
-/// derivative the rules treat as zero.
+/// The primal and its rules operate on [`Parameterized`] trees. Each input, output, or residual may be a single
+/// tracer, a tuple, or another parameterized structure. Tangents and cotangents have the structures of their primal
+/// values. A full [`DomainTracer`](crate::DomainTracer) can represent different types within a tree. A
+/// [`ProjectedValue`](crate::ProjectedValue) uses a single member type throughout the tree and keeps the enclosing
+/// operation family available to the primal and rules.
+///
+/// Annotate the primal input (e.g., `|x: DomainTracer<C>| ...`) so that Rust can infer the [`CompositeParameter`] type
+/// `P`, the operation family `(V, O)`, and the rule inputs. A builder type annotation alone may leave `P` ambiguous.
+/// When specifying generic arguments explicitly, the fifth argument names the tracer type (e.g.,
+/// `composite::<V, O, Input, Output, _>(primal)` infers it from `primal`).
+///
+/// Capture static configuration in the closures. Keep dynamic values as explicit inputs, either as non-differentiated
+/// inputs (see below) or as ordinary inputs whose derivative the rules treat as zero.
 ///
 /// # Non-Differentiated Inputs
 ///
@@ -2022,28 +2089,13 @@ pub type BatchedComposite<V, O, Input, Output> =
 pub fn composite<
     V: Value,
     O: Operation<Type = V::Type>,
-    Input: Parameterized<CustomRuleTracer<V, O>>,
-    Output: Parameterized<CustomRuleTracer<V, O>>,
-    Primal: 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    Input: Parameterized<P>,
+    Output: Parameterized<P>,
+    P: CompositeParameter<V, O, Input, Output>,
 >(
-    primal: Primal,
-) -> Composite<V, O, Input, Output>
-where
-    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
-{
-    Composite {
-        named_configuration: None,
-        primal: Arc::new(primal),
-        jvp: DefaultJvp,
-        vjp: DefaultVjp,
-        batching: DefaultBatching,
-        batched_output_axes: None,
-        rule_axes: None,
-        rule_validator: None,
-        non_differentiated_count: 0,
-        name: Cow::Borrowed(COMPOSITE_OPERATION_NAME),
-        registrations: CompositeRegistrations::default(),
-    }
+    primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+) -> P::Builder {
+    P::build(sealed::Token, primal)
 }
 
 #[cfg(test)]
@@ -2054,6 +2106,7 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
+    use crate::Error;
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReference, ArrayReferenceTransform,
         ArraySliceAxis, ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue, LogicalMesh,
@@ -4110,11 +4163,11 @@ mod tests {
             indoc! {"
                 lambda %0:f64[3, n], %1:f64[3, 2] .
                 let %2:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %0
-                    %3:f64[3, 2] = cos %2
-                    %4:f64[3, 2] = mul %3 %1
-                    %5:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, 2], f64[3, n]], checked=true] %4 %0
-                    %6:f64[3, 2] = sin %2
-                in (%6, %5)
+                    %3:f64[3, 2] = sin %2
+                    %4:f64[3, 2] = cos %2
+                    %5:f64[3, 2] = mul %4 %1
+                    %6:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, 2], f64[3, n]], checked=true] %5 %0
+                in (%3, %6)
             "}
             .trim_end(),
         );
@@ -5009,12 +5062,12 @@ mod tests {
                     primal={
                         lambda %0:f64[3, n], %1:f64[3, n] .
                         let %2:f64[3, n] = sin %0
-                            %3:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %2
-                            %4:f64[3, n] = cos %0
-                            %5:f64[3, n] = mul %4 %1
-                            %6:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %2 %3
-                            %7:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %5 %6
-                        in (%3, %7)
+                            %3:f64[3, n] = cos %0
+                            %4:f64[3, n] = mul %3 %1
+                            %5:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %2
+                            %6:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %2 %5
+                            %7:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %4 %6
+                        in (%5, %7)
                     },
                 ]
                 in (%2, %3)
@@ -5136,14 +5189,14 @@ mod tests {
                     primal={
                         lambda %0:f64[3], %1:f64[3] .
                         let %2:f64[3] = sin %0
-                            %3:f64[3] = sin %0
-                            %4:f64[3] = add %2 %3
-                            %5:f64[3] = cos %0
-                            %6:f64[3] = mul %5 %1
-                            %7:f64[3] = cos %0
-                            %8:f64[3] = mul %7 %1
-                            %9:f64[3] = add %6 %8
-                        in (%4, %9)
+                            %3:f64[3] = cos %0
+                            %4:f64[3] = mul %3 %1
+                            %5:f64[3] = sin %0
+                            %6:f64[3] = cos %0
+                            %7:f64[3] = mul %6 %1
+                            %8:f64[3] = add %2 %5
+                            %9:f64[3] = add %4 %7
+                        in (%8, %9)
                     },
                 ]
                 in (%2, %3)
@@ -5993,21 +6046,21 @@ mod tests {
                         let %6:f64[3] = mul %0 %1
                             %7:f64[] = mul %1 %2
                             %8:f64[3] = mul %1 %3
-                            %9:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
-                            %10:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %4
-                            %11:f64[3, 3] = mul %9 %10
-                            %12:i64[3, 1] = iota [type=i64[3, 1], dimension=0]
-                            %13:f64[3] = gather [
+                            %9:f64[] = mul %1 %5
+                            %10:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %9
+                            %11:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
+                            %12:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %4
+                            %13:f64[3, 3] = mul %11 %12
+                            %14:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %2
+                            %15:f64[3] = mul %14 %4
+                            %16:i64[3, 1] = iota [type=i64[3, 1], dimension=0]
+                            %17:f64[3] = gather [
                                 dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[(1, 0)]),
                                 slice_sizes=[1, 1],
-                            ] %11 %12
-                            %14:f64[3] = add %8 %13
-                            %15:f64[] = mul %1 %5
-                            %16:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %15
-                            %17:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %2
-                            %18:f64[3] = mul %17 %4
-                            %19:f64[3] = add %16 %18
-                        in (%6, %7, %14, %19)
+                            ] %13 %16
+                            %18:f64[3] = add %8 %17
+                            %19:f64[3] = add %10 %15
+                        in (%6, %7, %18, %19)
                     },
                 ]
                 in (%6, %7, %8, %9)
@@ -6281,16 +6334,16 @@ mod tests {
                         lambda %0:f64[3], %1:f64[], %2:f64[3] .
                         let %3:f64[3] = mul %0 %0
                             %4:f64[3] = mul %0 %1
-                            %5:f64[3] = zero [type=f64[3]]
-                            %6:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
-                            %7:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %2
-                            %8:f64[3, 3] = mul %6 %7
+                            %5:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
+                            %6:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %2
+                            %7:f64[3, 3] = mul %5 %6
+                            %8:f64[3] = zero [type=f64[3]]
                             %9:i64[3, 1] = iota [type=i64[3, 1], dimension=0]
                             %10:f64[3] = gather [
                                 dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[(1, 0)]),
                                 slice_sizes=[1, 1],
-                            ] %8 %9
-                        in (%3, %4, %5, %10)
+                            ] %7 %9
+                        in (%3, %4, %8, %10)
                     },
                 ]
                     %7:f64[] = zero [type=f64[]]
@@ -6375,25 +6428,24 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_with_broadcast_sensitive_batching_manual_variation() {
+    fn test_composite_with_broadcast_sensitive_batching_manual_variation() -> Result<(), Error> {
         // Inside a manual region, the batching rule derived for the JVP of `(x, y) ↦ x + y` stages every value that
         // it creates with the manual variation of the values that it combines. With `x` mapped and varying over the
         // manual axis `m`, and `y` replicated and invariant with a mapped tangent `ẏ`, the derivative of the rule
         // carries the transition of `y` into `ẏ` and the diagonal creates its integer indices with that variation,
         // so the contribution of `ẋ` and the contribution of `ẏ` that the rule adds have the same variation.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual)?])?;
         let placed = |data_type: DataType, dimensions: &[usize], varying: bool| {
             let sharding = Sharding::replicated(mesh.clone(), dimensions.len());
-            let sharding = if varying { sharding.with_varying_manual_axes(["m"]).unwrap() } else { sharding };
-            ArrayType::new_static(data_type, dimensions.to_vec()).with_sharding(sharding).unwrap()
+            let sharding = if varying { sharding.with_varying_manual_axes(["m"])? } else { sharding };
+            ArrayType::new_static(data_type, dimensions.to_vec()).with_sharding(sharding)
         };
-        let varying_scalar = placed(DataType::F64, &[], true);
-        let invariant_scalar = placed(DataType::F64, &[], false);
-        let varying_vector = placed(DataType::F64, &[3], true);
-        let invariant_vector = placed(DataType::F64, &[3], false);
-        let varying_matrix = placed(DataType::F64, &[3, 3], true);
-        let varying_indices = placed(DataType::I64, &[3, 1], true);
-        let varying_matrix_sharding = varying_matrix.sharding().unwrap();
+        let varying_scalar = placed(DataType::F64, &[], true)?;
+        let invariant_scalar = placed(DataType::F64, &[], false)?;
+        let varying_vector = placed(DataType::F64, &[3], true)?;
+        let invariant_vector = placed(DataType::F64, &[3], false)?;
+        let varying_matrix = placed(DataType::F64, &[3, 3], true)?;
+        let varying_indices = placed(DataType::I64, &[3, 1], true)?;
         let named_axes =
             vec![("m".to_string(), NamedAxis::Mesh { mesh, axis: 0, size: 2, checks_manual_variation: true })];
         let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| Ok(x + y)).with_broadcast_sensitive_batching(
@@ -6407,20 +6459,19 @@ mod tests {
             |inputs| function.call(inputs),
             (varying_scalar.clone(), invariant_scalar.clone()),
             named_axes,
-        )
-        .unwrap();
+        )?;
         let (mapped, replicated) = (BatchAxis::new(0), BatchAxis::replicated());
         let (batched, output_axes) = program
             .into_flat_program()
             .jvp()
-            .unwrap()
+            .map_err(ProgramError::from)?
             .batched(
                 3,
                 ShardingDimension::Replicated,
                 &[mapped, replicated, mapped, mapped],
                 ProgramBatchingOutputAxesPolicy::Natural,
             )
-            .unwrap()
+            .map_err(ProgramError::from)?
             .into_parts();
         assert_eq!(output_axes, vec![mapped; 2]);
         assert_eq!(
@@ -6442,23 +6493,23 @@ mod tests {
                                 output_type={varying_matrix},
                                 output_axes=[0],
                             ] %6
-                            %8:{varying_matrix} = reshard [sharding={varying_matrix_sharding}] %7
-                            %9:{varying_indices} = iota [
+                            %8:{varying_indices} = iota [
                                 type={varying_indices},
                                 dimension=0,
                             ]
-                            %10:{varying_vector} = gather [
+                            %9:{varying_vector} = gather [
                                 dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[(1, 0)]),
                                 slice_sizes=[1, 1],
-                            ] %8 %9
-                            %11:{varying_vector} = add %2 %10
-                        in (%5, %11)
+                            ] %7 %8
+                            %10:{varying_vector} = add %2 %9
+                        in (%5, %10)
                     }},
                 ]
                 in (%4, %5)
             "}
             .trim_end(),
         );
+        Ok(())
     }
 
     #[test]
@@ -6562,11 +6613,11 @@ mod tests {
                             primal={
                                 lambda %0:f64[], %1:f64[], %2:f64[] .
                                 let %3:f64[] = sin %0
-                                    %4:f64[] = mul %3 %1
-                                    %5:f64[] = cos %0
-                                    %6:f64[] = mul %5 %2
-                                    %7:f64[] = mul %1 %6
-                                in (%4, %7)
+                                    %4:f64[] = cos %0
+                                    %5:f64[] = mul %4 %2
+                                    %6:f64[] = mul %3 %1
+                                    %7:f64[] = mul %1 %5
+                                in (%6, %7)
                             },
                         ]
                         in (%1, %4, %5)
@@ -7142,6 +7193,18 @@ mod tests {
     }
 
     #[test]
+    fn test_composite_explicit_parameter() {
+        let identity: fn(ArrayTracer) -> Result<ArrayTracer, ProgramError> = Ok;
+        let inferred = composite::<Array, ArrayOperation<Array>, ArrayTracer, ArrayTracer, _>(identity);
+        let explicit = composite::<Array, ArrayOperation<Array>, _, _, ArrayTracer>(|x: ArrayTracer| Ok(x));
+        let functions: [Composite<Array, ArrayOperation<Array>, ArrayTracer, ArrayTracer>; 2] = [inferred, explicit];
+        let x = Array::scalar(2.0f64).unwrap();
+        for function in functions {
+            assert_eq!(function.call(x.clone()), Ok(x.clone()));
+        }
+    }
+
+    #[test]
     fn test_composite_checked_casts() {
         // A checked cast in the primal of a function without derivative rules keeps its runtime check in every
         // transform. The derived forward mode rule converts the tangent behind the primal check and retains the source
@@ -7341,12 +7404,12 @@ mod tests {
             indoc! {"
                 lambda %0:f64[3, n], %1:f64[3, n] .
                 let %2:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %0
-                    %3:f64[3, 2] = sin %2
-                    %4:f64[3, 2] = cos %2
-                    %5:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %0 %2
-                    %6:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %1 %5
-                    %7:f64[3, 2] = mul %4 %6
-                in (%3, %7)
+                    %3:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %0 %2
+                    %4:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %1 %3
+                    %5:f64[3, 2] = sin %2
+                    %6:f64[3, 2] = cos %2
+                    %7:f64[3, 2] = mul %6 %4
+                in (%5, %7)
             "}
             .trim_end(),
         );

@@ -10,12 +10,14 @@ use crate::{DialectHandle, Error};
 pub mod attributes;
 pub mod operations;
 pub mod passes;
+pub mod serialization;
 pub mod types;
 
 pub use attributes::*;
 #[allow(deprecated)]
 pub use operations::*;
 pub use passes::*;
+pub use serialization::*;
 pub use types::*;
 
 impl DialectHandle<'_, '_> {

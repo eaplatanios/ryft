@@ -439,7 +439,7 @@ macro_rules! mlir_op {
                 /// Handle that represents this [`Operation`] in the MLIR C API.
                 handle: ryft_xla_sys::bindings::MlirOperation,
 
-                /// [`Context`] associated with this [`Operation`].
+                /// [`Context`](crate::Context) associated with this [`Operation`].
                 context: &'c $crate::Context<'t>,
             }
 
@@ -544,10 +544,11 @@ macro_rules! mlir_op {
                 /// Handle that represents this [`Operation`] reference in the MLIR C API.
                 handle: ryft_xla_sys::bindings::MlirOperation,
 
-                /// [`Context`] associated with this [`Operation`] reference.
+                /// [`Context`](crate::Context) associated with this [`Operation`] reference.
                 context: &'c $crate::Context<'t>,
 
-                /// [`PhantomData`] used to track the lifetime of the [`Block`] that owns the underlying [`Operation`].
+                /// [`PhantomData`](std::marker::PhantomData) tracks the lifetime of the [`Block`](crate::Block)
+                /// that owns the underlying [`Operation`].
                 owner: std::marker::PhantomData<&'o ()>,
             }
 

@@ -315,14 +315,17 @@ impl DistributedRuntimeClient {
                 key = key.as_ptr(),
                 timeout = duration_to_seconds(timeout),
             },
-            { value },
+            { value, value_deleter },
         )
-        .map(|value| {
+        .map(|(value, value_deleter)| {
             if value.is_null() {
                 String::new()
             } else {
-                // The current distributed C API does not expose a value deleter callback for returned strings.
-                unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+                let owned_value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+                if let Some(value_deleter) = value_deleter {
+                    unsafe { value_deleter(value) };
+                }
+                owned_value
             }
         })
     }
@@ -340,14 +343,17 @@ impl DistributedRuntimeClient {
                 client = self.to_c_api(),
                 key = key.as_ptr(),
             },
-            { value },
+            { value, value_deleter },
         )
-        .map(|value| {
+        .map(|(value, value_deleter)| {
             if value.is_null() {
                 String::new()
             } else {
-                // The current distributed C API does not expose a value deleter callback for returned strings.
-                unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+                let owned_value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+                if let Some(value_deleter) = value_deleter {
+                    unsafe { value_deleter(value) };
+                }
+                owned_value
             }
         })
     }
@@ -480,6 +486,7 @@ fn duration_to_seconds(duration: Duration) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{CStr, CString};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -491,7 +498,7 @@ mod tests {
         DistributedRuntimeServiceOptions, Error, KeyValueStore,
     };
 
-    use super::duration_to_seconds;
+    use super::{duration_to_seconds, ffi};
 
     /// Returns a loopback address with an OS-assigned free ephemeral port for distributed-runtime tests. We bind
     /// to `127.0.0.1:0` so that the operating system selects an available port, which avoids flaky failures from
@@ -643,6 +650,37 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "XLA distributed runtime client address contains interior NUL bytes",
         ));
+    }
+
+    #[test]
+    fn test_distributed_runtime_client_key_value_lookups_return_value_deleters() {
+        // The lookups copy their value into a native allocation that only its deleter can release, so a lookup
+        // that returns no deleter leaks the value.
+        let plugin = test_cpu_plugin();
+        let address = test_loopback_address().unwrap();
+        let service_options = DistributedRuntimeServiceOptions::default();
+        let _service = plugin.distributed_runtime_service(&address, service_options).unwrap();
+        let client_options = DistributedRuntimeClientOptions::default();
+        let client = plugin.distributed_runtime_client(&address, client_options).unwrap();
+        client.connect().unwrap();
+        client.key_value_set("key", "value").unwrap();
+        let key = CString::new("key").unwrap();
+        unsafe {
+            let mut arguments = ffi::PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get_Args::new(
+                client.to_c_api(),
+                key.as_ptr(),
+                5,
+            );
+            assert!(ffi::PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get(&mut arguments).is_null());
+            assert_eq!(CStr::from_ptr(arguments.value).to_str(), Ok("value"));
+            arguments.value_deleter.unwrap()(arguments.value);
+
+            let mut arguments =
+                ffi::PJRT_Distributed_Runtime_Client_Key_Value_Try_Get_Args::new(client.to_c_api(), key.as_ptr());
+            assert!(ffi::PJRT_Distributed_Runtime_Client_Key_Value_Try_Get(&mut arguments).is_null());
+            assert_eq!(CStr::from_ptr(arguments.value).to_str(), Ok("value"));
+            arguments.value_deleter.unwrap()(arguments.value);
+        }
     }
 
     #[test]

@@ -1,11 +1,13 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, Complex, Memory, bf16,
-    f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu,
-    f16, i1, i2, i4, u1, u2, u4,
+    f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu,
+    f8e8m0fnu, f16, i1, i2, i4, u1, u2, u4,
 };
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, Domain, StagingContext};
@@ -34,7 +36,8 @@ pub const TRANSFER_TO_MEMORY_OPERATION_NAME: &str = "transfer_to_memory";
 /// Differentiation moves derivatives along with the value (i.e., the JVP transfers the primal and the tangent to the
 /// destination, and the staged linear transfer transposes into a transfer that moves the cotangent back to the input's
 /// source memory, which is read off the input type during transposition).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct TransferToMemoryOperation {
     /// Destination [`Memory`] that the input is moved into.
     destination: Memory,
@@ -216,6 +219,11 @@ impl<O: Operation<Type = ArrayIrType> + OperationProjection<ArrayType, Projected
 /// performs the transfer if the destination is supported. Transfer and staging failures are returned to the caller.
 /// Native scalar values have no memory placement metadata and are returned unchanged.
 ///
+/// Use this for memory-only moves such as offloading an intermediate. On XLA, commitment still depends on the inputs
+/// and the surrounding program. A memory target with [`place`](crate::Place) commits an eager result to its current
+/// devices and commits all public outputs of a compiled program that retains the placement. For a constraint over auto
+/// mesh axes, use [`constrain_sharding`](crate::ConstrainSharding).
+///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this capability for [`ArrayType`] and array IR values implement it for [`ArrayIrType`].
 ///
@@ -299,6 +307,7 @@ impl_transfer_to_memory_identity!(f8e4m3fnuz);
 impl_transfer_to_memory_identity!(f8e4m3b11fnuz);
 impl_transfer_to_memory_identity!(f8e5m2);
 impl_transfer_to_memory_identity!(f8e5m2fnuz);
+impl_transfer_to_memory_identity!(f8e5m3fnu);
 impl_transfer_to_memory_identity!(f8e8m0fnu);
 impl_transfer_to_memory_identity!(bf16);
 impl_transfer_to_memory_identity!(f16);
@@ -354,6 +363,21 @@ mod tests {
         assert_eq!(operation.name(), TRANSFER_TO_MEMORY_OPERATION_NAME);
         assert_eq!(operation.destination(), PINNED_HOST);
         assert_eq!(operation.to_string(), "transfer_to_memory [destination=Host[Pinned]]");
+    }
+
+    #[test]
+    fn test_transfer_to_memory_operation_serialization() {
+        for (destination, expected_json) in [
+            (Memory::Device, serde_json::json!("Device")),
+            (Memory::Host { pinned: false }, serde_json::json!({ "Host": { "pinned": false } })),
+            (PINNED_HOST, serde_json::json!({ "Host": { "pinned": true } })),
+        ] {
+            let operation = TransferToMemoryOperation::new(destination);
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(serde_json::from_value::<TransferToMemoryOperation>(encoded).unwrap(), operation);
+        }
+        assert!(serde_json::from_str::<TransferToMemoryOperation>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -419,6 +443,7 @@ mod tests {
             DataType::F8E4M3B11FNUZ,
             DataType::F8E5M2,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
             DataType::F8E8M0FNU,
             DataType::BF16,
             DataType::F16,

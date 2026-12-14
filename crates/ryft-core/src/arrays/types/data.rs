@@ -2,12 +2,14 @@ use std::backtrace::Backtrace;
 use std::fmt::Display;
 
 use half::{bf16, f16};
-use ryft_macros::Parameter;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use ryft_macros::Parameter;
 
 use crate::arrays::elements::{
     ArrayElement, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2,
-    f8e5m2fnuz, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
+    f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
 };
 use crate::arrays::sharding::ShardableType;
 use crate::arrays::sharding::shardings::Sharding;
@@ -684,7 +686,7 @@ pub enum DataTypeError {
 /// Ordinary scalar types may also support explicit element-type conversion between pairs that do not promote. Such
 /// conversions remain explicit because they may lose precision. [`DataType::Token`] and [`DataType::Zero`] are not
 /// ordinary scalar representations and cannot be converted to or from other types.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
 pub enum DataType {
     /// [`DataType`] that represents token values that are threaded between side-effecting operations.
     /// This type is only used for values that contain a single token (i.e., that represent scalar values).
@@ -910,6 +912,10 @@ pub enum DataType {
     /// `UZ` stands for "unsigned zero".
     F8E5M2FNUZ,
 
+    /// Unsigned 8-bit floating-point type with five exponent bits, exponent bias 15, and three mantissa bits.
+    /// Encodings `0x00` through `0xfe` represent finite nonnegative values. The all-ones byte represents NaN.
+    F8E5M3FNU,
+
     /// [`DataType`] that represents 8-bit floating-point values. This is not a standard type as defined by the
     /// IEEE 754 standard, but it follows similar conventions with the following characteristics:
     ///
@@ -1012,7 +1018,7 @@ pub enum DataType {
 
 impl DataType {
     /// All [`DataType`] values.
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 35] = [
         Self::Token,
         Self::Zero,
         Self::Boolean,
@@ -1040,6 +1046,7 @@ impl DataType {
         Self::F8E4M3B11FNUZ,
         Self::F8E5M2,
         Self::F8E5M2FNUZ,
+        Self::F8E5M3FNU,
         Self::F8E8M0FNU,
         Self::BF16,
         Self::F16,
@@ -1082,13 +1089,14 @@ impl DataType {
             Self::F8E4M3B11FNUZ => 24,
             Self::F8E5M2 => 25,
             Self::F8E5M2FNUZ => 26,
-            Self::F8E8M0FNU => 27,
-            Self::BF16 => 28,
-            Self::F16 => 29,
-            Self::F32 => 30,
-            Self::F64 => 31,
-            Self::C64 => 32,
-            Self::C128 => 33,
+            Self::F8E5M3FNU => 27,
+            Self::F8E8M0FNU => 28,
+            Self::BF16 => 29,
+            Self::F16 => 30,
+            Self::F32 => 31,
+            Self::F64 => 32,
+            Self::C64 => 33,
+            Self::C128 => 34,
         }
     }
 
@@ -1137,6 +1145,7 @@ impl DataType {
                 | Self::F8E4M3B11FNUZ
                 | Self::F8E5M2
                 | Self::F8E5M2FNUZ
+                | Self::F8E5M3FNU
                 | Self::F8E8M0FNU
                 | Self::BF16
                 | Self::F16
@@ -1193,6 +1202,7 @@ impl DataType {
             | Self::F8E4M3B11FNUZ
             | Self::F8E5M2
             | Self::F8E5M2FNUZ
+            | Self::F8E5M3FNU
             | Self::F8E8M0FNU => 8,
             Self::I16 | Self::U16 | Self::BF16 | Self::F16 => 16,
             Self::I32 | Self::U32 | Self::F32 => 32,
@@ -1302,6 +1312,7 @@ impl DataType {
             DataType::F8E4M3B11FNUZ => f8e4m3b11fnuz::decode(bytes).to_f64(),
             DataType::F8E5M2 => f8e5m2::decode(bytes).to_f64(),
             DataType::F8E5M2FNUZ => f8e5m2fnuz::decode(bytes).to_f64(),
+            DataType::F8E5M3FNU => f8e5m3fnu::decode(bytes).to_f64(),
             DataType::F8E8M0FNU => f8e8m0fnu::decode(bytes).to_f64(),
             DataType::BF16 => bf16::decode(bytes).to_f64(),
             DataType::F16 => f16::decode(bytes).to_f64(),
@@ -1392,6 +1403,7 @@ impl Display for DataType {
             DataType::F8E4M3B11FNUZ => "f8e4m3b11fnuz",
             DataType::F8E5M2 => "f8e5m2",
             DataType::F8E5M2FNUZ => "f8e5m2fnuz",
+            DataType::F8E5M3FNU => "f8e5m3fnu",
             DataType::F8E8M0FNU => "f8e8m0fnu",
             DataType::BF16 => "bf16",
             DataType::F16 => "f16",
@@ -1514,6 +1526,7 @@ impl DataTypePromotionNode {
         Self::DataType(DataType::F8E4M3B11FNUZ),
         Self::DataType(DataType::F8E5M2),
         Self::DataType(DataType::F8E5M2FNUZ),
+        Self::DataType(DataType::F8E5M3FNU),
         Self::DataType(DataType::F8E8M0FNU),
         Self::DataType(DataType::BF16),
         Self::DataType(DataType::F16),
@@ -1614,6 +1627,7 @@ static DATA_TYPE_PROMOTION_UPPER_BOUNDS_BITMASKS: [u64; DataTypePromotionNode::C
                 DataTypePromotionNode::DataType(DataType::F8E4M3B11FNUZ) => 0,
                 DataTypePromotionNode::DataType(DataType::F8E5M2) => 0,
                 DataTypePromotionNode::DataType(DataType::F8E5M2FNUZ) => 0,
+                DataTypePromotionNode::DataType(DataType::F8E5M3FNU) => 0,
                 DataTypePromotionNode::DataType(DataType::F8E8M0FNU) => 0,
                 DataTypePromotionNode::DataType(DataType::BF16) => {
                     DataTypePromotionNode::DataType(DataType::F32).bitmask()
@@ -1726,6 +1740,7 @@ mod tests {
             DataType::F8E4M3B11FNUZ,
             DataType::F8E5M2,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
             DataType::F8E8M0FNU,
             DataType::BF16,
             DataType::F16,
@@ -1786,6 +1801,7 @@ mod tests {
             (DataType::F8E4M3B11FNUZ, 8),
             (DataType::F8E5M2, 8),
             (DataType::F8E5M2FNUZ, 8),
+            (DataType::F8E5M3FNU, 8),
             (DataType::F8E8M0FNU, 8),
             (DataType::BF16, 16),
             (DataType::F16, 16),
@@ -2106,6 +2122,7 @@ mod tests {
         check_format!(f8e4m3b11fnuz, 256u16);
         check_format!(f8e5m2, 256u16);
         check_format!(f8e5m2fnuz, 256u16);
+        check_format!(f8e5m3fnu, 256u16);
         check_format!(f8e8m0fnu, 256u16);
         check_format!(bf16, 65536u32);
         check_format!(f16, 65536u32);
@@ -2205,5 +2222,21 @@ mod tests {
         assert_eq!(DataType::BF16.to_string(), "bf16");
         assert_eq!(DataType::F64.to_string(), "f64");
         assert_eq!(DataType::C128.to_string(), "c128");
+    }
+
+    #[test]
+    fn test_data_type_serialization() {
+        for (data_type, json) in [
+            (DataType::Token, r#""Token""#),
+            (DataType::Boolean, r#""Boolean""#),
+            (DataType::U4, r#""U4""#),
+            (DataType::BF16, r#""BF16""#),
+            (DataType::F32, r#""F32""#),
+            (DataType::C128, r#""C128""#),
+        ] {
+            let encoded = serde_json::to_string(&data_type).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<DataType>(&encoded).unwrap(), data_type);
+        }
     }
 }

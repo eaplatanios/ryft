@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Index;
 use std::sync::{Arc, LazyLock};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -13,6 +14,9 @@ use crate::arrays::sharding::ShardableType;
 use crate::arrays::sharding::shardings::Sharding;
 use crate::axes::Axis;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_string,
+};
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
     ProgramError, Type, TypeError, TypeIdentity, TypeIdentityClass, TypeIdentityKind, TypeIdentityPosition,
@@ -34,6 +38,12 @@ pub enum DimensionError {
 
         /// Exclusive upper bound.
         upper: usize,
+    },
+
+    #[error("dimension `{dimension}` must have a finite upper bound")]
+    Unbounded {
+        /// Diagnostic name of the unbounded dynamic dimension variable.
+        dimension: String,
     },
 
     #[error("dimension extent {value} exceeds backend maximum {maximum}")]
@@ -278,6 +288,55 @@ impl DimensionVariable {
         }
         Ok(variable)
     }
+
+    /// Encodes this [`DimensionVariable`] into its [`SerializedDimensionVariable`] wire representation using `encoder`.
+    /// A portable encoder keeps the diagnostic name, which must fit the string budget of `encoder`, and requires bounds
+    /// that fit within [`MAX_DIMENSION_EXTENT`]. A semantic key drops the name, so that the naming of a variable never
+    /// affects the key. The occurrences of a variable go through [`SerializationEncoder::identity`], which calls this
+    /// function once for each variable.
+    pub fn encode(&self, encoder: &SerializationEncoder) -> Result<SerializedDimensionVariable, SerializationError> {
+        let bounds = self.bounds();
+        if !encoder.is_portable() {
+            return Ok(SerializedDimensionVariable::new("", bounds.lower(), bounds.upper()));
+        }
+
+        encoder.validate_string(self.name())?;
+        if bounds.lower() > MAX_DIMENSION_EXTENT {
+            return Err(SerializationError::unsupported(format!(
+                "dimension bound {} exceeding backend width",
+                bounds.lower(),
+            )));
+        }
+
+        if let Some(upper) = bounds.upper()
+            && (upper < 1 || upper - 1 > MAX_DIMENSION_EXTENT)
+        {
+            return Err(SerializationError::unsupported(format!("dimension bound {upper} exceeding backend width")));
+        }
+
+        Ok(SerializedDimensionVariable::new(self.name(), bounds.lower(), bounds.upper()))
+    }
+
+    /// Reconstructs and validates a fresh [`DimensionVariable`] from its [`SerializedDimensionVariable`] wire
+    /// representation. The bounds must be valid [`DimensionBounds`] that fit within [`MAX_DIMENSION_EXTENT`]. Every
+    /// call creates a new identity, so [`SerializationDecoder::from_variables`] calls this function once for each entry
+    /// of an identity table and shares the result between the occurrences of that entry.
+    pub fn decode(wire: SerializedDimensionVariable) -> Result<Self, SerializationError> {
+        if wire.lower > MAX_DIMENSION_EXTENT {
+            return Err(SerializationError::invalid(format!("dimension bound {} exceeds backend width", wire.lower)));
+        }
+
+        let bounds = DimensionBounds::new(wire.lower, wire.upper)
+            .map_err(|error| SerializationError::invalid(error.to_string()))?;
+
+        if let Some(upper) = wire.upper
+            && (upper < 1 || upper - 1 > MAX_DIMENSION_EXTENT)
+        {
+            return Err(SerializationError::invalid(format!("dimension bound {upper} exceeds backend width")));
+        }
+
+        Ok(Self::new(wire.name, bounds))
+    }
 }
 
 impl Display for DimensionVariable {
@@ -318,6 +377,33 @@ impl TypeIdentity for DimensionVariable {
     #[inline]
     fn fresh(&self) -> Self {
         Self::new(self.name(), self.bounds())
+    }
+}
+
+/// Wire representation of one [`DimensionVariable`], which is one entry of the identity table that serialized types
+/// share. [`DimensionVariable`] uses [`SerializedDimensionVariable`] instead of deriving [`Serialize`] and
+/// [`Deserialize`] directly because it compares by allocation identity. Each table entry must decode to exactly one
+/// variable that its occurrences refer to by index (refer to [`SerializedDimension::Dynamic`]), and semantic keys drop
+/// the diagnostic name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedDimensionVariable {
+    /// Diagnostic name of the variable, which is empty in semantic keys.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
+    name: String,
+
+    /// Inclusive lower bound of the variable.
+    lower: usize,
+
+    /// Exclusive upper bound of the variable, or [`None`] when unbounded.
+    upper: Option<usize>,
+}
+
+impl SerializedDimensionVariable {
+    /// Creates a new [`SerializedDimensionVariable`] record from its diagnostic `name` and bounds.
+    #[inline]
+    pub fn new<N: Into<String>>(name: N, lower: usize, upper: Option<usize>) -> Self {
+        Self { name: name.into(), lower, upper }
     }
 }
 
@@ -484,6 +570,20 @@ impl DimensionType {
     pub fn has_equal_extents(&self, other: &Self) -> bool {
         self.dimension.has_equal_extents(&other.dimension)
     }
+
+    /// Encodes this [`DimensionType`] into its [`SerializedDimension`] wire representation using `encoder`,
+    /// preserving its nominal [`DimensionVariable`] identity even when its bounds admit a single extent.
+    #[inline]
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedDimension, SerializationError> {
+        self.dimension.encode(encoder)
+    }
+
+    /// Reconstructs and validates a [`DimensionType`] from its [`SerializedDimension`] wire representation using
+    /// `decoder`, preserving the nominal [`DimensionVariable`] identity even when its bounds admit a single extent.
+    #[inline]
+    pub fn decode(wire: SerializedDimension, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        Ok(Self::from(Dimension::decode(wire, decoder)?))
+    }
 }
 
 impl Display for DimensionType {
@@ -556,6 +656,20 @@ impl ShardableType for DimensionType {
     #[inline]
     fn sharding(&self) -> Option<&Sharding> {
         None
+    }
+}
+
+impl SerializableType for DimensionType {
+    type Serialized = SerializedDimension;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedDimension, SerializationError> {
+        DimensionType::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedDimension, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        DimensionType::decode(wire, decoder)
     }
 }
 
@@ -656,6 +770,34 @@ impl Dimension {
             Self::Dynamic(variable) => Self::Dynamic(renaming.rename(variable)),
         }
     }
+
+    /// Encodes this [`Dimension`] into its [`SerializedDimension`] wire representation using `encoder`. With a portable
+    /// encoder, static extents exceeding [`MAX_DIMENSION_EXTENT`] are rejected with
+    /// [`SerializationError::Unsupported`].
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedDimension, SerializationError> {
+        match self {
+            Self::Static(extent) => {
+                if encoder.is_portable() && *extent > MAX_DIMENSION_EXTENT {
+                    return Err(SerializationError::unsupported(format!(
+                        "dimension extent {extent} exceeding backend width",
+                    )));
+                }
+                Ok(SerializedDimension::Static(*extent))
+            }
+            Self::Dynamic(variable) => Ok(SerializedDimension::Dynamic(encoder.identity(variable)?)),
+        }
+    }
+
+    /// Reconstructs and validates a [`Dimension`] from its [`SerializedDimension`] wire representation using `decoder`.
+    pub fn decode(wire: SerializedDimension, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        match wire {
+            SerializedDimension::Static(extent) if extent <= MAX_DIMENSION_EXTENT => Ok(Self::Static(extent)),
+            SerializedDimension::Static(extent) => {
+                Err(SerializationError::invalid(format!("dimension extent {extent} exceeds backend width")))
+            }
+            SerializedDimension::Dynamic(index) => Ok(Self::Dynamic(decoder.variable(index)?)),
+        }
+    }
 }
 
 impl Display for Dimension {
@@ -694,6 +836,22 @@ impl From<&DimensionVariable> for Dimension {
     fn from(variable: &DimensionVariable) -> Self {
         Self::Dynamic(variable.clone())
     }
+}
+
+/// Wire representation of a [`Dimension`] or [`DimensionType`] occurrence.
+///
+/// [`Dimension`] cannot derive [`Serialize`] and [`Deserialize`] directly because [`Dimension::Dynamic`] compares
+/// [`DimensionVariable`]s by `Arc` allocation identity rather than by name and bounds, so symbolic occurrences must
+/// index into a shared [`SerializationEncoder`] / [`SerializationDecoder`] identity table to preserve cross-type
+/// sharing and occurrence-order numbering in semantic keys.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedDimension {
+    /// Statically known extent.
+    Static(usize),
+
+    /// Symbolic extent, holding the index of its [`DimensionVariable`] in the shared identity table.
+    Dynamic(usize),
 }
 
 /// [`TypeRefinements`] for a complete [`DimensionType`] signature. They follow the rules of first-class dimension
@@ -1547,25 +1705,11 @@ impl Shape {
         self[index].clone()
     }
 
-    /// Returns the number of elements in arrays with this [`Shape`]. A statically zero [`Dimension`] makes the result
-    /// exactly zero even when another [`Dimension`] is dynamic. Otherwise, a dynamic dimension produces `Ok(None)`.
-    /// Returns a [`TypeError`] if the static element count does not fit in [`usize`].
+    /// Returns the number of elements in arrays with this [`Shape`]. A statically zero [`Dimension`] makes the count
+    /// zero. Otherwise, the extents are multiplied in order, returning `Ok(None)` at the first dynamic dimension.
+    /// Returns a [`TypeError`] if the product overflows [`usize`] before reaching a dynamic dimension or the end.
     pub fn element_count(&self) -> Result<Option<usize>, TypeError> {
-        if self.dimensions.contains(&Dimension::Static(0)) {
-            return Ok(Some(0));
-        }
-        let mut count = 1usize;
-        for dimension in self.dimensions.iter() {
-            match dimension {
-                Dimension::Static(extent) => {
-                    count = count.checked_mul(*extent).ok_or_else(|| {
-                        TypeError::invalid(format!("shape {self} element count does not fit in `usize`"))
-                    })?;
-                }
-                Dimension::Dynamic(_) => return Ok(None),
-            }
-        }
-        Ok(Some(count))
+        checked_element_count(self.dimensions.iter().map(Dimension::value), self)
     }
 
     /// Returns whether this [`Shape`] and `other` _provably_ contain the same number of elements, even when their
@@ -1654,6 +1798,22 @@ impl Shape {
     #[inline]
     pub fn rename_type_identities(&self, renaming: &TypeIdentityRenaming<DimensionVariable>) -> Self {
         self.map_dimensions(|_, dimension| dimension.rename_type_identities(renaming)).into_owned()
+    }
+
+    /// Encodes this [`Shape`] into a [`SerializedDimension`] sequence using `encoder`.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<Vec<SerializedDimension>, SerializationError> {
+        encoder.reserve_records(self.dimensions.len())?;
+        self.dimensions.iter().map(|dimension| dimension.encode(encoder)).collect()
+    }
+
+    /// Reconstructs and validates a [`Shape`] from its serialized [`SerializedDimension`] sequence using `decoder`.
+    pub fn decode(wire: Vec<SerializedDimension>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.len())?;
+        let dimensions = wire
+            .into_iter()
+            .map(|dimension| Dimension::decode(dimension, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new(dimensions))
     }
 
     /// Maps every dimension in axis order, borrowing this shape when all mapped dimensions remain equal. The mapping
@@ -1802,6 +1962,17 @@ impl StaticShape {
         &self.dimensions
     }
 
+    /// Returns the number of elements described by this [`StaticShape`]. A scalar shape has one element,
+    /// and a zero extent makes the count zero even when multiplying the other extents would overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] if the element count does not fit in [`usize`].
+    #[inline]
+    pub fn element_count(&self) -> Result<usize, TypeError> {
+        Ok(checked_element_count(self.dimensions.iter().copied().map(Some), self)?.unwrap())
+    }
+
     /// Returns the row-major (i.e., the last dimension corresponds to the fastest moving index) strides over element
     /// indices for arrays with this [`StaticShape`].
     pub fn row_major_strides(&self) -> Vec<usize> {
@@ -1884,6 +2055,25 @@ impl DimensionMemberType for DimensionType {
     }
 }
 
+/// Counts elements without materializing the extents. A zero extent takes precedence anywhere in the shape.
+/// Otherwise, an unknown extent or overflow ends the count as soon as it is encountered.
+fn checked_element_count<E: Iterator<Item = Option<usize>> + Clone, S: Display>(
+    extents: E,
+    shape: &S,
+) -> Result<Option<usize>, TypeError> {
+    if extents.clone().any(|extent| extent == Some(0)) {
+        return Ok(Some(0));
+    }
+    let mut element_count = 1usize;
+    for extent in extents {
+        let Some(extent) = extent else { return Ok(None) };
+        element_count = element_count
+            .checked_mul(extent)
+            .ok_or_else(|| TypeError::invalid(format!("shape {shape} element count does not fit in `usize`")))?;
+    }
+    Ok(Some(element_count))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1894,6 +2084,7 @@ mod tests {
     use crate::arrays::operations::DimensionOperation;
     use crate::operations::GuardOperation;
     use crate::parameters::Placeholder;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_STRING_BYTES;
     use crate::programs::{Operation, ProgramBuilder};
 
     use super::*;
@@ -1957,6 +2148,10 @@ mod tests {
 
         let error = DimensionError::InvalidBounds { lower: 7, upper: 7 };
         assert_eq!(error.to_string(), "invalid dimension bounds [7, 7)");
+        assert_eq!(
+            DimensionError::Unbounded { dimension: "count".to_string() }.to_string(),
+            "dimension `count` must have a finite upper bound",
+        );
         let type_error = TypeError::from(error.clone());
         assert_eq!(type_error.downcast_custom::<DimensionError>(), Some(&error));
     }
@@ -1981,6 +2176,93 @@ mod tests {
         variables.insert(batch);
         assert!(variables.contains(&batch_clone));
         assert!(!variables.contains(&same_declaration));
+    }
+
+    #[test]
+    fn test_dimension_variable_encode() {
+        // A portable encoder keeps the diagnostic name, and a semantic key drops it.
+        let variable = DimensionVariable::new("rows", DimensionBounds::new(1, Some(8)).unwrap());
+        let key_encoder = SerializationEncoder::for_semantic_key();
+        assert_eq!(
+            variable.encode(&SerializationEncoder::new()),
+            Ok(SerializedDimensionVariable::new("rows", 1, Some(8))),
+        );
+        assert_eq!(variable.encode(&key_encoder), Ok(SerializedDimensionVariable::new("", 1, Some(8))));
+
+        // A name beyond the string budget has no portable encoding, and a semantic key ignores the budget.
+        let oversized_name = "x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1);
+        let oversized = DimensionVariable::new(oversized_name.as_str(), DimensionBounds::unbounded());
+        assert_eq!(
+            oversized.encode(&SerializationEncoder::new()),
+            Err(SerializationError::unsupported(format!(
+                "string byte length {} exceeding {MAXIMUM_SERIALIZED_STRING_BYTES}",
+                oversized_name.len(),
+            ))),
+        );
+        assert_eq!(oversized.encode(&key_encoder), Ok(SerializedDimensionVariable::new("", 0, None)));
+
+        // Bounds beyond the backend width have no portable encoding either.
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                DimensionVariable::new("wide", DimensionBounds::at_least(wide)).encode(&SerializationEncoder::new()),
+                Err(SerializationError::unsupported(format!("dimension bound {wide} exceeding backend width"))),
+            );
+            assert_eq!(
+                DimensionVariable::new("wide", DimensionBounds::new(0, Some(wide + 1)).unwrap())
+                    .encode(&SerializationEncoder::new()),
+                Err(SerializationError::unsupported(format!("dimension bound {} exceeding backend width", wide + 1))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_dimension_variable_decode() {
+        // Every call creates a new identity with the recorded name and bounds.
+        let wire = SerializedDimensionVariable::new("rows", 1, Some(8));
+        let variable = DimensionVariable::decode(wire.clone()).unwrap();
+        assert_eq!(variable.name(), "rows");
+        assert_eq!(variable.bounds(), DimensionBounds::new(1, Some(8)).unwrap());
+        assert_ne!(DimensionVariable::decode(wire).unwrap(), variable);
+
+        // Invalid bounds and bounds beyond the backend width are rejected.
+        assert_eq!(
+            DimensionVariable::decode(SerializedDimensionVariable::new("bad", 4, Some(4))),
+            Err(SerializationError::invalid("invalid dimension bounds [4, 4)")),
+        );
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                DimensionVariable::decode(SerializedDimensionVariable::new("wide", wide, None)),
+                Err(SerializationError::invalid(format!("dimension bound {wide} exceeds backend width"))),
+            );
+            assert_eq!(
+                DimensionVariable::decode(SerializedDimensionVariable::new("wide", 0, Some(wide + 1))),
+                Err(SerializationError::invalid(format!("dimension bound {} exceeds backend width", wide + 1))),
+            );
+            let widest = DimensionVariable::decode(SerializedDimensionVariable::new("widest", 0, Some(wide))).unwrap();
+            assert_eq!(widest.bounds(), DimensionBounds::new(0, Some(wide)).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_serialized_dimension_variable() {
+        let variable = SerializedDimensionVariable::new("batch", 1, Some(9));
+        assert_eq!(variable.name, "batch");
+        assert_eq!(variable.lower, 1);
+        assert_eq!(variable.upper, Some(9));
+        let json = serde_json::to_string(&variable).unwrap();
+        assert_eq!(json, r#"{"name":"batch","lower":1,"upper":9}"#);
+        assert_eq!(serde_json::from_str::<SerializedDimensionVariable>(&json).unwrap(), variable);
+
+        // The diagnostic name is bounded while parsing.
+        let oversized_json =
+            format!(r#"{{"name":"{}","lower":0,"upper":null}}"#, "a".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1));
+        assert_eq!(
+            serde_json::from_str::<SerializedDimensionVariable>(&oversized_json).unwrap_err().to_string(),
+            format!(
+                "serialized string exceeds {MAXIMUM_SERIALIZED_STRING_BYTES} bytes at line 1 column {}",
+                MAXIMUM_SERIALIZED_STRING_BYTES + 11,
+            ),
+        );
     }
 
     #[test]
@@ -2131,6 +2413,37 @@ mod tests {
     }
 
     #[test]
+    fn test_dimension_type_encode() {
+        // A variable whose bounds admit a single extent keeps its nominal identity in the variable table.
+        let singleton = DimensionVariable::new("singleton", DimensionBounds::new(3, Some(4)).unwrap());
+        let dynamic_type = DimensionType::from(singleton);
+        let static_type = DimensionType::from(Dimension::Static(5));
+        let mut encoder = SerializationEncoder::new();
+        let wire_dynamic = dynamic_type.encode(&mut encoder).unwrap();
+        let wire_static = static_type.encode(&mut encoder).unwrap();
+        assert_eq!(wire_dynamic, SerializedDimension::Dynamic(0));
+        assert_eq!(wire_static, SerializedDimension::Static(5));
+        assert_eq!(serde_json::to_string(&wire_dynamic).unwrap(), r#"{"Dynamic":0}"#);
+        assert_eq!(serde_json::to_string(&wire_static).unwrap(), r#"{"Static":5}"#);
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("singleton", 3, Some(4))]);
+    }
+
+    #[test]
+    fn test_dimension_type_decode() {
+        let singleton = DimensionVariable::new("singleton", DimensionBounds::new(3, Some(4)).unwrap());
+        let decoder =
+            SerializationDecoder::from_variables(vec![SerializedDimensionVariable::new("singleton", 3, Some(4))])
+                .unwrap();
+        let wire_dynamic = serde_json::from_str::<SerializedDimension>(r#"{"Dynamic":0}"#).unwrap();
+        let wire_static = serde_json::from_str::<SerializedDimension>(r#"{"Static":5}"#).unwrap();
+        let decoded_dynamic = DimensionType::decode(wire_dynamic, &decoder).unwrap();
+        assert!(decoded_dynamic.variable().is_some());
+        assert_eq!(decoded_dynamic.variable().unwrap().name(), "singleton");
+        assert_eq!(decoded_dynamic.bounds(), singleton.bounds());
+        assert_eq!(DimensionType::decode(wire_static, &decoder), Ok(DimensionType::from(Dimension::Static(5))));
+    }
+
+    #[test]
     fn test_dimension_value() {
         let unbounded = DimensionVariable::new("unbounded", DimensionBounds::unbounded());
         let bounded = DimensionVariable::new("bounded", DimensionBounds::non_negative(Some(42)).unwrap());
@@ -2200,6 +2513,49 @@ mod tests {
         assert_eq!(Dimension::Static(42).to_string(), "42");
         assert_eq!(Dimension::Dynamic(rows).to_string(), "rows");
         assert_eq!(Dimension::Dynamic(columns).to_string(), "columns");
+    }
+
+    #[test]
+    fn test_dimension_encode() {
+        let variable = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let mut encoder = SerializationEncoder::new();
+        let wire_static = Dimension::Static(7).encode(&mut encoder).unwrap();
+        let wire_dynamic = Dimension::Dynamic(variable).encode(&mut encoder).unwrap();
+        assert_eq!(serde_json::to_string(&wire_static).unwrap(), r#"{"Static":7}"#);
+        assert_eq!(serde_json::to_string(&wire_dynamic).unwrap(), r#"{"Dynamic":0}"#);
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Portable encoders reject extents beyond the backend width, while semantic keys record them verbatim.
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                Dimension::Static(wide).encode(&mut SerializationEncoder::new()),
+                Err(SerializationError::unsupported(format!("dimension extent {wide} exceeding backend width"))),
+            );
+            assert_eq!(
+                Dimension::Static(wide).encode(&mut SerializationEncoder::for_semantic_key()),
+                Ok(SerializedDimension::Static(wide)),
+            );
+        }
+    }
+
+    #[test]
+    fn test_dimension_decode() {
+        let variable = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let decoder =
+            SerializationDecoder::from_variables(vec![SerializedDimensionVariable::new("rows", 1, Some(8))]).unwrap();
+        let wire_static = serde_json::from_str::<SerializedDimension>(r#"{"Static":7}"#).unwrap();
+        let wire_dynamic = serde_json::from_str::<SerializedDimension>(r#"{"Dynamic":0}"#).unwrap();
+        assert_eq!(Dimension::decode(wire_static, &decoder), Ok(Dimension::Static(7)));
+        let decoded_dynamic = Dimension::decode(wire_dynamic, &decoder).unwrap();
+        assert_eq!(decoded_dynamic.variable().unwrap().name(), "rows");
+        assert_eq!(decoded_dynamic.bounds(), variable.bounds());
+
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                Dimension::decode(SerializedDimension::Static(wide), &decoder),
+                Err(SerializationError::invalid(format!("dimension extent {wide} exceeds backend width"))),
+            );
+        }
     }
 
     #[test]
@@ -2511,6 +2867,23 @@ mod tests {
             Shape::new(vec![Dimension::Static(usize::MAX), Dimension::Static(2)]).element_count(),
             Err(TypeError::invalid(format!("shape [{}, 2] element count does not fit in `usize`", usize::MAX))),
         );
+
+        // Without a zero extent, the first dynamic dimension or overflowing product determines the result.
+        let dynamic = Dimension::Dynamic(DimensionVariable::new("dynamic", DimensionBounds::unbounded()));
+        let overflowing_prefix = Shape::new(vec![Dimension::Static(usize::MAX), Dimension::Static(2), dynamic.clone()]);
+        assert_eq!(
+            overflowing_prefix.element_count(),
+            Err(TypeError::invalid(format!("shape {overflowing_prefix} element count does not fit in `usize`"))),
+        );
+        assert_eq!(
+            Shape::new(vec![dynamic.clone(), Dimension::Static(usize::MAX), Dimension::Static(2)]).element_count(),
+            Ok(None),
+        );
+        assert_eq!(
+            Shape::new(vec![Dimension::Static(usize::MAX), Dimension::Static(2), dynamic, Dimension::Static(0)])
+                .element_count(),
+            Ok(Some(0)),
+        );
     }
 
     #[test]
@@ -2675,6 +3048,34 @@ mod tests {
     }
 
     #[test]
+    fn test_shape_encode() {
+        let variable = DimensionVariable::new("cols", DimensionBounds::new(2, Some(6)).unwrap());
+        let scalar = Shape::scalar();
+        let shape = Shape::new(vec![Dimension::Static(4), Dimension::Dynamic(variable)]);
+        let mut encoder = SerializationEncoder::new();
+        let wire_scalar = scalar.encode(&mut encoder).unwrap();
+        let wire_shape = shape.encode(&mut encoder).unwrap();
+        assert_eq!(wire_scalar, Vec::<SerializedDimension>::new());
+        assert_eq!(wire_shape, vec![SerializedDimension::Static(4), SerializedDimension::Dynamic(0)]);
+        assert_eq!(serde_json::to_string(&wire_shape).unwrap(), r#"[{"Static":4},{"Dynamic":0}]"#);
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("cols", 2, Some(6))]);
+    }
+
+    #[test]
+    fn test_shape_decode() {
+        let variable = DimensionVariable::new("cols", DimensionBounds::new(2, Some(6)).unwrap());
+        let decoder =
+            SerializationDecoder::from_variables(vec![SerializedDimensionVariable::new("cols", 2, Some(6))]).unwrap();
+        assert_eq!(Shape::decode(Vec::new(), &decoder), Ok(Shape::scalar()));
+        let wire_shape = serde_json::from_str::<Vec<SerializedDimension>>(r#"[{"Static":4},{"Dynamic":0}]"#).unwrap();
+        let decoded = Shape::decode(wire_shape, &decoder).unwrap();
+        assert_eq!(decoded.rank(), 2);
+        assert_eq!(decoded.dimension(0), Dimension::Static(4));
+        assert_eq!(decoded.dimension(1).variable().unwrap().name(), "cols");
+        assert_eq!(decoded.dimension(1).bounds(), variable.bounds());
+    }
+
+    #[test]
     fn test_static_shape_rank_dimension_and_slice() {
         let s0 = StaticShape::scalar();
         let s1 = StaticShape::new(vec![42]);
@@ -2694,6 +3095,17 @@ mod tests {
         assert_eq!(s2[1usize], 1);
         assert_eq!(s2[-1isize], 1);
         assert_eq!(s2[-2isize], 4);
+    }
+
+    #[test]
+    fn test_static_shape_element_count() {
+        assert_eq!(StaticShape::scalar().element_count(), Ok(1));
+        assert_eq!(StaticShape::new(vec![2, 3, 4]).element_count(), Ok(24));
+        assert_eq!(StaticShape::new(vec![usize::MAX, 2, 0]).element_count(), Ok(0));
+        assert_eq!(
+            StaticShape::new(vec![usize::MAX, 2]).element_count(),
+            Err(TypeError::invalid(format!("shape [{}, 2] element count does not fit in `usize`", usize::MAX))),
+        );
     }
 
     #[test]

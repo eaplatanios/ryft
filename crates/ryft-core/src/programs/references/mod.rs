@@ -224,8 +224,8 @@ pub use discharge::{
     ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceDischargeableType, ReferenceSource,
 };
 pub use operations::{
-    ReferenceAccessDescriptor, ReferenceAccessOperation, rewrite_reference_access_transforms,
-    validated_reference_access_descriptors,
+    ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceTransformIdentity,
+    rewrite_reference_access_transforms, validated_reference_access_descriptors,
 };
 pub use transforms::{
     BatchableReferenceTransform, BoundReferenceTransform, NoReferenceTransform, NoReferenceTransformBinding,
@@ -238,7 +238,7 @@ pub use values::{
     ReferenceBoundaryError, ReferenceBoundaryPosition, ReferenceCompletion, ReferenceCompletionBackend,
     ReferenceGeneration, ReferenceId, ReferenceIdentity, ReferenceObservation, ReferenceReplacementPreparation,
     ReferenceReplacementTransaction, ReferenceView, TakenReferenceGuard, ValidatedPendingReplacementTransaction,
-    validate_reference_boundary,
+    WeakReference, validate_reference_boundary,
 };
 
 pub(crate) use analysis::LocalReferenceLifecycles;

@@ -6,8 +6,5 @@ pub use ryft_mlir as mlir;
 #[cfg(feature = "ryft-pjrt")]
 pub use ryft_pjrt as pjrt;
 
-#[cfg(feature = "xla")]
-pub use ryft_xla as xla;
-
 pub use ryft_core::*;
 pub use ryft_macros::*;

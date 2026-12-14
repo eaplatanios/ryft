@@ -1,8 +1,12 @@
+use std::fmt::Display;
 use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::Parameter;
 
-use crate::arrays::elements::validate_element_bytes;
+use crate::arrays::elements::{ArrayElement, validate_element_bytes};
+use crate::arrays::macros::dispatch_on_array_element_type;
 use crate::arrays::types::arrays::ArrayType;
 use crate::arrays::types::data::DataType;
 use crate::arrays::types::dimensions::Dimension;
@@ -26,7 +30,23 @@ pub struct ArrayAddressing {
 }
 
 impl ArrayAddressing {
-    /// Creates a new [`ArrayAddressing`] for the provided [`ArrayType`].
+    /// Creates a new [`ArrayAddressing`] for the provided [`ArrayType`]. A [`Layout::Strided`] must keep the elements
+    /// of the array apart, which is checked with a nesting rule. The axes with an extent larger than one are ordered by
+    /// the magnitude of their byte strides, and each stride must be at least the byte span that the elements along all
+    /// axes with smaller strides occupy (i.e., the element width plus, for each such axis, its stride times its extent
+    /// minus one). Every layout that passes this rule addresses disjoint bytes for distinct elements, but the rule is
+    /// conservative and rejects some layouts whose byte ranges are disjoint because the axes interleave rather than
+    /// nest. For example, an `f32[3, 2]` with byte strides `[8, 12]` addresses its six elements at the disjoint offsets
+    /// 0, 12, 8, 20, 16, and 28, while the stride 12 is smaller than the 20-byte span of the three elements along the
+    /// axis with stride 8, so it is rejected. Such layouts are a limit of the strided extension rather than invalid
+    /// storage, and the same elements can be stored with strides that nest (e.g., the row-major `[8, 4]` or the
+    /// column-major `[4, 12]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for a dynamically sized type, for a logical or physical size that cannot be
+    /// represented, for a malformed tiled layout, and for a strided layout whose rank is not the rank of the type
+    /// or that the nesting rule above rejects.
     pub fn new(r#type: ArrayType) -> Result<Self, ProgramError> {
         if r#type.shape().dimensions().iter().any(|dimension| matches!(dimension, Dimension::Dynamic(_))) {
             return Err(TypeError::invalid(format!(
@@ -55,6 +75,7 @@ impl ArrayAddressing {
                     ))
                     .into());
                 }
+
                 let mut seen = vec![false; rank];
                 for axis in layout.minor_to_major() {
                     if *axis >= rank || seen[*axis] {
@@ -65,6 +86,7 @@ impl ArrayAddressing {
                     }
                     seen[*axis] = true;
                 }
+
                 let mut dimension_count = rank;
                 for (tile_index, tile) in layout.tiles().iter().enumerate() {
                     if tile.dimensions().is_empty() || tile.dimensions().len() > dimension_count {
@@ -76,6 +98,7 @@ impl ArrayAddressing {
                         ))
                         .into());
                     }
+
                     let mut sized_count = 0usize;
                     for (position, dimension) in tile.dimensions().iter().enumerate() {
                         match dimension {
@@ -108,6 +131,7 @@ impl ArrayAddressing {
                     ))
                     .into());
                 }
+
                 if addressing.element_count() != 0 && addressing.element_byte_width() != 0 {
                     let mut axes = layout
                         .strides()
@@ -121,11 +145,15 @@ impl ArrayAddressing {
                     for (stride, axis) in axes {
                         if stride < occupied_span {
                             return Err(TypeError::invalid(format!(
-                                "strided layout stride {} on axis {} is smaller than the {}-byte span occupied by more minor axes and may alias array elements",
-                                layout.strides()[axis], axis, occupied_span,
+                                "strided layout stride {} on axis {} is smaller than the {}-byte span \
+                                 occupied by more minor axes and may alias array elements",
+                                layout.strides()[axis],
+                                axis,
+                                occupied_span,
                             ))
                             .into());
                         }
+
                         occupied_span = (addressing.dimension(axis) - 1)
                             .checked_mul(stride)
                             .and_then(|span| occupied_span.checked_add(span))
@@ -290,7 +318,87 @@ impl ArrayAddressing {
     /// `axes` contains one [`ArraySliceAxis`] for each logical array axis.
     #[inline]
     pub fn ranges<'a>(&'a self, axes: &'a [ArraySliceAxis]) -> Result<ArrayIndexRanges<'a>, ProgramError> {
-        ArrayIndexRanges::new(self, axes)
+        let element_count = self.selection_element_count(axes)?;
+        Ok(ArrayIndexRanges { addressing: self, axes, element_count, ordinals: 0..element_count, pending: None })
+    }
+
+    /// Returns the maximal contiguous ranges of flat logical element indices selected by `axes` in row-major order.
+    /// Provide one [`ArraySliceAxis`] per array dimension. The iterator combines adjacent logical indices even when
+    /// their physical storage is disjoint. Use [`Self::ranges`] when the corresponding byte ranges must be contiguous.
+    ///
+    /// A scalar yields `0..1` and an empty selection yields no ranges. The iterator borrows only `axes` and uses
+    /// space proportional to the number of dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] if the number of axes differs from the array rank, a stride is zero,
+    /// or a selected index is out of bounds or overflows `usize`.
+    pub fn logical_element_ranges<'a>(
+        &self,
+        axes: &'a [ArraySliceAxis],
+    ) -> Result<impl Iterator<Item = Range<usize>> + use<'a>, ProgramError> {
+        if self.selection_element_count(axes)? == 0 {
+            return Ok(LogicalElementRanges {
+                axes: &[],
+                outer_strides: Vec::new(),
+                coordinates: Vec::new(),
+                inner_base: 0,
+                contiguous_count: 0,
+                pending: None,
+                exhausted: true,
+            });
+        }
+
+        // Fold complete trailing axes into one contiguous block. The checked array size bounds all strides
+        // because the selection is non-empty.
+        let mut split = axes.len();
+        let mut row_stride = 1;
+        let mut contiguous_count = 1;
+        let mut inner_base = 0;
+
+        while split > 0 {
+            let extent = self.dimension(split - 1);
+            let axis = axes[split - 1];
+            if axis.start() == 0 && axis.size() == extent && (extent == 1 || axis.stride() == 1) {
+                split -= 1;
+                row_stride *= extent;
+                contiguous_count = row_stride;
+            } else {
+                break;
+            }
+        }
+
+        // A contiguous partial axis can extend the block. Each preceding singleton axis only shifts its start.
+        if split > 0 && (axes[split - 1].size() == 1 || axes[split - 1].stride() == 1) {
+            let extent = self.dimension(split - 1);
+            split -= 1;
+            inner_base = axes[split].start() * row_stride;
+            contiguous_count *= axes[split].size();
+            row_stride *= extent;
+        }
+
+        while split > 0 && axes[split - 1].size() == 1 {
+            let extent = self.dimension(split - 1);
+            split -= 1;
+            inner_base += axes[split].start() * row_stride;
+            row_stride *= extent;
+        }
+
+        let mut outer_strides = vec![0; split];
+        for axis in (0..split).rev() {
+            outer_strides[axis] = row_stride;
+            row_stride *= self.dimension(axis);
+        }
+
+        Ok(LogicalElementRanges {
+            axes: &axes[..split],
+            outer_strides,
+            coordinates: vec![0; split],
+            inner_base,
+            contiguous_count,
+            pending: None,
+            exhausted: false,
+        })
     }
 
     /// Returns `true` when the flat logical row-major element order coincides with dense, gap-free physical storage for
@@ -363,6 +471,118 @@ impl ArrayAddressing {
         }
 
         Ok(())
+    }
+
+    /// Returns a borrowed display of the values in `bytes` using the same logical element order and formatting as
+    /// [`Array`](crate::Array). Formatting decodes each element from its physical storage.
+    ///
+    /// # Parameters
+    ///
+    ///   - `bytes`: Complete physical storage in the layout of this descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if [`Self::validate_storage_bytes`] rejects the storage.
+    #[inline]
+    pub fn display_storage(&self, bytes: &[u8]) -> Result<impl Display, ProgramError> {
+        self.validate_storage_bytes(bytes)?;
+        Ok(self.display_storage_unchecked(bytes))
+    }
+
+    /// Returns a borrowed display of the values in `bytes` without validating them, which [`Self::display_storage`]
+    /// does first. `bytes` must be storage that [`Self::validate_storage_bytes`] accepts (e.g., the storage of an
+    /// [`Array`](crate::Array), which is validated when the array is created). The display renders the storage in
+    /// logical row-major order. A scalar renders as one element, and every dimension adds one bracketed level. Real
+    /// floating-point elements use debug formatting, so that integral values keep a decimal point (e.g., `1.0`
+    /// rather than `1`) and the element type stays apparent in diagnostics.
+    pub(super) fn display_storage_unchecked(&self, bytes: &[u8]) -> impl Display {
+        std::fmt::from_fn(move |formatter| {
+            let data_type = self.r#type.data_type();
+            if matches!(data_type, DataType::Token | DataType::Zero) {
+                return self.fmt_elements(formatter, |formatter, _| {
+                    formatter.write_str(if data_type == DataType::Token { "token" } else { "zero" })
+                });
+            }
+
+            match data_type {
+                // Debug formatting keeps the decimal point of integral values, as the documentation
+                // of this function says.
+                DataType::F32 => self.fmt_elements(formatter, |formatter, element| {
+                    let value = f32::decode(&bytes[self.byte_range_for_flat_index(element)]);
+                    write!(formatter, "{value:?}")
+                }),
+                DataType::F64 => self.fmt_elements(formatter, |formatter, element| {
+                    let value = f64::decode(&bytes[self.byte_range_for_flat_index(element)]);
+                    write!(formatter, "{value:?}")
+                }),
+                _ => dispatch_on_array_element_type!(data_type, |Element| {
+                    self.fmt_elements(formatter, |formatter, element| {
+                        let value = Element::decode(&bytes[self.byte_range_for_flat_index(element)]);
+                        Display::fmt(&value, formatter)
+                    })
+                }),
+            }
+        })
+    }
+
+    /// Formats elements in logical row-major order with one level of brackets per dimension. The caller can decode
+    /// values on demand when their storage encoding differs from that of an [`Array`](crate::Array).
+    ///
+    /// # Parameters
+    ///
+    ///   - `writer`: Sink for the formatted array.
+    ///   - `write_element_fn`: Writes the element at the given flat logical index to the same sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from the writer or from `write_element_fn`.
+    pub fn fmt_elements<W: std::fmt::Write, E: From<std::fmt::Error>>(
+        &self,
+        writer: &mut W,
+        mut write_element_fn: impl FnMut(&mut W, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        /// Writes the remaining dimensions, advancing the flat index at each leaf.
+        fn write_dimensions<W: std::fmt::Write, E: From<std::fmt::Error>>(
+            writer: &mut W,
+            dimensions: &[Dimension],
+            flat_index: &mut usize,
+            write_element_fn: &mut impl FnMut(&mut W, usize) -> Result<(), E>,
+        ) -> Result<(), E> {
+            let Some((dimension, nested_dimensions)) = dimensions.split_first() else {
+                let index = *flat_index;
+                *flat_index += 1;
+                return write_element_fn(writer, index);
+            };
+            let Dimension::Static(extent) = dimension else {
+                unreachable!("materialized arrays always have static shapes")
+            };
+            writer.write_char('[')?;
+            for index in 0..*extent {
+                if index > 0 {
+                    writer.write_str(", ")?;
+                }
+                write_dimensions(writer, nested_dimensions, flat_index, write_element_fn)?;
+            }
+            writer.write_char(']')?;
+            Ok(())
+        }
+
+        let mut flat_index = 0;
+        write_dimensions(writer, self.r#type.shape().dimensions(), &mut flat_index, &mut write_element_fn)
+    }
+
+    /// Allocates zero-filled storage, including holes and padding. A layout can describe a span that fits in
+    /// [`usize`] but exceeds the maximum byte capacity of a host [`Vec`]. Reject such a span before allocation.
+    pub(crate) fn allocate_storage(&self) -> Result<Vec<u8>, ProgramError> {
+        let bytes = self.storage_byte_len();
+        if bytes > isize::MAX as usize {
+            return Err(TypeError::invalid(format!(
+                "array type `{}` requires more storage bytes than the host can allocate",
+                self.r#type,
+            ))
+            .into());
+        }
+        Ok(vec![0; bytes])
     }
 
     /// Returns the checked logical payload byte length, rejecting static element counts or byte lengths
@@ -445,6 +665,62 @@ impl ArrayAddressing {
             }
         }
         Ok(())
+    }
+
+    /// Validates one slice axis per array dimension and returns the number of selected logical elements.
+    fn selection_element_count(&self, axes: &[ArraySliceAxis]) -> Result<usize, ProgramError> {
+        let rank = self.r#type.rank();
+        if axes.len() != rank {
+            return Err(TypeError::invalid(format!(
+                "array selection for rank {} requires {} slice axes but got {}",
+                rank,
+                rank,
+                axes.len(),
+            ))
+            .into());
+        }
+
+        let mut empty = false;
+        for (axis, slice_axis) in axes.iter().enumerate() {
+            if slice_axis.stride == 0 {
+                return Err(
+                    TypeError::invalid(format!("array selection stride must be positive on axis {axis}")).into()
+                );
+            }
+
+            let dimension = self.dimension(axis);
+            if slice_axis.size == 0 {
+                empty = true;
+                if slice_axis.start > dimension {
+                    return Err(TypeError::invalid(format!(
+                        "empty array selection starts at {} on axis {}, past dimension size {}",
+                        slice_axis.start, axis, dimension,
+                    ))
+                    .into());
+                }
+                continue;
+            }
+
+            let last = (slice_axis.size - 1)
+                .checked_mul(slice_axis.stride)
+                .and_then(|offset| slice_axis.start.checked_add(offset))
+                .ok_or_else(|| {
+                    TypeError::invalid(format!("array selection index calculation overflowed on axis {axis}"))
+                })?;
+            if last >= dimension {
+                return Err(TypeError::invalid(format!(
+                    "array selection reaches index {last} on axis {axis}, past dimension size {dimension}",
+                ))
+                .into());
+            }
+        }
+
+        // A non-empty selection cannot contain more coordinates than the array itself, whose checked element count is
+        // representable. Avoid multiplying irrelevant huge dimensions after any zero selection size.
+        let element_count =
+            if empty { 0 } else { axes.iter().try_fold(1usize, |count, axis| count.checked_mul(axis.size)).unwrap() };
+
+        Ok(element_count)
     }
 
     /// Returns a flat row-major index without validating its coordinates. `coordinate_fn` is called with each logical
@@ -581,7 +857,8 @@ impl ArrayAddressing {
 /// Selection of logical coordinates along one array axis. It selects `start + index * stride` for every `index` in
 /// `0..size`. A [`Range<usize>`] converts to a unit-stride selection of the same coordinates. An empty or reversed
 /// range converts to an empty selection beginning at the range's start.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArraySliceAxis {
     /// First selected logical coordinate.
     start: usize,
@@ -677,61 +954,7 @@ pub struct ArrayIndexRanges<'a> {
     pending: Option<ArrayIndexRange>,
 }
 
-impl<'a> ArrayIndexRanges<'a> {
-    /// Creates a new [`ArrayIndexRanges`] [`Iterator`].
-    fn new(addressing: &'a ArrayAddressing, axes: &'a [ArraySliceAxis]) -> Result<Self, ProgramError> {
-        let rank = addressing.r#type.rank();
-        if axes.len() != rank {
-            return Err(TypeError::invalid(format!(
-                "array selection for rank {} requires {} slice axes but got {}",
-                rank,
-                rank,
-                axes.len(),
-            ))
-            .into());
-        }
-
-        let mut empty = false;
-        for (axis, slice_axis) in axes.iter().enumerate() {
-            if slice_axis.stride == 0 {
-                return Err(
-                    TypeError::invalid(format!("array selection stride must be positive on axis {axis}")).into()
-                );
-            }
-            let dimension = addressing.dimension(axis);
-            if slice_axis.size == 0 {
-                empty = true;
-                if slice_axis.start > dimension {
-                    return Err(TypeError::invalid(format!(
-                        "empty array selection starts at {} on axis {}, past dimension size {}",
-                        slice_axis.start, axis, dimension,
-                    ))
-                    .into());
-                }
-                continue;
-            }
-            let last = (slice_axis.size - 1)
-                .checked_mul(slice_axis.stride)
-                .and_then(|offset| slice_axis.start.checked_add(offset))
-                .ok_or_else(|| {
-                    TypeError::invalid(format!("array selection index calculation overflowed on axis {axis}"))
-                })?;
-            if last >= dimension {
-                return Err(TypeError::invalid(format!(
-                    "array selection reaches index {last} on axis {axis}, past dimension size {dimension}",
-                ))
-                .into());
-            }
-        }
-
-        // A nonempty selection cannot contain more coordinates than the array itself, whose checked element count is
-        // representable. Avoid multiplying irrelevant huge dimensions after any zero selection size.
-        let element_count =
-            if empty { 0 } else { axes.iter().try_fold(1usize, |count, axis| count.checked_mul(axis.size)).unwrap() };
-
-        Ok(Self { addressing, axes, element_count, ordinals: 0..element_count, pending: None })
-    }
-
+impl ArrayIndexRanges<'_> {
     /// Returns the total number of selected logical elements across all emitted ranges.
     #[inline]
     pub fn element_count(&self) -> usize {
@@ -777,9 +1000,82 @@ impl Iterator for ArrayIndexRanges<'_> {
     }
 }
 
+/// [`Iterator`] over the maximal contiguous flat row-major element index ranges selected by one array slice,
+/// independent of the array's physical storage [`Layout`].
+struct LogicalElementRanges<'a> {
+    /// Outer slice axes whose selected coordinates are enumerated in row-major order.
+    axes: &'a [ArraySliceAxis],
+
+    /// Flat row-major element strides of the underlying array for each axis in `axes`.
+    outer_strides: Vec<usize>,
+
+    /// Current coordinate index within `0..axes[axis].size()` for each outer axis.
+    coordinates: Vec<usize>,
+
+    /// Flat logical element offset of the coalesced inner suffix relative to each outer coordinate offset.
+    inner_base: usize,
+
+    /// Number of contiguous flat logical elements in the coalesced inner suffix for each outer coordinate.
+    contiguous_count: usize,
+
+    /// First non-coalesced range already computed while coalescing the previous output range.
+    pending: Option<Range<usize>>,
+
+    /// Whether every outer multi-index coordinate has already been visited by [`Self::next_block`].
+    exhausted: bool,
+}
+
+impl LogicalElementRanges<'_> {
+    /// Advances the outer multi-index by one step in row-major order and returns its contiguous inner element range.
+    fn next_block(&mut self) -> Option<Range<usize>> {
+        if self.exhausted {
+            return None;
+        }
+
+        let mut outer_offset = 0;
+        for ((axis, &stride), &position) in self.axes.iter().zip(&self.outer_strides).zip(&self.coordinates) {
+            outer_offset += (axis.start() + position * axis.stride()) * stride;
+        }
+
+        let start = outer_offset + self.inner_base;
+        let range = start..start + self.contiguous_count;
+
+        for axis in (0..self.axes.len()).rev() {
+            self.coordinates[axis] += 1;
+            if self.coordinates[axis] < self.axes[axis].size() {
+                return Some(range);
+            }
+            self.coordinates[axis] = 0;
+        }
+
+        self.exhausted = true;
+
+        Some(range)
+    }
+}
+
+impl Iterator for LogicalElementRanges<'_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut range = self.pending.take().or_else(|| self.next_block())?;
+        while let Some(next) = self.next_block() {
+            if next.start == range.end {
+                range.end = next.end;
+            } else {
+                self.pending = Some(next);
+                break;
+            }
+        }
+        Some(range)
+    }
+}
+
 #[allow(clippy::reversed_empty_ranges)]
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use pretty_assertions::assert_eq;
 
     use crate::arrays::types::arrays::ArrayType;
@@ -905,6 +1201,23 @@ mod tests {
                     "array type `{overflowing_element_count}` requires more bytes than can be represented",
                 ),
         ));
+    }
+
+    #[test]
+    fn test_array_addressing_allocate_storage() {
+        let vector = ArrayType::new_static(DataType::U8, [2]);
+        let strided = vector.clone().with_layout(Layout::Strided(StridedLayout::new(vec![2])));
+        assert_eq!(ArrayAddressing::new(strided).unwrap().allocate_storage(), Ok(vec![0; 3]));
+
+        let oversized = vector.with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
+        let addressing = ArrayAddressing::new(oversized.clone()).unwrap();
+        assert_eq!(addressing.storage_byte_len(), isize::MAX as usize + 1);
+        assert_eq!(
+            addressing.allocate_storage(),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "array type `{oversized}` requires more storage bytes than the host can allocate",
+            )))),
+        );
     }
 
     #[test]
@@ -1179,6 +1492,7 @@ mod tests {
             (DataType::F8E4M3B11FNUZ, 1),
             (DataType::F8E5M2, 1),
             (DataType::F8E5M2FNUZ, 1),
+            (DataType::F8E5M3FNU, 1),
             (DataType::F8E8M0FNU, 1),
             (DataType::BF16, 2),
             (DataType::F16, 2),
@@ -1205,6 +1519,19 @@ mod tests {
         assert_eq!(axis.stride(), 4);
         assert_eq!(ArraySliceAxis::from(2..8), ArraySliceAxis::new(2, 6, 1));
         assert_eq!(ArraySliceAxis::from(8..2), ArraySliceAxis::new(8, 0, 1));
+    }
+
+    #[test]
+    fn test_array_slice_axis_serialization() {
+        for (axis, json) in [
+            (ArraySliceAxis::new(0, 4, 1), r#"{"start":0,"size":4,"stride":1}"#),
+            (ArraySliceAxis::new(2, 3, 5), r#"{"start":2,"size":3,"stride":5}"#),
+        ] {
+            let encoded = serde_json::to_string(&axis).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<ArraySliceAxis>(&encoded).unwrap(), axis);
+        }
+        assert!(serde_json::from_str::<ArraySliceAxis>(r#"{"start":0,"size":1,"stride":1,"extra":0}"#).is_err());
     }
 
     #[test]
@@ -1322,5 +1649,186 @@ mod tests {
             Err(ProgramError::Type(TypeError::Invalid { message }))
                 if message == "array selection index calculation overflowed on axis 0",
         ));
+    }
+
+    #[test]
+    fn test_array_addressing_logical_element_ranges() {
+        let scalar = ArrayAddressing::new(ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(scalar.logical_element_ranges(&[]).unwrap().collect::<Vec<_>>(), vec![0..1]);
+        assert!(matches!(
+            scalar.logical_element_ranges(&[ArraySliceAxis::new(0, 1, 1)]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "array selection for rank 0 requires 0 slice axes but got 1",
+        ));
+
+        let empty_array = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [0, 3])).unwrap();
+        assert_eq!(
+            empty_array
+                .logical_element_ranges(&[ArraySliceAxis::new(0, 0, 1), ArraySliceAxis::new(0, 3, 1)])
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![],
+        );
+
+        let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4])).unwrap();
+        assert_eq!(
+            contiguous
+                .logical_element_ranges(&[ArraySliceAxis::new(3, 0, 1), ArraySliceAxis::new(1, 2, 1)])
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![],
+        );
+        assert!(matches!(
+            contiguous.logical_element_ranges(&[ArraySliceAxis::new(4, 0, 1), ArraySliceAxis::new(0, 4, 1)]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "empty array selection starts at 4 on axis 0, past dimension size 3",
+        ));
+        assert!(matches!(
+            contiguous.logical_element_ranges(&[ArraySliceAxis::new(0, 1, 0), ArraySliceAxis::new(0, 4, 1)]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "array selection stride must be positive on axis 0",
+        ));
+    }
+
+    #[test]
+    fn test_array_addressing_logical_element_ranges_layouts() {
+        let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4])).unwrap();
+        let strided = ArrayAddressing::new(
+            ArrayType::new_static(DataType::F32, [3, 4])
+                .with_layout(Layout::Strided(StridedLayout::new(vec![-32, -8]))),
+        )
+        .unwrap();
+        let tiled = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4]).with_layout(Layout::Tiled(
+            TiledLayout::new(vec![0, 1], vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(2)])]),
+        )))
+        .unwrap();
+        let whole_axes = [ArraySliceAxis::new(0, 3, 1), ArraySliceAxis::new(0, 4, 1)];
+        assert_eq!(strided.ranges(&whole_axes).unwrap().count(), 12);
+        for addressing in [&contiguous, &strided, &tiled] {
+            assert_eq!(addressing.logical_element_ranges(&whole_axes).unwrap().collect::<Vec<_>>(), vec![0..12]);
+            assert_eq!(
+                addressing
+                    .logical_element_ranges(&[ArraySliceAxis::new(1, 2, 1), ArraySliceAxis::new(0, 4, 1)])
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                vec![4..12],
+            );
+            assert_eq!(
+                addressing
+                    .logical_element_ranges(&[ArraySliceAxis::new(1, 1, 2), ArraySliceAxis::new(1, 2, 1)])
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                vec![5..7],
+            );
+            assert_eq!(
+                addressing
+                    .logical_element_ranges(&[ArraySliceAxis::new(0, 2, 1), ArraySliceAxis::new(1, 2, 1)])
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                vec![1..3, 5..7],
+            );
+            assert_eq!(
+                addressing
+                    .logical_element_ranges(&[ArraySliceAxis::new(0, 2, 2), ArraySliceAxis::new(0, 4, 1)])
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                vec![0..4, 8..12],
+            );
+            assert_eq!(
+                addressing
+                    .logical_element_ranges(&[ArraySliceAxis::new(0, 2, 2), ArraySliceAxis::new(1, 2, 2)])
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                vec![1..2, 3..4, 9..10, 11..12],
+            );
+        }
+    }
+
+    #[test]
+    fn test_array_addressing_logical_element_ranges_strided_selections() {
+        // Logical offsets must match the default layout even when physical storage has gaps, reverses axes,
+        // or tiles columns. Include empty selections and strides that skip across rows.
+        let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::I8, [2, 3, 2])).unwrap();
+        let strided = ArrayAddressing::new(
+            ArrayType::new_static(DataType::I8, [2, 3, 2])
+                .with_layout(Layout::Strided(StridedLayout::new(vec![-32, -8, -2]))),
+        )
+        .unwrap();
+        let tiled = ArrayAddressing::new(ArrayType::new_static(DataType::I8, [2, 3, 2]).with_layout(Layout::Tiled(
+            TiledLayout::new(vec![0, 1, 2], vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(2)])]),
+        )))
+        .unwrap();
+        let extent_2_axes = [
+            ArraySliceAxis::new(0, 0, 1),
+            ArraySliceAxis::new(2, 0, 1),
+            ArraySliceAxis::new(0, 1, 1),
+            ArraySliceAxis::new(0, 1, 2),
+            ArraySliceAxis::new(1, 1, 2),
+            ArraySliceAxis::new(0, 2, 1),
+        ];
+        let extent_3_axes = [
+            ArraySliceAxis::new(0, 0, 1),
+            ArraySliceAxis::new(3, 0, 1),
+            ArraySliceAxis::new(0, 1, 2),
+            ArraySliceAxis::new(1, 1, 1),
+            ArraySliceAxis::new(2, 1, 1),
+            ArraySliceAxis::new(0, 2, 1),
+            ArraySliceAxis::new(1, 2, 1),
+            ArraySliceAxis::new(0, 2, 2),
+            ArraySliceAxis::new(0, 3, 1),
+        ];
+        for axis_0 in extent_2_axes {
+            for axis_1 in extent_3_axes {
+                for axis_2 in extent_2_axes {
+                    let axes = [axis_0, axis_1, axis_2];
+                    let expected = contiguous.ranges(&axes).unwrap().map(|range| range.elements()).collect::<Vec<_>>();
+                    for addressing in [&contiguous, &strided, &tiled] {
+                        assert_eq!(addressing.logical_element_ranges(&axes).unwrap().collect::<Vec<_>>(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_array_addressing_display_storage() -> Result<(), ProgramError> {
+        let r#type = ArrayType::new_static(DataType::Boolean, [2, 2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![1, 2])));
+        let addressing = ArrayAddressing::new(r#type)?;
+        assert_eq!(addressing.display_storage(&[0, 0, 1, 1])?.to_string(), "[[false, true], [false, true]]");
+        assert!(matches!(
+            addressing.display_storage(&[0, 0, 2, 1]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "array element 1 has invalid `bool` byte encoding [2]",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_addressing_display_storage_unchecked() -> Result<(), ProgramError> {
+        // Integral floats keep their decimal point, and the types without storage render one word per element.
+        let floats = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [2]))?;
+        let bytes = [1.0f32, 2.5].map(f32::to_ne_bytes).concat();
+        assert_eq!(floats.display_storage_unchecked(&bytes).to_string(), "[1.0, 2.5]");
+        let zeros = ArrayAddressing::new(ArrayType::new_static(DataType::Zero, [2]))?;
+        assert_eq!(zeros.display_storage_unchecked(&[]).to_string(), "[zero, zero]");
+        let scalar = ArrayAddressing::new(ArrayType::scalar(DataType::I8))?;
+        assert_eq!(scalar.display_storage_unchecked(&[0xff]).to_string(), "-1");
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_addressing_fmt_elements() -> Result<(), ProgramError> {
+        let addressing = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [2, 2]))?;
+        let mut output = String::new();
+        let result = addressing.fmt_elements(&mut output, |output, index| {
+            if index == 2 {
+                return Err(std::fmt::Error);
+            }
+            write!(output, "{index}")
+        });
+        assert_eq!(result, Err(std::fmt::Error));
+        assert_eq!(output, "[[0, 1], [");
+        Ok(())
     }
 }

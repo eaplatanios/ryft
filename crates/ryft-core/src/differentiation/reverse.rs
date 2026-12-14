@@ -35,14 +35,14 @@ use crate::programs::{
 use crate::tracing::{Tracer, TracingContext};
 
 /// Cotangent seed for one flattened primal output leaf of a [`Pullback`] application, aligned leaf-for-leaf with
-/// the differentiated closure's output structure. Non-reference output leaves are seeded with a [`Value`](Self::Value)
-/// of their cotangent type or with a structural [`Zero`](Self::Zero), while reference-typed output leaves carry
-/// [`NoCotangent`](Self::NoCotangent) since a reference output forwards an input root, and the cotangent of that root's
-/// state lives in the input's [`CotangentDestination`] rather than in a seed. [`Pullback::apply_with_destinations`]
-/// rejects every other pairing.
+/// the differentiated closure's output structure. Non-reference output leaves take a compatible [`Value`](Self::Value)
+/// or a structural [`Zero`](Self::Zero). Reference-typed output leaves carry [`NoCotangent`](Self::NoCotangent) because
+/// a reference output forwards an input root, whose state cotangent lives in the input's [`CotangentDestination`].
+/// [`Pullback::apply_with_destinations`] rejects every other pairing.
 #[derive(Clone, Debug, PartialEq, Eq, Parameter)]
 pub enum CotangentSeed<V> {
-    /// Cotangent value of a non-reference primal output leaf, typed with that leaf's cotangent type.
+    /// Cotangent value of a non-reference primal output leaf. The leaf's cotangent type must
+    /// [accept the seed](DifferentiableType::accepts_cotangent_seed), which enters replay on its own devices.
     Value(V),
 
     /// Structural zero cotangent of a non-reference primal output leaf. Its type is that leaf's cotangent type, which
@@ -1673,9 +1673,16 @@ impl<
                         ),
                     });
                 }
-            } else if !expected_type.is_interchangeable_with(cotangent.r#type().as_ref()) {
+            } else if let MaybeZero::Value(value) = cotangent
+                && !expected_type.is_interchangeable_with(value.r#type().as_ref())
+                && !expected_type.is_refined_by(value.r#type().as_ref())
+                && !value.is_relocatable_to(&expected_type)
+            {
                 // A live cotangent may be stored differently than its type describes (e.g., with the explicit layout
-                // that a seed or a primal value contributed), because that type has no explicit layout.
+                // that a seed or a primal value contributed), because that type has no explicit layout. An input that
+                // entered linearization with a declaration (refer to `Value::relocatable_type`) accepts a cotangent
+                // that refines it, and a cotangent that is free to be placed elsewhere is admitted when it may be
+                // placed as that type states (refer to `Value::is_relocatable_to`).
                 return Err(ProgramError::InvalidArgument {
                     message: format!(
                         "pullback cotangent {} has type {} but its primal input requires cotangent type {}",
@@ -1754,13 +1761,14 @@ impl<
     /// that this pullback was built in (i.e., the single replay path for both context flavors; an eager context
     /// interprets the pullback immediately, while a staging context stages it into the enclosing trace and returns
     /// tracers), and the flat input cotangents are reshaped against the closure's input structure. It is valid only
-    /// when no public input or output leaf is reference-typed (references used _inside_ the differentiated closure are
-    /// fine), and rejects a reference boundary with an [`InvalidArgument`](ProgramError::InvalidArgument) error
-    /// directing the caller to [`apply_with_destinations`](Self::apply_with_destinations). Because transposition is
-    /// late-bound, the first application also reports transposition errors. Disconnected and zero-space input
-    /// cotangents remain [`MaybeZero::Zero`]; no value or extent residual is produced merely to return them.
-    /// Use [`Self::materialize_cotangents`] or [`Self::apply_materialized`] when value cotangents are required.
-    /// This is [`Self::apply_in_context`] in that context.
+    /// when no public input or output leaf is reference-typed (references used _inside_ the differentiated closure
+    /// are fine), and rejects a reference boundary with an [`InvalidArgument`](ProgramError::InvalidArgument) error
+    /// directing the caller to [`apply_with_destinations`](Self::apply_with_destinations). Because transposition
+    /// is late-bound, the first application also reports transposition errors. Disconnected and zero-space input
+    /// cotangents remain [`MaybeZero::Zero`]; no value or extent residual is produced merely to return them. Each seed
+    /// must satisfy [`DifferentiableType::accepts_cotangent_seed`] and is supplied to the transposed program on its
+    /// actual devices. Use [`Self::materialize_cotangents`] or [`Self::apply_materialized`] when value cotangents
+    /// are required. This is [`Self::apply_in_context`] in that context.
     #[inline]
     pub fn apply(&self, cotangents: Output::To<C::Value>) -> Result<Input::To<MaybeZero<C::Value>>, ProgramError>
     where
@@ -1857,8 +1865,8 @@ impl<
     /// # Errors
     ///
     /// Returns [`ProgramError::InvalidArgument`] for a seed or destination that violates the matrix above or a
-    /// destination that aliases a primal reference or another destination, and propagates transposition and replay
-    /// errors otherwise.
+    /// destination that aliases a primal reference or another destination. An incompatible seed type returns
+    /// [`ProgramError::MalformedProgram`]. Transposition and replay errors propagate.
     #[inline]
     pub fn apply_with_destinations(
         &self,
@@ -1989,21 +1997,21 @@ impl<
         TracingContext<C::Constant, C::Operation>:
             StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
     {
-        // Validate the seeds against the complete primal output boundary, including the leaves whose differential
-        // spaces contain only zero. Three index spaces meet here: the public output leaves (one seed each), the linear
-        // program's outputs (the public leaves that `tangent_output_slots` flags, including reference outputs), and
-        // the transposed program's seed inputs (the linear outputs that are neither references nor structural zeros).
-        // The structural zero mask follows the linear program's outputs. Only values that carry information become
-        // program inputs because the compact program has no Single Static Assignment (SSA) input for an output without
-        // a tangent slot (e.g., a zero differential space), none for a structural zero seed, and none for a reference
-        // output, whose state cotangent is owned by the destination of the input root it forwards.
+        // Validate the seeds against the complete primal output boundary, including leaves whose differential
+        // spaces contain only zero. Each public output leaf has a seed. The linear program's outputs are the leaves
+        // that `tangent_output_slots` flags, including reference outputs. The structural zero mask follows those
+        // outputs. The transposed program has Single Static Assignment (SSA) inputs only for linear outputs that
+        // carry a live seed. Each reference output forwards an input root whose destination owns its state
+        // cotangent.
         if seeds.len() != self.primal_output_types.len() {
             return Err(ProgramError::InvalidInputCount {
                 expected: self.primal_output_types.len(),
                 actual: seeds.len(),
             });
         }
+
         let mut program_inputs = Vec::new();
+        let mut use_declared_seed_types = Vec::new();
         let mut zero_output_cotangents = Vec::with_capacity(seeds.len());
         for (index, ((seed, primal_type), &has_slot)) in
             seeds.into_iter().zip(&self.primal_output_types).zip(&self.tangent_output_slots).enumerate()
@@ -2021,18 +2029,17 @@ impl<
                         });
                     }
 
-                    // A seed may be stored differently than the cotangent type describes (e.g., with the explicit
-                    // layout of the primal output), because that type has no explicit layout.
-                    if !cotangent_type.is_interchangeable_with(value.r#type().as_ref()) {
+                    let seed_type = value.r#type();
+                    if !cotangent_type.accepts_cotangent_seed(&seed_type) {
                         return Err(ProgramError::MalformedProgram(format!(
-                            "pullback cotangent {} has type {} but its primal boundary requires cotangent type {}",
-                            index,
-                            value.r#type().as_ref(),
-                            cotangent_type,
+                            "pullback cotangent {index} has type {seed_type} but its primal boundary requires \
+                             cotangent type {cotangent_type}",
                         )));
                     }
-
                     if has_slot {
+                        // Refinement still checks the full signature. Keep an admitted seed on its actual devices
+                        // when its type differs in placement from the declaration.
+                        use_declared_seed_types.push(!cotangent_type.is_refined_by(&seed_type));
                         program_inputs.push(value);
                     }
                 }
@@ -2040,8 +2047,9 @@ impl<
                     if primal_type.is_reference() {
                         return Err(ProgramError::InvalidArgument {
                             message: format!(
-                                "pullback cotangent seed {index} is a structural zero for a primal output of reference \
-                                 type {primal_type}; use `CotangentSeed::NoCotangent` for reference outputs"
+                                "pullback cotangent seed {index} is a structural zero for a primal output of \
+                                 reference type {primal_type}; use `CotangentSeed::NoCotangent` for reference \
+                                 outputs",
                             ),
                         });
                     }
@@ -2051,20 +2059,21 @@ impl<
                         return Err(ProgramError::InvalidArgument {
                             message: format!(
                                 "pullback cotangent seed {index} omits the cotangent of a primal output of type \
-                                 {primal_type}; use `CotangentSeed::Value` or `CotangentSeed::Zero` for non-reference \
-                                 outputs"
+                                 {primal_type}; use `CotangentSeed::Value` or `CotangentSeed::Zero` for \
+                                 non-reference outputs",
                             ),
                         });
                     }
                 }
             }
+
             if has_slot {
                 zero_output_cotangents.push(is_zero);
             }
         }
 
-        // Validate the destinations against the complete primal input boundary and derive the structural destination
-        // mask. Each destination kind selects its own retained program; runtime buffer identities are never keys.
+        // Validate the destinations against the complete primal input boundary and derive the structural
+        // destination mask. The retained program is keyed by destination kind, independent of buffer identity.
         if destinations.len() != self.primal_input_types.len() {
             return Err(ProgramError::InvalidArgument {
                 message: format!(
@@ -2074,6 +2083,7 @@ impl<
                 ),
             });
         }
+
         let mut destination_references = Vec::new();
         for (index, (destination, primal_type)) in destinations.iter().zip(&self.primal_input_types).enumerate() {
             let is_reference = primal_type.is_reference();
@@ -2081,9 +2091,9 @@ impl<
                 CotangentDestination::Return if is_reference => {
                     return Err(ProgramError::InvalidArgument {
                         message: format!(
-                            "pullback destination {index} returns the cotangent of a primal input of reference type \
-                             {primal_type} as a value; use `CotangentDestination::Reference` or \
-                             `CotangentDestination::Ignore` for reference inputs"
+                            "pullback destination {index} returns the cotangent of a primal input of reference \
+                             type {primal_type} as a value; use `CotangentDestination::Reference` or \
+                             `CotangentDestination::Ignore` for reference inputs",
                         ),
                     });
                 }
@@ -2097,12 +2107,14 @@ impl<
                             .as_referent()
                             .is_some_and(|referent| reference.r#type().referent() == Some(referent))
                     };
+
                     if !valid_type {
                         let requirement = if is_reference {
                             format!("the cotangent reference type {cotangent_type}")
                         } else {
                             format!("a reference storing the cotangent type {cotangent_type}")
                         };
+
                         return Err(ProgramError::InvalidArgument {
                             message: format!(
                                 "pullback destination {} has type {} but its primal input of type {} requires {}",
@@ -2118,9 +2130,9 @@ impl<
             }
         }
 
-        // Every destination reference must denote an allocation distinct from every primal reference and from every
-        // other destination. Identity, not generation, is compared: a primal reference that advanced generations after
-        // the differentiated closure ran is still the same allocation and still rejected.
+        // Every destination reference must denote an allocation distinct from every primal reference and every
+        // other destination. A primal reference retains its identity across generations, so it is rejected even
+        // if it advanced after the differentiated closure ran.
         self.primal_references.validate_differentiation_arguments(
             context,
             destination_references
@@ -2128,35 +2140,43 @@ impl<
                 .map(|&(index, reference)| (DifferentiationBoundaryPosition::Cotangent(index), reference)),
         )?;
 
-        // Transpose under the derived destination and seed masks (served from the retained transform cache after the
-        // first application), close the compact cotangent boundary over the live seeds, the destination references and
-        // the primal residuals, and replay it in the originating context. The destination mask covers the linear
-        // program's tangent inputs and the seed mask its outputs, so the leaves whose tangent spaces contain only zero
-        // (and which the compact program omits) drop out of both.
+        // Transpose under the derived destination and seed masks, reusing the retained transform cache on later
+        // applications. The compact boundary takes the live seeds, destination references, and primal residuals.
+        // The destination mask covers the linear program's tangent inputs and the seed mask covers its outputs.
+        // Both omit leaves whose tangent spaces contain only zero.
         let mut transposition_kinds = Vec::with_capacity(destinations.len());
         for (destination, primal_type) in destinations.iter().zip(&self.primal_input_types) {
             if !primal_type.cotangent()?.is_zero_space() {
                 transposition_kinds.push(destination.kind());
             }
         }
+
         let program = self.linear_program.transpose_with_trailing_residuals_shared(
             self.residuals.len(),
             &zero_output_cotangents,
             &transposition_kinds,
         )?;
+
         for (index, reference) in destination_references {
             if !self.primal_input_types[index].cotangent()?.is_zero_space() {
                 program_inputs.push(reference.clone());
             }
         }
+
         for residual in &self.residuals {
             program_inputs.push(context.import(residual.clone())?);
         }
+
         let cotangent_types =
             self.primal_input_types.iter().map(|r#type| r#type.cotangent()).collect::<Result<Vec<_>, _>>()?;
         let live_cotangent_types =
             cotangent_types.iter().filter(|r#type| !r#type.is_zero_space()).cloned().collect::<Vec<_>>();
-        let outputs = program.program().interpret_in_context(context, program_inputs)?;
+        let entry = program.program().entry_region_ref();
+        let outputs = entry.interpret_in_context_refining_with_declared_input_types(
+            context,
+            program_inputs,
+            &use_declared_seed_types,
+        )?;
         let mut program_input_cotangents = program.assemble_cotangents(&live_cotangent_types, outputs)?.into_iter();
 
         // Restore type-omitted leaves without constructing values. Reference identity outputs are consumed by
@@ -4457,8 +4477,10 @@ pub(crate) mod tests {
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReference, ArrayReferenceTransform,
         ArrayReferenceTransformIndex, ArrayType, DataType, Dimension, DimensionBounds, DimensionError, DimensionType,
-        DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding, StridedLayout,
+        DimensionValue, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Placement, Shape, Sharding,
+        StridedLayout,
     };
+    use crate::axes::{NamedAxes, NamedAxis};
     use crate::batching::{BatchAxis, batch};
     use crate::contexts::{EagerContext, ProjectedContext, StagingContext};
     use crate::differentiation::forward::{
@@ -4468,21 +4490,23 @@ pub(crate) mod tests {
     use crate::differentiation::{Differentiate, differentiate_at};
     use crate::macros::{check_count, check_types, impl_guardless_operation};
     use crate::operations::{
-        AddOperation, BroadcastOperation, CastOperation, CompareOperation, ConcatenateOperation, ConditionOperation,
-        Constant, ConstantOperation, ConvertElementTypeOperation, DivOperation, ExpOperation, MulOperation,
-        NegOperation, OneLikeOperation, PadOperation, ParallelReduceOperation, ParallelVaryOperation, PrintOperation,
-        ReduceOperation, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze,
-        ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation,
-        ReferenceSwap, ReferenceSwapOperation, ReferenceWrite, ReferenceWriteOperation, ReshapeOperation,
-        ReshardOperation, SelectOperation, Sin, SliceOperation, StopGradient, SubOperation, TransposeOperation,
-        UpdateSliceOperation, ZeroLikeOperation, ZeroOperation,
+        AddOperation, BroadcastLikeOperation, BroadcastOperation, CastOperation, CompareOperation,
+        ConcatenateOperation, ConditionOperation, Constant, ConstantOperation, ConvertElementTypeOperation,
+        DivOperation, ExpOperation, Fill, Iota, MulOperation, NegOperation, One, OneLikeOperation, PadOperation,
+        ParallelReduceOperation, ParallelVaryOperation, Placed, PrintOperation, ReduceOperation, ReductionKind,
+        ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew,
+        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceSwap, ReferenceSwapOperation,
+        ReferenceWrite, ReferenceWriteOperation, ReshapeOperation, ReshardOperation, SelectOperation, Sin,
+        SliceOperation, StopGradient, SubOperation, TransposeOperation, UpdateSliceOperation, ZeroLikeOperation,
+        ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
     use crate::programs::{
         AtomId, Concretizable, EffectClass, EffectClasses, Effects, MaybeZero, NoReferenceTransform, NoReferent,
         Operation, Program, ProgramBuilder, ProgramError, ProvenanceScope, ReferenceAccessDescriptor, ReferenceError,
-        ReferenceType, RegionInterface, RegionSlot, TypeError, Typed, TypedProgram, Value, ValueProjection,
+        ReferenceType, RegionInterface, RegionSlot, TypeError, Typed, TypedProgram, Value, ValueDomainDispatch,
+        ValueProjection,
     };
     use crate::specialization::SpecializationCacheStatistics;
     use crate::tests::TestArrayContext;
@@ -5846,6 +5870,173 @@ pub(crate) mod tests {
             let gradient: Array = pullback.apply_materialized(seed).unwrap();
             assert!(plain.is_interchangeable_with(gradient.r#type().as_ref()));
             assert_eq!(gradient.elements::<f32>().unwrap(), vec![1.0, 6.0, 15.0, 28.0]);
+        }
+    }
+
+    #[test]
+    fn test_pullback_apply_cotangent_seed_sharding() {
+        /// Reference array that, when `relocatable` is set, is free to be placed elsewhere like an uncommitted array
+        /// of a backend (i.e., enters a transform with its type without a sharding).
+        #[derive(Clone, Debug)]
+        struct RelocatableArray {
+            array: Array,
+            relocatable: bool,
+        }
+
+        impl std::fmt::Display for RelocatableArray {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "{}", self.array)
+            }
+        }
+
+        impl Parameter for RelocatableArray {}
+
+        impl Typed for RelocatableArray {
+            type Type = ArrayType;
+
+            fn r#type(&self) -> Cow<'_, ArrayType> {
+                self.array.r#type()
+            }
+        }
+
+        impl Value for RelocatableArray {
+            type Dispatch = ValueDomainDispatch;
+            type Domain = RelocatingContext;
+
+            fn domain(&self) -> Self::Domain {
+                RelocatingContext
+            }
+
+            fn relocatable_type(&self) -> Option<ArrayType> {
+                self.relocatable.then(|| self.array.r#type().into_owned().with_sharding(None).unwrap())
+            }
+        }
+
+        impl Placed for RelocatableArray {
+            fn placement(&self) -> Option<Placement> {
+                self.array.placement()
+            }
+        }
+
+        impl Concretizable<bool> for RelocatableArray {
+            fn concretize(&self) -> Result<bool, ProgramError> {
+                self.array.concretize()
+            }
+        }
+
+        /// Eager context that interprets operations over reference arrays and returns arrays that are not relocatable.
+        #[derive(Clone, Debug)]
+        struct RelocatingContext;
+
+        impl Domain for RelocatingContext {
+            type Type = ArrayType;
+            type Value = RelocatableArray;
+            type Constant = Array;
+            type Operation = ArrayOperation<Array>;
+        }
+
+        impl Context for RelocatingContext {
+            fn lift(&self, array: Array) -> Result<RelocatableArray, ProgramError> {
+                Ok(RelocatableArray { array, relocatable: false })
+            }
+
+            fn bind<'r, O: Into<Self::Operation>, R: Into<AttachedRegions<'r, Self::Constant, Self::Operation>>>(
+                &self,
+                operation: O,
+                regions: R,
+                inputs: &[RelocatableArray],
+            ) -> Result<Vec<RelocatableArray>, ProgramError>
+            where
+                Self::Constant: 'r,
+                Self::Operation: 'r,
+            {
+                let inputs = inputs.iter().map(|input| input.array.clone()).collect::<Vec<_>>();
+                let outputs = EagerContext::<Array, ArrayOperation<Array>>::new().bind(operation, regions, &inputs)?;
+                Ok(outputs.into_iter().map(|array| RelocatableArray { array, relocatable: false }).collect())
+            }
+
+            fn is_eager(&self) -> bool {
+                true
+            }
+
+            fn provenance(&self) -> Provenance {
+                Provenance::unknown()
+            }
+
+            fn invoke_with_provenance_origin<R, F: FnOnce() -> R>(&self, _origin: Provenance, function: F) -> R {
+                function()
+            }
+
+            fn invoke_with_provenance_scope<R, F: FnOnce() -> R>(&self, _scope: ProvenanceScope, function: F) -> R {
+                function()
+            }
+        }
+
+        impl NamedAxes for RelocatingContext {
+            fn named_axis(&self, _name: &str) -> Option<NamedAxis> {
+                None
+            }
+
+            fn named_axes(&self) -> Vec<(String, NamedAxis)> {
+                Vec::new()
+            }
+        }
+
+        impl Zero<RelocatableArray> for RelocatingContext {
+            fn zero(&self, r#type: &ArrayType) -> Result<RelocatableArray, ProgramError> {
+                self.lift(EagerContext::<Array>::new().zero(r#type)?)
+            }
+        }
+
+        impl One<RelocatableArray> for RelocatingContext {
+            fn one(&self, r#type: &ArrayType) -> Result<RelocatableArray, ProgramError> {
+                self.lift(EagerContext::<Array>::new().one(r#type)?)
+            }
+        }
+
+        impl Iota<RelocatableArray> for RelocatingContext {
+            fn iota(&self, r#type: &ArrayType, dimension: usize) -> Result<RelocatableArray, ProgramError> {
+                self.lift(EagerContext::<Array>::new().iota(r#type, dimension)?)
+            }
+        }
+
+        impl Fill<u64, RelocatableArray> for RelocatingContext {
+            fn fill(&self, r#type: &ArrayType, value: u64) -> Result<RelocatableArray, ProgramError> {
+                self.lift(EagerContext::<Array>::new().fill(r#type, value)?)
+            }
+        }
+
+        impl Fill<f64, RelocatableArray> for RelocatingContext {
+            fn fill(&self, r#type: &ArrayType, value: f64) -> Result<RelocatableArray, ProgramError> {
+                self.lift(EagerContext::<Array>::new().fill(r#type, value)?)
+            }
+        }
+
+        // An unspecified sharding admits the seed's sharding. A different explicit sharding is incompatible
+        // regardless of whether the seed can relocate.
+        let sharded = |axis: &str| {
+            let mesh = LogicalMesh::new(vec![MeshAxis::new(axis, 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+            ArrayType::new_static(DataType::F32, [2]).with_sharding(Sharding::replicated(mesh, 1)).unwrap()
+        };
+        let plain = ArrayType::new_static(DataType::F32, [2]);
+        let seed_type = sharded("device");
+        let array = |r#type: &ArrayType, elements: &[f32]| Array::from_elements(r#type.clone(), elements).unwrap();
+        let seed = |relocatable: bool| RelocatableArray { array: array(&seed_type, &[5.0, 6.0]), relocatable };
+        let primal = |r#type| RelocatableArray { array: array(r#type, &[1.0, 2.0]), relocatable: false };
+        let (_, plain_pullback) = differentiate_at(primal(&plain)).vjp(Ok).unwrap();
+        let named = sharded("q");
+        let (_, named_pullback) = differentiate_at(primal(&named)).vjp(Ok).unwrap();
+        for relocatable in [true, false] {
+            assert_eq!(
+                plain_pullback.apply_materialized(seed(relocatable)).map(|gradient| gradient.array),
+                Ok(array(&seed_type, &[5.0, 6.0])),
+            );
+            assert_eq!(
+                named_pullback.apply_materialized(seed(relocatable)).map(|gradient| gradient.array),
+                Err(ProgramError::MalformedProgram(format!(
+                    "pullback cotangent 0 has type {seed_type} but its primal boundary requires cotangent type {named}",
+                ))),
+            );
         }
     }
 
@@ -10066,7 +10257,7 @@ pub(crate) mod tests {
 
         /// Ordinary array primitives needed by elementwise differentiation and its shape alignment rules.
         #[derive(Clone, Debug, Operation)]
-        #[ryft(type(ArrayType), constant(Array), dispatch(differentiation, transposition))]
+        #[ryft(type(ArrayType), constant(Array), dispatch(partial_evaluation, differentiation, transposition))]
         enum ValueOnlyArrayOperation {
             Constant(ConstantOperation<Array>),
             Zero(ZeroOperation<ArrayType>),
@@ -10080,6 +10271,7 @@ pub(crate) mod tests {
             Mul(MulOperation<ArrayType>),
             ConvertElementType(ConvertElementTypeOperation<ArrayType>),
             Broadcast(BroadcastOperation),
+            BroadcastLike(BroadcastLikeOperation),
             Transpose(TransposeOperation),
             Reshape(ReshapeOperation),
             Reduce(ReduceOperation),
@@ -10121,7 +10313,7 @@ pub(crate) mod tests {
             type(ArrayIrType),
             constant(ArrayIrValue<Array>),
             members(ArrayType),
-            dispatch(differentiation, transposition),
+            dispatch(partial_evaluation, differentiation, transposition),
         )]
         enum ValueOnlyOperation {
             Constant(ConstantOperation<ArrayIrValue<Array>>),

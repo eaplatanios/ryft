@@ -1,7 +1,8 @@
 use crate::{
     ArrayAttributeRef, Attribute, AttributeRef, DenseInteger32ArrayAttributeRef, DetachedOp, DetachedRegion,
     DialectHandle, Error, FlatSymbolRefAttributeRef, IntegerAttributeRef, Location, Operation, OperationBuilder,
-    OperationResultRef, RegionRef, StringAttributeRef, TypeAttributeRef, TypeRef, ValueRef, mlir_op, mlir_op_trait,
+    OperationResultRef, RegionRef, StringAttributeRef, TypeAttributeRef, TypeRef, Value, ValueRef, mlir_op,
+    mlir_op_trait,
 };
 
 use super::attributes::{
@@ -243,6 +244,52 @@ pub fn clampf<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
         })
 }
 
+/// Computes a compact exponential for Triton's floating-point sanitizer. For each `f32` payload, the operation raises
+/// `1 + 2^25` to that payload modulo `2^32`, producing one of 128 values representable by the sanitizer's probability
+/// cast. Tensor inputs apply the same transformation elementwise.
+///
+/// # Example
+///
+/// ```mlir
+/// %result = tt.fpsan_compact_exp2 %input : f32
+/// ```
+///
+/// See the [Triton operation definition](https://github.com/triton-lang/triton/blob/5155a9a3901a8243f36b6af3377d8260c6e8405a/include/triton/Dialect/Triton/IR/TritonOps.td#L184-L194).
+pub trait FpSanCompactExp2Operation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
+    /// Returns the input payload.
+    fn input(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(0)
+    }
+
+    /// Returns the compact exponential.
+    fn result(&self) -> Result<OperationResultRef<'o, 'c, 't>, Error> {
+        self.as_ref().result(0)
+    }
+}
+
+mlir_op!(FpSanCompactExp2);
+mlir_op_trait!(FpSanCompactExp2, OneOperand);
+mlir_op_trait!(FpSanCompactExp2, OneResult);
+mlir_op_trait!(FpSanCompactExp2, ZeroRegions);
+mlir_op_trait!(FpSanCompactExp2, ZeroSuccessors);
+
+/// Constructs a detached [`FpSanCompactExp2Operation`] with the same result type as its input.
+pub fn fpsan_compact_exp2<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
+    input: ValueRef<'v, 'c, 't>,
+    location: L,
+) -> Result<DetachedFpSanCompactExp2Operation<'c, 't>, Error> {
+    location.context().load_dialect(DialectHandle::triton_tt()?)?;
+    OperationBuilder::new("tt.fpsan_compact_exp2", location)
+        .add_operand(input)?
+        .add_result(input.r#type()?)?
+        .build()
+        .and_then(|operation| unsafe {
+            operation
+                .cast()
+                .ok_or_else(|| Error::invalid_argument("invalid arguments to `tt::fpsan_compact_exp2`"))
+        })
+}
+
 /// Triton `tt` [`Operation`] that computes a precise floating-point square root.
 ///
 /// Refer to the [official Triton operation documentation](https://triton-lang.org/main/dialects/TritonOps.html)
@@ -375,6 +422,56 @@ pub fn approx_divf<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
         .build()
         .and_then(|operation| unsafe {
             operation.cast().ok_or_else(|| Error::invalid_argument("invalid arguments to `tt::approx_divf`"))
+        })
+}
+
+/// Returns the low bits of a carry-less integer product. The bits of each input are the coefficients of a polynomial
+/// over GF(2). The result holds the low `N` coefficients of their product, where `N` is the input element width.
+/// Tensor inputs multiply elementwise.
+///
+/// # Example
+///
+/// ```mlir
+/// %result = tt.clmul %x, %y : i32
+/// ```
+///
+/// See the [Triton operation definition](https://github.com/triton-lang/triton/blob/5155a9a3901a8243f36b6af3377d8260c6e8405a/include/triton/Dialect/Triton/IR/TritonOps.td#L266-L279).
+pub trait ClMulOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
+    /// Returns the left-hand side input.
+    fn x(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(0)
+    }
+
+    /// Returns the right-hand side input.
+    fn y(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(1)
+    }
+
+    /// Returns the truncated product.
+    fn result(&self) -> Result<OperationResultRef<'o, 'c, 't>, Error> {
+        self.as_ref().result(0)
+    }
+}
+
+mlir_op!(ClMul);
+mlir_op_trait!(ClMul, OneResult);
+mlir_op_trait!(ClMul, ZeroRegions);
+mlir_op_trait!(ClMul, ZeroSuccessors);
+
+/// Constructs a detached [`ClMulOperation`] with the same result type as its inputs.
+pub fn clmul<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
+    x: ValueRef<'v, 'c, 't>,
+    y: ValueRef<'v, 'c, 't>,
+    location: L,
+) -> Result<DetachedClMulOperation<'c, 't>, Error> {
+    location.context().load_dialect(DialectHandle::triton_tt()?)?;
+    OperationBuilder::new("tt.clmul", location)
+        .add_operand(x)?
+        .add_operand(y)?
+        .add_result(x.r#type()?)?
+        .build()
+        .and_then(|operation| unsafe {
+            operation.cast().ok_or_else(|| Error::invalid_argument("invalid arguments to `tt::clmul`"))
         })
 }
 
@@ -3127,6 +3224,13 @@ mod tests {
         assert_eq!(operation.x().unwrap(), values[2]);
     });
 
+    tt_operation_test!(test_fpsan_compact_exp2_operation, |_context, location, values, types| {
+        let operation = fpsan_compact_exp2(values[2], location).unwrap();
+        assert_eq!(operation.input().unwrap(), values[2]);
+        assert_eq!(FpSanCompactExp2Operation::result(&operation).unwrap().r#type().unwrap(), types.f32);
+        assert!(operation.verify());
+    });
+
     tt_operation_test!(test_precise_sqrt_operation, |_context, location, values, types| {
         let operation = precise_sqrt(values[2], types.f32, location).unwrap();
 
@@ -3149,6 +3253,14 @@ mod tests {
         assert_eq!(operation.x().unwrap(), values[2]);
         assert_eq!(operation.y().unwrap(), values[14]);
         assert_eq!(ApproxDivFOperation::result(&operation).unwrap().r#type().unwrap(), types.f32);
+        assert!(operation.verify());
+    });
+
+    tt_operation_test!(test_clmul_operation, |_context, location, values, types| {
+        let operation = clmul(values[5], values[13], location).unwrap();
+        assert_eq!(operation.x().unwrap(), values[5]);
+        assert_eq!(operation.y().unwrap(), values[13]);
+        assert_eq!(ClMulOperation::result(&operation).unwrap().r#type().unwrap(), types.tensor_i32);
         assert!(operation.verify());
     });
 

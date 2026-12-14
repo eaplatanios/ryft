@@ -11,18 +11,14 @@ use crate::differentiation::{
 };
 use crate::macros::check_count;
 use crate::operations::arithmetic::Add;
-use crate::operations::composites::derive_bijective_identity_renaming;
-use crate::operations::composites::describe_composite;
 use crate::operations::composites::operations::COMPOSITE_OPERATION_NAME;
 use crate::operations::composites::rules::{CustomRuleDefinition, CustomRuleTracer, CustomVjpOperation};
+use crate::operations::composites::{derive_bijective_identity_renaming, describe_composite};
 use crate::operations::control_flow::scan::{ScanOperation, ScanType};
 use crate::parameters::{Parameter, Parameterized, ParameterizedFamily};
 use crate::partial::{PartialEvaluationContext, PartialValue, PartiallyEvaluatableOperation};
 use crate::programs::{MaybeZero, Operation, ProgramError, ReferenceMemberType, Type, TypeError, Typed, Value};
 use crate::tracing::{DomainTracingContext, TracingContext, TracingScope};
-
-#[cfg(doc)]
-use crate::operations::composites::builders::{Composite, composite};
 
 /// Installs a forward mode differentiation configuration in a [`CustomRuleDefinition`]. A user-supplied rule is adapted
 /// to the flat interface of retained rules by tracing it with the complete structured interface of the call at the
@@ -48,10 +44,10 @@ pub trait CompositeJvp<Jvp, Tracer: Parameter, Input: Parameterized<Tracer>, Out
     ) -> Self;
 }
 
-/// Forward mode configuration of a [`Composite`] without a configured forward mode differentiation rule. A function
-/// without reverse mode rules then derives its forward mode rule from its primal (as [`JvpFromPrimal`] does), while a
-/// function with reverse mode rules rejects forward mode differentiation. Refer to the documentation of [`composite`]
-/// for more information on rule selection.
+/// Forward mode configuration of a [`Composite`](crate::Composite) without a configured forward mode differentiation
+/// rule. A function without reverse mode rules then derives its forward mode rule from its primal (as [`JvpFromPrimal`]
+/// does), while a function with reverse mode rules rejects forward mode differentiation. Refer to the documentation of
+/// [`composite`](crate::composite) for more information on rule selection.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DefaultJvp;
 
@@ -74,8 +70,9 @@ where
     }
 }
 
-/// Forward mode differentiation configuration of a [`Composite`] with an explicit, user-supplied Jacobian-Vector
-/// Product (JVP) rule closure implementing `(x, ẋ) ↦ (y, ẏ)`. Refer to [`Composite::with_jvp`] for more information.
+/// Forward mode differentiation configuration of a [`Composite`](crate::Composite) with an explicit, user-supplied
+/// Jacobian-Vector Product (JVP) rule closure implementing `(x, ẋ) ↦ (y, ẏ)`. Refer to
+/// [`Composite::with_jvp`](crate::Composite::with_jvp) for more information.
 pub struct ExplicitJvp<Input, Output> {
     /// Closure computing `(outputs, output_tangents)` from the primal input value and the input tangent value.
     pub(super) jvp: Arc<dyn Fn(Input, Input) -> Result<(Output, Output), ProgramError> + Send + Sync>,
@@ -190,8 +187,9 @@ where
     }
 }
 
-/// Forward mode differentiation configuration of a [`Composite`] whose forward mode differentiation rule is derived
-/// from its primal. Refer to [`Composite::with_jvp_from_primal`] for more information.
+/// Forward mode differentiation configuration of a [`Composite`](crate::Composite)
+/// whose forward mode differentiation rule is derived from its primal. Refer to
+/// [`Composite::with_jvp_from_primal`](crate::Composite::with_jvp_from_primal) for more information.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct JvpFromPrimal;
 
@@ -214,11 +212,11 @@ where
     }
 }
 
-/// Forward mode differentiation configuration of a [`Composite`] with a user-supplied Jacobian-Vector Product (JVP)
-/// rule closure implementing `(x, ẋ) ↦ (y, ẏ)` that receives `ẋ` and returns `ẏ` with [`MaybeZero`] leaves, of which
-/// the structurally zero ones are [`MaybeZero::Zero`]s. `(V, O)` is the operation family of the closure's
-/// [`CustomRuleTracer`] leaves, which the leaves of its tangents wrap. Refer to
-/// [`Composite::with_symbolic_zero_jvp`] for more information.
+/// Forward mode differentiation configuration of a [`Composite`](crate::Composite) with a user-supplied Jacobian-Vector
+/// Product (JVP) rule closure implementing `(x, ẋ) ↦ (y, ẏ)` that receives `ẋ` and returns `ẏ` with [`MaybeZero`]
+/// leaves, of which the structurally zero ones are [`MaybeZero::Zero`]s. `(V, O)` is the operation family of the
+/// closure's [`CustomRuleTracer`] leaves, which the leaves of its tangents wrap. Refer to
+/// [`Composite::with_symbolic_zero_jvp`](crate::Composite::with_symbolic_zero_jvp) for more information.
 pub struct SymbolicZeroJvp<V: Value, O: Operation<Type = V::Type>, Input, Output>
 where
     Input: Parameterized<CustomRuleTracer<V, O>, Family: ParameterizedFamily<MaybeZero<CustomRuleTracer<V, O>>>>,
@@ -425,9 +423,10 @@ pub trait CompositeVjp<Vjp, Tracer: Parameter, Input: Parameterized<Tracer>, Out
     ) -> Self;
 }
 
-/// Reverse mode differentiation configuration of a [`Composite`] without configured reverse mode differentiation
-/// rules. Reverse mode differentiation then transposes the forward mode rule, which is derived from the primal when
-/// none is configured. Refer to the documentation of [`composite`] for more information on rule selection.
+/// Reverse mode differentiation configuration of a [`Composite`](crate::Composite) without configured reverse mode
+/// differentiation rules. Reverse mode differentiation then transposes the forward mode rule, which is derived from the
+/// primal when none is configured. Refer to the documentation of [`composite`](crate::composite) for more information
+/// on rule selection.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DefaultVjp;
 
@@ -450,9 +449,9 @@ where
     }
 }
 
-/// Reverse mode differentiation configuration of a [`Composite`] with explicit, user-supplied forward and backward
-/// rule closures implementing `x ↦ (y, r)` and the Vector-Jacobian Product (VJP) `(r, ȳ) ↦ x̄`, where `r` is a value
-/// of type `Residual`. Refer to [`Composite::with_vjp`] for more information.
+/// Reverse mode differentiation configuration of a [`Composite`](crate::Composite) with explicit, user-supplied forward
+/// and backward rule closures implementing `x ↦ (y, r)` and the Vector-Jacobian Product (VJP) `(r, ȳ) ↦ x̄`, where `r`
+/// is a value of type `Residual`. Refer to [`Composite::with_vjp`](crate::Composite::with_vjp) for more information.
 pub struct ExplicitVjp<Input, Output, Residual> {
     /// Closure computing `(outputs, residuals)` from the primal input value.
     pub(super) forward: Arc<dyn Fn(Input) -> Result<(Output, Residual), ProgramError> + Send + Sync>,
@@ -461,7 +460,7 @@ pub struct ExplicitVjp<Input, Output, Residual> {
     pub(super) backward: Arc<dyn Fn(Residual, Output) -> Result<Input, ProgramError> + Send + Sync>,
 
     /// Whether reverse mode differentiation defers `forward` to the backward pass. Refer to
-    /// [`Composite::with_deferred_forward`] for more information.
+    /// [`Composite::with_deferred_forward`](crate::Composite::with_deferred_forward) for more information.
     pub(super) deferred_forward: bool,
 }
 
@@ -577,11 +576,12 @@ where
     }
 }
 
-/// Reverse mode differentiation configuration of a [`Composite`] with user-supplied forward and backward rule closures
-/// implementing `x ↦ (y, r)` and the Vector-Jacobian Product (VJP) `(r, ȳ) ↦ x̄`. The backward rule receives `ȳ` and
-/// returns `x̄` with [`MaybeZero`] leaves, of which the structurally zero ones are [`MaybeZero::Zero`]s. `(V, O)` is
-/// the operation family of the closures' [`CustomRuleTracer`] leaves, which the leaves of the seeds and cotangents
-/// wrap. Refer to [`Composite::with_symbolic_zero_vjp`] for more information.
+/// Reverse mode differentiation configuration of a [`Composite`](crate::Composite) with user-supplied forward and
+/// backward rule closures implementing `x ↦ (y, r)` and the Vector-Jacobian Product (VJP) `(r, ȳ) ↦ x̄`. The backward
+/// rule receives `ȳ` and returns `x̄` with [`MaybeZero`] leaves, of which the structurally zero ones are
+/// [`MaybeZero::Zero`]s. `(V, O)` is the operation family of the closures' [`CustomRuleTracer`]
+/// leaves, which the leaves of the seeds and cotangents wrap. Refer to
+/// [`Composite::with_symbolic_zero_vjp`](crate::Composite::with_symbolic_zero_vjp) for more information.
 pub struct SymbolicZeroVjp<V: Value, O: Operation<Type = V::Type>, Input, Output, Residual>
 where
     Input: Parameterized<CustomRuleTracer<V, O>, Family: ParameterizedFamily<MaybeZero<CustomRuleTracer<V, O>>>>,
@@ -603,7 +603,7 @@ where
     >,
 
     /// Whether reverse mode differentiation defers `forward` to the backward pass. Refer to
-    /// [`Composite::with_deferred_forward`] for more information.
+    /// [`Composite::with_deferred_forward`](crate::Composite::with_deferred_forward) for more information.
     pub(super) deferred_forward: bool,
 }
 
@@ -771,11 +771,11 @@ where
     }
 }
 
-/// Reverse mode differentiation configuration of a [`Composite`] with a user-supplied forward rule closure implementing
-/// `x ↦ (y, r)` and an accumulating backward rule closure, which submits the input cotangents to their accumulators.
-/// `(V, O)` is the operation family of the closures' [`CustomRuleTracer`] leaves, which the leaves of the seeds wrap,
-/// and the backward rule closure receives that family's [`TranspositionContext`]. Refer to
-/// [`Composite::with_accumulating_vjp`] for more information.
+/// Reverse mode differentiation configuration of a [`Composite`](crate::Composite) with a user-supplied forward rule
+/// closure implementing `x ↦ (y, r)` and an accumulating backward rule closure, which submits the input cotangents to
+/// their accumulators. `(V, O)` is the operation family of the closures' [`CustomRuleTracer`] leaves, which the leaves
+/// of the seeds wrap, and the backward rule closure receives that family's [`TranspositionContext`]. Refer to
+/// [`Composite::with_accumulating_vjp`](crate::Composite::with_accumulating_vjp) for more information.
 pub struct AccumulatingVjp<V: Value, O: Operation<Type = V::Type>, Input, Output, Residual>
 where
     Input: Parameterized<CustomRuleTracer<V, O>, Family: ParameterizedFamily<CotangentAccumulator>>,
@@ -800,7 +800,7 @@ where
     >,
 
     /// Whether reverse mode differentiation defers `forward` to the backward pass. Refer to
-    /// [`Composite::with_deferred_forward`] for more information.
+    /// [`Composite::with_deferred_forward`](crate::Composite::with_deferred_forward) for more information.
     pub(super) deferred_forward: bool,
 }
 
@@ -923,8 +923,8 @@ pub trait CompositeBatching<Batching, Tracer: Parameter, Input: Parameterized<Tr
     ) -> Self;
 }
 
-/// Batching configuration of a [`Composite`] without a custom batching rule. Batching a call structurally batches its
-/// primal region.
+/// Batching configuration of a [`Composite`](crate::Composite) without a custom batching rule. Batching a call
+/// structurally batches its primal region.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DefaultBatching;
 
@@ -946,11 +946,12 @@ where
     }
 }
 
-/// Batching configuration of a [`Composite`] with a user-supplied custom batching rule closure implementing
-/// `(x, x_axes, extent) ↦ (y, y_axes)` whose per-item numerical behavior is preserved when a replicated input is
-/// broadcast. `(V, O)` is the operation family of the closure's [`CustomRuleTracer`] leaves, which are also the type
-/// of dynamic extents. Refer to [`Composite::with_batching`] for more information. Rules whose numerical behavior may
-/// change when a replicated input is broadcast use [`BroadcastSensitiveBatching`] instead.
+/// Batching configuration of a [`Composite`](crate::Composite) with a user-supplied custom batching rule closure
+/// implementing `(x, x_axes, extent) ↦ (y, y_axes)` whose per-item numerical behavior is preserved when a replicated
+/// input is broadcast. `(V, O)` is the operation family of the closure's [`CustomRuleTracer`] leaves, which are also
+/// the type of dynamic extents. Refer to [`Composite::with_batching`](crate::Composite::with_batching) for more
+/// information. Rules whose numerical behavior may change when a replicated input is broadcast use
+/// [`BroadcastSensitiveBatching`] instead.
 pub struct BroadcastInvariantBatching<V: Value, O: Operation<Type = V::Type>, Input, Output>
 where
     Input: Parameterized<CustomRuleTracer<V, O>, Family: ParameterizedFamily<BatchAxis>>,
@@ -1016,10 +1017,12 @@ where
     }
 }
 
-/// Batching configuration of a [`Composite`] with a user-supplied custom batching rule closure implementing
-/// `(x, x_axes, extent) ↦ (y, y_axes)` whose per-item numerical behavior may change when a replicated input is
-/// broadcast. `(V, O)` is the operation family of the closure's [`CustomRuleTracer`] leaves, which are also the
-/// type of dynamic extents. Refer to [`Composite::with_broadcast_sensitive_batching`] for more information.
+/// Batching configuration of a [`Composite`](crate::Composite) with a user-supplied custom batching rule closure
+/// implementing `(x, x_axes, extent) ↦ (y, y_axes)` whose per-item numerical behavior may change when a replicated
+/// input is broadcast. `(V, O)` is the operation family of the closure's [`CustomRuleTracer`] leaves, which are also
+/// the type of dynamic extents. Refer to
+/// [`Composite::with_broadcast_sensitive_batching`](crate::Composite::with_broadcast_sensitive_batching)
+/// for more information.
 pub struct BroadcastSensitiveBatching<V: Value, O: Operation<Type = V::Type>, Input, Output>
 where
     Input: Parameterized<CustomRuleTracer<V, O>, Family: ParameterizedFamily<BatchAxis>>,
@@ -1089,8 +1092,9 @@ where
     }
 }
 
-/// Batching configuration of a [`Composite`] that batches its calls sequentially, by looping over the batch items with
-/// a scan. Refer to [`Composite::with_sequential_batching`] for more information.
+/// Batching configuration of a [`Composite`](crate::Composite) that batches its calls sequentially, by looping over the
+/// batch items with a scan. Refer to
+/// [`Composite::with_sequential_batching`](crate::Composite::with_sequential_batching) for more information.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SequentialBatching;
 
@@ -1114,11 +1118,11 @@ where
     }
 }
 
-/// Residual structures that the forward rule of one [`Composite`] registration returned, from which its backward
-/// rule learns the structure of the residuals that it receives as flat leading inputs. The backward rule of each
-/// specialization is traced after the forward rule of that specialization, but specializations of one call structure
-/// may return differently structured residuals (e.g., collections whose lengths depend on the input shapes), so the
-/// structures are recorded by the flat residual types that the forward rule returned. Different structures are
+/// Residual structures that the forward rule of one [`Composite`](crate::Composite) registration returned, from which
+/// its backward rule learns the structure of the residuals that it receives as flat leading inputs. The backward rule
+/// of each specialization is traced after the forward rule of that specialization, but specializations of one call
+/// structure may return differently structured residuals (e.g., collections whose lengths depend on the input shapes),
+/// so the structures are recorded by the flat residual types that the forward rule returned. Different structures are
 /// ambiguous only when their flat residual types are equivalent.
 ///
 /// Flat residual types are compared up to a bijective renaming of their type identities, because the backward rule
@@ -1193,9 +1197,10 @@ impl<T, Structure> Clone for CompositeResidualStructures<T, Structure> {
     }
 }
 
-/// Adapts the structured forward rule closure `forward` for reverse mode differentiation of a [`Composite`] to the
-/// flat interface of retained forward rules. Each invocation traces the closure at the types of its primal inputs,
-/// records the residual structure in `residual_structures`, and replays the traced program on the primal inputs.
+/// Adapts the structured forward rule closure `forward` for reverse mode differentiation of a
+/// [`Composite`](crate::Composite) to the flat interface of retained forward rules. Each invocation traces the closure
+/// at the types of its primal inputs, records the residual structure in `residual_structures`, and replays the traced
+/// program on the primal inputs.
 ///
 /// # Parameters
 ///
@@ -1311,10 +1316,10 @@ where
     }
 }
 
-/// Adapts the structured custom batching rule closure `rule` of a [`Composite`] to the flat interface of retained
-/// batching rules. Each invocation passes the closure the call's own batched inputs with the call's input structure,
-/// their batch axes, and the level's extent. It validates that the outputs and their batch axes have the call's output
-/// structure.
+/// Adapts the structured custom batching rule closure `rule` of a [`Composite`](crate::Composite) to the flat interface
+/// of retained batching rules. Each invocation passes the closure the call's own batched inputs with the call's input
+/// structure, their batch axes, and the level's extent. It validates that the outputs and their batch axes have the
+/// call's output structure.
 ///
 /// # Parameters
 ///

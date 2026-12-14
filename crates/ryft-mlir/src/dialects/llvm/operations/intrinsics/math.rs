@@ -2164,7 +2164,7 @@ pub fn intr_minimum<
     })
 }
 
-/// Canonical MLIR operation name for [`NearbyintOperation`].
+/// Canonical MLIR operation name for [`NearbyIntOperation`].
 pub const NEARBY_INT_OPERATION_NAME: &str = "llvm.intr.nearbyint";
 
 /// Operation trait for `llvm.intr.nearbyint`.

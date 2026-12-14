@@ -74,6 +74,8 @@ use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 
+use serde::Serialize;
+
 use ryft_macros::Parameter;
 
 use crate::batching::{BatchingContext, BatchingPolicy, BatchingTracer};
@@ -227,6 +229,99 @@ impl<T: Type> CaptureConstant for CaptureReference<T> {
     }
 }
 
+/// Policy for the type with which a function that is being traced receives an array that enters its trace from outside
+/// (i.e., an array that it captures explicitly or that its trace, or a trace nested in it, imports). It is part of the
+/// [`TracingScope`](crate::TracingScope) of a trace, which every trace nested in it inherits (refer to
+/// [`CapturePlacementContext::capture_placement`]). [`CapturingContext::capture`] consults the policy
+/// before registering a runtime value in the capture table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum CapturePlacement {
+    /// The array keeps its own type, including its sharding. This is the policy of plain traces and eager regions.
+    #[default]
+    Preserve,
+
+    /// The array follows the call of the function that captures it. A backend may receive an array whose type records
+    /// nothing beyond replication with its type stripped of its sharding, so that the function runs where its call
+    /// runs whatever the devices of the array, while an array whose type records a split, a pending reduction, or
+    /// manual variation keeps its type. Functions staged for compilation by a backend that places their captures
+    /// (refer to [`CompilationDomain::capture_placement`](crate::CompilationDomain::capture_placement)) are traced
+    /// with this policy, and the mesh on which the function receives such arrays comes from its compilation options
+    /// when it is lowered.
+    FollowCall,
+}
+
+/// Context that reports the [`CapturePlacement`] in scope for captures and imports. Fresh traces copy this policy
+/// through [`TracingScope::from_context`](crate::TracingScope::from_context). Root traces use their seeded policy.
+/// Nested traces inherit their parent's policy unless seeded with [`CapturePlacement::FollowCall`], and transforms
+/// forward the policy of the context in which they import values. Mesh retyping leaves the policy unchanged.
+pub trait CapturePlacementContext: Context {
+    /// Returns the effective policy for the type with which this context receives an array from outside its trace.
+    /// The default, [`CapturePlacement::Preserve`], keeps the array's type in an eager context or a plain trace.
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        CapturePlacement::Preserve
+    }
+}
+
+impl<V: Value, O: Operation<Type = V::Type>> CapturePlacementContext for EagerContext<V, O> where Self: Context {}
+
+impl<C: CapturePlacementContext + ContextProjection<T>, T: Type> CapturePlacementContext for ProjectedContext<C, T> {
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        self.parent().capture_placement()
+    }
+}
+
+impl<V: Value, O: Operation<Type = V::Type>, Capture> CapturePlacementContext for TracingContext<V, O, Capture>
+where
+    Self: Context,
+{
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        self.local_capture_placement()
+    }
+}
+
+impl<C: CapturePlacementContext> CapturePlacementContext for NestedTracingContext<C> {
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        match self.local_capture_placement() {
+            CapturePlacement::Preserve => self.parent().capture_placement(),
+            CapturePlacement::FollowCall => CapturePlacement::FollowCall,
+        }
+    }
+}
+
+impl<C: CapturePlacementContext> CapturePlacementContext for PartialEvaluationContext<C>
+where
+    Self: Context,
+{
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        self.parent().capture_placement()
+    }
+}
+
+impl<C: CapturePlacementContext, P: BatchingPolicy<C>> CapturePlacementContext for BatchingContext<C, P>
+where
+    Self: Context,
+{
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        self.parent().capture_placement()
+    }
+}
+
+impl<C: CapturePlacementContext, P: DifferentiationPolicy<C>> CapturePlacementContext for DifferentiationContext<C, P>
+where
+    Self: Context,
+{
+    #[inline]
+    fn capture_placement(&self) -> CapturePlacement {
+        self.primal().capture_placement()
+    }
+}
+
 /// [`Context`] that can register runtime values as captures (e.g., for a [`Program`] that is being built). The returned
 /// value is the context's staged constant payload. For captured-program backends this is usually a lifetime-free
 /// [`CaptureReference`] into a side table owned by the surrounding compiled function. Stackable transform contexts
@@ -240,8 +335,13 @@ pub trait CapturingContext: Context {
     /// staged payload that [`capture`](Self::capture) returns).
     type Capture: Value<Type = Self::Type>;
 
-    /// Appends `value` to the current captures table of this [`CapturingContext`] and returns the constant payload
-    /// that refers to it.
+    /// Returns the constant payload through which the program that this [`CapturingContext`] builds holds `value`.
+    /// That is usually a reference to a new entry for `value` that this function appends to the current captures
+    /// table. A trace that stages a function under [`CapturePlacement::FollowCall`] first asks the domain that it
+    /// compiles for whether the function holds `value` as a constant of its own instead (refer to
+    /// [`CompilationDomain::capture_constant`](crate::CompilationDomain::capture_constant)), and when the domain
+    /// gives one (e.g., the XLA backend gives a session constant for an array whose type records nothing beyond
+    /// replication), this function returns that constant and appends nothing to the captures table.
     fn capture(&self, value: Self::Capture) -> Result<Self::Constant, ProgramError>;
 }
 
@@ -273,6 +373,11 @@ where
 
     #[inline]
     fn capture(&self, value: Capture) -> Result<Self::Constant, ProgramError> {
+        // A trace that stages a function under `CapturePlacement::FollowCall` holds the constant that its domain gives
+        // a runtime value that enters it, if any, whether the function captures it explicitly or its trace imports it.
+        if let Some(constant) = self.capture_constant(&value)? {
+            return Ok(constant);
+        }
         let mut captures = self.captures().borrow_mut();
         let constant = CaptureReference::new(captures.len(), value.r#type().into_owned());
         captures.push(value);
@@ -365,12 +470,29 @@ pub struct ThroughCapture;
 pub trait ImportingContext<Source: Domain, Path>: Context {
     /// Brings `value`, a value of the `Source` domain, into this [`Context`].
     fn import(&self, value: Source::Value) -> Result<Self::Value, ProgramError>;
+
+    /// Borrows `value` as a value of the `Source` domain when it already has that representation. A [`SameContext`]
+    /// import can lend the value directly. A transform context lends the source value of the parent value that it wraps
+    /// (i.e., the known value of a partial evaluation, the primal of a dual, or the packed value of a batch, whose type
+    /// has the mapped axis in addition to the item type of `value`), so a call under a transform sees the runtime facts
+    /// (e.g., placement commitment) of its input as the same call outside the transform does. The default supplies no
+    /// source value.
+    #[inline]
+    fn as_source_value<'v>(&self, value: &'v Self::Value) -> Option<&'v Source::Value> {
+        let _ = value;
+        None
+    }
 }
 
 impl<C: Context> ImportingContext<C, SameContext> for C {
     #[inline]
     fn import(&self, value: C::Value) -> Result<C::Value, ProgramError> {
         Ok(value)
+    }
+
+    #[inline]
+    fn as_source_value<'v>(&self, value: &'v C::Value) -> Option<&'v C::Value> {
+        Some(value)
     }
 }
 
@@ -421,6 +543,11 @@ where
         // An imported value is available to the known side, so it enters as a known value of the parent's import.
         Ok(PartialTracer::new(self.clone(), PartialEvaluationValue::known(self.parent().import(value)?)))
     }
+
+    #[inline]
+    fn as_source_value<'v>(&self, value: &'v Self::Value) -> Option<&'v S::Value> {
+        self.parent().as_source_value(value.value().ok()?.as_known()?)
+    }
 }
 
 impl<S: Domain, Path, C: ImportingContext<S, Path>, P: BatchingPolicy<C>> ImportingContext<S, ThroughParent<Path>>
@@ -432,6 +559,11 @@ where
     fn import(&self, value: S::Value) -> Result<Self::Value, ProgramError> {
         // An imported value does not vary across the batch, so it enters as a replicated batch of the parent's import.
         Ok(BatchingTracer::new(self.clone(), P::replicated(self.parent().import(value)?)))
+    }
+
+    #[inline]
+    fn as_source_value<'v>(&self, value: &'v Self::Value) -> Option<&'v S::Value> {
+        self.parent().as_source_value(P::value(value.batch()))
     }
 }
 
@@ -447,6 +579,11 @@ where
         // zero tangent.
         let primal = self.primal().import(value)?;
         Ok(DifferentiationTracer::new(DifferentiationDual::new_with_zero_tangent(primal)?, self.clone()))
+    }
+
+    #[inline]
+    fn as_source_value<'v>(&self, value: &'v Self::Value) -> Option<&'v S::Value> {
+        self.primal().as_source_value(value.primal())
     }
 }
 
@@ -819,8 +956,10 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayBatchingPolicy, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-        ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue, DimensionVariable, Shape,
+        ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue, DimensionVariable, LogicalMesh,
+        MeshAxis, MeshAxisType, Shape,
     };
+    use crate::axes::MeshContext;
     use crate::batching::BatchAxis;
     use crate::contexts::StagingContext;
     use crate::interpretation::InterpretableOperation;
@@ -833,7 +972,7 @@ mod tests {
         TypeIdentityRenaming, TypedProgram, ValueDirectDispatch, ValueProjection,
     };
     use crate::tests::{TestArrayContext, TestArrayTracingContext, TestRegionOperation};
-    use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
+    use crate::tracing::{NestedTracingContext, Tracer, TracingContext, TracingScope};
 
     use super::*;
 
@@ -889,6 +1028,86 @@ mod tests {
             renamed.r#type().as_ref(),
             &ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(target)])),
         );
+    }
+
+    #[test]
+    fn test_capture_placement_context() {
+        assert_eq!(TestArrayContext::new().capture_placement(), CapturePlacement::Preserve);
+        assert_eq!(TestArrayTracingContext::new().capture_placement(), CapturePlacement::Preserve);
+        assert_eq!(NestedTracingContext::new(TestArrayContext::new()).capture_placement(), CapturePlacement::Preserve);
+
+        // The capture placement is seeded independently of the meshes, every wrapper context forwards it, a nested
+        // trace inherits it unless its scope selects `FollowCall`, a scope captured from a context carries it, so that
+        // a body traced in that scope (e.g., the body of a `rematerialize` call) sees it, and mesh retypings leave it.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let retyped = mesh.with_axis_types(["x"], MeshAxisType::Auto).unwrap();
+        let follow_call = CapturePlacement::FollowCall;
+        let (_, program) = TestArrayTracingContext::trace_with_context_in_scope(
+            |context, ()| {
+                assert_eq!(context.default_mesh(), None);
+                assert_eq!(context.capture_placement(), follow_call);
+                assert_eq!(ProjectedContext::<_, ArrayType>::new(context.clone()).capture_placement(), follow_call);
+                assert_eq!(PartialEvaluationContext::new(context.clone()).capture_placement(), follow_call);
+                assert_eq!(BatchingContext::new(context.clone(), 3).capture_placement(), follow_call);
+                assert_eq!(DifferentiationContext::fused(context.clone()).capture_placement(), follow_call);
+                let primal = PartialEvaluationContext::new(context.clone());
+                assert_eq!(DifferentiationContext::partitioned(primal).capture_placement(), follow_call);
+                assert_eq!(NestedTracingContext::new(context.clone()).capture_placement(), follow_call);
+                assert_eq!(TracingScope::from_context(context).capture_placement(), follow_call);
+                let (_, nested) = NestedTracingContext::trace_in_scope(
+                    context.clone(),
+                    |inputs: Vec<Tracer<_>>| {
+                        assert_eq!(inputs[0].context().capture_placement(), follow_call);
+                        Ok(inputs)
+                    },
+                    vec![ArrayType::scalar(DataType::F64)],
+                    TracingScope::default(),
+                )
+                .unwrap();
+                assert_eq!(nested.to_string(), "lambda %0:f64[] .\nin (%0)");
+                let (_, root) = TestArrayTracingContext::trace_with_context_in_scope(
+                    |body, ()| {
+                        assert_eq!(body.capture_placement(), follow_call);
+                        Ok(())
+                    },
+                    (),
+                    TracingScope::from_context(context),
+                )
+                .unwrap();
+                assert_eq!(root.to_string(), "lambda  .\nin ()");
+                context.with_retyped_mesh(&mesh, &retyped, || {
+                    assert_eq!(context.capture_placement(), follow_call);
+                });
+                Ok(())
+            },
+            (),
+            TracingScope::default().with_capture_placement(follow_call),
+        )
+        .unwrap();
+        assert_eq!(program.to_string(), "lambda  .\nin ()");
+
+        // A nested trace whose scope selects `FollowCall` reports it inside a parent that preserves capture types.
+        let (_, program) = TestArrayTracingContext::trace_with_context_in_scope(
+            |context, ()| {
+                assert_eq!(context.capture_placement(), CapturePlacement::Preserve);
+                let (_, nested) = NestedTracingContext::trace_in_scope(
+                    context.clone(),
+                    |inputs: Vec<Tracer<_>>| {
+                        assert_eq!(inputs[0].context().capture_placement(), follow_call);
+                        Ok(inputs)
+                    },
+                    vec![ArrayType::scalar(DataType::F64)],
+                    TracingScope::default().with_capture_placement(follow_call),
+                )
+                .unwrap();
+                assert_eq!(nested.to_string(), "lambda %0:f64[] .\nin (%0)");
+                Ok(())
+            },
+            (),
+            TracingScope::default(),
+        )
+        .unwrap();
+        assert_eq!(program.to_string(), "lambda  .\nin ()");
     }
 
     #[test]

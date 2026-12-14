@@ -3,8 +3,8 @@ use crate::{
 };
 
 /// StableHLO [`Operation`] that constructs a complex tensor from two real tensors representing the real and imaginary
-/// parts of the complex tensor. The shapes of the two input tensors must match. They also match the shape of the
-/// output tensor, except for the fact that it has a different data type.
+/// parts of the complex tensor. Both inputs have the same floating-point element type (i.e., `bf16`, `f16`, `f32`, or
+/// `f64`). The result has the same shape as both inputs and the corresponding complex element type.
 ///
 /// Note that this is an elementwise operation over the input tensors.
 ///
@@ -142,7 +142,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::dialects::func;
-    use crate::{Block, Context, OneOperand, Operation, Size, Value};
+    use crate::{Block, Context, OneOperand, Operation, Size, Type, Value};
 
     use super::{ComplexOperation, complex, imag, real};
 
@@ -197,6 +197,20 @@ mod tests {
                 }
             "},
         );
+    }
+
+    #[test]
+    fn test_complex_half_precision_components() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        for component in [context.float16_type().as_ref(), context.bfloat16_type().as_ref()] {
+            let real_type = context.tensor_type(component, &[], None, location).unwrap();
+            let complex_type = context.tensor_type(context.complex_type(component), &[], None, location).unwrap();
+            let block = context.block(&[(real_type, location), (real_type, location)]);
+            let op = complex(block.argument(0).unwrap(), block.argument(1).unwrap(), location).unwrap();
+            assert_eq!(op.result(0).unwrap().r#type().unwrap(), complex_type);
+            assert!(op.verify());
+        }
     }
 
     #[test]

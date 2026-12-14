@@ -3,6 +3,8 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -48,6 +50,7 @@ use crate::operations::manipulation::slicing::{DynamicSliceOperation, SliceOpera
 use crate::operations::manipulation::transposition::Transpose;
 use crate::operations::reductions::{ReduceOperation, ReductionKind};
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError,
     ProjectedValue, RegionInterface, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
@@ -70,15 +73,24 @@ pub const PAD_OPERATION_NAME: &str = "pad";
 /// Live reverse mode differentiation of symbolic input shapes uses the mixed form and linearization, which retains the
 /// runtime extents needed to restore cropped input positions and build the padding-position mask. Homogeneous direct
 /// transposition supports static shapes as symbolic-zero cotangents do not require runtime extents.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that a deserialized [`PadOperation`] is untrusted until type inference accepts it. Inference checks the length
+/// of each padding vector against the input rank before anything indexes them, rejects a homogeneous operation without
+/// a runtime assertion requirement (which no constructor produces), and rejects a mixed operation without a runtime
+/// assertion whose input types do not prove its output extents.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct PadOperation<T: Type> {
     /// Refer to the documentation of [`Self::edge_padding_low`] for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     edge_padding_low: Vec<i64>,
 
     /// Refer to the documentation of [`Self::edge_padding_high`] for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     edge_padding_high: Vec<i64>,
 
     /// Refer to the documentation of [`Self::interior_padding`] for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     interior_padding: Vec<usize>,
 
     /// Whether the mixed signature needs an execution-time output extent assertion. Initialized conservatively to
@@ -86,6 +98,7 @@ pub struct PadOperation<T: Type> {
     requires_runtime_assertion: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -293,6 +306,15 @@ impl Operation for PadOperation<ArrayType> {
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("input", input_types, 2, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The homogeneous form ignores its runtime assertion requirement and every constructor sets it, so only a
+        // forged record can clear it.
+        if !self.requires_runtime_assertion {
+            return Err(TypeError::invalid(format!(
+                "`{PAD_OPERATION_NAME}` over arrays must keep its runtime assertion requirement",
+            )));
+        }
+
         match input_types[0].pad(
             &input_types[1],
             self.edge_padding_low.as_slice(),
@@ -1545,7 +1567,7 @@ impl Pad for Array {
         let padding_addressing = ArrayAddressing::new(padding_value.r#type().into_owned())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
         let padding_bytes = &padding_value.storage_bytes()[padding_addressing.byte_range_for_flat_index(0)];
-        let mut bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut bytes = output_addressing.allocate_storage()?;
 
         // Structural-zero arrays have no element bytes, even when their logical shape is enormous.
         // Empty outputs likewise need no coordinate traversal or fill operation.
@@ -2165,6 +2187,10 @@ mod tests {
     use crate::operations::manipulation::scattering::SCATTER_OPERATION_NAME;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
+    };
     use crate::programs::{EmptyRegionDriver, Program, ProgramBuilder, ProgramError, Typed, TypedProgram};
 
     use super::*;
@@ -2261,6 +2287,126 @@ mod tests {
                 in (%2)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_pad_operation_serialization() {
+        // Homogeneous `PadOperation<ArrayType>` roundtrip and record budget validation.
+        let array_pad = PadOperation::<ArrayType>::new(vec![1, -1], vec![0, 2], vec![1, 0]).unwrap();
+        let array_pad_json = serde_json::to_value(&array_pad).unwrap();
+        assert_eq!(
+            array_pad_json,
+            serde_json::json!({
+                "edge_padding_low": [1, -1],
+                "edge_padding_high": [0, 2],
+                "interior_padding": [1, 0],
+                "requires_runtime_assertion": true,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<PadOperation<ArrayType>>(array_pad_json).unwrap(), array_pad);
+
+        // The homogeneous payload always keeps its runtime assertion requirement, so type inference rejects a
+        // record that clears it.
+        let forged = serde_json::from_value::<PadOperation<ArrayType>>(serde_json::json!({
+            "edge_padding_low": [1, -1],
+            "edge_padding_high": [0, 2],
+            "interior_padding": [1, 0],
+            "requires_runtime_assertion": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            forged.infer_output_types(
+                &[ArrayType::new_static(DataType::F32, [2, 2]), ArrayType::scalar(DataType::F32)],
+                &[],
+            ),
+            Err(TypeError::invalid("`pad` over arrays must keep its runtime assertion requirement")),
+        );
+
+        let pad_records = array_pad.edge_padding_low().len()
+            + array_pad.edge_padding_high().len()
+            + array_pad.interior_padding().len();
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - pad_records;
+        let operation = ArrayOperation::<Array>::Pad(array_pad.clone());
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(already_used).unwrap();
+        let wire = operation.encode(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(already_used).unwrap();
+        assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // Mixed `PadOperation<ArrayIrType>` proven and conservative roundtrips.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let other = DimensionVariable::new("other", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_array = ArrayIrType::Array(ArrayType::new(DataType::F32, Shape::new(vec![rows.clone().into()])));
+        let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
+        let proven_inputs = [dynamic_array.clone(), scalar.clone(), ArrayIrType::Dimension(DimensionType::from(rows))];
+        let unproven_inputs = [dynamic_array.clone(), scalar, ArrayIrType::Dimension(DimensionType::from(other))];
+
+        let conservative = PadOperation::<ArrayIrType>::new(vec![-1], vec![1], vec![0]).unwrap();
+        let proven = conservative.clone().with_input_types(&proven_inputs).unwrap();
+        assert!(!proven.requires_runtime_assertion());
+
+        for (operation, expected_assertion) in [(&proven, false), (&conservative, true)] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "edge_padding_low": [-1],
+                    "edge_padding_high": [1],
+                    "interior_padding": [0],
+                    "requires_runtime_assertion": expected_assertion,
+                }),
+            );
+            let decoded = serde_json::from_value::<PadOperation<ArrayIrType>>(encoded).unwrap();
+            assert_eq!(&decoded, operation);
+            assert_eq!(decoded.infer_output_types(&proven_inputs, &[]), Ok(vec![dynamic_array.clone()]));
+        }
+
+        // A record whose padding vectors disagree in length decodes, and type inference rejects it against the input
+        // rank. Unknown fields are rejected during deserialization.
+        let mismatched = serde_json::from_value::<PadOperation<ArrayType>>(serde_json::json!({
+            "edge_padding_low": [1, 2],
+            "edge_padding_high": [1],
+            "interior_padding": [0, 0],
+            "requires_runtime_assertion": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            mismatched.infer_output_types(
+                &[ArrayType::new_static(DataType::F32, [2, 2]), ArrayType::scalar(DataType::F32)],
+                &[],
+            ),
+            Err(TypeError::invalid("`pad` `edge_padding_high` has length 1 but input has rank 2")),
+        );
+        assert!(
+            serde_json::from_value::<PadOperation<ArrayType>>(serde_json::json!({
+                "edge_padding_low": [1],
+                "edge_padding_high": [1],
+                "interior_padding": [0],
+                "requires_runtime_assertion": true,
+                "extra": 1,
+            }))
+            .is_err()
+        );
+
+        // A forged mixed record without a runtime assertion decodes, and type inference rejects it for inputs that do
+        // not prove the output extents.
+        let forged =
+            serde_json::from_value::<PadOperation<ArrayIrType>>(serde_json::to_value(&proven).unwrap()).unwrap();
+        assert_eq!(
+            forged.infer_output_types(&unproven_inputs, &[]),
+            Err(TypeError::invalid(
+                "`pad` was constructed without a runtime extent check but these input types require one",
+            )),
         );
     }
 
@@ -3708,6 +3854,20 @@ mod tests {
     }
 
     #[test]
+    fn test_array_pad_exceeds_host_capacity() {
+        // The byte count fits in `usize` but exceeds the maximum capacity of a host byte vector.
+        let extent = isize::MAX as usize / size_of::<i32>() + 1;
+        let input = Array::vector(vec![1i32]).unwrap();
+        let padding = Array::scalar(0i32).unwrap();
+        assert_eq!(
+            input.pad(&padding, &[0], &[(extent - 1) as i64], &[0]),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "array type `i32[{extent}]` requires more storage bytes than the host can allocate",
+            )))),
+        );
+    }
+
+    #[test]
     fn test_array_pad_structural_zero() {
         // Structural-zero arrays have no element bytes, so even an enormous padded shape needs no traversal or fill.
         let input = Array::new(ArrayType::new_static(DataType::Zero, [usize::MAX - 1]), Vec::new()).unwrap();
@@ -4811,12 +4971,12 @@ mod tests {
                     },
                     transpose={
                         lambda %0:dimension<result ∈ [3, 11)>, %1:dimension<source ∈ [0, 5)>, %2:f64[result] .
-                        let %3:f64[] = zero [type=f64[]]
-                            %4:dimension<1> = constant [value=1]
-                            %5:dimension<max(0, source - 1) ∈ [0, 4)> = saturating_sub %1 %4
-                            %6:dimension<source + max(0, source - 1) ∈ [0, 8)> = dimension_add %1 %5
+                        let %3:dimension<1> = constant [value=1]
+                            %4:dimension<max(0, source - 1) ∈ [0, 4)> = saturating_sub %1 %3
+                            %5:dimension<source + max(0, source - 1) ∈ [0, 8)> = dimension_add %1 %4
+                            %6:f64[] = zero [type=f64[]]
                             %7:f64[source + max(0, source - 1)] = pad [edge_padding_low=[-1], \
-                    edge_padding_high=[-2], interior_padding=[0]] %2 %3 %6
+                    edge_padding_high=[-2], interior_padding=[0]] %2 %6 %5
                             %8:dimension<0> = constant [value=0]
                             %9:f64[source] = dynamic_slice [strides=[2], bounds=checked, \
                     requires_runtime_assertion=true] %7 %8 %1
@@ -5319,12 +5479,12 @@ mod tests {
                 let %3:f32[size], %4:f32[] = linear_call [residual_count=2] %1 %2 %0 [
                     forward={
                         lambda %0:dimension<output_size ∈ [0, 9)>, %1:dimension<size ∈ [0, 5)>, %2:f32[output_size] .
-                        let %3:f32[] = zero [type=f32[]]
-                            %4:dimension<1> = constant [value=1]
-                            %5:dimension<max(0, size - 1) ∈ [0, 4)> = saturating_sub %1 %4
-                            %6:dimension<size + max(0, size - 1) ∈ [0, 8)> = dimension_add %1 %5
+                        let %3:dimension<1> = constant [value=1]
+                            %4:dimension<max(0, size - 1) ∈ [0, 4)> = saturating_sub %1 %3
+                            %5:dimension<size + max(0, size - 1) ∈ [0, 8)> = dimension_add %1 %4
+                            %6:f32[] = zero [type=f32[]]
                             %7:f32[size + max(0, size - 1)] = pad [edge_padding_low=[0], edge_padding_high=[0], \
-                    interior_padding=[0]] %2 %3 %6
+                    interior_padding=[0]] %2 %6 %5
                             %8:dimension<0> = constant [value=0]
                             %9:f32[size] = dynamic_slice [strides=[2], bounds=checked, \
                     requires_runtime_assertion=true] %7 %8 %1
@@ -5471,19 +5631,19 @@ mod tests {
                     %3:f64[2, columns], %4:f64[] = linear_call [residual_count=2] %2 %1 %0 [
                         forward={
                             lambda %0:dimension<4>, %1:dimension<columns ∈ [1, 5)>, %2:f64[4, columns] .
-                            let %3:f64[] = zero [type=f64[]]
-                                %4:dimension<2> = constant [value=2]
+                            let %3:dimension<2> = constant [value=2]
+                                %4:f64[] = zero [type=f64[]]
                                 %5:f64[2, columns] = pad [\
                                     edge_padding_low=[-1, 0], \
                                     edge_padding_high=[-1, 0], \
                                     interior_padding=[0, 0]\
-                                ] %2 %3 %4 %1
+                                ] %2 %4 %3 %1
                                 %6:dimension<0> = constant [value=0]
                                 %7:f64[2, columns] = dynamic_slice [\
                                     strides=[1, 1], \
                                     bounds=checked, \
                                     requires_runtime_assertion=true\
-                                ] %5 %6 %6 %4 %1
+                                ] %5 %6 %6 %3 %1
                                 %8:bool[2, columns] = zero [type=bool[2, columns]] %1
                                 %9:bool[] = one [type=bool[]]
                                 %10:bool[4, columns] = pad [edge_padding_low=[1, 0], edge_padding_high=[1, 0], \

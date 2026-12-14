@@ -1,4 +1,8 @@
 #![allow(clippy::missing_safety_doc)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
+)]
 
 use std::sync::{Mutex, OnceLock};
 

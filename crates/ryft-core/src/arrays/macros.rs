@@ -66,6 +66,7 @@ macro_rules! dispatch_on_array_element_type {
             (F8E4M3B11FNUZ, $crate::arrays::elements::f8e4m3b11fnuz),
             (F8E5M2, $crate::arrays::elements::f8e5m2),
             (F8E5M2FNUZ, $crate::arrays::elements::f8e5m2fnuz),
+            (F8E5M3FNU, $crate::arrays::elements::f8e5m3fnu),
             (F8E8M0FNU, $crate::arrays::elements::f8e8m0fnu),
             (BF16, $crate::arrays::elements::bf16),
             (F16, $crate::arrays::elements::f16),
@@ -102,6 +103,7 @@ macro_rules! dispatch_on_array_element_type {
             (F8E4M3B11FNUZ, $crate::arrays::elements::f8e4m3b11fnuz),
             (F8E5M2, $crate::arrays::elements::f8e5m2),
             (F8E5M2FNUZ, $crate::arrays::elements::f8e5m2fnuz),
+            (F8E5M3FNU, $crate::arrays::elements::f8e5m3fnu),
             (F8E8M0FNU, $crate::arrays::elements::f8e8m0fnu),
             (BF16, $crate::arrays::elements::bf16),
             (F16, $crate::arrays::elements::f16),
@@ -139,6 +141,7 @@ macro_rules! dispatch_on_array_element_type {
             (F8E4M3B11FNUZ, $crate::arrays::elements::f8e4m3b11fnuz),
             (F8E5M2, $crate::arrays::elements::f8e5m2),
             (F8E5M2FNUZ, $crate::arrays::elements::f8e5m2fnuz),
+            (F8E5M3FNU, $crate::arrays::elements::f8e5m3fnu),
             (F8E8M0FNU, $crate::arrays::elements::f8e8m0fnu),
             (BF16, $crate::arrays::elements::bf16),
             (F16, $crate::arrays::elements::f16),
@@ -173,6 +176,7 @@ macro_rules! dispatch_on_array_element_type {
             (F8E4M3B11FNUZ, $crate::arrays::elements::f8e4m3b11fnuz),
             (F8E5M2, $crate::arrays::elements::f8e5m2),
             (F8E5M2FNUZ, $crate::arrays::elements::f8e5m2fnuz),
+            (F8E5M3FNU, $crate::arrays::elements::f8e5m3fnu),
             (F8E8M0FNU, $crate::arrays::elements::f8e8m0fnu),
             (BF16, $crate::arrays::elements::bf16),
             (F16, $crate::arrays::elements::f16),
@@ -224,6 +228,7 @@ macro_rules! dispatch_on_array_element_type {
             (F8E4M3B11FNUZ, $crate::arrays::elements::f8e4m3b11fnuz),
             (F8E5M2, $crate::arrays::elements::f8e5m2),
             (F8E5M2FNUZ, $crate::arrays::elements::f8e5m2fnuz),
+            (F8E5M3FNU, $crate::arrays::elements::f8e5m3fnu),
             (F8E8M0FNU, $crate::arrays::elements::f8e8m0fnu),
             (BF16, $crate::arrays::elements::bf16),
             (F16, $crate::arrays::elements::f16),
@@ -251,6 +256,7 @@ macro_rules! dispatch_on_array_element_type {
             (F8E4M3B11FNUZ, $crate::arrays::elements::f8e4m3b11fnuz),
             (F8E5M2, $crate::arrays::elements::f8e5m2),
             (F8E5M2FNUZ, $crate::arrays::elements::f8e5m2fnuz),
+            (F8E5M3FNU, $crate::arrays::elements::f8e5m3fnu),
             (F8E8M0FNU, $crate::arrays::elements::f8e8m0fnu),
             (BF16, $crate::arrays::elements::bf16),
             (F16, $crate::arrays::elements::f16),
@@ -371,7 +377,9 @@ macro_rules! dispatch_on_array_element_type {
 ///   - `$capability`: Capability trait path.
 ///   - `$method`: Name of its function to implement. A unary capability whose operation carries a result
 ///     [`Accuracy`](crate::Accuracy) names that function's accuracy parameter in parentheses (e.g.,
-///     `sin_with_accuracy(_accuracy)`). The reference kernels provide one implementation, so they ignore it.
+///     `sin_with_accuracy(_accuracy)`). A unary capability with another configuration parameter specifies its type
+///     (e.g., `round_with_method(method: RoundingMethod)`). An optional `default = method` after that function
+///     defines a receiver-only entry point that forwards the parameter's default value.
 ///   - `operation = $operation`: Name used in diagnostics, such as `"min"`.
 ///   - `inputs = $(@selector)+`: Composable predicates over numeric elements, using the same intersection rules as
 ///     [`check_types!`](crate::check_types). `@numeric` accepts all numeric types, `@integer` accepts signed and
@@ -501,21 +509,36 @@ macro_rules! impl_array_elementwise_operation {
         $crate::arrays::macros::dispatch_on_array_element_type!(@float $data_type, |$element| $body)
     };
 
+    // A unary accuracy parameter may omit its type.
+    (@unary $capability:path, $method:ident($accuracy:ident), $($tail:tt)*) => {
+        $crate::arrays::macros::impl_array_elementwise_operation!(
+            @unary $capability, $method($accuracy: $crate::operations::Accuracy), $($tail)*
+        );
+    };
+
     // Generates a unary capability preserving the input element type, shape, and layout.
     (
         @unary
         $capability:path,
         $method:ident
-        $(($accuracy:ident))?,
+        $(($argument:ident: $argument_type:ty))?,
+        $(default = $default_method:ident,)?
         operation = $operation:expr,
         inputs = $(@$selector:ident)+,
         checks = [$(@$check:ident),* $(,)?],
         |$input_element:ident| $body:expr $(,)?
     ) => {
         impl $capability for $crate::arrays::Array {
+            $(
+                #[inline]
+                fn $default_method(&self) -> Result<Self, $crate::programs::ProgramError> {
+                    self.$method(::std::default::Default::default())
+                }
+            )?
+
             fn $method(
                 &self
-                $(, $accuracy: $crate::operations::Accuracy)?
+                $(, $argument: $argument_type)?
             ) -> Result<Self, $crate::programs::ProgramError> {
                 use $crate::programs::Typed as _;
                 let operation = $operation;
@@ -689,6 +712,7 @@ mod tests {
             DataType::F8E4M3B11FNUZ,
             DataType::F8E5M2,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
             DataType::F8E8M0FNU,
             DataType::BF16,
             DataType::F16,

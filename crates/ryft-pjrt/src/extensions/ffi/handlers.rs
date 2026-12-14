@@ -1,12 +1,13 @@
 use std::marker::PhantomData;
 use std::ops::{BitOr, BitOrAssign};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::extensions::ffi::buffers::{self, FfiBuffer};
 use crate::extensions::ffi::context::FfiExecutionContext;
 use crate::extensions::ffi::errors::FfiError;
 use crate::extensions::ffi::futures::FfiFuture;
 use crate::extensions::ffi::versions::Version;
-use crate::extensions::ffi::{FfiTypeId, VERSION};
+use crate::extensions::ffi::{FfiTypeId, VERSION, XLA_FFI_Error};
 
 /// Wrapper of a [`XLA_FFI_Api`](ffi::XLA_FFI_Api) handle that can be used to interact with the XLA FFI API.
 #[derive(Copy, Clone)]
@@ -163,6 +164,11 @@ pub struct FfiCallFrame<'o> {
 impl<'o> FfiCallFrame<'o> {
     /// Constructs a new [`FfiCallFrame`] from the provided [`XLA_FFI_CallFrame`](ffi::XLA_FFI_CallFrame)
     /// handle that came from a function in the XLA FFI API.
+    ///
+    /// # Safety
+    ///
+    /// The frame and its borrowed handles must be valid for the invocation. A frame carrying the reserved
+    /// [`EXECUTION_CONTEXT_OPTION`](crate::EXECUTION_CONTEXT_OPTION) option must have a live PJRT execution context.
     pub unsafe fn from_c_api(handle: *mut ffi::XLA_FFI_CallFrame) -> Result<Self, FfiError> {
         if handle.is_null() {
             Err(FfiError::invalid_argument("the provided XLA FFI call frame handle is a null pointer"))
@@ -300,19 +306,21 @@ impl<'o> FfiCallFrame<'o> {
 /// [`FfiHandler`]s are functions that can be invoked by the XLA runtime at the various [`FfiExecutionStage`]s,
 /// and are typically associated with custom call operations in StableHLO programs.
 ///
-/// In order to implement [`FfiHandler`]s correctly, the handler implementation must always look as follows (with
-/// appropriate trait and state type ID) in order to handle the registration of the handler with the runtime correctly:
+/// Use [`FfiHandler::dispatch`] to register the handler's state type and handle errors at the FFI boundary.
+/// For example, a handler that needs no state and accepts no inputs can be implemented as follows.
 ///
 /// ```rust
-/// use ryft_pjrt::extensions::ffi::*;
+/// # use ryft_pjrt::extensions::ffi::{FfiError, FfiHandler, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error};
 ///
-/// unsafe extern "C" fn custom_call(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+/// unsafe extern "C" fn custom_call(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+///     // SAFETY: XLA supplies a live call frame for this invocation.
 ///     unsafe {
-///         match FfiCallFrame::from_c_api(call_frame) {
-///             Err(_) => std::ptr::null_mut(),
-///             Ok(call_frame) if call_frame.register_metadata(FfiTypeId::default()) => std::ptr::null_mut(),
-///             Ok(call_frame) => { panic!("implement body of XLA FFI handler") },
-///         }
+///         FfiHandler::dispatch(frame, FfiTypeId::UNKNOWN, |frame| {
+///             if frame.input_count() != 0 {
+///                 return Err(FfiError::invalid_argument("expected no inputs"));
+///             }
+///             Ok(())
+///         })
 ///     }
 /// }
 /// ```
@@ -332,6 +340,64 @@ impl FfiHandler {
     /// [`FfiHandler`] and which can be passed to functions in the XLA FFI API.
     pub(crate) fn to_c_api(self) -> ffi::XLA_FFI_Handler {
         self.callback
+    }
+
+    /// Registers `state_type_id` for a metadata request. For other invocations, passes the call frame to `callback`,
+    /// which selects the execution stages it handles. A panic unwinding out of `callback` becomes an
+    /// [`FfiError::Internal`]. XLA takes ownership of any returned native error.
+    ///
+    /// Returns a null pointer on success. If the frame is null, its API is missing, or the API cannot create errors,
+    /// this function skips the callback and returns a null pointer because it cannot report a native error.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `frame` must satisfy the requirements of [`FfiCallFrame::from_c_api`]. XLA must keep the frame
+    /// and its borrowed handles live for the invocation.
+    pub unsafe fn dispatch(
+        frame: *mut ffi::XLA_FFI_CallFrame,
+        state_type_id: FfiTypeId,
+        callback: impl FnOnce(&FfiCallFrame<'_>) -> Result<(), FfiError>,
+    ) -> *mut XLA_FFI_Error {
+        // SAFETY: The caller supplies XLA's live frame for this invocation.
+        let Ok(frame) = (unsafe { FfiCallFrame::from_c_api(frame) }) else { return std::ptr::null_mut() };
+        if frame.register_metadata(state_type_id) {
+            return std::ptr::null_mut();
+        }
+
+        let Ok(api) = frame.api() else { return std::ptr::null_mut() };
+
+        // Do not invoke a handler with side effects when XLA cannot receive its errors.
+        if api.error_create().is_none() {
+            return std::ptr::null_mut();
+        }
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| callback(&frame))).unwrap_or_else(|payload| {
+            let message = catch_unwind(AssertUnwindSafe(move || {
+                let message = if let Some(message) = payload.downcast_ref::<&str>() {
+                    format!("FFI handler panicked: {message}")
+                } else if let Some(message) = payload.downcast_ref::<String>() {
+                    format!("FFI handler panicked: {message}")
+                } else {
+                    "FFI handler panicked".to_owned()
+                };
+                drop(payload);
+                message
+            }))
+            .unwrap_or_else(|nested_payload| {
+                // Dropping this second payload could panic again and unwind across the FFI boundary.
+                std::mem::forget(nested_payload);
+                "FFI handler panicked while dropping panic payload".to_owned()
+            });
+            Err(FfiError::internal(message))
+        });
+
+        match outcome {
+            Ok(()) => std::ptr::null_mut(),
+            Err(error) => unsafe {
+                // SAFETY: The frame's API remains live and the caller transfers the returned error to XLA.
+                error.to_c_api(api)
+            },
+        }
     }
 }
 
@@ -600,10 +666,12 @@ pub(crate) mod ffi {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use ryft_xla_sys::bindings;
 
     use crate::extensions::ffi::errors::FfiError;
-    use crate::extensions::ffi::tests::with_test_ffi_call_frame;
+    use crate::extensions::ffi::tests::{test_ffi_api, with_test_ffi_call_frame};
     use crate::extensions::ffi::types::FfiTypeId;
 
     use super::*;
@@ -636,6 +704,134 @@ mod tests {
             assert!(call_frame.future().is_ok());
             assert!(!call_frame.register_metadata(FfiTypeId::default()));
         });
+    }
+
+    /// Returns a frame with no operands or context and the linked CPU runtime's error API.
+    fn empty_ffi_frame() -> ffi::XLA_FFI_CallFrame {
+        // SAFETY: Zero is the instantiation stage. The remaining fields are integers or pointers.
+        let mut frame: ffi::XLA_FFI_CallFrame = unsafe { std::mem::zeroed() };
+        frame.struct_size = size_of::<ffi::XLA_FFI_CallFrame>();
+        // SAFETY: The linked runtime owns this static API table.
+        frame.api = unsafe { test_ffi_api().to_c_api() };
+        frame
+    }
+
+    #[test]
+    fn test_ffi_handler_dispatch() {
+        let mut frame = empty_ffi_frame();
+        // SAFETY: The frame and API remain live for the duration of the call.
+        let error = unsafe { FfiHandler::dispatch(&mut frame, FfiTypeId::UNKNOWN, |_| Ok(())) };
+        assert!(error.is_null());
+
+        // Callback error is converted into an owned XLA FFI error.
+        let mut frame = empty_ffi_frame();
+        // SAFETY: The frame and API remain live and the callback only returns an error.
+        let error = unsafe {
+            FfiHandler::dispatch(&mut frame, FfiTypeId::UNKNOWN, |_| Err(FfiError::invalid_argument("fixture")))
+        };
+        // SAFETY: Dispatch transfers ownership of the error created by the test API.
+        assert!(matches!(
+            unsafe { FfiError::from_c_api(error, test_ffi_api()) },
+            Ok(Some(FfiError::InvalidArgument { message, .. })) if message == "fixture",
+        ));
+    }
+
+    #[test]
+    fn test_ffi_handler_dispatch_invalid_frame() {
+        // SAFETY: Both tables contain only integers, raw pointers, and optional function pointers.
+        let [mut table, mut short_table]: [ffi::XLA_FFI_Api; 2] = unsafe { std::mem::zeroed() };
+        table.struct_size = size_of::<ffi::XLA_FFI_Api>();
+
+        // A populated slot outside the advertised API size must be treated as absent.
+        short_table.struct_size = std::mem::offset_of!(ffi::XLA_FFI_Api, XLA_FFI_Error_Create);
+        short_table.XLA_FFI_Error_Create = test_ffi_api().error_create();
+
+        let mut without_api = empty_ffi_frame();
+        without_api.api = std::ptr::null();
+        let mut without_error_create = empty_ffi_frame();
+        without_error_create.api = &table;
+        let mut short_api = empty_ffi_frame();
+        short_api.api = &short_table;
+        for frame in [std::ptr::null_mut(), &mut without_api, &mut without_error_create, &mut short_api] {
+            let mut invoked = false;
+            // SAFETY: Each non-null frame and its optional API table remain live for the call.
+            let error = unsafe {
+                FfiHandler::dispatch(frame, FfiTypeId::UNKNOWN, |_| {
+                    invoked = true;
+                    Ok(())
+                })
+            };
+            assert!(error.is_null());
+            assert!(!invoked);
+        }
+    }
+
+    #[test]
+    fn test_ffi_handler_dispatch_metadata() {
+        // SAFETY: All metadata fields are integers or raw pointers. XLA fills in the version and state type.
+        let mut metadata: ffi::XLA_FFI_Metadata = unsafe { std::mem::zeroed() };
+        metadata.struct_size = size_of::<ffi::XLA_FFI_Metadata>();
+        let mut extension = ffi::XLA_FFI_Metadata_Extension {
+            extension_base: ffi::XLA_FFI_InternalExtension {
+                struct_size: size_of::<ffi::XLA_FFI_Metadata_Extension>(),
+                r#type: ffi::XLA_FFI_InternalExtension_Type_Metadata,
+                next: std::ptr::null_mut(),
+            },
+            metadata: &mut metadata,
+        };
+        let mut metadata_frame = empty_ffi_frame();
+        // Metadata registration must work before the runtime supplies an API.
+        metadata_frame.api = std::ptr::null();
+        metadata_frame.extension_start = (&mut extension as *mut ffi::XLA_FFI_Metadata_Extension).cast();
+        let state_type_id = FfiTypeId::new(77);
+        let mut invoked = false;
+        // SAFETY: `metadata_frame`, `extension`, and `metadata` remain live for the duration of the call.
+        let error = unsafe {
+            FfiHandler::dispatch(&mut metadata_frame, state_type_id, |_| {
+                invoked = true;
+                Ok(())
+            })
+        };
+        assert!(error.is_null());
+        assert!(!invoked);
+        assert_eq!(metadata.state_type_id.type_id, 77);
+    }
+
+    #[test]
+    fn test_ffi_handler_dispatch_panics() {
+        /// Exercises unwind containment when destroying the callback's panic payload also panics.
+        struct PanickingDropPayload;
+
+        impl Drop for PanickingDropPayload {
+            fn drop(&mut self) {
+                panic!("drop boom");
+            }
+        }
+
+        // `&str`, `String`, non-string, and drop-panicking payloads inside the callback are caught and converted into
+        // `FfiError::Internal` without unwinding across `extern "C"`.
+        for (panic_case, expected_message) in [
+            (0usize, "FFI handler panicked: boom"),
+            (1usize, "FFI handler panicked: owned boom"),
+            (2usize, "FFI handler panicked"),
+            (3usize, "FFI handler panicked while dropping panic payload"),
+        ] {
+            let mut frame = empty_ffi_frame();
+            // SAFETY: The frame and API remain live and the panic is contained inside `FfiHandler::dispatch`.
+            let error = unsafe {
+                FfiHandler::dispatch(&mut frame, FfiTypeId::UNKNOWN, |_| match panic_case {
+                    0 => panic!("boom"),
+                    1 => panic!("{}", "owned boom".to_owned()),
+                    2 => std::panic::panic_any(42usize),
+                    _ => std::panic::panic_any(PanickingDropPayload),
+                })
+            };
+            // SAFETY: Dispatch transfers ownership of the error created by the test API.
+            assert!(matches!(
+                unsafe { FfiError::from_c_api(error, test_ffi_api()) },
+                Ok(Some(FfiError::Internal { message, .. })) if message == expected_message,
+            ));
+        }
     }
 
     #[test]

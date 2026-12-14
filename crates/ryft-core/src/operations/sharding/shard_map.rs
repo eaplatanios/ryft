@@ -243,18 +243,21 @@
 //!     A collective over other axes binds per device like an ordinary operation.
 //!   - **Region operations that communicate run in lockstep.** An operation whose region closure contains no collective
 //!     over an emulated axis binds per device, so its regions run through the ordinary eager rules. Otherwise, its
-//!     regions run in lockstep. `while`, `condition`, and `scan` run their eager rules over values that hold the value
-//!     of every device, whose regions the emulator replays in lockstep, so that they validate, iterate, and select
-//!     exactly as eager interpretation does on every device. Every device must take the same path through them. Their
-//!     inputs have the same data type and extents on every device, as every value does (including the iteration count
-//!     of a `scan`, whose extent is its trip count), and the devices must agree on every `while` and `condition`
-//!     predicate. Either way, a `scan` slice whose manual variation differs from that of its stack widens both to the
-//!     join of their variation, as eager interpretation does. `composite`, `linear_call`, and `rematerialize` run their
-//!     region once on their inputs, and a nested `shard_map` extends the device set by its own active manual axes. Each
-//!     of these operations has a rule over all devices (refer to [`LockstepOperation`]), through which the emulator
-//!     runs it, and a collective that has attached regions runs them through its rule as well. Devices that disagree on
-//!     a predicate cannot run such regions in lockstep, and a region operation without such a rule that needs lockstep
-//!     execution is rejected, both with [`ProgramError::UnsupportedOperation`].
+//!     regions run in lockstep, and so do those of an operation with an input that varies along an emulated axis along
+//!     which the region input that receives it does not (e.g., a `call` of a function whose declared input types do not
+//!     vary), whose outputs then vary along that axis as well. `while`, `condition`, and `scan` run their eager rules
+//!     over values that hold the value of every device, whose regions the emulator replays in lockstep, so that they
+//!     validate, iterate, and select exactly as eager interpretation does on every device. Every device must take the
+//!     same path through them. Their inputs have the same data type and extents on every device, as every value does
+//!     (including the iteration count of a `scan`, whose extent is its trip count), and the devices must agree on every
+//!     `while` and `condition` predicate. Either way, a `scan` slice whose manual variation differs from that of its
+//!     stack widens both to the join of their variation, as eager interpretation does. `call`, `composite`,
+//!     `linear_call`, and `rematerialize` run their region once on their inputs, and a nested `shard_map` extends the
+//!     device set by its own active manual axes. Each of these operations has a rule over all devices (refer to
+//!     [`LockstepOperation`]), through which the emulator runs it, and a collective that has attached regions runs them
+//!     through its rule as well. Devices that disagree on a predicate cannot run such regions in lockstep, and a region
+//!     operation without such a rule that needs lockstep execution is rejected, both with
+//!     [`ProgramError::UnsupportedOperation`].
 //!
 //! These rejections are deliberate limitations of the emulation rather than of `shard_map`. Running a region operation
 //! in lockstep requires knowing how it uses its regions (e.g., how many times it runs them, and what it computes from
@@ -276,6 +279,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -284,13 +288,14 @@ use crate::arrays::sharding::meshes::render_mesh_axis_name;
 use crate::arrays::{
     Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReference,
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, Dimension, DimensionType, DimensionValue,
-    DimensionVariable, LogicalMesh, MeshAxisType, ReductionStateKind, Shape, Sharding, ShardingDimension,
-    ShardingError, UnreducedKind,
+    DimensionVariable, LogicalMesh, MeshAxisType, ReductionStateKind, SerializedArrayIrType, Shape, Sharding,
+    ShardingDimension, ShardingError, UnreducedKind,
 };
 use crate::axes::{MeshContext, NamedAxes, NamedAxis};
 use crate::batching::{
     BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, ProgramBatchingOutputAxesPolicy,
 };
+use crate::captures::CapturePlacementContext;
 use crate::contexts::{Context, Domain, EagerContext, ProjectedContext, StagingContext};
 use crate::differentiation::{
     CotangentAccumulator, CotangentDestinationKind, DifferentiableOperation, DifferentiableType,
@@ -330,6 +335,10 @@ use crate::parameters::{Parameter, ParameterError, ParameterPath, Parameterized,
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation, ResidualInputSource,
+};
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    deserialize_bounded_strings,
 };
 use crate::programs::{
     AtomId, AttachedRegions, Concretizable, EffectClass, EffectClasses, ErasedOperation, FlatProgram,
@@ -782,6 +791,30 @@ impl ShardMapBoundary {
         }
     }
 
+    /// Creates a new [`ShardMapBoundary`] from the parts that a [`SerializedShardMapOperation`] stores, validating
+    /// them as [`Self::new`] does, except that `manual_axes` lists the active manual axes exactly, so an empty list
+    /// leaves the boundary without active manual axes. The caller mesh, if any, must have the topology of `mesh`.
+    fn from_serialized_parts(
+        mesh: LogicalMesh,
+        caller_mesh: Option<LogicalMesh>,
+        input_shardings: Vec<Sharding>,
+        output_shardings: Vec<Sharding>,
+        manual_axes: Vec<String>,
+        checks: ManualVariationChecks,
+    ) -> Result<Self, ShardMapError> {
+        if let Some(caller_mesh) = caller_mesh.as_ref().filter(|caller_mesh| !mesh.has_same_topology(caller_mesh)) {
+            return Err(ShardMapError::Sharding(ShardingError::MeshMismatch {
+                expected: mesh,
+                actual: caller_mesh.clone(),
+            }));
+        }
+
+        let manual_axes = ManualAxisSelection::Listed(manual_axes);
+        Ok(Self::new_with_enclosing_manual_axes(mesh, input_shardings, output_shardings, manual_axes, &HashSet::new())?
+            .with_caller_mesh(caller_mesh)
+            .with_manual_variation_checks(checks))
+    }
+
     /// Restores the complete checking policy while rebuilding a derived boundary.
     fn with_manual_variation_checks(mut self, checks: ManualVariationChecks) -> Self {
         self.manual_variation_checks = checks;
@@ -797,6 +830,19 @@ impl ShardMapBoundary {
     fn with_caller_mesh(mut self, caller_mesh: Option<LogicalMesh>) -> Self {
         self.caller_mesh = caller_mesh.filter(|caller_mesh| caller_mesh != &self.mesh);
         self
+    }
+
+    /// Returns this boundary with its global outputs typed over [`Self::mesh`] with the active manual axes typed as
+    /// [`Explicit`](MeshAxisType::Explicit) (i.e., setting [`Self::caller_mesh`] to that mesh), which is the mesh of a
+    /// caller in JAX's explicit sharding mode. The [`ShardMap`] capability selects this mesh itself from the types of
+    /// the caller's inputs. A transform rule outside of that capability that stages a `shard_map` around the values of
+    /// such a caller uses this function, so that the outputs of the map are typed like those values. A boundary
+    /// without active manual axes is returned unchanged.
+    #[inline]
+    pub fn with_explicit_caller_axes(self) -> Self {
+        // The active manual axes are axes of the mesh by construction.
+        let caller_mesh = self.mesh.with_axis_types(&self.manual_axes, MeshAxisType::Explicit).unwrap();
+        self.with_caller_mesh(Some(caller_mesh))
     }
 
     /// Selects whether array outputs must be statically proven invariant along active manual axes that their output
@@ -891,14 +937,15 @@ impl ShardMapBoundary {
     }
 
     /// Returns the global boundary type of input `input_index` for the caller's global input type `input_type`, which
-    /// is the data type, shape, and layout of `input_type` placed by the input sharding, together with the manual
-    /// variation that `input_type` carries (e.g., the variation of a value of an enclosing manual region along its own
-    /// manual axes) and its reduction state along the axes that the input sharding does not govern (e.g., the unreduced
-    /// axes of a pending sum along an enclosing manual axis). The memory kind of `input_type` is not part of the
-    /// boundary type, so passing an input in another memory amounts to an implicit transfer into device memory, which
-    /// transposition undoes. This normalizes the types of the values that a caller passes to a shard map, as well as
-    /// the declared global input types that [`ShardMapOperation::from_program`] receives, into the global input types
-    /// of the resulting [`ShardMapOperation`].
+    /// is the data type, shape, layout, and memory kind of `input_type` placed by the input sharding, together with the
+    /// manual variation that `input_type` carries (e.g., the variation of a value of an enclosing manual region along
+    /// its own manual axes) and its reduction state along the axes that the input sharding does not govern (e.g., the
+    /// unreduced axes of a pending sum along an enclosing manual axis). The body therefore receives an input in the
+    /// memory of the caller's value (e.g., pinned host memory), as the body of a JAX `shard_map` does, and the mirror
+    /// rule of the outputs gives a global output the memory of the body output (refer to `global_output_type`). This
+    /// normalizes the types of the values that a caller passes to a shard map, as well as the declared global input
+    /// types that [`ShardMapOperation::from_program`] receives, into the global input types of the resulting
+    /// [`ShardMapOperation`].
     ///
     /// # Parameters
     ///
@@ -925,6 +972,7 @@ impl ShardMapBoundary {
             input_type.sharding().map(|sharding| sharding.varying_manual_axes().clone()).unwrap_or_default();
         Ok(ArrayType::new(input_type.data_type(), input_type.shape().clone())
             .with_layout(input_type.layout().cloned())
+            .with_memory(input_type.memory())
             .with_sharding(carried_state.apply(sharding.clone().with_varying_manual_axes(varying_axes)?)?)?)
     }
 
@@ -1007,10 +1055,11 @@ impl ShardMapBoundary {
 
     /// Returns the global type of output `output_index` whose body produces `local_output_type`, which is the local
     /// shape scaled by the manual partition counts of the output sharding, under that sharding with the variation along
-    /// active manual axes dropped, re-expressed over [`Self::caller_mesh`]. Its data type and layout are preserved,
-    /// and its boundary type uses device memory. The layout must therefore still address the global shape, so a layout
-    /// that does not (e.g., byte strides under which the tiles of the global array would overlap) is rejected with
-    /// the [`TypeError`] of [`ArrayType::validate_layout`].
+    /// active manual axes dropped, re-expressed over [`Self::caller_mesh`]. Its data type, layout, and memory kind are
+    /// preserved, so that a body that places its output in another memory (e.g., pinned host memory) returns the global
+    /// output in that memory, as JAX's `shard_map` keeps the memory kind of the output of its body. The layout must
+    /// therefore still address the global shape, so a layout that does not (e.g., byte strides under which the tiles
+    /// of the global array would overlap) is rejected with the [`TypeError`] of [`ArrayType::validate_layout`].
     ///
     /// With manual variation checking enabled, the body output must vary along every active manual axis that the output
     /// sharding tiles and, when [`Self::checks_output_replication`] is enabled, along no other active manual axis. Its
@@ -1106,6 +1155,7 @@ impl ShardMapBoundary {
             Shape::new(global_shape.into_iter().map(Dimension::Static).collect()),
         )
         .with_layout(local_output_type.layout().cloned())
+        .with_memory(local_output_type.memory())
         .with_sharding(
             carried_state
                 .apply(output_sharding.clone().with_varying_manual_axes(surviving_varying_axes)?)?
@@ -2027,6 +2077,114 @@ impl ShardMapOperation {
         &self.output_forwarding
     }
 
+    /// Encodes this [`ShardMapOperation`] into its [`SerializedShardMapOperation`] wire representation using `encoder`.
+    /// With a portable encoder, a boundary that [`Self::decode`] would not rebuild as it is (e.g., one whose shardings
+    /// a transform rule derived without normalizing them) is rejected with [`SerializationError::Unsupported`].
+    pub fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedShardMapOperation, SerializationError> {
+        let boundary = &self.boundary;
+        for mesh in std::iter::once(&boundary.mesh).chain(&boundary.caller_mesh) {
+            for axis in mesh.axes() {
+                encoder.validate_string(axis.name())?;
+            }
+            encoder.reserve_records(mesh.axes().len())?;
+        }
+
+        encoder.reserve_records(boundary.input_shardings.len())?;
+        encoder.reserve_records(boundary.output_shardings.len())?;
+        for sharding in boundary.input_shardings.iter().chain(&boundary.output_shardings) {
+            encoder.validate_sharding(sharding)?;
+        }
+
+        encoder.reserve_records(boundary.manual_axes.len())?;
+        for axis_name in &boundary.manual_axes {
+            encoder.validate_string(axis_name)?;
+        }
+
+        encoder.reserve_records(self.input_types.len())?;
+        encoder.reserve_records(self.output_types.len())?;
+        encoder.reserve_records(self.output_forwarding.len())?;
+        if encoder.is_portable() {
+            let rebuilt = ShardMapBoundary::from_serialized_parts(
+                boundary.mesh.clone(),
+                boundary.caller_mesh.clone(),
+                boundary.input_shardings.clone(),
+                boundary.output_shardings.clone(),
+                boundary.manual_axes.clone(),
+                boundary.manual_variation_checks,
+            );
+            if rebuilt.ok().as_ref() != Some(boundary) {
+                return Err(SerializationError::unsupported(format!(
+                    "`{SHARD_MAP_OPERATION_NAME}` boundary that validation does not preserve",
+                )));
+            }
+        }
+
+        Ok(SerializedShardMapOperation {
+            mesh: boundary.mesh.clone(),
+            caller_mesh: boundary.caller_mesh.clone(),
+            input_shardings: boundary.input_shardings.clone(),
+            output_shardings: boundary.output_shardings.clone(),
+            manual_axes: boundary.manual_axes.clone(),
+            checks_manual_variation: boundary.checks_manual_variation(),
+            checks_output_replication: boundary.checks_output_replication(),
+            input_types: self.input_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<_, _>>()?,
+            output_types: self.output_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<_, _>>()?,
+            output_forwarding: self.output_forwarding.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`ShardMapOperation`] from its [`SerializedShardMapOperation`] wire representation
+    /// using `decoder`. The boundary is validated as [`ShardMapBoundary::new`] validates it, with the stored manual
+    /// axes as its exact active manual axes, and the body is validated against it by the type inference that binds the
+    /// decoded operation to its region.
+    pub fn decode(
+        wire: SerializedShardMapOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        for mesh in std::iter::once(&wire.mesh).chain(&wire.caller_mesh) {
+            decoder.reserve_records(mesh.axes().len())?;
+        }
+
+        decoder.reserve_records(wire.input_shardings.len())?;
+        decoder.reserve_records(wire.output_shardings.len())?;
+        for sharding in wire.input_shardings.iter().chain(&wire.output_shardings) {
+            decoder.reserve_records(sharding.record_count())?;
+        }
+
+        decoder.reserve_records(wire.manual_axes.len())?;
+        decoder.reserve_records(wire.input_types.len())?;
+        decoder.reserve_records(wire.output_types.len())?;
+        decoder.reserve_records(wire.output_forwarding.len())?;
+        let boundary = ShardMapBoundary::from_serialized_parts(
+            wire.mesh,
+            wire.caller_mesh,
+            wire.input_shardings,
+            wire.output_shardings,
+            wire.manual_axes,
+            ManualVariationChecks {
+                manual_variation: wire.checks_manual_variation,
+                output_replication: wire.checks_output_replication,
+            },
+        )
+        .map_err(ProgramError::from)?;
+        let input_types = wire
+            .input_types
+            .into_iter()
+            .map(|r#type| ArrayIrType::decode(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_types = wire
+            .output_types
+            .into_iter()
+            .map(|r#type| ArrayIrType::decode(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_boundary(boundary, input_types, output_types)
+            .with_output_forwarding(wire.output_forwarding)
+            .map_err(ProgramError::from)?)
+    }
+
     /// Validates the effects of a `shard_map` body, rejecting a body with the [`EffectClass::OrderedIo`] effect,
     /// because `OrderedIo` promises one order across all devices, which independent per-device execution of the body
     /// cannot provide. [`EffectClass::DeviceOrderedIo`] orders effects on each device separately and is supported, like
@@ -2221,7 +2379,7 @@ impl ShardMapOperation {
                     || operation.projected_payload::<DimensionFromScalarOperation>().is_some()
             })
         {
-            return context.fold_or_residualize(self.clone(), vec![body.to_program()], inputs);
+            return context.fold_or_residualize(self.clone(), vec![body.to_program()], inputs, None);
         }
 
         // Feed the residual side directly from the known boundary inputs and known boundary outputs that residual edges
@@ -2257,7 +2415,7 @@ impl ShardMapOperation {
             .collect::<Result<Vec<_>, _>>()
         {
             Err(ShardMapError::DynamicResidualNotSupported { .. }) => {
-                return context.fold_or_residualize(self.clone(), vec![body.to_program()], inputs);
+                return context.fold_or_residualize(self.clone(), vec![body.to_program()], inputs, None);
             }
             residual_edges => residual_edges?,
         };
@@ -2844,9 +3002,8 @@ impl ShardMapOperation {
         let fused_body = Arc::unwrap_or_clone(fused_body).with_outputs(&output_indices)?;
         let simplified_body = fused_body.clone().into_simplified()?;
 
-        // A no-op cleanup keeps the staged order and existing transform caches instead of adopting the instruction
-        // order that simplification derives from the outputs. Removing instructions remains necessary even when every
-        // output is live.
+        // A cleanup that removes nothing keeps the staged body, with its atom numbering and its existing transform
+        // caches. Removing instructions remains necessary even when every output is live.
         let instruction_count = fused_body.regions().iter().map(|region| region.instructions().len()).sum::<usize>();
         let fused_body = if simplified_body.regions().iter().map(|region| region.instructions().len()).sum::<usize>()
             < instruction_count
@@ -3479,7 +3636,7 @@ where
         // then the body are validated first, so that an invalid application or a malformed body is reported as such
         // rather than forwarded, split, or residualized silently, and before the known side executes anything.
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        self.infer_output_types(&input_types, &driver.region_interfaces())?;
+        let output_types = self.infer_output_types(&input_types, &driver.region_interfaces())?;
         let body_program = driver.region(0)?;
         self.validate_body(body_program)?;
 
@@ -3487,7 +3644,7 @@ where
         // keep the default fold or residualize behavior and therefore the original boundary.
         if inputs.iter().all(PartialEvaluationValue::is_known) || inputs.iter().all(PartialEvaluationValue::is_unknown)
         {
-            return context.fold_or_residualize(self.clone(), driver.region_programs(), inputs);
+            return context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, Some(&output_types));
         }
 
         // Split the local body through the shared online boundary machinery. The body's inputs are aligned by index
@@ -3500,8 +3657,22 @@ where
             || body_program.output_types().iter().any(Type::is_reference)
             || body_program.contains_reference_accesses_in_closure()
         {
-            return context.fold_or_residualize(self.clone(), vec![body_program.to_program()], inputs);
+            return context.fold_or_residualize(
+                self.clone(),
+                vec![body_program.to_program()],
+                inputs,
+                Some(&output_types),
+            );
         }
+
+        let preserve_output_types = inputs.iter().any(|input| input.declared_type().is_some());
+        let declare_outputs = |outputs| {
+            if preserve_output_types {
+                PartialEvaluationValue::with_declared_output_types(outputs, &output_types)
+            } else {
+                Ok(outputs)
+            }
+        };
 
         // Outputs that merely forward a known input are that input itself. When the output sharding equals the input
         // sharding and the input already has the declared output type, the global output is the global input, so it
@@ -3519,7 +3690,7 @@ where
             })
             .collect::<Vec<_>>();
         if forwarded_inputs.iter().all(Option::is_none) {
-            return self.partially_evaluate_split(context, driver, body_program, inputs);
+            return self.partially_evaluate_split(context, driver, body_program, inputs).and_then(declare_outputs);
         }
         let kept_outputs =
             (0..self.output_types.len()).filter(|&index| forwarded_inputs[index].is_none()).collect::<Vec<_>>();
@@ -3549,13 +3720,15 @@ where
             operation.partially_evaluate_split(context, driver, body.entry_region_ref(), inputs)?
         };
         let mut outputs = outputs.into_iter();
-        Ok(forwarded_inputs
-            .into_iter()
-            .map(|forwarded| match forwarded {
-                Some(input_index) => inputs[input_index].clone(),
-                None => outputs.next().unwrap(),
-            })
-            .collect())
+        declare_outputs(
+            forwarded_inputs
+                .into_iter()
+                .map(|forwarded| match forwarded {
+                    Some(input_index) => inputs[input_index].clone(),
+                    None => outputs.next().unwrap(),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -4894,6 +5067,50 @@ where
     }
 }
 
+/// Wire representation of a [`ShardMapOperation`]. [`ShardMapOperation`] uses [`SerializedShardMapOperation`]
+/// instead of deriving [`Serialize`] and [`Deserialize`] directly because its global types may contain symbolic
+/// [`DimensionVariable`]s that resolve through the shared [`SerializationEncoder`] and [`SerializationDecoder`]
+/// identity table, and because its [`ShardMapBoundary`] is validated again when it is decoded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedShardMapOperation {
+    /// Mesh of the boundary.
+    mesh: LogicalMesh,
+
+    /// Mesh of the caller of the boundary, when its axis types differ from those of `mesh`.
+    caller_mesh: Option<LogicalMesh>,
+
+    /// Shardings of the global inputs.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_shardings: Vec<Sharding>,
+
+    /// Shardings of the global outputs.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_shardings: Vec<Sharding>,
+
+    /// Names of the axes that the boundary makes manual, in mesh order.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    manual_axes: Vec<String>,
+
+    /// Whether the boundary checks the manual variation of its body.
+    checks_manual_variation: bool,
+
+    /// Whether the boundary checks the replication of its outputs.
+    checks_output_replication: bool,
+
+    /// Serialized global input types.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_types: Vec<SerializedArrayIrType>,
+
+    /// Serialized global output types.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_types: Vec<SerializedArrayIrType>,
+
+    /// Input that each global output forwards, if any.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_forwarding: Vec<Option<usize>>,
+}
+
 /// Configuration of the `shard_map` function of [`ShardMap`] and of [`shard_map()`](fn@shard_map). By default, every
 /// mesh axis of type [`Manual`](MeshAxisType::Manual) that no enclosing manual region already made manual is active.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5229,7 +5446,8 @@ impl<C> ShardMap for C
 where
     C: Context<Type = ArrayIrType, Operation: From<ShardMapOperation> + OperationPayloadProjection>
         + NamedAxes
-        + MeshContext,
+        + MeshContext
+        + CapturePlacementContext,
     C::Value: ValueProjection<ArrayType, Projected: Parameter>,
     ProjectedValue<ArrayType, DomainTracer<C>>: ParallelVary,
     TracingContext<C::Constant, C::Operation>:
@@ -6679,10 +6897,14 @@ where
         // An instruction communicates across the emulated devices when its computation regions, or their computation
         // descendants, contain a collective over an emulated axis. Dormant rule regions (e.g., the custom forward mode
         // rule of a composite) are not considered, because interpretation never executes them, so a collective that
-        // only such a rule uses requires no lockstep. Any other instruction runs on every device independently, so its
-        // operation is bound once per device, in device order, with the inputs of that device and the regions of the
-        // instruction. No `shard_map` makes an emulated axis manual again, because the body validation of every
-        // enclosing map rejects that nesting.
+        // only such a rule uses requires no lockstep. An instruction also runs in lockstep when one of its inputs
+        // varies along an emulated axis along which the computation region input that receives it does not (e.g., a
+        // `call` of a function whose declared input types do not vary, which the type rule of a call accepts), because
+        // its outputs then vary along that axis as well, which only a rule over all devices can add (a value of one
+        // device cannot gain variation, refer to `ParallelVary`), and because the region entry of an eager rule rejects
+        // such an input. Any other instruction runs on every device independently, so its operation is bound once per
+        // device, in device order, with the inputs of that device and the regions of the instruction. No `shard_map`
+        // makes an emulated axis manual again, because the body validation of every enclosing map rejects that nesting.
         let uses_emulated_axes = regions
             .iter()
             .enumerate()
@@ -6690,7 +6912,31 @@ where
             .flat_map(|(_, region)| region.computation_regions())
             .flat_map(|region| region.instructions())
             .any(|nested| nested.operation().axes().names().iter().any(|name| self.domain.grid().axis(name).is_some()));
-        if !uses_emulated_axes {
+        let varying_axes = |r#type: &ArrayIrType| match r#type {
+            ArrayIrType::Array(r#type) => r#type.sharding().map(Sharding::varying_manual_axes).cloned(),
+            _ => None,
+        };
+        let varies_beyond_regions = regions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| operation.region_role(*index) == Some(RegionRole::Computation))
+            .any(|(region_index, region)| {
+                region.interface().input_types().iter().enumerate().any(|(position, declared)| {
+                    let InputRegionProvenance::Input { index } =
+                        operation.input_region_provenance(region_index, position)
+                    else {
+                        return false;
+                    };
+                    let declared = varying_axes(declared).unwrap_or_default();
+                    inputs.get(index).and_then(|values| values.first()).is_some_and(|value| {
+                        varying_axes(&value.r#type())
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|axis| !declared.contains(axis) && self.domain.grid().axis(axis).is_some())
+                    })
+                })
+            });
+        if !uses_emulated_axes && !varies_beyond_regions {
             let device_count = self.domain.grid().device_count();
             let mut outputs = vec![Vec::with_capacity(device_count); instruction.outputs().len()];
             for device in 0..device_count {
@@ -6706,10 +6952,11 @@ where
             return Ok(outputs);
         }
 
-        // The regions of the instruction communicate across the emulated devices, so they must run in lockstep, which
-        // only the rule of the operation over all devices can do, because only the operation knows how it uses its
-        // regions (e.g., how many times it runs them, and what it computes from its inputs before and from their
-        // outputs after). A nested `shard_map` extends the device set by its own active manual axes.
+        // The regions of the instruction communicate across the emulated devices, or receive inputs that vary beyond
+        // them, so they must run in lockstep, which only the rule of the operation over all devices can do, because
+        // only the operation knows how it uses its regions (e.g., how many times it runs them, and what it computes
+        // from its inputs before and from their outputs after). A nested `shard_map` extends the device set by its
+        // own active manual axes.
         operation
             .validate_region_interfaces(&regions.iter().map(|region| region.interface().clone()).collect::<Vec<_>>())?;
         if let Some(outputs) = operation.interpret_in_lockstep(&self.domain, &driver, &lockstep_inputs()?) {
@@ -7454,7 +7701,8 @@ fn bind_shard_map<C, F, Input, Output>(
 where
     C: Context<Type = ArrayIrType, Operation: From<ShardMapOperation> + OperationPayloadProjection>
         + NamedAxes
-        + MeshContext,
+        + MeshContext
+        + CapturePlacementContext,
     C::Value: ValueProjection<ArrayType, Projected: Parameter>,
     Input: Parameterized<<C::Value as ValueProjection<ArrayType>>::Projected>,
     Input::Family: ParameterizedFamily<ProjectedValue<ArrayType, DomainTracer<C>>>,
@@ -7717,7 +7965,9 @@ where
                 .collect::<Result<Vec<_>, ProgramError>>()
         },
         local_input_types.iter().cloned().map(ArrayIrType::Array).collect::<Vec<_>>(),
-        TracingScope::new(outer_named_axes, Some(mesh.clone())).with_manual_axes(manual_axes),
+        TracingScope::new(outer_named_axes, Some(mesh.clone()))
+            .with_manual_axes(manual_axes)
+            .with_capture_placement(context.capture_placement()),
     )?;
     let boundary = rebuilt_boundary.into_inner().unwrap_or(boundary);
     let body = body.into_simplified()?;
@@ -9046,6 +9296,37 @@ mod tests {
     }
 
     #[test]
+    fn test_shard_map_boundary_from_serialized_parts() {
+        // The stored parts of a boundary rebuild it together with its caller mesh and its checking policy.
+        let boundary = replicated_scalar_boundary().with_explicit_caller_axes().with_check_output_replication(false);
+        let rebuild = |caller_mesh: Option<LogicalMesh>, manual_axes: Vec<String>| {
+            ShardMapBoundary::from_serialized_parts(
+                boundary.mesh.clone(),
+                caller_mesh,
+                boundary.input_shardings.clone(),
+                boundary.output_shardings.clone(),
+                manual_axes,
+                boundary.manual_variation_checks,
+            )
+        };
+        assert_eq!(rebuild(boundary.caller_mesh.clone(), vec!["x".to_string()]), Ok(boundary.clone()));
+
+        // The manual axes are used as they are, so an empty list leaves the boundary without active manual axes.
+        assert_eq!(rebuild(None, Vec::new()).unwrap().manual_axes(), &[] as &[String]);
+
+        // A caller mesh with another topology and an unknown manual axis are rejected.
+        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap();
+        assert_eq!(
+            rebuild(Some(other_mesh.clone()), vec!["x".to_string()]),
+            Err(ShardMapError::Sharding(ShardingError::MeshMismatch { expected: manual_mesh(), actual: other_mesh })),
+        );
+        assert_eq!(
+            rebuild(None, vec!["z".to_string()]),
+            Err(ShardMapError::Sharding(ShardingError::UnknownMeshAxisName { name: "z".to_string() })),
+        );
+    }
+
+    #[test]
     fn test_shard_map_boundary_with_check_output_replication() {
         let boundary = ShardMapBoundary::new(manual_mesh(), Vec::new(), Vec::new(), Vec::new()).unwrap();
         let trusted = boundary.clone().with_check_output_replication(false);
@@ -9110,6 +9391,16 @@ mod tests {
     }
 
     #[test]
+    fn test_shard_map_boundary_with_explicit_caller_axes() {
+        // Only the active manual axes are typed as explicit, so the free manual axis `y` keeps its type.
+        let mesh = manual_mesh_2x2();
+        let boundary = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), vec!["x".to_string()]).unwrap();
+        let caller_mesh = mesh.with_axis_types(["x"], MeshAxisType::Explicit).unwrap();
+        assert_eq!(boundary.clone().with_explicit_caller_axes().caller_mesh(), &caller_mesh);
+        assert_eq!(boundary.clone().with_explicit_caller_axes(), boundary.with_caller_mesh(Some(caller_mesh)));
+    }
+
+    #[test]
     fn test_shard_map_boundary_input_shardings() {
         // The input shardings keep their input order.
         let mesh = manual_mesh();
@@ -9164,8 +9455,8 @@ mod tests {
 
     #[test]
     fn test_shard_map_boundary_global_input_type() {
-        // The boundary type keeps the data type, shape, layout, and manual variation of the caller's type, takes the
-        // placement of the input sharding, and drops the memory kind.
+        // The boundary type keeps the data type, shape, layout, memory kind, and manual variation of the caller's type,
+        // and takes the placement of the input sharding.
         let mesh = manual_mesh_2x2();
         let boundary = ShardMapBoundary::new(
             mesh.clone(),
@@ -9184,6 +9475,7 @@ mod tests {
             boundary.global_input_type(0, &input_type),
             Ok(f32_type(&[8], None)
                 .with_layout(layout)
+                .with_memory(Memory::Host { pinned: true })
                 .with_sharding(
                     Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])])
                         .unwrap()
@@ -9661,7 +9953,7 @@ mod tests {
     #[test]
     fn test_shard_map_boundary_global_output_type() {
         // Variation along the active manual axes is consumed by the output sharding, while variation along outer
-        // manual axes survives on the global output.
+        // manual axes survives on the global output, as do the layout and the memory kind of the local output.
         let mesh = manual_mesh_2x2();
         let boundary = ShardMapBoundary::new(
             mesh.clone(),
@@ -9680,6 +9972,7 @@ mod tests {
             boundary.global_output_type(0, &local_output_type),
             Ok(f32_type(&[8], None)
                 .with_layout(layout)
+                .with_memory(Memory::Host { pinned: true })
                 .with_sharding(
                     Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])])
                         .unwrap()
@@ -10577,6 +10870,98 @@ mod tests {
         // Checked construction derives the forwarding from the body's reference analysis, so the value output forwards
         // nothing and the reference output forwards the reference input that the body returns.
         assert_eq!(forwarding_reference_shard_map().0.output_forwarding(), &[None, Some(0)]);
+    }
+
+    #[test]
+    fn test_shard_map_operation_encode() {
+        // The boundary is stored as it is and the global types go through the identity table of the encoder.
+        let (operation, _) = forwarding_reference_shard_map();
+        let sharded = sharded_along_x();
+        let global_type = f32_type(&[4], None).with_sharding(sharded.clone()).unwrap();
+        let mut encoder = SerializationEncoder::new();
+        let array_type = ArrayIrType::Array(global_type.clone()).encode(&mut encoder).unwrap();
+        let reference_type = ArrayIrType::Reference(ReferenceType::new(global_type)).encode(&mut encoder).unwrap();
+        assert_eq!(
+            operation.encode(&mut encoder),
+            Ok(SerializedShardMapOperation {
+                mesh: manual_mesh(),
+                caller_mesh: None,
+                input_shardings: vec![sharded.clone(); 2],
+                output_shardings: vec![sharded; 2],
+                manual_axes: vec!["x".to_string()],
+                checks_manual_variation: true,
+                checks_output_replication: true,
+                input_types: vec![reference_type.clone(), array_type.clone()],
+                output_types: vec![array_type, reference_type],
+                output_forwarding: vec![None, Some(0)],
+            }),
+        );
+
+        // A boundary that validation would not rebuild as it is (here, one whose input sharding kept the manual
+        // variation that normalization strips) has no transport encoding, while a semantic key still encodes it.
+        let mesh = manual_mesh_2x2();
+        let varying = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])
+            .unwrap()
+            .with_varying_manual_axes(["x"])
+            .unwrap();
+        let derived = ShardMapOperation::from_boundary(
+            ShardMapBoundary::from_validated_shardings(mesh, vec![varying], Vec::new(), vec!["y".to_string()]),
+            [f32_type(&[4], None)],
+            Vec::<ArrayType>::new(),
+        );
+        assert_eq!(
+            derived.encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported("`shard_map` boundary that validation does not preserve")),
+        );
+        assert!(derived.encode(&mut SerializationEncoder::for_semantic_key()).is_ok());
+    }
+
+    #[test]
+    fn test_shard_map_operation_decode() {
+        let (operation, _) = forwarding_reference_shard_map();
+        let wire = operation.encode(&mut SerializationEncoder::new()).unwrap();
+        let decoder = SerializationDecoder::new(Vec::new());
+        assert_eq!(ShardMapOperation::decode(wire.clone(), &decoder), Ok(operation));
+
+        // A boundary without active manual axes, which batching derives, decodes as it was encoded.
+        let inactive = ShardMapOperation::from_boundary(
+            ShardMapBoundary::from_validated_shardings(manual_mesh(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::<ArrayType>::new(),
+            Vec::<ArrayType>::new(),
+        );
+        let inactive_wire = inactive.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(ShardMapOperation::decode(inactive_wire, &decoder), Ok(inactive));
+
+        // Decoding validates the output forwarding and the boundary that the record declares.
+        assert_eq!(
+            ShardMapOperation::decode(
+                SerializedShardMapOperation { output_forwarding: vec![None], ..wire.clone() },
+                &decoder,
+            ),
+            Err(SerializationError::Program(ProgramError::from(ShardMapError::OutputForwardingCountMismatch {
+                expected: 2,
+                actual: 1,
+            }))),
+        );
+        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap();
+        assert_eq!(
+            ShardMapOperation::decode(
+                SerializedShardMapOperation { caller_mesh: Some(other_mesh.clone()), ..wire.clone() },
+                &decoder,
+            ),
+            Err(SerializationError::Program(ProgramError::from(ShardMapError::Sharding(
+                ShardingError::MeshMismatch { expected: manual_mesh(), actual: other_mesh },
+            )))),
+        );
+        assert_eq!(
+            ShardMapOperation::decode(
+                SerializedShardMapOperation { manual_axes: vec!["z".to_string()], ..wire },
+                &decoder,
+            ),
+            Err(SerializationError::Program(ProgramError::from(ShardMapError::Sharding(
+                ShardingError::UnknownMeshAxisName { name: "z".to_string() },
+            )))),
+        );
     }
 
     #[test]
@@ -16950,9 +17335,9 @@ mod tests {
                     body={{
                         lambda %0:{local}, %1:{local} .
                         let %2:{local} = sin %0
-                            %3:{local} = mul %2 %1
-                            %4:{local} = cos %0
-                        in (%3, %4, %2)
+                            %3:{local} = cos %0
+                            %4:{local} = mul %2 %1
+                        in (%4, %3, %2)
                     }},
                 ]
                 in (%2, %3, %1, %4)"},
@@ -19133,10 +19518,10 @@ mod tests {
                 ] %1 %2 [
                     body={{
                         lambda %0:f32[], %1:f32[3, 1][sharding={batched_varying}] .
-                        let %2:i64[] = convert_element_type [data_type=i64] %0
-                            %3:dimension<n ∈ [0, 5)> = dimension_from_scalar [bounds=[0, 5)] %2
-                            %4:dimension<3> = constant [value=3]
-                            %5:f32[3, n][sharding={batched_varying}] = broadcast [output_axes=[0, 1]] %1 %4 %3
+                        let %2:dimension<3> = constant [value=3]
+                            %3:i64[] = convert_element_type [data_type=i64] %0
+                            %4:dimension<n ∈ [0, 5)> = dimension_from_scalar [bounds=[0, 5)] %3
+                            %5:f32[3, n][sharding={batched_varying}] = broadcast [output_axes=[0, 1]] %1 %2 %4
                             %6:f32[3, 2][sharding={batched_varying}] = cast [
                                 type=f32[3, 2][sharding={batched_varying}],
                                 inputs=[f32[3, n][sharding={batched_varying}]],
@@ -19311,15 +19696,15 @@ mod tests {
                     body={
                         lambda %0:ref<f32[2][sharding={mesh<['x'=2:manual]>, [{}]}]>, \
                             %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] .
-                        let %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}] = reference_read %0
-                            %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
-                                parallel_vary [axis_name=\"x\"] %2
-                            %4:dimension<3> = constant [value=3]
+                        let %2:dimension<3> = constant [value=3]
+                            %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}] = reference_read %0
+                            %4:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
+                                parallel_vary [axis_name=\"x\"] %3
                             %5:dimension<2> = constant [value=2]
                             %6:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = broadcast [
                                 output_axes=[1],
                                 output_sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}},
-                            ] %3 %4 %5
+                            ] %4 %2 %5
                             %7:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = add %6 %1
                         in (%7)
                     },
@@ -20225,13 +20610,13 @@ mod tests {
                                 shape=[2, 2, 2],
                                 output_sharding={xy_cube},
                             ] %3
-                            %5:u64[][sharding={y_scalar}] = \
-                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                            %6:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %5
-                            %7:u64[][sharding={xy_scalar}] = zero [
+                            %5:u64[][sharding={xy_scalar}] = zero [
                                 type=u64[][sharding={xy_scalar}],
                             ]
-                            %8:f32[1, 2, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 2, 2]] %4 %6 %7 %7
+                            %6:u64[][sharding={y_scalar}] = \
+                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                            %7:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %6
+                            %8:f32[1, 2, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 2, 2]] %4 %7 %5 %5
                             %9:f32[2, 2][sharding={xy_varying}] = reshape [
                                 shape=[2, 2],
                                 output_sharding={xy_varying},
@@ -20323,12 +20708,12 @@ mod tests {
                                 shape=[2, 2, 4],
                                 output_sharding={y_cube},
                             ] %3
-                            %5:u64[][sharding={y_scalar}] = \
-                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                            %6:u64[][sharding={y_scalar}] = zero [
+                            %5:u64[][sharding={y_scalar}] = zero [
                                 type=u64[][sharding={y_scalar}],
                             ]
-                            %7:f32[1, 2, 4][sharding={y_cube}] = dynamic_slice [sizes=[1, 2, 4]] %4 %5 %6 %6
+                            %6:u64[][sharding={y_scalar}] = \
+                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                            %7:f32[1, 2, 4][sharding={y_cube}] = dynamic_slice [sizes=[1, 2, 4]] %4 %6 %5 %5
                             %8:f32[2, 4][sharding={y_varying}] = reshape [
                                 shape=[2, 4],
                                 output_sharding={y_varying},
@@ -20459,13 +20844,13 @@ mod tests {
                                 shape=[2, 1, 2],
                                 output_sharding={xy_cube},
                             ] %4
-                            %6:u64[][sharding={y_scalar}] = \
-                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                            %7:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %6
-                            %8:u64[][sharding={xy_scalar}] = zero [
+                            %6:u64[][sharding={xy_scalar}] = zero [
                                 type=u64[][sharding={xy_scalar}],
                             ]
-                            %9:f32[1, 1, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 1, 2]] %5 %7 %8 %8
+                            %7:u64[][sharding={y_scalar}] = \
+                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                            %8:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %7
+                            %9:f32[1, 1, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 1, 2]] %5 %8 %6 %6
                             %10:f32[1, 2][sharding={xy_varying}] = reshape [
                                 shape=[1, 2],
                                 output_sharding={xy_varying},
@@ -20526,13 +20911,13 @@ mod tests {
             batched.to_string(),
             formatdoc! {"
                 lambda %0:dimension<2>, %1:f32[2][sharding={output_sharding}] .
-                let %2:f32[2][sharding={output_sharding}] = shard_map [
+                let %2:f32[2][sharding={output_sharding}]@Host[Pinned] = shard_map [
                     mesh=['x'=2:manual],
                     input_shardings=[{input_sharding}],
                     output_shardings=[{output_sharding}],
                     manual_axes=['x'],
                     global_input_types=[f32[2][sharding={input_sharding}]],
-                    global_output_types=[f32[2][sharding={output_sharding}]],
+                    global_output_types=[f32[2][sharding={output_sharding}]@Host[Pinned]],
                 ] %1 [
                     body={{
                         lambda %0:f32[2][sharding={input_sharding}] .
@@ -20546,13 +20931,13 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={split_sharding},
                             ] %4
-                            %6:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %7:{index}@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %6
-                            %8:{index}@Host[Pinned] = zero [
+                            %6:{index}@Host[Pinned] = zero [
                                 type={index}@Host[Pinned],
                             ]
+                            %7:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %8:{index}@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %7
                             %9:f32[1, 1][sharding={split_sharding}]@Host[Pinned] = \
-                                dynamic_slice [sizes=[1, 1]] %5 %7 %8
+                                dynamic_slice [sizes=[1, 1]] %5 %8 %6
                             %10:f32[1][sharding={varying}]@Host[Pinned] = \
                                 reshape [shape=[1], output_sharding={varying}] %9
                         in (%10)
@@ -20624,10 +21009,10 @@ mod tests {
                                 shape=[2, 1, 2],
                                 output_sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}, {}]},
                             ] %1
-                            %3:u64[] = axis_index [axis_name=\"y\"]
-                            %4:u64[] = zero [type=u64[]]
+                            %3:u64[] = zero [type=u64[]]
+                            %4:u64[] = axis_index [axis_name=\"y\"]
                             %5:f32[1, 1, 2][sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}, {}]}] = \
-                                dynamic_slice [sizes=[1, 1, 2]] %2 %3 %4 %4
+                                dynamic_slice [sizes=[1, 1, 2]] %2 %4 %3 %3
                             %6:f32[1, 2][sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}]}] = \
                                 reshape [shape=[1, 2], \
                                 output_sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}]}] %5
@@ -20744,11 +21129,11 @@ mod tests {
                                 shape=[2, 2],
                                 output_sharding={x_matrix},
                             ] %5
-                            %7:u64[][sharding={x_scalar}] = axis_index [axis_name=\"x\", mesh={mesh}]
-                            %8:u64[][sharding={x_scalar}] = zero [
+                            %7:u64[][sharding={x_scalar}] = zero [
                                 type=u64[][sharding={x_scalar}],
                             ]
-                            %9:f32[1, 2][sharding={x_matrix}] = dynamic_slice [sizes=[1, 2]] %6 %7 %8
+                            %8:u64[][sharding={x_scalar}] = axis_index [axis_name=\"x\", mesh={mesh}]
+                            %9:f32[1, 2][sharding={x_matrix}] = dynamic_slice [sizes=[1, 2]] %6 %8 %7
                             %10:f32[2][sharding={x_varying}] = reshape [
                                 shape=[2],
                                 output_sharding={x_varying},
@@ -20849,9 +21234,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -20951,9 +21336,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -21217,12 +21602,12 @@ mod tests {
                             ] %1 %0 [
                                 primal={{
                                     lambda %0:dimension<2>, %1:{local} .
-                                    let %2:f32[2][sharding={varying}] = parallel_vary [axis_name=\"x\"] %1
-                                        %3:{local} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %2
-                                        %4:{local} = one_like %1
-                                        %5:{local} = one_like %1
-                                        %6:{local} = add %4 %5
-                                        %7:{local} = div %3 %6
+                                    let %2:{local} = one_like %1
+                                        %3:{local} = one_like %1
+                                        %4:{local} = add %2 %3
+                                        %5:f32[2][sharding={varying}] = parallel_vary [axis_name=\"x\"] %1
+                                        %6:{local} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %5
+                                        %7:{local} = div %6 %4
                                     in (%7)
                                 }},
                             ]
@@ -21231,9 +21616,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -21366,11 +21751,11 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"y\", mesh={mesh}]
-                            %6:u64[][sharding={scalar}] = zero [
+                            %5:u64[][sharding={scalar}] = zero [
                                 type=u64[][sharding={scalar}],
                             ]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"y\", mesh={mesh}]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [
                                 shape=[1],
                                 output_sharding={varying},
@@ -22268,12 +22653,12 @@ mod tests {
                                     shape=[2, 1, 2],
                                     output_sharding={split_sharding},
                                 ] %2
-                                %4:{index} = axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                                %5:{offset} = parallel_vary [axis_name=\"x\"] %4
-                                %6:{offset} = zero [
+                                %4:{offset} = zero [
                                     type={offset},
                                 ]
-                                %7:{slice} = dynamic_slice [sizes=[1, 1, 2]] %3 %5 %6 %6
+                                %5:{index} = axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                                %6:{offset} = parallel_vary [axis_name=\"x\"] %5
+                                %7:{slice} = dynamic_slice [sizes=[1, 1, 2]] %3 %6 %4 %4
                                 %8:{block} = reshape [
                                     shape=[1, 2],
                                     output_sharding={block_sharding},
@@ -22384,9 +22769,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={split_sharding},
                             ] %3
-                            %5:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:{index} = zero [type={index}]
-                            %7:{slice} = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:{index} = zero [type={index}]
+                            %6:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:{slice} = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:{block} = reshape [shape=[1], output_sharding={block_sharding}] %7
                         in (%8)
                     }},
@@ -22481,9 +22866,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={split_sharding},
                             ] %2
-                            %4:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %5:{index} = zero [type={index}]
-                            %6:{slice} = dynamic_slice [sizes=[1, 1]] %3 %4 %5
+                            %4:{index} = zero [type={index}]
+                            %5:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %6:{slice} = dynamic_slice [sizes=[1, 1]] %3 %5 %4
                             %7:{block} = reshape [shape=[1], output_sharding={block_sharding}] %6
                         in (%7)
                     }},
@@ -22972,19 +23357,19 @@ mod tests {
                         body={{
                             lambda  .
                             let %0:u64[4] = iota [type=u64[4], dimension=0]
-                                %1:{placed} = broadcast [output_type={placed}, output_axes=[0]] %0
-                                %2:{varying} = parallel_vary [axis_name=\"x\"] %1
-                                %3:u64[2, 2][sharding={split_sharding}] = reshape [
+                                %1:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                                %2:{sum} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %1
+                                %3:{placed} = broadcast [output_type={placed}, output_axes=[0]] %0
+                                %4:{varying} = parallel_vary [axis_name=\"x\"] %3
+                                %5:u64[2, 2][sharding={split_sharding}] = reshape [
                                     shape=[2, 2],
                                     output_sharding={split_sharding},
-                                ] %2
-                                %4:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                                %5:{index} = zero [type={index}]
-                                %6:u64[1, 2][sharding={split_sharding}] = dynamic_slice [sizes=[1, 2]] %3 %4 %5
-                                %7:{block} = reshape [shape=[2], output_sharding={block_sharding}] %6
-                                %8:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                                %9:{sum} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %8
-                            in (%7, %9)
+                                ] %4
+                                %6:{index} = zero [type={index}]
+                                %7:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                                %8:u64[1, 2][sharding={split_sharding}] = dynamic_slice [sizes=[1, 2]] %5 %7 %6
+                                %9:{block} = reshape [shape=[2], output_sharding={block_sharding}] %8
+                            in (%9, %2)
                         }},
                     ]
                 in (%2)"
@@ -23222,18 +23607,18 @@ mod tests {
                     ] %0 [
                         body={
                             lambda %0:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] .
-                            let %1:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
+                            let %1:dimension<3> = constant [value=3]
+                                %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
                                 reduce [kind=sum, axes=[0]] %0
-                                %2:dimension<3> = constant [value=3]
                                 %3:dimension<2> = constant [value=2]
                                 %4:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     broadcast [
                                     output_axes=[1],
                                     output_sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}},
-                                ] %1 %2 %3
+                                ] %2 %1 %3
                                 %5:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     mul %4 %0
-                            in (%5, %1)
+                            in (%5, %2)
                         },
                     ]
                     %4:f32[3][sharding={mesh<['x'=2:manual]>, [{}]}] = reduce [kind=sum, axes=[1]] %2
@@ -23256,19 +23641,19 @@ mod tests {
                             lambda %0:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}], \
                                 %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}], \
                                 %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] .
-                            let %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %2 %0
-                                %4:dimension<3> = constant [value=3]
+                            let %3:dimension<3> = constant [value=3]
+                                %4:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %2 %0
                                 %5:dimension<2> = constant [value=2]
                                 %6:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     broadcast [
                                     output_axes=[1],
                                     output_sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}},
-                                ] %0 %4 %5
+                                ] %0 %3 %5
                                 %7:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     mul %1 %6
                                 %8:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
                                     reduce [kind=sum, axes=[0]] %7
-                                %9:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = add %3 %8
+                                %9:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = add %4 %8
                             in (%9)
                         },
                     ]
@@ -23823,10 +24208,10 @@ mod tests {
                     body={{
                         lambda %0:f32[], %1:f32[], %2:f32[] .
                         let %3:f32[] = sin %0
-                            %4:f32[] = cos %1
-                            %5:f32[] = cos %0
-                            %6:f32[] = mul %5 %2
-                        in (%3, %4, %6)
+                            %4:f32[] = cos %0
+                            %5:f32[] = mul %4 %2
+                            %6:f32[] = cos %1
+                        in (%3, %6, %5)
                     }},
                 ]
                     %6:f32[] = zero [type=f32[]]
@@ -23875,10 +24260,10 @@ mod tests {
                     body={{
                         lambda %0:{flag}, %1:{scalar}, %2:{scalar}, %3:{scalar} .
                         let %4:{scalar} = sin %1
-                            %5:{scalar} = cos %2
-                            %6:{scalar} = cos %1
-                            %7:{scalar} = mul %6 %3
-                        in (%0, %4, %5, %1, %7, %3)
+                            %5:{scalar} = cos %1
+                            %6:{scalar} = mul %5 %3
+                            %7:{scalar} = cos %2
+                        in (%0, %4, %7, %1, %6, %3)
                     }},
                 ]
                     %10:{scalar} = zero [type={scalar}]
@@ -23993,9 +24378,9 @@ mod tests {
                     body={{
                         lambda %0:{local}, %1:{local} .
                         let %2:{local} = sin %0
-                            %3:{local} = mul %2 %1
-                            %4:{local} = cos %0
-                        in (%3, %4, %2)
+                            %3:{local} = cos %0
+                            %4:{local} = mul %2 %1
+                        in (%4, %3, %2)
                     }},
                 ]
                 in (%2, %3, %1, %4)"},
@@ -24041,15 +24426,15 @@ mod tests {
                     body={{
                         lambda %0:{local}, %1:{local}, %2:{local}, %3:{local} .
                         let %4:{local} = sin %0
-                            %5:{local} = mul %4 %1
+                            %5:{local} = cos %0
                             %6:{local} = cos %0
-                            %7:{local} = mul %6 %2
-                            %8:{local} = mul %1 %7
-                            %9:{local} = mul %4 %3
-                            %10:{local} = add %8 %9
-                            %11:{local} = cos %0
-                            %12:{local} = sin %0
-                        in (%5, %10, %11, %12, %6, %4, %7)
+                            %7:{local} = sin %0
+                            %8:{local} = mul %6 %2
+                            %9:{local} = mul %4 %1
+                            %10:{local} = mul %1 %8
+                            %11:{local} = mul %4 %3
+                            %12:{local} = add %10 %11
+                        in (%9, %12, %5, %7, %6, %4, %8)
                     }},
                 ]
                 in (%4, %5, %6, %7, %2, %8, %1, %9, %10, %3)"},
@@ -24073,22 +24458,22 @@ mod tests {
                         lambda %0:{local}, %1:{local}, %2:{local}, %3:{local}, %4:{local}, %5:{local}, %6:{local}, \
                             %7:{local}, %8:{local}, %9:{local}, %10:{local}, %11:{local} .
                         let %12:{local} = mul %4 %0
-                            %13:{local} = mul %8 %12
-                            %14:{local} = mul %9 %1
-                            %15:{local} = add %13 %14
-                            %16:{local} = mul %10 %1
-                            %17:{local} = mul %5 %0
-                            %18:{local} = neg %17
-                            %19:{local} = mul %6 %18
-                            %20:{local} = mul %7 %2
-                            %21:{local} = add %19 %20
-                            %22:{local} = mul %8 %21
-                            %23:{local} = add %16 %22
+                            %13:{local} = mul %5 %0
+                            %14:{local} = neg %13
+                            %15:{local} = mul %6 %14
+                            %16:{local} = mul %7 %2
+                            %17:{local} = add %15 %16
+                            %18:{local} = mul %8 %12
+                            %19:{local} = mul %9 %1
+                            %20:{local} = add %18 %19
+                            %21:{local} = mul %10 %1
+                            %22:{local} = mul %8 %17
+                            %23:{local} = add %21 %22
                             %24:{local} = mul %11 %12
                             %25:{local} = mul %9 %3
                             %26:{local} = add %24 %25
                             %27:{local} = add %23 %26
-                        in (%15, %27)
+                        in (%20, %27)
                     }},
                 ]
                 in (%12, %13)"},
@@ -24143,10 +24528,10 @@ mod tests {
                         lambda %0:{promoted} .
                         let %1:{scalar} = reshape [shape=[]] %0
                             %2:{scalar} = sin %1
-                            %3:{promoted} = reshape [shape=[1]] %2
-                            %4:{scalar} = cos %1
-                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %4
-                        in (%3, %5)
+                            %3:{scalar} = cos %1
+                            %4:{promoted} = reshape [shape=[1]] %2
+                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %3
+                        in (%4, %5)
                     }},
                 ]
                 in (%1, %2)"},
@@ -24196,19 +24581,19 @@ mod tests {
                     body={{
                         lambda %0:{promoted}, %1:{promoted} .
                         let %2:{scalar} = reshape [shape=[]] %0
-                            %3:{scalar} = sin %2
-                            %4:{promoted} = reshape [shape=[1]] %3
+                            %3:{scalar} = reshape [shape=[]] %1
+                            %4:{scalar} = sin %2
                             %5:{scalar} = cos %2
-                            %6:{scalar} = reshape [shape=[]] %1
-                            %7:{scalar} = mul %5 %6
-                            %8:{promoted} = reshape [shape=[1]] %7
-                            %9:{scalar} = cos %2
-                            %10:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %9
-                            %11:{scalar} = sin %2
-                            %12:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %11
-                            %13:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %6
-                            %14:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %5
-                        in (%4, %8, %10, %12, %13, %14)
+                            %6:{scalar} = cos %2
+                            %7:{scalar} = sin %2
+                            %8:{scalar} = mul %6 %3
+                            %9:{promoted} = reshape [shape=[1]] %4
+                            %10:{promoted} = reshape [shape=[1]] %8
+                            %11:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %5
+                            %12:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %7
+                            %13:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %3
+                            %14:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %6
+                        in (%9, %10, %11, %12, %13, %14)
                     }},
                 ]
                 in (%2, %3, %4, %5, %6, %7)"},
@@ -24229,20 +24614,20 @@ mod tests {
                         lambda %0:{promoted}, %1:{promoted}, %2:{promoted}, %3:{promoted}, %4:{promoted}, \
                             %5:{promoted} .
                         let %6:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %2
-                            %7:{scalar} = reshape [shape=[]] %0
-                            %8:{scalar} = mul %6 %7
-                            %9:{promoted} = reshape [shape=[1]] %8
-                            %10:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %4
-                            %11:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %3
-                            %12:{scalar} = mul %11 %7
-                            %13:{scalar} = neg %12
-                            %14:{scalar} = mul %10 %13
-                            %15:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %5
-                            %16:{scalar} = reshape [shape=[]] %1
-                            %17:{scalar} = mul %15 %16
-                            %18:{scalar} = add %14 %17
-                            %19:{promoted} = reshape [shape=[1]] %18
-                        in (%9, %19)
+                            %7:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %3
+                            %8:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %4
+                            %9:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %5
+                            %10:{scalar} = reshape [shape=[]] %0
+                            %11:{scalar} = reshape [shape=[]] %1
+                            %12:{scalar} = mul %6 %10
+                            %13:{scalar} = mul %7 %10
+                            %14:{scalar} = neg %13
+                            %15:{scalar} = mul %8 %14
+                            %16:{scalar} = mul %9 %11
+                            %17:{scalar} = add %15 %16
+                            %18:{promoted} = reshape [shape=[1]] %12
+                            %19:{promoted} = reshape [shape=[1]] %17
+                        in (%18, %19)
                     }},
                 ]
                 in (%6, %7)"},
@@ -24438,13 +24823,13 @@ mod tests {
                             inputs=[{local}],
                         ] %0
                             %2:{packed} = sin %1
-                            %3:{row} = reduce [kind=sum, axes=[1]] %2
-                            %4:{packed} = cos %1
+                            %3:{packed} = cos %1
+                            %4:{row} = reduce [kind=sum, axes=[1]] %2
                             %5:{local} = cast [
                                 type={local},
                                 inputs=[{packed}],
-                            ] %4
-                        in (%3, %5)
+                            ] %3
+                        in (%4, %5)
                     }},
                 ]
                 in (%1, %2)"},
@@ -24530,10 +24915,10 @@ mod tests {
                         lambda %0:{scalar} .
                         let %1:{varying} = parallel_vary [axis_name=\"x\"] %0
                             %2:{varying} = sin %1
-                            %3:{scalar} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %2
-                            %4:{varying} = cos %1
-                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %4
-                        in (%3, %5)
+                            %3:{varying} = cos %1
+                            %4:{scalar} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %2
+                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %3
+                        in (%4, %5)
                     }},
                 ]
                 in (%1, %2)"},
@@ -24906,15 +25291,15 @@ mod tests {
                     body={{
                         lambda %0:{local} .
                         let %1:ref<{local}> = reference_new %0
-                            %2:{local} = reference_read %1
-                            %3:{local} = {primal} %1 %0 [
+                            %2:{local} = {primal} %1 %0 [
                                 primal={{
                                     lambda %0:ref<{local}>, %1:{local} .
                                     let %2:{local} = sin %1
                                     in (%2)
                                 }},
                             ]
-                        in (%3, %2)
+                            %3:{local} = reference_read %1
+                        in (%2, %3)
                     }},
                 ]
                 in (%1, %2, %0)"},
@@ -25009,10 +25394,10 @@ mod tests {
                         body={{
                             lambda %0:{scalar} .
                             let %1:ref<{scalar}> = reference_new %0
-                                %2:{scalar} = reference_read %1
-                                %3:{scalar} = sin %0
-                                %4:{scalar} = cos %0
-                            in (%3, %2, %4)
+                                %2:{scalar} = sin %0
+                                %3:{scalar} = cos %0
+                                %4:{scalar} = reference_read %1
+                            in (%2, %4, %3)
                         }},
                     ]
                     in (%1, %2, %3)"},
@@ -25094,20 +25479,20 @@ mod tests {
                     body={{
                         lambda %0:{local} .
                         let %1:ref<{local}> = reference_new %0
-                            %2:{local} = mul %0 %0
-                            () = reference_write %1 %2
-                            %3:{local} = reference_read %1
-                            %4:{local} = sin %0
-                            %5:{local} = cos %0
-                        in (%4, %3, %5)
+                            %2:{local} = sin %0
+                            %3:{local} = cos %0
+                            %4:{local} = mul %0 %0
+                            () = reference_write %1 %4
+                            %5:{local} = reference_read %1
+                        in (%2, %5, %3)
                     }},
                 ]
-                in (%1, %0, %2, %3)"},
+                in (%1, %2, %3, %0)"},
         );
         assert_eq!(
             linearization.pullback().unwrap().program().to_string(),
             formatdoc! {"
-                lambda %0:{global}, %1:f32[4], %2:{global}, %3:{global} .
+                lambda %0:{global}, %1:{global}, %2:{global}, %3:f32[4] .
                 let %4:{global} = shard_map [
                     mesh=['x'=2:manual],
                     input_shardings=[{sharding}, {sharding}, {sharding}, {sharding}],
@@ -25118,9 +25503,9 @@ mod tests {
                 ] %0 %1 %2 %3 [
                     body={{
                         lambda %0:{local}, %1:{local}, %2:{local}, %3:{local} .
-                        let %4:ref<{local}> = reference_new %2
+                        let %4:ref<{local}> = reference_new %1
                             %5:{local} = reference_read %4
-                            %6:{local} = mul %3 %0
+                            %6:{local} = mul %2 %0
                             %7:{local} = mul %6 %5
                         in (%7)
                     }},
@@ -25587,12 +25972,12 @@ mod tests {
                                 inputs=[{n_local}],
                                 checked=true,
                             ] %4
-                            %6:i64[] = dimension_to_scalar %3
-                            %7:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %6
-                            %8:{n} = dimension_size [axis=0] %4
-                            %9:i64[] = dimension_to_scalar %8
+                            %6:{n} = dimension_size [axis=0] %4
+                            %7:i64[] = dimension_to_scalar %3
+                            %8:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %7
+                            %9:i64[] = dimension_to_scalar %6
                             %10:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %9
-                        in (%5, %7, %10)
+                        in (%5, %8, %10)
                     }},
                 ]
                 in (%2, %3, %4)"#},
@@ -25692,18 +26077,18 @@ mod tests {
                                 inputs=[{two_local}, {n}],
                                 checked=true,
                             ] %1 %3
-                            %5:{n_local} = add %4 %4
-                            %6:{two_local} = cast [
+                            %5:{n} = dimension_size [axis=0] %4
+                            %6:{n_local} = add %4 %4
+                            %7:{two_local} = cast [
                                 type={two_local},
                                 inputs=[{n_local}, {two_local}],
-                            ] %5 %1
-                            %7:{n} = dimension_size [axis=0] %4
-                            %8:{n} = dimension_size [axis=0] %5
-                            %9:i64[] = dimension_to_scalar %7
+                            ] %6 %1
+                            %8:{n} = dimension_size [axis=0] %6
+                            %9:i64[] = dimension_to_scalar %5
                             %10:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %9
                             %11:i64[] = dimension_to_scalar %8
                             %12:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %11
-                        in (%6, %10, %12)
+                        in (%7, %10, %12)
                     }},
                 ]
                     %6:{four_global} = shard_map [
@@ -25757,18 +26142,18 @@ mod tests {
                                 inputs=[{two_local}, {n}],
                                 checked=true,
                             ] %1 %3
-                            %5:{n_local} = add %4 %4
-                            %6:{two_local} = cast [
+                            %5:{n} = dimension_size [axis=0] %4
+                            %6:{n_local} = add %4 %4
+                            %7:{two_local} = cast [
                                 type={two_local},
                                 inputs=[{n_local}, {two_local}],
-                            ] %5 %1
-                            %7:{n} = dimension_size [axis=0] %4
-                            %8:i64[] = dimension_to_scalar %7
-                            %9:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %8
-                            %10:{n} = dimension_size [axis=0] %5
-                            %11:i64[] = dimension_to_scalar %10
+                            ] %6 %1
+                            %8:{n} = dimension_size [axis=0] %6
+                            %9:i64[] = dimension_to_scalar %5
+                            %10:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %9
+                            %11:i64[] = dimension_to_scalar %8
                             %12:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %11
-                        in (%6, %9, %12)
+                        in (%7, %10, %12)
                     }},
                 ]
                 in (%2, %3, %4)"#},
@@ -26475,17 +26860,17 @@ mod tests {
                     ] %0 %1 [
                         body={{
                             lambda %0:{local_seed}, %1:{local_index} .
-                            let %2:{varying} = zero [type={varying}]
-                                %3:ref<{varying}> = reference_new %2
+                            let %2:{replicated} = zero [type={replicated}]
+                                %3:ref<{replicated}> = reference_new %2
                                 %4:u64[][sharding={index_sharding}] = \
                                     reshape [shape=[], output_sharding={index_sharding}] %1
-                                () = reference_add_update [transforms=[index(axis=0, index=dynamic)]] %3 %0 %4
-                                %5:{varying} = reference_freeze %3
-                                %6:{replicated} = zero [type={replicated}]
-                                %7:ref<{replicated}> = reference_new %6
-                                %8:{replicated} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %5
-                                () = reference_add_update %7 %8
-                                %9:{replicated} = reference_freeze %7
+                                %5:{varying} = zero [type={varying}]
+                                %6:ref<{varying}> = reference_new %5
+                                () = reference_add_update [transforms=[index(axis=0, index=dynamic)]] %6 %0 %4
+                                %7:{varying} = reference_freeze %6
+                                %8:{replicated} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %7
+                                () = reference_add_update %3 %8
+                                %9:{replicated} = reference_freeze %3
                             in (%9)
                         }},
                     ]
@@ -27702,10 +28087,10 @@ mod tests {
                             type={x_local_type},
                         ]
                             %5:ref<{x_local_type}> = reference_new %4
-                            () = reference_add_update %5 %0
-                            () = reference_add_update %3 %1
                             %6:{replicated_type} = zero [type={replicated_type}]
                             %7:ref<{replicated_type}> = reference_new %6
+                            () = reference_add_update %5 %0
+                            () = reference_add_update %3 %1
                             () = reference_add_update %7 %2
                             %8:{x_local_type} = reference_freeze %5
                             %9:{replicated_type} = reference_freeze %7
@@ -27799,9 +28184,9 @@ mod tests {
                 ] %0 %1 [
                     body={{
                         lambda %0:{local_type}, %1:ref<{local_type}> .
-                        let () = reference_add_update %1 %0
-                            %2:{local_type} = zero [type={local_type}]
+                        let %2:{local_type} = zero [type={local_type}]
                             %3:ref<{local_type}> = reference_new %2
+                            () = reference_add_update %1 %0
                             () = reference_add_update %3 %0
                             %4:{local_type} = reference_freeze %3
                         in (%4)
@@ -27852,13 +28237,13 @@ mod tests {
                         lambda %0:{local_type}, %1:ref<{local_type}> .
                         let %2:{local_type} = zero [type={local_type}]
                             %3:ref<{local_type}> = reference_new %2
-                            () = reference_add_update %3 %0
-                            () = reference_add_update %1 %0
                             %4:{local_type} = zero [type={local_type}]
                             %5:ref<{local_type}> = reference_new %4
                             () = reference_add_update %5 %0
-                            %6:{local_type} = reference_freeze %5
-                            %7:{local_type} = reference_freeze %3
+                            () = reference_add_update %1 %0
+                            () = reference_add_update %3 %0
+                            %6:{local_type} = reference_freeze %3
+                            %7:{local_type} = reference_freeze %5
                         in (%6, %7)
                     }},
                 ]
@@ -27876,23 +28261,25 @@ mod tests {
     }
 
     #[test]
-    fn test_shard_map_transposition_transfers_cotangents_to_the_caller_memory() {
-        // The forward boundary moves a caller's input from pinned host memory into device memory, so transposition
-        // transfers the assembled cotangent back after reconciling its placement in device memory, whether the caller's
-        // input carries the input sharding itself or no sharding at all.
+    fn test_shard_map_transposition_keeps_cotangents_in_the_caller_memory() {
+        // The body receives a caller's input in pinned host memory as it is, so the transposed map returns the cotangent
+        // in that memory, and transposition only reconciles its placement there, whether the caller's input carries the
+        // input sharding itself or no sharding at all.
         let host = Memory::Host { pinned: true };
         let global = f32_type(&[4], None).with_sharding(sharded_along_x()).unwrap();
+        let host_global = global.clone().with_memory(host);
         let local = f32_type(&[2], None)
             .with_sharding(Sharding::replicated(manual_mesh(), 1).with_varying_manual_axes(["x"]).unwrap())
-            .unwrap();
+            .unwrap()
+            .with_memory(host);
         let transposed_shard_map = formatdoc! {"
-            let %1:{global} = shard_map [
+            let %1:{host_global} = shard_map [
                 mesh=['x'=2:manual],
                 input_shardings=[{sharded}],
                 output_shardings=[{sharded}],
                 manual_axes=['x'],
-                global_input_types=[{global}],
-                global_output_types=[{global}],
+                global_input_types=[{host_global}],
+                global_output_types=[{host_global}],
             ] %0 [
                 body={{
                     lambda %0:{local} .
@@ -27901,7 +28288,6 @@ mod tests {
             ]",
             sharded = sharded_along_x(),
         };
-        let host_global = global.clone().with_memory(host);
         let program = identity_shard_map_program(
             manual_mesh(),
             sharded_along_x(),
@@ -27912,10 +28298,9 @@ mod tests {
         assert_eq!(
             program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap().to_string(),
             formatdoc! {"
-                lambda %0:{global} .
+                lambda %0:{host_global} .
                 {transposed_shard_map}
-                    %2:{host_global} = transfer_to_memory [destination=Host[Pinned]] %1
-                in (%2)"},
+                in (%1)"},
         );
         let host_unplaced = f32_type(&[4], None).with_memory(host);
         let program = identity_shard_map_program(
@@ -27928,34 +28313,33 @@ mod tests {
         assert_eq!(
             program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap().to_string(),
             formatdoc! {"
-                lambda %0:{global} .
+                lambda %0:{host_global} .
                 {transposed_shard_map}
-                    %2:f32[4] = broadcast [output_type=f32[4], output_axes=[0]] %1
-                    %3:{host_unplaced} = transfer_to_memory [destination=Host[Pinned]] %2
-                in (%3)"},
+                    %2:{host_unplaced} = broadcast [output_type={host_unplaced}, output_axes=[0]] %1
+                in (%2)"},
         );
 
-        // The accumulator of a replicated reference destination in host memory is transferred before it is added into
-        // that destination.
+        // The accumulator of a replicated reference destination in host memory stays in that memory.
         let replicated = Sharding::replicated(manual_mesh(), 1);
         let caller_type = f32_type(&[2], None).with_memory(host);
         let program =
             identity_shard_map_program(manual_mesh(), replicated.clone(), sharded_along_x(), caller_type, Vec::new());
-        let replicated_type = f32_type(&[2], None).with_sharding(replicated.clone()).unwrap();
+        let replicated_type = f32_type(&[2], None).with_sharding(replicated.clone()).unwrap().with_memory(host);
         let host_replicated = f32_type(&[2], None).with_memory(host);
         let local_replicated = f32_type(&[2], None)
             .with_sharding(Sharding::replicated(manual_mesh(), 1).with_varying_manual_axes(["x"]).unwrap())
-            .unwrap();
+            .unwrap()
+            .with_memory(host);
         assert_eq!(
             program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference]).unwrap().to_string(),
             formatdoc! {"
-                lambda %0:{global}, %1:ref<{host_replicated}> .
+                lambda %0:{host_global}, %1:ref<{host_replicated}> .
                 let %2:{replicated_type} = shard_map [
                     mesh=['x'=2:manual],
                     input_shardings=[{sharded}],
                     output_shardings=[{replicated}],
                     manual_axes=['x'],
-                    global_input_types=[{global}],
+                    global_input_types=[{host_global}],
                     global_output_types=[{replicated_type}],
                 ] %0 [
                     body={{
@@ -27968,9 +28352,8 @@ mod tests {
                         in (%4)
                     }},
                 ]
-                    %3:f32[2] = broadcast [output_type=f32[2], output_axes=[0]] %2
-                    %4:{host_replicated} = transfer_to_memory [destination=Host[Pinned]] %3
-                    () = reference_add_update %1 %4
+                    %3:{host_replicated} = broadcast [output_type={host_replicated}, output_axes=[0]] %2
+                    () = reference_add_update %1 %3
                 in ()",
                 sharded = sharded_along_x(),
             },

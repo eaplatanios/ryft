@@ -168,13 +168,14 @@ pub struct PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get_Args {
     pub client: *mut PJRT_Distributed_Runtime_Client,
     pub key: *const std::ffi::c_char,
     pub timeout: u32,
-    // The caller takes ownership of the returned pointer.
+    // The caller takes ownership of the returned pointer and releases it with `value_deleter`.
     pub value: *mut std::ffi::c_char,
+    pub value_deleter: Option<unsafe extern "C" fn(value: *const std::ffi::c_char)>,
 }
 
 impl PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get_Args {
     pub fn new(client: *mut PJRT_Distributed_Runtime_Client, key: *const std::ffi::c_char, timeout: u32) -> Self {
-        Self { client, key, timeout, value: std::ptr::null_mut() }
+        Self { client, key, timeout, value: std::ptr::null_mut(), value_deleter: None }
     }
 }
 
@@ -188,13 +189,14 @@ unsafe extern "C" {
 pub struct PJRT_Distributed_Runtime_Client_Key_Value_Try_Get_Args {
     pub client: *mut PJRT_Distributed_Runtime_Client,
     pub key: *const std::ffi::c_char,
-    // The caller takes ownership of the returned pointer.
+    // The caller takes ownership of the returned pointer and releases it with `value_deleter`.
     pub value: *mut std::ffi::c_char,
+    pub value_deleter: Option<unsafe extern "C" fn(value: *const std::ffi::c_char)>,
 }
 
 impl PJRT_Distributed_Runtime_Client_Key_Value_Try_Get_Args {
     pub fn new(client: *mut PJRT_Distributed_Runtime_Client, key: *const std::ffi::c_char) -> Self {
-        Self { client, key, value: std::ptr::null_mut() }
+        Self { client, key, value: std::ptr::null_mut(), value_deleter: None }
     }
 }
 

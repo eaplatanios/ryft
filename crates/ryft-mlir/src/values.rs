@@ -253,7 +253,7 @@ pub struct BlockArgumentRef<'b, 'c: 'b, 't: 'c> {
     /// [`Context`] that owns the underlying [`Value`].
     context: &'c Context<'t>,
 
-    /// [`PhantomData`] used to track the lifetime of the [`Block`] that owns this [`Value`] reference.
+    /// [`PhantomData`] used to track the lifetime of the [`Block`](crate::Block) that owns this [`Value`] reference.
     owner: PhantomData<&'b ()>,
 }
 

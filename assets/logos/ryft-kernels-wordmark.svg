@@ -1,6 +1,17 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="669" height="136" viewBox="0 0 669 136">
   <title>ryft-kernels</title>
   <desc>An array of four connected tiles. The ryft-kernels wordmark appears alongside.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+      [stop-color="#06BEF3"] { stop-color: #00D9FF; }
+      [stop-color="#00C4F4"] { stop-color: #00E8FF; }
+      [fill="#0B0B12"] { fill: #fff; }
+      [fill="#626979"] { fill: #ACB2C1; }
+    }
+  </style>
   <g transform="translate(20.13333 14.13333) scale(0.84167)">
     <g transform="translate(4 4) scale(0.46875)">
       <defs>

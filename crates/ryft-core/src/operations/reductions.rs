@@ -53,6 +53,7 @@ use std::sync::Arc;
 
 use half::{bf16, f16};
 use num_complex::Complex;
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::capability;
 
@@ -61,7 +62,7 @@ use crate::arrays::{
     ArrayIrType, ArrayType, DataType, Dimension, DimensionOperation, DimensionType, DimensionValue,
     FloatingPointArrayElement, LinearResiduals, MeshAxisType, NumericArrayElement, Shape, Sharding, ShardingDimension,
     UnreducedKind, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2,
-    f8e5m2fnuz, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
+    f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -98,6 +99,7 @@ use crate::operations::manipulation::conversions::{ConvertElementType, ConvertEl
 use crate::operations::manipulation::slicing::Slice;
 use crate::operations::sharding::reshard::Reshard;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, OperationProvider, ProgramError, RegionInterface,
     TypeError, Typed, Value, ValueDomainDispatch,
@@ -111,7 +113,7 @@ pub const REDUCE_OPERATION_NAME: &str = "reduce";
 /// of the remaining axes. Sums, extrema, and Boolean reductions combine elements directly while means and logarithmic
 /// sums of exponentials additionally normalize or transform those elements. Backends may implement reductions of a
 /// specific kind by decomposing them into several primitive operations.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReductionKind {
     /// Numeric sum reduction. The identity is `0` and the combiner is addition. Floating-point inputs narrower
     /// than `f32` accumulate in `f32`. Also, formats without a zero representation cannot supply the identity.
@@ -308,9 +310,14 @@ impl From<UnreducedKind> for ReductionKind {
 /// Represents an N-dimensional axis-collapsing reduction. [`ReduceOperation`] collapses the input array along `axes`
 /// using the reduction described by [`kind`](Self::kind). The output rank is the input rank minus the number of reduced
 /// axes; non-reduced axes keep their relative order.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that a deserialized [`ReduceOperation`] is untrusted until type inference accepts it, because inference is what
+/// checks the axes and the requested output sharding against the input type and the reduction kind.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReduceOperation {
     /// Refer to the documentation of [`Self::axes`].
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     axes: Vec<usize>,
 
     /// Refer to the documentation of [`Self::kind`].
@@ -405,9 +412,17 @@ impl Operation for ReduceOperation {
             return Ok(vec![output]);
         };
 
-        // Only sums and extrema carry a requested output placement (refer to `with_output_sharding`), and the request
-        // must agree with the inferred output in rank and with the input in mesh. Reduced state and manual variation
-        // belong to the input's semantics, so the request can neither ask for reduced axes nor change manual variation.
+        // Deserialization constructs the operation directly, so type inference also validates the reduction kind.
+        if !matches!(self.kind, ReductionKind::Sum | ReductionKind::Max | ReductionKind::Min) {
+            return Err(TypeError::invalid(format!(
+                "`{}` with kind `{}` does not support a requested output sharding \
+                 (only kinds `sum`, `max`, and `min` do)",
+                REDUCE_OPERATION_NAME, self.kind,
+            )));
+        }
+
+        // The request must match the output rank and the input mesh. Reduced state and manual variation belong to
+        // the input's semantics, so the request can neither ask for reduced axes nor change manual variation.
         if output_sharding.rank() != output.rank() {
             return Err(TypeError::invalid(format!(
                 "`{}` output sharding rank ({}) does not match the output rank ({})",
@@ -1746,6 +1761,7 @@ impl_element_divide_by_count_for_low_precision_float!(f8e4m3fnuz);
 impl_element_divide_by_count_for_low_precision_float!(f8e4m3b11fnuz);
 impl_element_divide_by_count_for_low_precision_float!(f8e5m2);
 impl_element_divide_by_count_for_low_precision_float!(f8e5m2fnuz);
+impl_element_divide_by_count_for_low_precision_float!(f8e5m3fnu);
 impl_element_divide_by_count_for_low_precision_float!(f8e8m0fnu);
 
 /// Implements ordinary arithmetic for a native or half-precision real floating-point type.
@@ -1789,7 +1805,8 @@ pub const ARG_MAX_OPERATION_NAME: &str = "argmax";
 /// [`Operation`] that computes the index of the largest element of its input along one axis, dropping that axis from
 /// the output shape and producing indices of a configurable integer data type. Refer to the documentation of
 /// [`ArgMax`] for its semantics.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArgMaxOperation {
     /// Refer to the documentation of [`Self::axis`].
     axis: usize,
@@ -2007,7 +2024,8 @@ pub const ARG_MIN_OPERATION_NAME: &str = "argmin";
 /// [`Operation`] that computes the index of the smallest element of its input along one axis, dropping that axis
 /// from the output shape and producing indices of a configurable integer data type. Refer to the documentation of
 /// [`ArgMin`] for its semantics.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArgMinOperation {
     /// Refer to the documentation of [`Self::axis`].
     axis: usize,
@@ -2389,6 +2407,10 @@ mod tests {
     };
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
+    };
     use crate::programs::{EmptyRegionDriver, MaybeZero, ProgramBuilder, ProgramError, Typed};
     use crate::tracing::{DomainTracer, Trace, TracingContext};
 
@@ -2409,6 +2431,25 @@ mod tests {
             assert_eq!(kind.name(), name);
             assert_eq!(kind.to_string(), name);
         }
+    }
+
+    #[test]
+    fn test_reduction_kind_serialization() {
+        for (kind, tag) in [
+            (ReductionKind::Sum, "Sum"),
+            (ReductionKind::Product, "Product"),
+            (ReductionKind::Mean, "Mean"),
+            (ReductionKind::LogSumExp, "LogSumExp"),
+            (ReductionKind::Max, "Max"),
+            (ReductionKind::Min, "Min"),
+            (ReductionKind::Any, "Any"),
+            (ReductionKind::All, "All"),
+        ] {
+            let encoded = serde_json::to_value(kind).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ReductionKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<ReductionKind>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -2453,6 +2494,91 @@ mod tests {
                 Ok(ReduceOperation::new(vec![0], kind)),
             );
         }
+    }
+
+    #[test]
+    fn test_reduce_operation_serialization() {
+        // Unsharded reductions charge only their reduced axes against the record budget.
+        let unsharded = ReduceOperation::new(vec![0, 2], ReductionKind::Sum);
+        let encoded_unsharded = serde_json::to_value(&unsharded).unwrap();
+        assert_eq!(encoded_unsharded, serde_json::json!({ "axes": [0, 2], "kind": "Sum", "output_sharding": null }),);
+        assert_eq!(serde_json::from_value::<ReduceOperation>(encoded_unsharded).unwrap(), unsharded);
+
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        let operation = ArrayOperation::<Array>::Reduce(unsharded);
+        let wire = operation.encode(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // Sharded `Sum` reductions roundtrip with `output_sharding` and charge both axes and sharding records.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = ReduceOperation::new(vec![0], ReductionKind::Sum).with_output_sharding(sharding.clone()).unwrap();
+        let encoded_sharded = serde_json::to_value(&sharded).unwrap();
+        assert_eq!(
+            encoded_sharded,
+            serde_json::json!({
+                "axes": [0],
+                "kind": "Sum",
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ReduceOperation>(encoded_sharded).unwrap(), sharded);
+
+        // `sharding` has 1 mesh axis + 1 dimension + 1 sharded axis name = 3 records, plus 1 reduced axis = 4 records.
+        let mut sharded_encoder = SerializationEncoder::new();
+        sharded_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 4).unwrap();
+        let operation = ArrayOperation::<Array>::Reduce(sharded);
+        let wire = operation.encode(&[], &mut sharded_encoder).unwrap();
+        assert_eq!(
+            sharded_encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let sharded_decoder = SerializationDecoder::new(Vec::new());
+        sharded_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 4).unwrap();
+        assert_eq!(ArrayOperation::decode(wire, &[], &sharded_decoder), Ok(operation));
+        assert_eq!(
+            sharded_decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // A deserialized `Mean` reduction with a requested output sharding, which `with_output_sharding` never
+        // constructs, is rejected by type inference.
+        let forged = serde_json::from_value::<ReduceOperation>(serde_json::json!({
+            "axes": [0],
+            "kind": "Mean",
+            "output_sharding": serde_json::to_value(&sharding).unwrap(),
+        }))
+        .unwrap();
+        check_operation_type_inference!(
+            operation = forged,
+            cases = [{
+                input_types = [ArrayType::new_static(DataType::F32, [4, 2])],
+                error = "`reduce` with kind `mean` does not support a requested output sharding (only kinds `sum`, \
+                         `max`, and `min` do)",
+            }],
+        );
+
+        // Unknown fields are rejected during deserialization.
+        assert!(
+            serde_json::from_value::<ReduceOperation>(serde_json::json!({
+                "axes": [0],
+                "kind": "Sum",
+                "output_sharding": null,
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4049,8 +4175,8 @@ mod tests {
         let expected = Array::from_elements(
             input.r#type().into_owned(),
             &[
-                ComplexNumber::new(0f64, 4.0).exp().ln() + ComplexNumber::new(1f64, 0.0),
-                ComplexNumber::new(0f64, -4.0).exp().ln() + ComplexNumber::new(1f64, 0.0),
+                ComplexNumber::new(1f64, 4f64.sin().atan2(4f64.cos())),
+                ComplexNumber::new(1f64, (-4f64).sin().atan2((-4f64).cos())),
             ],
         )
         .unwrap();
@@ -4062,7 +4188,9 @@ mod tests {
         let first = ComplexNumber::new(1.0f64, 0.5);
         let second = ComplexNumber::new(3.0f64, -2.0);
         let shift = ComplexNumber::new(3.0f64, 0.0);
-        let expected = ((first - shift).exp() + (second - shift).exp()).ln() + shift;
+        let sum = FloatingPointArrayElement::exp(first - shift).unwrap()
+            + FloatingPointArrayElement::exp(second - shift).unwrap();
+        let expected = FloatingPointArrayElement::log(sum).unwrap() + shift;
         for padding in [Vec::new(), vec![ComplexNumber::new(f64::NEG_INFINITY, 0.0)]] {
             assert_eq!(
                 Array::vector([vec![first, second], padding].concat())
@@ -4388,6 +4516,7 @@ mod tests {
             DataType::F8E4M3FN,
             DataType::F8E4M3FNUZ,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
         ] {
             assert_eq!(
                 ArrayType::new_static(data_type, [2, 3]).reduce(&[1], ReductionKind::LogSumExp),
@@ -4449,6 +4578,26 @@ mod tests {
         assert_eq!(operation.index_data_type(), DataType::I32);
         assert_eq!(operation.to_string(), "argmax [axis=1, index_data_type=i32]");
         assert_eq!(ArgMaxOperation::new(0, DataType::U8).to_string(), "argmax [axis=0, index_data_type=u8]");
+    }
+
+    #[test]
+    fn test_arg_max_operation_serialization() {
+        for (operation, expected) in [
+            (ArgMaxOperation::new(1, DataType::I32), serde_json::json!({ "axis": 1, "index_data_type": "I32" })),
+            (ArgMaxOperation::new(0, DataType::U8), serde_json::json!({ "axis": 0, "index_data_type": "U8" })),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<ArgMaxOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_value::<ArgMaxOperation>(serde_json::json!({
+                "axis": 0,
+                "index_data_type": "I32",
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4796,6 +4945,26 @@ mod tests {
         assert_eq!(operation.index_data_type(), DataType::I32);
         assert_eq!(operation.to_string(), "argmin [axis=1, index_data_type=i32]");
         assert_eq!(ArgMinOperation::new(0, DataType::I64).to_string(), "argmin [axis=0, index_data_type=i64]");
+    }
+
+    #[test]
+    fn test_arg_min_operation_serialization() {
+        for (operation, expected) in [
+            (ArgMinOperation::new(1, DataType::I32), serde_json::json!({ "axis": 1, "index_data_type": "I32" })),
+            (ArgMinOperation::new(0, DataType::I64), serde_json::json!({ "axis": 0, "index_data_type": "I64" })),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<ArgMinOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_value::<ArgMinOperation>(serde_json::json!({
+                "axis": 0,
+                "index_data_type": "I32",
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]

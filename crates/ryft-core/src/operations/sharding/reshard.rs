@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
-    Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, MeshAxisType, Sharding,
-    ShardingDimension,
+    Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, Layout, MeshAxisType,
+    Sharding, ShardingDimension,
 };
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError, InterpretableBatchableOperation,
@@ -15,15 +17,13 @@ use crate::macros::{check_count, impl_differentiable_operation};
 use crate::operations::Capability;
 use crate::operations::manipulation::broadcasting::{Broadcast, BroadcastOperation};
 use crate::operations::sharding::constrain_sharding::CONSTRAIN_SHARDING_OPERATION_NAME;
+use crate::operations::sharding::validate_preserved_mesh_axes;
 use crate::parameters::{Parameter, Parameterized, ParameterizedFamily};
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
     ValueDirectDispatch, ValueDomainDispatch, ValueProjection,
 };
-
-#[cfg(doc)]
-use crate::operations::sharding::constrain_sharding::{ConstrainSharding, ConstrainShardingOperation};
 
 /// Canonical operation name for [`ReshardOperation`].
 pub const RESHARD_OPERATION_NAME: &str = "reshard";
@@ -42,8 +42,9 @@ pub const RESHARD_OPERATION_NAME: &str = "reshard";
 /// the same size and type, explicit axes included, whereas it may add or drop other axes. Each Ryft type carries its
 /// own mesh, so without this check a target could silently redefine such an axis (e.g., JAX's `reshard` does not
 /// validate reduction state). The target may only name explicit mesh axes. Placement over auto axes belongs to backend
-/// compilers and can be constrained using [`ConstrainShardingOperation`]s while transitions over manual axes require
-/// their corresponding collectives. Refer to the documentation of [`Reshard`] for more information.
+/// compilers and can be constrained using [`ConstrainShardingOperation`](crate::ConstrainShardingOperation)s while
+/// transitions over manual axes require their corresponding collectives. Refer to the documentation of [`Reshard`]
+/// for more information.
 ///
 /// Interpretation passes the value through and records the target on its type. Batching inserts the mapped axis's
 /// sharding into the target at the new batch axis, without the axes that are auto in the target mesh (which the target
@@ -51,7 +52,8 @@ pub const RESHARD_OPERATION_NAME: &str = "reshard";
 /// the explicit part of the dual of the input's sharding, so that the input cotangent is distributed like the input.
 /// The target cannot name auto axes, so placement along auto axes that the input's type records (e.g., that of a
 /// concrete input) is restored by a placement-only broadcast to the input's cotangent type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ReshardOperation {
     /// Target [`Sharding`] that the input is resharded to.
     sharding: Sharding,
@@ -143,28 +145,16 @@ impl Operation for ReshardOperation {
         // target mesh must therefore define every axis that carries such state identically, explicit axes included,
         // whereas it may still add or drop other axes.
         if let Some(input_sharding) = input.sharding() {
-            let input_mesh = input_sharding.mesh();
-            let target_mesh = self.sharding.mesh();
-            let preserved_axes = input_sharding
-                .varying_manual_axes()
-                .iter()
-                .chain(input_sharding.unreduced_axes())
-                .chain(input_sharding.reduced_axes())
-                .filter_map(|axis_name| input_mesh.axis_index(axis_name).map(|index| &input_mesh.axes()[index]));
-            for input_axis in preserved_axes {
-                let target_axis = target_mesh.axis_index(input_axis.name()).map(|index| &target_mesh.axes()[index]);
-                if target_axis != Some(input_axis) {
-                    let target_axis =
-                        target_axis.map_or_else(|| "an undefined axis".to_owned(), |axis| format!("`{axis}`"));
-                    return Err(TypeError::invalid(format!(
-                        "`{}` cannot redefine preserved {} mesh axis `{}` as {}",
-                        RESHARD_OPERATION_NAME,
-                        input_axis.r#type(),
-                        input_axis,
-                        target_axis,
-                    )));
-                }
-            }
+            validate_preserved_mesh_axes(
+                RESHARD_OPERATION_NAME,
+                input_sharding.mesh(),
+                input_sharding
+                    .varying_manual_axes()
+                    .iter()
+                    .chain(input_sharding.unreduced_axes())
+                    .chain(input_sharding.reduced_axes()),
+                self.sharding.mesh(),
+            )?;
         }
 
         // A reshard changes placement only. Reduction state over explicit and auto axes records pending or completed
@@ -235,7 +225,14 @@ impl Operation for ReshardOperation {
             })
             .map_err(|error| TypeError::invalid(error.to_string()))?;
 
-        Ok(vec![input.clone().with_sharding(sharding).map_err(|error| TypeError::invalid(error.to_string()))?])
+        // A layout describes each shard, so the output keeps the layout of the input only while it still describes the
+        // shards of the output, and declares no layout otherwise, as for `place` (refer to `PlacementRequest`).
+        let output = input.clone().with_sharding(sharding).map_err(|error| TypeError::invalid(error.to_string()))?;
+        let describes_shards = output
+            .layout()
+            .is_none_or(|layout| output.validate_shard_layout(layout, output.sharding(), false).is_ok());
+
+        Ok(vec![if describes_shards { output } else { output.with_layout(None::<Layout>) }])
     }
 
     #[inline]
@@ -453,13 +450,13 @@ impl<
 /// while replacing its tracked sharding with the target, extended with its manual variation and reduction facts. Target
 /// partitioning uses explicit mesh axes, and the target restates the leaf's explicit reduction state unchanged (refer
 /// to [`ReshardOperation`]); placement over [`Auto`](MeshAxisType::Auto) axes is constrained through
-/// [`ConstrainSharding::constrain_sharding`].
+/// [`ConstrainSharding::constrain_sharding`](crate::ConstrainSharding::constrain_sharding).
 ///
 /// Concrete single-device arrays record the target on their type without changing their payload. Context-carrying
 /// values stage a [`ReshardOperation`], so interpretation over staging and transform values preserves the transition.
 /// Differentiation reshards tangents to the same target; transposition reshards cotangents to the dual of the input's
-/// sharding. Cross-mesh reshards are not representable inside one staged program: backends transfer values between
-/// placements outside traced programs.
+/// sharding. A reshard stays on the mesh of its input, and moving a value to the devices of another mesh is a placement
+/// (refer to [`Place`](crate::Place)), which programs can express as well.
 ///
 /// The leaf parameter `P` defaults to `Self`: a value is a one-leaf structure accepting one `Sharding`, while nested
 /// tuples, vectors, maps, and custom structures accept the corresponding `Self::To<Sharding>`. Parameter paths must
@@ -521,7 +518,7 @@ mod tests {
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference, DataType, Dimension, DimensionBounds,
         DimensionType, DimensionValue, DimensionVariable, DynamicArrayExtentBatchingPolicy, LogicalMesh, MeshAxis,
-        Shape, ShardingError, UnreducedKind, f8e8m0fnu,
+        Shape, ShardingError, StridedLayout, TiledLayout, UnreducedKind, f8e8m0fnu,
     };
     use crate::batching::{BatchAxis, batch};
     use crate::contexts::{EagerContext, ProjectedContext, StagingContext};
@@ -552,6 +549,25 @@ mod tests {
         assert_eq!(operation.name(), RESHARD_OPERATION_NAME);
         assert_eq!(operation.sharding(), &target);
         assert_eq!(operation.to_string(), format!("{RESHARD_OPERATION_NAME} [sharding={target}]"));
+    }
+
+    #[test]
+    fn test_reshard_operation_serialization() {
+        let target = Sharding::new(mesh(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let operation = ReshardOperation::new(target.clone());
+
+        // `ReshardOperation` serializes transparently as its target `Sharding` and validates `Sharding` invariants on
+        // deserialization.
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::to_value(&target).unwrap());
+        assert_eq!(serde_json::from_value::<ReshardOperation>(encoded.clone()).unwrap(), operation);
+
+        let mut invalid = encoded;
+        invalid["dimensions"] = serde_json::json!([{ "Sharded": ["missing"] }]);
+        assert_eq!(
+            serde_json::from_value::<ReshardOperation>(invalid).unwrap_err().to_string(),
+            "unknown mesh axis name: `missing`",
+        );
     }
 
     #[test]
@@ -641,6 +657,40 @@ mod tests {
                     "`{RESHARD_OPERATION_NAME}` cannot target manual mesh axes; use manual collectives for \
                      transitions over them",
                 ),
+            }],
+        );
+
+        // A layout describes each shard, so the output keeps the layout of the input only while it still describes the
+        // shards of the output. The byte strides `[8, 4]` of a dense `f32[4, 2]` column shard describe the shards of an
+        // `f32[4, 4]` value that stays split into columns, but they overlap the rows of the one `f32[4, 4]` shard of a
+        // replicated output, which therefore declares no layout, whereas a tiled layout describes every shard.
+        let strided = Layout::Strided(StridedLayout::new(vec![8, 4]));
+        let tiled = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let columns = Sharding::new(
+            explicit_mesh.clone(),
+            vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        let replicated = Sharding::replicated(explicit_mesh, 2);
+        let matrix_type = ArrayType::new_static(DataType::F32, [4, 4]);
+        let split_input_type = matrix_type.clone().with_sharding(columns.clone()).unwrap();
+        let replicated_output_type = matrix_type.with_sharding(replicated.clone()).unwrap();
+        check_operation_type_inference!(
+            operation = ReshardOperation::new(replicated),
+            cases = [{
+                input_types = [split_input_type.clone().with_layout(strided.clone())],
+                output_types = [replicated_output_type.clone()],
+            }, {
+                input_types = [split_input_type.clone().with_layout(tiled.clone())],
+                output_types = [replicated_output_type.with_layout(tiled)],
+            }],
+        );
+        check_operation_type_inference!(
+            operation = ReshardOperation::new(columns),
+            cases = [{
+                input_types = [split_input_type.clone().with_layout(strided.clone())],
+                output_types = [split_input_type.with_layout(strided)],
             }],
         );
 

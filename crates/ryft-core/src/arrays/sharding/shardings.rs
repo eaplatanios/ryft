@@ -1,14 +1,18 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::sharding::ShardingError;
 use crate::arrays::sharding::meshes::{LogicalMesh, MeshAxisType, render_mesh_axis_name};
 use crate::parameters::Parameter;
+use crate::programs::serialization::{deserialize_bounded_records, deserialize_bounded_strings};
 
 /// Describes how a single dimension of an array/tensor is distributed across [`LogicalMesh`] axes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ShardingDimension {
     /// Dimension that is replicated across the devices in a mesh instead of being sharded/partitioned.
     Replicated,
@@ -16,7 +20,7 @@ pub enum ShardingDimension {
     /// Dimension that is sharded/partitioned by the mesh axes with the specified names. The dimension is sharded along
     /// the product of the specified axes, in major to minor order. For example, with a `4x2` mesh with `"data"` and
     /// `"model"` axes and `Sharded(["data", "model"])`, a dimension of size `24` is split into `4 * 2 = 8` partitions.
-    Sharded(Vec<String>),
+    Sharded(#[serde(deserialize_with = "deserialize_bounded_strings")] Vec<String>),
 
     /// Dimension that is unconstrained when it comes to sharding, meaning that the compiler is free to decide
     /// if and how to shard it.
@@ -121,7 +125,8 @@ impl Display for ShardingDimension {
 /// - [Explicit Sharding](https://docs.jax.dev/en/latest/notebooks/explicit-sharding.html)
 /// - [Manual Parallelism with `shard_map`](https://docs.jax.dev/en/latest/notebooks/shard_map.html#so-let-s-see-a-shard-map).
 /// - [Memories and Host Offloading](https://docs.jax.dev/en/latest/notebooks/host-offloading.html)
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedSharding")]
 pub struct Sharding {
     /// Refer to the documentation of [`Self::mesh`] for information on this field.
     mesh: LogicalMesh,
@@ -333,7 +338,10 @@ impl Sharding {
             && self.varying_manual_axes.is_empty()
     }
 
-    /// Returns the names of the mesh axes that are implicitly or explicitly replicated by this [`Sharding`].
+    /// Returns the names of explicit and manual mesh axes that count as replicated for placement, in mesh order.
+    /// This list excludes axes assigned to a dimension and axes marked as reduced or unreduced. Manual variation is
+    /// a typing fact, so a varying manual axis remains in the list when it has no dimension assignment or reduction
+    /// marker. See [`Self::distinguishes_shards_along`] for the roles that distinguish shard contributions.
     pub fn replicated_axes(&self) -> Vec<&str> {
         let mut used_axes = HashSet::new();
         for dimension in &self.dimensions {
@@ -353,6 +361,39 @@ impl Sharding {
                 .then_some(axis_name)
             })
             .collect()
+    }
+
+    /// Returns whether any dimension of this [`Sharding`] is sharded along the mesh axis named `axis_name`, including
+    /// when that axis has size one. Use [`Self::distinguishes_shards_along`] to also include pending reductions and
+    /// manual variation.
+    #[inline]
+    pub fn splits_along(&self, axis_name: &str) -> bool {
+        self.dimensions.iter().any(|dimension| match dimension {
+            ShardingDimension::Sharded(axis_names) => axis_names.iter().any(|name| name == axis_name),
+            ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
+        })
+    }
+
+    /// Returns whether this [`Sharding`] describes one logical value per slice. Any unreduced axis retains pending
+    /// reduction state, even if it has size one. A varying manual axis can give a slice multiple values only if it has
+    /// more than one coordinate and does not split a dimension.
+    #[inline]
+    pub fn holds_one_value_per_slice(&self) -> bool {
+        self.unreduced_axes.is_empty()
+            && self
+                .varying_manual_axes
+                .iter()
+                .all(|axis| self.mesh.axis_size(axis).unwrap_or(1) == 1 || self.splits_along(axis))
+    }
+
+    /// Returns whether this [`Sharding`] distinguishes shards along the mesh axis named `axis_name`. A dimension split,
+    /// an unreduced axis, or manual variation declares a distinction, including along a size-one axis. An axis marked
+    /// only as reduced holds replicas of the completed contribution with the other coordinates fixed.
+    #[inline]
+    pub fn distinguishes_shards_along(&self, axis_name: &str) -> bool {
+        self.splits_along(axis_name)
+            || self.unreduced_axes.contains(axis_name)
+            || self.varying_manual_axes.contains(axis_name)
     }
 
     /// Returns the partition index for the provided array dimension that is owned by the device at the provided
@@ -426,6 +467,41 @@ impl Sharding {
         self.with_dimensions(dimensions)?.with_varying_manual_axes(varying)
     }
 
+    /// Returns this [`Sharding`] over its mesh without the mesh axes `axis_names`, which are also removed from its
+    /// dimension placements, reduction state, and manual variation. A dimension that is split only along removed axes
+    /// becomes replicated, and a pending reduction keeps its kind unless all of its axes are removed. Names that are
+    /// not axes of the mesh are ignored. This is the sharding as it reads where something else owns those axes (e.g.,
+    /// a constraint inside a region that binds them as manual axes).
+    pub fn without_mesh_axes(&self, axis_names: &[String]) -> Result<Self, ShardingError> {
+        let retain = |name: &String| !axis_names.contains(name);
+        let mesh = LogicalMesh::new(
+            self.mesh
+                .axes()
+                .iter()
+                .filter(|axis| !axis_names.iter().any(|name| name == axis.name()))
+                .cloned()
+                .collect(),
+        )?;
+        let dimensions = self
+            .dimensions
+            .iter()
+            .map(|dimension| match dimension {
+                ShardingDimension::Sharded(names) => {
+                    let names = names.iter().filter(|name| retain(name)).cloned().collect::<Vec<_>>();
+                    if names.is_empty() { ShardingDimension::Replicated } else { ShardingDimension::Sharded(names) }
+                }
+                dimension => dimension.clone(),
+            })
+            .collect();
+        let sharding = Self::new(mesh, dimensions)?
+            .with_unreduced_axes(self.unreduced_axes.iter().filter(|name| retain(name)).cloned())?;
+        let unreduced_kind = if sharding.unreduced_axes.is_empty() { UnreducedKind::Sum } else { self.unreduced_kind };
+        sharding
+            .with_unreduced_kind(unreduced_kind)?
+            .with_reduced_axes(self.reduced_axes.iter().filter(|name| retain(name)).cloned())?
+            .with_varying_manual_axes(self.varying_manual_axes.iter().filter(|name| retain(name)).cloned())
+    }
+
     /// Returns this [`Sharding`] re-expressed over `mesh`, which must have the same topology as [`Self::mesh`] (refer
     /// to [`LogicalMesh::has_same_topology`]), with the same placement, reduction state, and manual variation, which
     /// are then interpreted with the axis types of `mesh` and revalidated against them (e.g., manual variation is only
@@ -442,12 +518,36 @@ impl Sharding {
             .with_varying_manual_axes(self.varying_manual_axes.clone())
     }
 
+    /// Returns this [`Sharding`] re-expressed over `mesh`, which must have the axes of [`Self::mesh`] in the same
+    /// order with the same names and types, some of which may have another size (e.g., a mesh restricted to some of
+    /// its devices), with the same placement, reduction state, and manual variation. Unlike [`Self::with_mesh`], which
+    /// requires the same topology, this changes the shards of a dimension that is split along a resized axis. A value
+    /// placed by this sharding is therefore placed by the returned one only where no dimension is split along such an
+    /// axis.
+    pub fn with_resized_mesh(&self, mesh: LogicalMesh) -> Result<Self, ShardingError> {
+        let has_same_axes = self.mesh.axes().len() == mesh.axes().len()
+            && self
+                .mesh
+                .axes()
+                .iter()
+                .zip(mesh.axes())
+                .all(|(left, right)| left.name() == right.name() && left.r#type() == right.r#type());
+        if !has_same_axes {
+            return Err(ShardingError::MeshMismatch { expected: self.mesh.clone(), actual: mesh });
+        }
+        Self::new(mesh, self.dimensions.clone())?
+            .with_unreduced_axes(self.unreduced_axes.clone())?
+            .with_unreduced_kind(self.unreduced_kind)?
+            .with_reduced_axes(self.reduced_axes.clone())?
+            .with_varying_manual_axes(self.varying_manual_axes.clone())
+    }
+
     /// Returns this [`Sharding`] with its per-array dimension assignments replaced by `dimensions`, while preserving
     /// its mesh and auxiliary axis state. The resulting sharding is revalidated against all preserved axis sets.
     pub fn with_dimensions(&self, dimensions: Vec<ShardingDimension>) -> Result<Self, ShardingError> {
         let mut sharding = Self::new(self.mesh.clone(), dimensions)?;
         for axis_name in self.unreduced_axes.iter().chain(&self.reduced_axes) {
-            if sharding.dimensions_use_axis(axis_name) {
+            if sharding.splits_along(axis_name) {
                 return Err(ShardingError::DuplicateMeshAxisName { name: axis_name.clone() });
             }
         }
@@ -456,6 +556,28 @@ impl Sharding {
         sharding.reduced_axes = self.reduced_axes.clone();
         sharding.varying_manual_axes = self.varying_manual_axes.clone();
         Ok(sharding)
+    }
+
+    /// Returns this [`Sharding`] with its [`Unconstrained`](ShardingDimension::Unconstrained) dimensions replicated
+    /// (refer to [`Self::dimensions_with_unconstrained_replicated`]). This is the sharding of a value that is stored
+    /// with this sharding, because a placement reads an unconstrained dimension as replicated.
+    #[inline]
+    pub fn with_unconstrained_dimensions_replicated(&self) -> Self {
+        Self { dimensions: self.dimensions_with_unconstrained_replicated(), ..self.clone() }
+    }
+
+    /// Returns the [`Self::dimensions`] of this [`Sharding`] with every
+    /// [`Unconstrained`](ShardingDimension::Unconstrained) dimension replaced by a
+    /// [`Replicated`](ShardingDimension::Replicated) one.
+    #[inline]
+    pub fn dimensions_with_unconstrained_replicated(&self) -> Vec<ShardingDimension> {
+        self.dimensions
+            .iter()
+            .map(|dimension| match dimension {
+                ShardingDimension::Unconstrained => ShardingDimension::Replicated,
+                dimension => dimension.clone(),
+            })
+            .collect()
     }
 
     /// Returns this [`Sharding`] with its unreduced mesh axes replaced by `unreduced_axes`. Use this when the
@@ -471,7 +593,7 @@ impl Sharding {
             if self.mesh.axis_index(axis_name).is_none() {
                 return Err(ShardingError::UnknownMeshAxisName { name: axis_name.clone() });
             }
-            if self.dimensions_use_axis(axis_name) || self.reduced_axes.contains(axis_name) {
+            if self.splits_along(axis_name) || self.reduced_axes.contains(axis_name) {
                 return Err(ShardingError::DuplicateMeshAxisName { name: axis_name.clone() });
             }
             if self.varying_manual_axes.contains(axis_name) {
@@ -506,7 +628,7 @@ impl Sharding {
             if self.mesh.axis_index(axis_name).is_none() {
                 return Err(ShardingError::UnknownMeshAxisName { name: axis_name.clone() });
             }
-            if self.dimensions_use_axis(axis_name) || self.unreduced_axes.contains(axis_name) {
+            if self.splits_along(axis_name) || self.unreduced_axes.contains(axis_name) {
                 return Err(ShardingError::DuplicateMeshAxisName { name: axis_name.clone() });
             }
             if self.varying_manual_axes.contains(axis_name) {
@@ -637,6 +759,21 @@ impl Sharding {
         Self { unreduced_axes, reduced_axes, ..self.clone() }.with_canonical_unreduced_kind()
     }
 
+    /// Returns a [`Sharding`] with every [`MeshAxisType::Auto`] mesh axis removed from its reduction state (i.e.,
+    /// from [`Self::unreduced_axes`] and [`Self::reduced_axes`]), keeping its dimension placements, including their
+    /// splits along auto mesh axes, and its varying manual axes unchanged, unlike [`Self::without_auto_axes`], which
+    /// also drops those splits. Types never record reduction state over auto mesh axes, so no value of a program
+    /// carries it: a backend completes such a pending reduction where an argument enters its entry function, and a
+    /// completed-reduction marker states nothing about the buffers. This is therefore the sharding with which the body
+    /// of a function holds an input that arrives with this sharding (e.g., with an input sharding override), and with
+    /// which every output that returns that input holds it.
+    pub fn without_auto_reduction_axes(&self) -> Self {
+        let is_not_auto = |name: &&String| self.mesh.axis_type(name) != Some(MeshAxisType::Auto);
+        let unreduced_axes = self.unreduced_axes.iter().filter(is_not_auto).cloned().collect();
+        let reduced_axes = self.reduced_axes.iter().filter(is_not_auto).cloned().collect();
+        Self { unreduced_axes, reduced_axes, ..self.clone() }.with_canonical_unreduced_kind()
+    }
+
     /// Returns a [`Sharding`] with the provided [`ShardingDimension`] inserted at dimension `index`, shifting all
     /// subsequent dimensions one position to the right. Batching rules use this to extend an explicit output sharding
     /// with an entry for a newly introduced batch dimension. The resulting sharding is revalidated, and so inserting
@@ -762,14 +899,6 @@ impl Sharding {
         self
     }
 
-    /// Returns `true` if any ranked dimension of this [`Sharding`] uses `axis_name` for sharding.
-    fn dimensions_use_axis(&self, axis_name: &str) -> bool {
-        self.dimensions.iter().any(|dimension| match dimension {
-            ShardingDimension::Sharded(axis_names) => axis_names.iter().any(|name| name == axis_name),
-            ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
-        })
-    }
-
     /// Validates that `axis_name` can be used as a varying manual mesh axis in this [`Sharding`].
     fn validate_varying_manual_axis(&self, axis_name: &str) -> Result<(), ShardingError> {
         if self.mesh.axis_index(axis_name).is_none() {
@@ -785,6 +914,24 @@ impl Sharding {
             return Err(ShardingError::ConflictingVaryingAndReducedMeshAxis { name: axis_name.to_string() });
         }
         Ok(())
+    }
+
+    /// Returns the number of sequence records nested inside this [`Sharding`] in its serialized form.
+    pub(crate) fn record_count(&self) -> usize {
+        let sharded_axis_records = self
+            .dimensions
+            .iter()
+            .map(|dimension| match dimension {
+                ShardingDimension::Sharded(axes) => axes.len(),
+                ShardingDimension::Replicated | ShardingDimension::Unconstrained => 0,
+            })
+            .sum::<usize>();
+        self.mesh.axes().len()
+            + self.dimensions.len()
+            + sharded_axis_records
+            + self.unreduced_axes.len()
+            + self.reduced_axes.len()
+            + self.varying_manual_axes.len()
     }
 }
 
@@ -832,6 +979,49 @@ impl Display for Sharding {
     }
 }
 
+impl TryFrom<UncheckedSharding> for Sharding {
+    type Error = ShardingError;
+
+    #[inline]
+    fn try_from(sharding: UncheckedSharding) -> Result<Self, Self::Error> {
+        Self::new(sharding.mesh, sharding.dimensions)?
+            .with_unreduced_axes(sharding.unreduced_axes)?
+            .with_unreduced_kind(sharding.unreduced_kind)?
+            .with_reduced_axes(sharding.reduced_axes)?
+            .with_varying_manual_axes(sharding.varying_manual_axes)
+    }
+}
+
+/// Unvalidated deserialization helper for [`Sharding`] that enforces [`Sharding::new`] and reduction-axis invariants.
+/// A separate shadow struct is needed because [`Sharding`] validates axis membership, axis types, and mutual
+/// disjointness across `mesh`, `dimensions`, and all three axis sets together while converting bounded `Vec<String>`
+/// wire sequences into [`BTreeSet`]s.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedSharding {
+    /// Logical device mesh.
+    mesh: LogicalMesh,
+
+    /// Placement of each array dimension, in dimension order.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    dimensions: Vec<ShardingDimension>,
+
+    /// Mesh axes along which values remain unreduced.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    unreduced_axes: Vec<String>,
+
+    /// Combination kind of the values along `unreduced_axes`.
+    unreduced_kind: UnreducedKind,
+
+    /// Mesh axes along which values are already reduced.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    reduced_axes: Vec<String>,
+
+    /// Manual mesh axes along which values vary across devices.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    varying_manual_axes: Vec<String>,
+}
+
 /// Kind of reduction state that a [`Sharding`] records along a mesh axis. Besides placing dimensions, a sharding
 /// records two sets of mesh axes along which the devices hold a value in a particular relation to its logical value:
 /// [`Sharding::unreduced_axes`] and [`Sharding::reduced_axes`]. Code that treats both sets alike uses this enum to say
@@ -877,7 +1067,7 @@ impl Display for ReductionStateKind {
 /// sums, an operation that commutes with the kind's reduction accepts that kind (e.g., a maximum of two values
 /// unreduced with kind [`Self::Max`]), and structural operations (e.g., reshaping or slicing) keep any kind.
 /// Reverse mode differentiation only supports sums. Refer to [`Sharding::cotangent`] for more information.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnreducedKind {
     /// The logical value is the sum of the values along the unreduced axes. This is the default kind.
     #[default]
@@ -942,6 +1132,19 @@ mod tests {
         assert!(!ShardingDimension::Replicated.has_explicit_axis(&mesh));
         assert!(!ShardingDimension::Unconstrained.has_explicit_axis(&mesh));
         assert!(!ShardingDimension::sharded(["unknown"]).has_explicit_axis(&mesh));
+    }
+
+    #[test]
+    fn test_sharding_dimension_serialization() {
+        for (dimension, json) in [
+            (ShardingDimension::Replicated, r#""Replicated""#),
+            (ShardingDimension::sharded(["x", "y"]), r#"{"Sharded":["x","y"]}"#),
+            (ShardingDimension::Unconstrained, r#""Unconstrained""#),
+        ] {
+            let encoded = serde_json::to_string(&dimension).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<ShardingDimension>(&encoded).unwrap(), dimension);
+        }
     }
 
     #[test]
@@ -1049,6 +1252,64 @@ mod tests {
     }
 
     #[test]
+    fn test_sharding_replicated_axes() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("reduced", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("varying", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::replicated(mesh, 1)
+            .with_reduced_axes(["reduced"])
+            .unwrap()
+            .with_varying_manual_axes(["varying"])
+            .unwrap();
+        assert_eq!(sharding.replicated_axes(), vec!["varying"]);
+    }
+
+    #[test]
+    fn test_sharding_holds_one_value_per_slice() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("unit", 1, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("tiles", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        assert!(replicated.holds_one_value_per_slice());
+        assert!(replicated.clone().with_varying_manual_axes(["unit"]).unwrap().holds_one_value_per_slice());
+        assert!(!replicated.clone().with_unreduced_axes(["unit"]).unwrap().holds_one_value_per_slice());
+        assert!(!replicated.with_varying_manual_axes(["tiles"]).unwrap().holds_one_value_per_slice());
+
+        let tiled = Sharding::along(mesh, "tiles", Some(0), 1).unwrap();
+        assert!(tiled.with_varying_manual_axes(["unit", "tiles"]).unwrap().holds_one_value_per_slice());
+    }
+
+    #[test]
+    fn test_sharding_distinguishes_shards_along() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("split", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("pending", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("completed", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("replica", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("manual", 1, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::along(mesh, "split", Some(0), 1)
+            .unwrap()
+            .with_unreduced_axes(["pending"])
+            .unwrap()
+            .with_reduced_axes(["completed"])
+            .unwrap()
+            .with_varying_manual_axes(["manual"])
+            .unwrap();
+        assert!(sharding.distinguishes_shards_along("split"));
+        assert!(sharding.distinguishes_shards_along("pending"));
+        assert!(sharding.distinguishes_shards_along("manual"));
+        assert!(!sharding.distinguishes_shards_along("completed"));
+        assert!(!sharding.distinguishes_shards_along("replica"));
+        assert!(!sharding.distinguishes_shards_along("missing"));
+    }
+
+    #[test]
     fn test_sharding_local_sharding() {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -1080,6 +1341,138 @@ mod tests {
             sharding.local_sharding(&["x".to_string()]),
             Err(ShardingError::ExpectedManualMeshAxis { name: "x".to_string() })
         );
+    }
+
+    #[test]
+    fn test_sharding_without_mesh_axes() {
+        let axis = |name: &str, r#type: MeshAxisType| MeshAxis::new(name, 2, r#type).unwrap();
+        let mesh = LogicalMesh::new(vec![
+            axis("x", MeshAxisType::Explicit),
+            axis("m", MeshAxisType::Manual),
+            axis("n", MeshAxisType::Manual),
+            axis("r", MeshAxisType::Manual),
+        ])
+        .unwrap();
+        let sharding = Sharding::new(
+            mesh.clone(),
+            vec![
+                ShardingDimension::sharded(["x", "m"]),
+                ShardingDimension::sharded(["n"]),
+                ShardingDimension::Unconstrained,
+            ],
+        )
+        .unwrap()
+        .with_unreduced_axes(["r"])
+        .unwrap()
+        .with_unreduced_kind(UnreducedKind::Max)
+        .unwrap();
+
+        // Removing axes removes them from the mesh and from every dimension, and a dimension that was split only
+        // along them becomes replicated. The pending reduction along another axis keeps its kind.
+        let remaining =
+            LogicalMesh::new(vec![axis("x", MeshAxisType::Explicit), axis("r", MeshAxisType::Manual)]).unwrap();
+        assert_eq!(
+            sharding.without_mesh_axes(&["m".to_string(), "n".to_string()]),
+            Ok(Sharding::new(
+                remaining,
+                vec![
+                    ShardingDimension::sharded(["x"]),
+                    ShardingDimension::Replicated,
+                    ShardingDimension::Unconstrained
+                ],
+            )
+            .unwrap()
+            .with_unreduced_axes(["r"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap())
+        );
+
+        // Removing every axis of the pending reduction leaves the canonical kind of a sharding without one.
+        let remaining = LogicalMesh::new(vec![
+            axis("x", MeshAxisType::Explicit),
+            axis("m", MeshAxisType::Manual),
+            axis("n", MeshAxisType::Manual),
+        ])
+        .unwrap();
+        assert_eq!(
+            sharding.without_mesh_axes(&["r".to_string()]),
+            Ok(Sharding::new(
+                remaining,
+                vec![
+                    ShardingDimension::sharded(["x", "m"]),
+                    ShardingDimension::sharded(["n"]),
+                    ShardingDimension::Unconstrained
+                ],
+            )
+            .unwrap())
+        );
+
+        // Manual variation along a removed axis is removed too, and unknown names are ignored.
+        let varying = Sharding::replicated(mesh, 1).with_varying_manual_axes(["m"]).unwrap();
+        let remaining = LogicalMesh::new(vec![
+            axis("x", MeshAxisType::Explicit),
+            axis("n", MeshAxisType::Manual),
+            axis("r", MeshAxisType::Manual),
+        ])
+        .unwrap();
+        assert_eq!(varying.without_mesh_axes(&["m".to_string()]), Ok(Sharding::replicated(remaining, 1)));
+        assert_eq!(sharding.without_mesh_axes(&["unknown".to_string()]), Ok(sharding.clone()));
+        assert_eq!(sharding.without_mesh_axes(&[]), Ok(sharding.clone()));
+    }
+
+    #[test]
+    fn test_sharding_with_resized_mesh() {
+        let mesh = |x: usize, r#type: MeshAxisType| {
+            LogicalMesh::new(vec![MeshAxis::new("x", x, r#type).unwrap(), MeshAxis::new("y", 2, r#type).unwrap()])
+                .unwrap()
+        };
+        let sharding = |mesh: LogicalMesh| {
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["y"])])
+                .unwrap()
+                .with_unreduced_axes(["x"])
+                .unwrap()
+                .with_unreduced_kind(UnreducedKind::Max)
+                .unwrap()
+        };
+
+        // The placement and the reduction state carry over to a mesh whose axes only differ in size, which
+        // `with_mesh` rejects.
+        let wide = sharding(mesh(2, MeshAxisType::Auto));
+        let narrow = mesh(1, MeshAxisType::Auto);
+        assert_eq!(wide.with_resized_mesh(narrow.clone()), Ok(sharding(narrow.clone())));
+        assert_eq!(
+            wide.with_mesh(narrow.clone()),
+            Err(ShardingError::MeshMismatch { expected: wide.mesh().clone(), actual: narrow })
+        );
+
+        // Axes with other names, another order, or other types are another mesh.
+        let retyped = mesh(1, MeshAxisType::Explicit);
+        assert_eq!(
+            wide.with_resized_mesh(retyped.clone()),
+            Err(ShardingError::MeshMismatch { expected: wide.mesh().clone(), actual: retyped })
+        );
+        let shorter = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        assert_eq!(
+            wide.with_resized_mesh(shorter.clone()),
+            Err(ShardingError::MeshMismatch { expected: wide.mesh().clone(), actual: shorter })
+        );
+    }
+
+    #[test]
+    fn test_sharding_with_unconstrained_dimensions_replicated() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(
+            mesh.clone(),
+            vec![ShardingDimension::sharded(["x"]), ShardingDimension::Unconstrained, ShardingDimension::Replicated],
+        )
+        .unwrap();
+        let dimensions =
+            vec![ShardingDimension::sharded(["x"]), ShardingDimension::Replicated, ShardingDimension::Replicated];
+        assert_eq!(sharding.dimensions_with_unconstrained_replicated(), dimensions);
+        let replicated = sharding.with_unconstrained_dimensions_replicated();
+        assert_eq!(replicated, Sharding::new(mesh, dimensions).unwrap());
+        assert_eq!(replicated.with_unconstrained_dimensions_replicated(), replicated);
     }
 
     #[test]
@@ -1371,6 +1764,56 @@ mod tests {
     }
 
     #[test]
+    fn test_sharding_without_auto_reduction_axes() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("pending", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("completed", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("split", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("explicit", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("manual", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("varying", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["split"])])
+            .unwrap()
+            .with_unreduced_axes(["pending", "explicit"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap()
+            .with_reduced_axes(["completed", "manual"])
+            .unwrap()
+            .with_varying_manual_axes(["varying"])
+            .unwrap();
+
+        // Auto reduction state is removed, while explicit and manual reduction state, the kind of the pending
+        // reduction that remains, the split along an auto axis, and variation are kept.
+        assert_eq!(
+            sharding.without_auto_reduction_axes(),
+            Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["split"])])
+                .unwrap()
+                .with_unreduced_axes(["explicit"])
+                .unwrap()
+                .with_unreduced_kind(UnreducedKind::Max)
+                .unwrap()
+                .with_reduced_axes(["manual"])
+                .unwrap()
+                .with_varying_manual_axes(["varying"])
+                .unwrap(),
+        );
+
+        // The kind of the pending reduction is the canonical one once no pending reduction remains, and a sharding
+        // without reduction state over auto mesh axes is unchanged.
+        let pending = Sharding::replicated(mesh.clone(), 1)
+            .with_unreduced_axes(["pending"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap();
+        assert_eq!(pending.without_auto_reduction_axes(), Sharding::replicated(mesh, 1));
+        let unchanged = sharding.without_auto_reduction_axes();
+        assert_eq!(unchanged.without_auto_reduction_axes(), unchanged);
+    }
+
+    #[test]
     fn test_sharding_with_inserted_dimension() {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("data", 4, MeshAxisType::Explicit).unwrap(),
@@ -1550,6 +1993,115 @@ mod tests {
     }
 
     #[test]
+    fn test_sharding_serialization() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        let complex = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::Unconstrained])
+            .unwrap()
+            .with_unreduced_axes(["y"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap()
+            .with_varying_manual_axes(["m"])
+            .unwrap();
+
+        // A runtime placement may name auto mesh axes, which keep their type.
+        let placement = Sharding::new(
+            LogicalMesh::new(vec![
+                MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+                MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            ])
+            .unwrap(),
+            vec![ShardingDimension::sharded(["a"]), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        for (sharding, json) in [
+            (
+                replicated,
+                concat!(
+                    r#"{"mesh":[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":2,"type":"Explicit"},"#,
+                    r#"{"name":"m","size":2,"type":"Manual"}],"dimensions":["Replicated"],"unreduced_axes":[],"#,
+                    r#""unreduced_kind":"Sum","reduced_axes":[],"varying_manual_axes":[]}"#,
+                ),
+            ),
+            (
+                complex,
+                concat!(
+                    r#"{"mesh":[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":2,"type":"Explicit"},"#,
+                    r#"{"name":"m","size":2,"type":"Manual"}],"dimensions":[{"Sharded":["x"]},"Unconstrained"],"#,
+                    r#""unreduced_axes":["y"],"unreduced_kind":"Max","reduced_axes":[],"varying_manual_axes":["m"]}"#,
+                ),
+            ),
+            (
+                placement,
+                concat!(
+                    r#"{"mesh":[{"name":"a","size":2,"type":"Auto"},{"name":"x","size":2,"type":"Explicit"}],"#,
+                    r#""dimensions":[{"Sharded":["a"]},{"Sharded":["x"]}],"unreduced_axes":[],"#,
+                    r#""unreduced_kind":"Sum","reduced_axes":[],"varying_manual_axes":[]}"#,
+                ),
+            ),
+        ] {
+            let encoded = serde_json::to_string(&sharding).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Sharding>(&encoded).unwrap(), sharding);
+        }
+
+        // Deserialization enforces the invariants of the checked constructors and reports their messages.
+        let mesh = r#"[{"name":"x","size":2,"type":"Explicit"},{"name":"m","size":2,"type":"Manual"}]"#;
+        for (dimensions, unreduced_axes, unreduced_kind, reduced_axes, varying_manual_axes, message) in [
+            (r#"[{"Sharded":[]}]"#, "[]", "Sum", "[]", "[]", "sharding dimension #0 has no axes"),
+            (r#"[{"Sharded":["z"]}]"#, "[]", "Sum", "[]", "[]", "unknown mesh axis name: `z`"),
+            (
+                r#"[{"Sharded":["x"]},{"Sharded":["x"]}]"#,
+                "[]",
+                "Sum",
+                "[]",
+                "[]",
+                "mesh axis name `x` appears more than once",
+            ),
+            (
+                r#"["Replicated"]"#,
+                "[]",
+                "Max",
+                "[]",
+                "[]",
+                "unreduced kind `max` requires at least one unreduced mesh axis",
+            ),
+            (r#"["Replicated"]"#, "[]", "Sum", "[]", r#"["x"]"#, "mesh axis `x` must have type `manual`"),
+            (
+                r#"["Replicated"]"#,
+                r#"["m"]"#,
+                "Sum",
+                "[]",
+                r#"["m"]"#,
+                "manual axis `m` cannot be both varying and unreduced",
+            ),
+            (
+                r#"["Replicated"]"#,
+                "[]",
+                "Sum",
+                r#"["m"]"#,
+                r#"["m"]"#,
+                "manual axis `m` cannot be both varying and reduced",
+            ),
+        ] {
+            let json = format!(
+                concat!(
+                    r#"{{"mesh":{},"dimensions":{},"unreduced_axes":{},"unreduced_kind":"{}","#,
+                    r#""reduced_axes":{},"varying_manual_axes":{}}}"#,
+                ),
+                mesh, dimensions, unreduced_axes, unreduced_kind, reduced_axes, varying_manual_axes,
+            );
+            assert_eq!(serde_json::from_str::<Sharding>(&json).unwrap_err().to_string(), message);
+        }
+    }
+
+    #[test]
     fn test_sharding_unreduced_kind() {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -1624,5 +2176,16 @@ mod tests {
         );
         assert_eq!(UnreducedKind::Sum.to_string(), "sum");
         assert_eq!(UnreducedKind::Min.to_string(), "min");
+    }
+
+    #[test]
+    fn test_unreduced_kind_serialization() {
+        for (kind, json) in
+            [(UnreducedKind::Sum, r#""Sum""#), (UnreducedKind::Max, r#""Max""#), (UnreducedKind::Min, r#""Min""#)]
+        {
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<UnreducedKind>(&encoded).unwrap(), kind);
+        }
     }
 }

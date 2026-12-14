@@ -38,6 +38,8 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -64,7 +66,7 @@ use crate::programs::{
 
 /// Direction of the pairwise comparison performed by a [`CompareOperation`].
 /// Each direction corresponds to a comparison predicate.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ComparisonDirection {
     Equal,
     NotEqual,
@@ -153,12 +155,14 @@ pub const COMPARE_OPERATION_NAME: &str = "compare";
 /// instantiations compare scalar element types and arrays, respectively. The [`ArrayIrType`] instantiation accepts
 /// two dimension inputs and produces a rank-zero Boolean array. It does not accept array-member inputs. Refer to
 /// [`Compare`] for the corresponding value-level semantics.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent, bound = "")]
 pub struct CompareOperation<T: Type> {
     /// [`ComparisonDirection`] used by this [`CompareOperation`].
     direction: ComparisonDirection,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<T>,
 }
 
@@ -264,10 +268,12 @@ impl<C: Context<Type = ArrayType, Operation: From<CompareOperation<ArrayType>>>>
 impl<
     C: Context<
             Type = ArrayIrType,
-            Constant: TryFrom<bool, Error = ProgramError> + ValueProjection<DimensionType, Projected = DimensionValue>,
+            Constant: TryFrom<bool> + ValueProjection<DimensionType, Projected = DimensionValue>,
             Operation: From<Self>,
         >,
 > PartiallyEvaluatableOperation<C> for CompareOperation<ArrayIrType>
+where
+    ProgramError: From<<C::Constant as TryFrom<bool>>::Error>,
 {
     fn partially_evaluate<D: PartialEvaluationDriver<C>>(
         &self,
@@ -278,7 +284,7 @@ impl<
         // Validate inputs and regions before attempting to eliminate the comparison.
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
         let regions = driver.region_programs();
-        self.infer_output_types(
+        let output_types = self.infer_output_types(
             &input_types,
             &regions.iter().map(|region| region.interface().clone()).collect::<Vec<_>>(),
         )?;
@@ -297,10 +303,11 @@ impl<
 
         // A proven predicate is a Boolean constant. Unresolved predicates follow ordinary partial evaluation.
         if let Some(output) = self.direction.prove_for_dimensions(left, right, exact)? {
-            return Ok(vec![PartialEvaluationValue::known(context.parent().lift(C::Constant::try_from(output)?)?)]);
+            let output = PartialEvaluationValue::known(context.parent().lift(C::Constant::try_from(output)?)?);
+            return PartialEvaluationValue::with_declared_output_types(vec![output], &output_types);
         }
 
-        context.fold_or_residualize(*self, regions, inputs)
+        context.fold_or_residualize(*self, regions, inputs, Some(&output_types))
     }
 }
 
@@ -600,7 +607,10 @@ impl Compare<Array> for DimensionValue {
     }
 }
 
-impl<A: Value<Type = ArrayType> + TryFrom<bool, Error = ProgramError>> Compare<ArrayIrValue<A>> for DimensionValue {
+impl<A: Value<Type = ArrayType> + TryFrom<bool>> Compare<ArrayIrValue<A>> for DimensionValue
+where
+    ProgramError: From<<A as TryFrom<bool>>::Error>,
+{
     fn compare(&self, other: &Self, direction: ComparisonDirection) -> Result<ArrayIrValue<A>, ProgramError> {
         let output = direction.prove_for_dimensions(
             self.r#type().as_ref(),
@@ -643,12 +653,13 @@ impl<
             Type = ArrayIrType,
             Domain: Context<
                 Type = ArrayIrType,
-                Constant: TryFrom<bool, Error = ProgramError>
-                              + ValueProjection<DimensionType, Projected = DimensionValue>,
+                Constant: TryFrom<bool> + ValueProjection<DimensionType, Projected = DimensionValue>,
                 Operation: From<CompareOperation<V::Type>>,
             >,
         >,
 > Compare<V> for ProjectedValue<DimensionType, V>
+where
+    ProgramError: From<<<V::Domain as Domain>::Constant as TryFrom<bool>>::Error>,
 {
     fn compare(&self, other: &Self, direction: ComparisonDirection) -> Result<V, ProgramError> {
         // Immediate extents override nominal identity, just as in partial evaluation. Captures remain runtime data.
@@ -811,11 +822,50 @@ mod tests {
     }
 
     #[test]
+    fn test_comparison_direction_serialization() {
+        for (direction, tag) in [
+            (ComparisonDirection::Equal, "Equal"),
+            (ComparisonDirection::NotEqual, "NotEqual"),
+            (ComparisonDirection::LessThan, "LessThan"),
+            (ComparisonDirection::LessThanOrEqual, "LessThanOrEqual"),
+            (ComparisonDirection::GreaterThan, "GreaterThan"),
+            (ComparisonDirection::GreaterThanOrEqual, "GreaterThanOrEqual"),
+        ] {
+            let encoded = serde_json::to_value(direction).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ComparisonDirection>(encoded).unwrap(), direction);
+        }
+        assert!(serde_json::from_str::<ComparisonDirection>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_compare() {
         let operation = CompareOperation::<ArrayType>::new(ComparisonDirection::LessThan);
         assert_eq!(operation.name(), COMPARE_OPERATION_NAME);
         assert_eq!(operation.direction(), ComparisonDirection::LessThan);
         assert_eq!(operation.to_string(), indoc! {"compare [direction=LessThan]"});
+    }
+
+    #[test]
+    fn test_compare_operation_serialization() {
+        for direction in [
+            ComparisonDirection::Equal,
+            ComparisonDirection::NotEqual,
+            ComparisonDirection::LessThan,
+            ComparisonDirection::LessThanOrEqual,
+            ComparisonDirection::GreaterThan,
+            ComparisonDirection::GreaterThanOrEqual,
+        ] {
+            let array_operation = CompareOperation::<ArrayType>::new(direction);
+            let encoded_array = serde_json::to_value(array_operation).unwrap();
+            assert_eq!(encoded_array, serde_json::to_value(direction).unwrap());
+            assert_eq!(serde_json::from_value::<CompareOperation<ArrayType>>(encoded_array).unwrap(), array_operation);
+
+            let ir_operation = CompareOperation::<ArrayIrType>::new(direction);
+            let encoded_ir = serde_json::to_value(ir_operation).unwrap();
+            assert_eq!(encoded_ir, serde_json::to_value(direction).unwrap());
+            assert_eq!(serde_json::from_value::<CompareOperation<ArrayIrType>>(encoded_ir).unwrap(), ir_operation);
+        }
     }
 
     #[test]

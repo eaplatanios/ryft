@@ -276,6 +276,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::arrays::{ArrayIrType, ArrayType, Memory};
 use crate::axes::{MeshContext, NamedAxes};
+use crate::captures::{CapturePlacement, CapturePlacementContext};
 use crate::contexts::{Context, StagingContext};
 use crate::differentiation::DifferentiationRule;
 use crate::differentiation::forward::DifferentiableOperation;
@@ -365,9 +366,8 @@ impl<Input, Output, Body, Policy> RematerializedFunction<Input, Output, Body, Po
     /// Stages one call of this [`RematerializedFunction`] on the provided `input` value and returns its output value.
     /// The [`Context`] `C` that the call is staged into is the [`Domain`](Value::Domain) of the values
     /// in `input`, so it is never named at a construction or call site. The body is traced in a fresh trace that is
-    /// seeded with the [named axes](NamedAxes::named_axes) and the [default mesh](MeshContext::default_mesh) in scope
-    /// in `C`, so that it resolves the axes and the mesh of enclosing transforms and manual regions as it would if it
-    /// were inlined.
+    /// seeded with the [`TracingScope`] of `C`, so it resolves named axes, meshes, and capture placement as it would
+    /// if it were inlined.
     ///
     /// # Errors
     ///
@@ -377,7 +377,10 @@ impl<Input, Output, Body, Policy> RematerializedFunction<Input, Output, Body, Po
     /// or when the staged [`RematerializeOperation`] rejects the call.
     pub fn call<
         V: Value<Type = C::Type, Domain = C>,
-        C: Context<Type: 'static, Value = V, Operation: From<RematerializeOperation<C::Type>>> + NamedAxes + MeshContext,
+        C: Context<Type: 'static, Value = V, Operation: From<RematerializeOperation<C::Type>>>
+            + NamedAxes
+            + MeshContext
+            + CapturePlacementContext,
         InputValues: Parameterized<V, Family = Input::Family, To<C::Type> = Input::To<C::Type>>,
     >(
         &self,
@@ -395,10 +398,19 @@ impl<Input, Output, Body, Policy> RematerializedFunction<Input, Output, Body, Po
         TracingContext<C::Constant, C::Operation>:
             StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
     {
+        // The first input's domain determines whether inputs follow the call. In that case, trace relocatable inputs
+        // at their declared types so they can follow the call's placement.
         let mut input_values = Vec::new();
+        let mut follows_computation = None;
         let input_types = input
             .map_parameters(|value| {
-                let r#type = value.r#type().into_owned();
+                let follows_computation = *follows_computation
+                    .get_or_insert_with(|| value.domain().capture_placement() == CapturePlacement::FollowCall);
+                let r#type = if follows_computation && let Some(r#type) = value.relocatable_type() {
+                    r#type
+                } else {
+                    value.r#type().into_owned()
+                };
                 input_values.push(value);
                 r#type
             })
@@ -423,7 +435,10 @@ impl<Input, Output, Body, Policy> RematerializedFunction<Input, Output, Body, Po
     /// [configured reference](Self::with_policy_reference), when tracing the body fails,
     /// or when the staged [`RematerializeOperation`] rejects the call.
     pub fn call_in_context<
-        C: Context<Type: 'static, Operation: From<RematerializeOperation<C::Type>>> + NamedAxes + MeshContext,
+        C: Context<Type: 'static, Operation: From<RematerializeOperation<C::Type>>>
+            + NamedAxes
+            + MeshContext
+            + CapturePlacementContext,
         InputValues: Parameterized<C::Value, Family = Input::Family, To<C::Type> = Input::To<C::Type>>,
     >(
         &self,
@@ -443,9 +458,15 @@ impl<Input, Output, Body, Policy> RematerializedFunction<Input, Output, Body, Po
             StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
     {
         let mut input_values = Vec::new();
+        // When the context places inputs where the call runs, trace relocatable inputs at their declared types.
+        let follows_computation = context.capture_placement() == CapturePlacement::FollowCall;
         let input_types = input
             .map_parameters(|value| {
-                let r#type = value.r#type().into_owned();
+                let r#type = if follows_computation && let Some(r#type) = value.relocatable_type() {
+                    r#type
+                } else {
+                    value.r#type().into_owned()
+                };
                 input_values.push(value);
                 r#type
             })
@@ -455,7 +476,10 @@ impl<Input, Output, Body, Policy> RematerializedFunction<Input, Output, Body, Po
 
     /// Traces the body at `input_types` and binds one call of it to `input_values` in `context`.
     fn call_impl<
-        C: Context<Type: 'static, Operation: From<RematerializeOperation<C::Type>>> + NamedAxes + MeshContext,
+        C: Context<Type: 'static, Operation: From<RematerializeOperation<C::Type>>>
+            + NamedAxes
+            + MeshContext
+            + CapturePlacementContext,
     >(
         &self,
         context: &C,

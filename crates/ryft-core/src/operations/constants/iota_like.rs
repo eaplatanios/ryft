@@ -1,6 +1,8 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -27,15 +29,18 @@ pub const IOTA_LIKE_OPERATION_NAME: &str = "iota_like";
 /// only known when the program runs. The exemplar stays an input, so the extents of its dynamic dimensions are read
 /// at execution time, while its element values never affect the result. Refer to [`IotaLike`] for the value-level
 /// contract.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct IotaLikeOperation<T: Type> {
     /// Dimension of the exemplar along which the produced values increase from `0`.
     dimension: usize,
 
     /// Element [`DataType`] of the produced values.
+    #[serde(deserialize_with = "deserialize_numeric_data_type")]
     data_type: DataType,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -270,6 +275,15 @@ where
     }
 }
 
+/// Deserializes an [`IotaLikeOperation`] element [`DataType`] while enforcing [`IotaLikeOperation::new`]'s numeric
+/// element-type requirement.
+fn deserialize_numeric_data_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DataType, D::Error> {
+    let data_type = DataType::deserialize(deserializer)?;
+    IotaLikeOperation::<ArrayType>::new(0, data_type)
+        .map(|operation| operation.data_type())
+        .map_err(serde::de::Error::custom)
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -326,6 +340,48 @@ mod tests {
                 in (%1)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_iota_like_operation_serialization() {
+        for (operation, expected) in [
+            (iota_like(0, DataType::I32), serde_json::json!({ "dimension": 0, "data_type": "I32" })),
+            (iota_like(2, DataType::F64), serde_json::json!({ "dimension": 2, "data_type": "F64" })),
+            (iota_like(1, DataType::C64), serde_json::json!({ "dimension": 1, "data_type": "C64" })),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<IotaLikeOperation<ArrayType>>(encoded).unwrap(), operation);
+        }
+
+        // Non-numeric element types are rejected during deserialization with the constructor's message, and unknown
+        // fields are rejected by serde.
+        assert_eq!(
+            serde_json::from_value::<IotaLikeOperation<ArrayType>>(serde_json::json!({
+                "dimension": 0,
+                "data_type": "Token",
+            }))
+            .unwrap_err()
+            .to_string(),
+            format!("`{IOTA_LIKE_OPERATION_NAME}` requires a numeric element type but has token"),
+        );
+        assert_eq!(
+            serde_json::from_value::<IotaLikeOperation<ArrayType>>(serde_json::json!({
+                "dimension": 0,
+                "data_type": "Boolean",
+            }))
+            .unwrap_err()
+            .to_string(),
+            format!("`{IOTA_LIKE_OPERATION_NAME}` requires a numeric element type but has bool"),
+        );
+        assert!(
+            serde_json::from_value::<IotaLikeOperation<ArrayType>>(serde_json::json!({
+                "dimension": 0,
+                "data_type": "I32",
+                "extra": true,
+            }))
+            .is_err()
         );
     }
 

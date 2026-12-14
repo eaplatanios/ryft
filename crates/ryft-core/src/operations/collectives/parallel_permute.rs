@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -33,8 +35,9 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::operations::sharding::reshard::Reshard;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
-    MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
+    MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
     ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
@@ -46,8 +49,9 @@ pub const PARALLEL_PERMUTE_OPERATION_NAME: &str = "parallel_permute";
 /// `(source, target)` pairs. Both indices are zero-based coordinates along `axes`, in `0..axis_size`, rather than
 /// global device IDs or element indices within an input array. Each position represents one execution of the enclosing
 /// function with its own input array. A pair sends the entire input array at `source` to the output at `target`.
-/// Sources must be unique, targets must be unique, and positions that no pair targets receive zeros. The output
-/// type is the input type.
+/// Sources must be unique, targets must be unique, and positions that no pair targets receive zeros, so a permutation
+/// that leaves a position untargeted requires an input type that admits a zero value (refer to
+/// [`Type::validate_zero`]). The output type is the input type.
 ///
 /// For example, inside `shard_map` over a manual mesh axis `x` of size three, `(0, 2)` sends the input at mesh
 /// coordinate `x = 0` to the output at `x = 2`. On a multidimensional mesh, this routing is repeated separately for
@@ -80,7 +84,8 @@ pub const PARALLEL_PERMUTE_OPERATION_NAME: &str = "parallel_permute";
 /// order from per-item slices, with zero slices at untargeted positions, and passes a replicated input through
 /// unchanged when every position is targeted. Unlike JAX's batching rule, which requires a full permutation, partial
 /// permutations are supported. A permutation over a manual mesh axis cannot be consumed by a `batch` level.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelPermuteOperation {
     /// Names of the axes referenced by this collective.
     axes: CollectiveAxes,
@@ -91,6 +96,7 @@ pub struct ParallelPermuteOperation {
 
     /// Pairs of zero-based `(source, target)` coordinates along the named axis. Each pair routes the entire input
     /// array at `source` to the output at `target`.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     source_target_pairs: Vec<(usize, usize)>,
 
     /// Refer to the documentation of [`mesh`](Self::mesh) for more information.
@@ -189,6 +195,11 @@ impl Operation for ParallelPermuteOperation {
                      ({source}, {target}) repeats one",
                 )));
             }
+        }
+
+        // A position that no pair targets receives zeros, which the input type must be able to represent.
+        if targets.len() < self.axis_size {
+            input_type.validate_zero()?;
         }
 
         // A permutation over a manual mesh axis gives the participants different values, so an input that is still
@@ -824,6 +835,18 @@ mod tests {
                 input_types = [vector.clone()],
                 error = "`parallel_permute` pairs must have unique sources and targets but (1, 1) repeats one",
             }],
+        );
+
+        // A permutation that leaves a position untargeted fills it with zeros, so it rejects a data type that cannot
+        // represent zero, whereas a permutation that targets every position accepts it.
+        let exponent_only = ArrayType::new_static(DataType::F8E8M0FNU, [3]);
+        check_operation_type_inference!(
+            operation = ParallelPermuteOperation::new("x".to_string(), 2, vec![(0, 1)]),
+            cases = [{ input_types = [exponent_only.clone()], error = "data type `f8e8m0fnu` cannot represent zero" }],
+        );
+        check_operation_type_inference!(
+            operation = ParallelPermuteOperation::new("x".to_string(), 2, vec![(0, 1), (1, 0)]),
+            cases = [{ input_types = [exponent_only.clone()], output_types = [exponent_only] }],
         );
 
         // A permutation over a manual mesh axis preserves a varying input type, but an input that is invariant over

@@ -116,7 +116,7 @@ pub fn insert_value<'c, 't: 'c, V1: Value<'c, 'c, 't>, V2: Value<'c, 'c, 't>, L:
     })
 }
 
-/// Canonical MLIR operation name for [`LandingpadOperation`].
+/// Canonical MLIR operation name for [`LandingPadOperation`].
 pub const LANDING_PAD_OPERATION_NAME: &str = "llvm.landingpad";
 
 /// Operation trait for `llvm.landingpad`.

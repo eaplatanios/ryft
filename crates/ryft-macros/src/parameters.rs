@@ -508,11 +508,13 @@ impl ParameterizedCodeGenerator {
             let mut bounds = syn::punctuated::Punctuated::new();
             bounds.push(syn::TypeParamBound::Trait(syn::TraitBound {
                 paren_token: None,
-                modifier: syn::TraitBoundModifier::None,
                 lifetimes: None,
+                modifiers: syn::TraitBoundModifiers::default(),
+                maybe: None,
                 path: bound,
             }));
             generics.make_where_clause().predicates.push(syn::WherePredicate::Type(syn::PredicateType {
+                attrs: Vec::new(),
                 lifetimes: None,
                 bounded_ty: ty,
                 colon_token: <syn::Token![:]>::default(),
@@ -560,7 +562,8 @@ impl ParameterizedCodeGenerator {
 
                     // Add the `P` generic argument.
                     let parameter_type = generator.parameter_type.clone();
-                    let parameter_type = syn::Type::Path(syn::TypePath { qself: None, path: parameter_type.into() });
+                    let parameter_type =
+                        syn::Type::Path(syn::TypePath { attrs: Vec::new(), qself: None, path: parameter_type.into() });
                     args.push(syn::GenericArgument::Type(parameter_type));
 
                     // Add the `ParameterStructure = FieldType<ryft::Placeholder>` generic argument.
@@ -655,11 +658,13 @@ impl ParameterizedCodeGenerator {
         let mut bounds = syn::punctuated::Punctuated::new();
         bounds.push(syn::TypeParamBound::Trait(syn::TraitBound {
             paren_token: None,
-            modifier: syn::TraitBoundModifier::None,
             lifetimes: None,
+            modifiers: syn::TraitBoundModifiers::default(),
+            maybe: None,
             path: syn::Path::from(syn::Ident::new("Clone", Span::call_site())),
         }));
         generics.make_where_clause().predicates.push(syn::WherePredicate::Type(syn::PredicateType {
+            attrs: Vec::new(),
             lifetimes: None,
             bounded_ty: parameter_structure,
             colon_token: <syn::Token![:]>::default(),

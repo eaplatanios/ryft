@@ -404,7 +404,7 @@ impl_differentiable_operation! {
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that array IR values
 /// implement this capability for [`ArrayIrType`], their projected reference members implement it for
 /// [`ReferenceType<ArrayType>`](crate::ReferenceType), and [`ReferenceView`](crate::ReferenceView)s implement it for
-/// the [`ReferenceType`](crate::ReferenceType) of their referent.
+/// the [`ReferenceType`] of their referent.
 #[capability]
 pub trait ReferenceSwap<
     Transform: ReferenceTransform,
@@ -917,6 +917,7 @@ mod tests {
                 TestIrReferenceSwapOperation::new(),
                 Vec::new(),
                 &[reference.clone(), replacement.clone()],
+                None,
             )
             .unwrap();
         assert_eq!(swapped.len(), 1);
@@ -927,7 +928,7 @@ mod tests {
         // order at partial evaluation time and its previous value is known.
         let executing = PartialEvaluationContext::new(TestIrContext::new());
         let swapped = executing
-            .fold_or_residualize(TestIrReferenceSwapOperation::new(), Vec::new(), &[reference, replacement])
+            .fold_or_residualize(TestIrReferenceSwapOperation::new(), Vec::new(), &[reference, replacement], None)
             .unwrap();
         assert_eq!(swapped.len(), 1);
         assert_eq!(swapped[0].as_known(), Some(&TestIrValue::Array(Array::scalar(3.0_f32).unwrap())));

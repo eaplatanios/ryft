@@ -235,6 +235,12 @@ mod tests {
             assert_eq!(arguments.actual_warp_count, 4);
             assert_eq!(arguments.threads_per_warp, if versions.cuda_available { 32 } else { 64 });
             assert_eq!(arguments.shared_memory_bytes, 0);
+            if versions.cuda_available {
+                let bytes = unsafe { std::slice::from_raw_parts(arguments.artifact, arguments.artifact_size) };
+                let ptx = std::str::from_utf8(bytes).unwrap();
+                let version = if versions.cuda_toolkit_version < 13000 { ".version 8.8" } else { ".version 9.0" };
+                assert!(ptx.lines().any(|line| line.trim() == version));
+            }
             assert_eq!(
                 unsafe { std::slice::from_raw_parts(arguments.entry_name, arguments.entry_name_size) },
                 b"ryft_kernel",
@@ -326,11 +332,28 @@ mod tests {
         assert_eq!(revision, crate::XLA_COMMIT.as_bytes());
         let revision = unsafe { std::slice::from_raw_parts(versions.jax.data.cast::<u8>(), versions.jax.length) };
         assert_eq!(revision, crate::JAX_COMMIT.as_bytes());
-        assert_eq!(versions.triton.length, 40);
+        let revision = unsafe { std::slice::from_raw_parts(versions.triton.data.cast::<u8>(), versions.triton.length) };
+        assert_eq!(revision, crate::TRITON_COMMIT.as_bytes());
+
+        // A different 40-character Triton revision (i.e., one selected by an earlier XLA pin) must not match.
+        assert_ne!(revision, b"a77e7c793abc0d0c923a9afb275058e2fe57a198");
         assert_eq!(versions.rocm_device_libs.length, 40);
         assert!(versions.assembler_version_size > 0);
         assert_eq!(versions.cuda_toolkit_version > 0, versions.cuda_available);
         assert!(!versions.cuda_available || versions.rocm_available);
+        if let Ok(device) = std::env::var("RYFT_TEST_TRITON_ARCHIVE_DEVICE") {
+            let (cuda, rocm, toolkit) = match device.as_str() {
+                "cpu" => (false, false, 0),
+                "cuda-12" => (true, true, 12090),
+                "cuda-13" => (true, true, 13040),
+                "rocm-10" => (false, true, 0),
+                _ => panic!("unsupported Triton archive test device `{device}`"),
+            };
+            assert_eq!(
+                (versions.cuda_available, versions.rocm_available, versions.cuda_toolkit_version),
+                (cuda, rocm, toolkit)
+            );
+        }
         unsafe { RYFT_XLA_Triton_Versions_Destroy(&mut versions) };
     }
 

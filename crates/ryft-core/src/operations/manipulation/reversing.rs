@@ -1,6 +1,8 @@
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -27,7 +29,8 @@ pub const REVERSE_OPERATION_NAME: &str = "reverse";
 
 /// [`Operation`] that reverses element order along the selected axes of its input array.
 /// Refer to the documentation of [`Reverse`] for more information.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ReverseOperation {
     /// Refer to the documentation of [`axes`](Self::axes) for more information.
     axes: Axes,
@@ -303,6 +306,18 @@ mod tests {
         assert_eq!(operation.name(), REVERSE_OPERATION_NAME);
         assert_eq!(operation.axes().normalize(2), Ok(vec![1]));
         assert_eq!(operation.to_string(), "reverse [axes=[1]]");
+    }
+
+    #[test]
+    fn test_reverse_operation_serialization() {
+        for (operation, expected_json) in [
+            (ReverseOperation::default(), serde_json::json!([])),
+            (ReverseOperation::new([-1, 0]), serde_json::json!([-1, 0])),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(serde_json::from_value::<ReverseOperation>(encoded).unwrap(), operation);
+        }
     }
 
     #[test]

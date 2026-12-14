@@ -7,6 +7,8 @@
 #include <iterator>
 #include <string>
 
+#include "ryft_xla_sys/source_revisions.h"
+
 #if defined(RYFT_TRITON_COMPILER)
 #if defined(RYFT_TRITON_CUDA)
 #include "cuda.h"
@@ -34,11 +36,11 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/compilation_pipeline.h"
+#include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
 #include "xla/debug_options_flags.h"
-#include "xla/service/gpu/llvm_gpu_backend/amdgpu_backend.h"
 #include "xla/service/gpu/target_constants.h"
 #if defined(RYFT_TRITON_CUDA)
-#include "xla/service/gpu/llvm_gpu_backend/nvptx_backend.h"
+#include "xla/backends/gpu/target_lowering/nvptx_backend.h"
 #include "xla/stream_executor/cuda/subprocess_compilation.h"
 #endif
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
@@ -252,11 +254,14 @@ bool Compile(RYFT_XLA_Triton_Compile_Args* args, llvm::raw_ostream& diagnostics)
   std::string artifact;
   if (cuda) {
 #if defined(RYFT_TRITON_CUDA)
+    // The qualified CUDA 12.9 and 13.0 assemblers accept PTX 8.8 and 9.0, respectively.
+    // LLVM can emit a newer version by default.
     auto compiled = xla::gpu::nvptx::CompileToPtx(
         llvm_module.get(), capability, xla::DefaultDebugOptionsIgnoringFlags(), [&](llvm::TargetMachine* target) {
           llvm_module->setDataLayout(target->createDataLayout());
           llvm_module->setTargetTriple(target->getTargetTriple());
-        });
+        },
+        /*max_ptx_isa_version=*/CUDA_VERSION < 13000 ? 88 : 90);
     if (!compiled.ok()) {
       diagnostics << compiled.status().ToString() << "\n";
       return false;
@@ -330,9 +335,9 @@ void RYFT_XLA_Triton_Compile_Args_Destroy(RYFT_XLA_Triton_Compile_Args* args) {
 
 RYFT_XLA_Triton_Versions RYFT_XLA_Triton_Get_Versions() {
   RYFT_XLA_Triton_Versions versions{};
-  versions.xla = mlirStringRefCreateFromCString("f824cdd4dce2f2c0ce092fb7cfdc7ad1ebc92163");
-  versions.jax = mlirStringRefCreateFromCString("9564ca1d3df0d312cad4346458b8d41ce5204ff7");
-  versions.triton = mlirStringRefCreateFromCString("2122e24efc1886bfa36337c1f5b07c47d827b1d4");
+  versions.xla = mlirStringRefCreateFromCString(RYFT_XLA_COMMIT);
+  versions.jax = mlirStringRefCreateFromCString(RYFT_JAX_COMMIT);
+  versions.triton = mlirStringRefCreateFromCString(RYFT_TRITON_COMMIT);
   versions.rocm_device_libs = mlirStringRefCreateFromCString("53996464fa8d94b182ac4aaa7dc3a109ab524f45");
   std::string assembler_version = "unavailable";
 #if defined(RYFT_TRITON_COMPILER)

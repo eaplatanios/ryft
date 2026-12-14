@@ -86,6 +86,7 @@ use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 use std::rc::Rc;
 
+use serde::Serialize;
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -102,10 +103,7 @@ use crate::programs::{
     RegionDriver, RegionRef, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value, ValueDomainDispatch,
     ValueProjection,
 };
-use crate::tracing::{Tracer, TracingContext};
-
-#[cfg(doc)]
-use crate::operations::Composite;
+use crate::tracing::{Tracer, TracingContext, TracingScope};
 
 /// Represents batching-related errors.
 ///
@@ -123,7 +121,7 @@ use crate::operations::Composite;
 /// [`BatchingError::Program`]. Round trips therefore never nest one error type inside the other, and `?` re-types
 /// errors correctly at both boundaries. Outside of these conversions, a [`BatchingError`] carried by a [`ProgramError`]
 /// can be recovered using [`ProgramError::downcast_custom`].
-#[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum BatchingError {
     #[error("encountered an empty batch")]
     EmptyBatch,
@@ -203,7 +201,7 @@ impl From<BatchingError> for ProgramError {
 /// This is the batch axis carried by an [`ArrayBatch`](crate::ArrayBatch) and, during the batching transform, by the
 /// [`Tracer`] metadata. Carrying it on the value itself lets the per-operation batching rules route the mapped batch
 /// axis straight from the value in hand.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Parameter, Serialize)]
 pub struct BatchAxis(Option<Axis>);
 
 impl BatchAxis {
@@ -385,7 +383,7 @@ impl From<usize> for BatchAxisSpecification {
 }
 
 /// Extent of the batch axis introduced at a [`BatchingLevel`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum BatchingLevelExtent<T> {
     /// Host extent that was fixed when the level was created (e.g., by a homogeneous array policy).
     Static(usize),
@@ -413,13 +411,23 @@ pub struct BatchingLevel<T> {
 
     /// Sharding placement assigned to every newly materialized batch axis.
     axis_sharding: ShardingDimension,
+
+    /// Enclosing [`TracingScope`] in which this batching level was introduced.
+    scope: TracingScope,
 }
 
 impl<T> BatchingLevel<T> {
-    /// Creates a new [`BatchingLevel`].
+    /// Creates a new [`BatchingLevel`] in the default [`TracingScope`].
     #[inline]
     pub fn new(extent: BatchingLevelExtent<T>, axis_name: Option<String>, axis_sharding: ShardingDimension) -> Self {
-        Self { extent, axis_name, axis_sharding }
+        Self { extent, axis_name, axis_sharding, scope: TracingScope::default() }
+    }
+
+    /// Returns this [`BatchingLevel`] with its enclosing [`TracingScope`] replaced by `scope`.
+    #[inline]
+    pub fn with_scope(mut self, scope: TracingScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Returns the extent of the batch axis introduced at this [`BatchingLevel`].
@@ -439,6 +447,12 @@ impl<T> BatchingLevel<T> {
     pub fn axis_sharding(&self) -> &ShardingDimension {
         &self.axis_sharding
     }
+
+    /// Returns the enclosing [`TracingScope`] in which this [`BatchingLevel`] was introduced.
+    #[inline]
+    pub fn scope(&self) -> &TracingScope {
+        &self.scope
+    }
 }
 
 impl<T: Type> BatchingLevel<T> {
@@ -449,7 +463,12 @@ impl<T: Type> BatchingLevel<T> {
             BatchingLevelExtent::Static(extent) => BatchingLevelExtent::Static(*extent),
             BatchingLevelExtent::Dynamic(r#type) => BatchingLevelExtent::Dynamic(r#type.rename_identities(renaming)?),
         };
-        Ok(Self { extent, axis_name: self.axis_name.clone(), axis_sharding: self.axis_sharding.clone() })
+        Ok(Self {
+            extent,
+            axis_name: self.axis_name.clone(),
+            axis_sharding: self.axis_sharding.clone(),
+            scope: self.scope.clone(),
+        })
     }
 }
 
@@ -751,6 +770,14 @@ pub trait BatchingPolicy<C: Context>: Copy + Clone + Debug {
 
     /// Returns the per-item type exposed by `batch` after removing its mapped batch axis, if any.
     fn unbatched_type(batch: &Self::Batch) -> Cow<'_, C::Type>;
+
+    /// Returns the per-item relocatable type of `batch` (refer to [`Value::relocatable_type`]), which is the
+    /// relocatable type of its packed value with the mapped batch axis removed, or [`None`] when the packed
+    /// value has none or this policy cannot remove the axis from it. The default returns [`None`].
+    #[inline]
+    fn unbatched_relocatable_type(_batch: &Self::Batch) -> Option<C::Type> {
+        None
+    }
 
     /// Returns the parent-owned bookkeeping values that this policy's structurally batched programs require
     /// prepended to the instruction inputs that feed their source region inputs when they are rebound as ordinary
@@ -1241,19 +1268,20 @@ impl<C: Context, P: RecursiveBatchingPolicy<C>> BatchingDriver<C, P>
 ///
 /// # Deriving Batchable Operation Enums
 ///
-/// `#[derive(Operation)]` generates a [`BatchableOperation`] dispatcher when the enum specifies
-/// `#[ryft(dispatch(batching))]`. It follows the operation derivation's enum-shape and type-inference rules
-/// and generates:
+/// `#[ryft(dispatch(batching))]` generates a [`BatchableOperation`] implementation for the derived enum in a parent
+/// context whose operation family is that enum. One dispatcher covers eager and staging parents alike. Families with an
+/// explicit constant type use the policy selected by [`BatchableType`]. Other families stay generic over the policies
+/// that their payloads support.
 ///
-///   - A dispatcher at `BatchableOperation<C, ArrayBatchingPolicy>`, where
-///     [`ArrayBatchingPolicy`](crate::ArrayBatchingPolicy) is the array-domain policy and `C` is the parent
-///     [`Context`], that forwards the active [`BatchingContext`] to every variant's own rule. One dispatcher covers
-///     eager and staging parents alike, because the parent/active distinction lives in each rule's body rather than
-///     in dispatch.
-///   - Per-variant `Payload: BatchableOperation<C, ArrayBatchingPolicy>` predicates that transport each rule's own
-///     capability requirements to the use site. Nested programs batch structurally through [`Program::batched`],
-///     requested by higher-order rules through their active [`BatchingDriver`], whose concrete implementation
-///     establishes the finite program-level bounds at its construction site.
+/// The derive carries each rule's requirements to the use site through a predicate on its payload. For instance, a
+/// native variant normally requires `Payload: BatchableOperation<C, P>`. A native variant that always rejects batching
+/// can specify `#[ryft(batching_error = path)]` to construct its [`BatchingError`] directly. Combining that attribute
+/// with `#[ryft(family)]` delegates to [`MemberBatchableOperation`] and constructs the error only when the nested
+/// family declines the operation. Refer to the [dispatcher rules](Operation#dispatchers) for member projections
+/// and the complete attribute grammar.
+///
+/// Higher-order rules request structural batching of nested programs through the active [`BatchingDriver`].
+/// Its concrete implementation establishes the finite program-level bounds at its construction site.
 ///
 /// The super-trait is `Operation<Type = C::Type>`, so a payload whose [`Operation::Type`] disagrees with `C::Type`
 /// cannot implement the rule for `C`, and every `Payload: BatchableOperation<C, P>` predicate elaborates to that
@@ -1286,10 +1314,8 @@ pub trait BatchableOperation<C: Context, P: BatchingPolicy<C>>: Operation<Type =
     ///     return parent-owned values; only rules keyed on the active frame's axis metadata inspect the
     ///     [`BatchingContext`] itself.
     ///
-    /// Note that in order to be able to provide [`BatchableOperation`] implementations for operation families that
-    /// select the generated batching dispatcher, it is a common convention for operations that can be part of such
-    /// operation families to implement this trait even if they do not support batching and to have this  function
-    /// simply return a [`BatchingError::UnsupportedOperation`] error.
+    /// A payload that does not support batching can return [`BatchingError::UnsupportedOperation`]. A family can
+    /// also reject a variant directly with `#[ryft(batching_error = path)]`.
     fn batch<D: BatchingDriver<C, P>>(
         &self,
         context: &BatchingContext<C, P>,
@@ -1298,31 +1324,37 @@ pub trait BatchableOperation<C: Context, P: BatchingPolicy<C>>: Operation<Type =
     ) -> Result<Vec<P::Batch>, BatchingError>;
 }
 
-/// Batching rule for a member [`Operation`] whose instruction has a mixed signature in a parent operation universe.
-/// If this operation has native type `T` while the enclosing operation family uses type `U`, an ordinary
-/// [`BatchableOperation`] implementation can describe only the homogeneous `T -> T` contract because its
-/// [`batch`](BatchableOperation::batch) method requires `Self::Type = C::Type`. This trait instead receives the parent
-/// [`BatchingContext`] and its `U`-typed batches, allowing the rule to account for inputs or results belonging to
-/// other members of `U`.
+/// Batching rule for an operation embedded in an enclosing operation family. The rule receives the enclosing
+/// family's [`BatchingContext`], batches, and attached regions. Two kinds of members use this contract.
 ///
-/// Shape-changing collectives are the motivating example. Their native array operation consumes one array, whereas
-/// their array-or-dimension instruction consumes that array followed by first-class result extents. Operation-family
-/// dispatchers should use this trait only when the parent signature differs from the operation's native
-/// [`Operation::Type`].
+///   - **Mixed operations** can have a different [`Operation::Type`] from the enclosing family. For example, a
+///     shape-changing collective consumes an array in its native universe, while its array IR instruction also
+///     consumes first-class result extents. The member rule sees the complete array IR input list.
+///   - **Nested families** share the enclosing family's type and constant type. Their regions can also contain
+///     operations that only the enclosing family can represent.
+///
+/// Marking at least one variant with `#[ryft(batching_in_parent)]` generates this implementation for the nested
+/// family independently of `#[ryft(dispatch(batching))]`. Unmarked variants decline delegation without requiring
+/// a batching rule for their payload. Refer to [batching in a parent family](Operation#batching-in-a-parent-family)
+/// for how the derive selects member rules.
 pub trait MemberBatchableOperation<C: Context, P: BatchingPolicy<C>>: Operation {
-    /// Applies this member operation's batching rule in its enclosing parent operation universe.
+    /// Applies this member's batching rule to `inputs` in the enclosing instruction's input order. `context` supplies
+    /// the active batch level and `driver` exposes the instruction's attached regions.
     ///
-    /// # Parameters
+    /// Returns `Ok(Some(outputs))` when the member handles the instruction, including `Ok(Some(vec![]))` when it
+    /// produces no outputs. Returns `Ok(None)` to leave the instruction to the enclosing family. A rule that declines
+    /// must do so before staging or executing any work for the instruction.
     ///
-    ///   - `context`: Active parent [`BatchingContext`] through which the rule stages mixed operations.
-    ///   - `driver`: Instruction-scoped [`BatchingDriver`] exposing any attached regions.
-    ///   - `inputs`: Parent-universe batches in the mixed instruction's input order.
+    /// # Errors
+    ///
+    /// Returns the [`BatchingError`] from the selected rule. The enclosing family propagates all errors, including
+    /// [`BatchingError::UnsupportedOperation`], without invoking its fallback.
     fn batch_in_parent<D: BatchingDriver<C, P>>(
         &self,
         context: &BatchingContext<C, P>,
         driver: &D,
         inputs: &[P::Batch],
-    ) -> Result<Vec<P::Batch>, BatchingError>;
+    ) -> Result<Option<Vec<P::Batch>>, BatchingError>;
 }
 
 /// Policy for choosing a batched [`Program`]'s output axes. Program batching always replays the program over packed
@@ -1918,6 +1950,13 @@ impl<C: Context<Operation: BatchableOperation<C, P>>, P: RecursiveBatchingPolicy
     fn domain(&self) -> BatchingContext<C, P> {
         self.context().clone()
     }
+
+    #[inline]
+    fn relocatable_type(&self) -> Option<C::Type> {
+        // A batch item of a packed value that is free to be placed elsewhere is free to be placed elsewhere too,
+        // so that nested transforms admit it as the outermost one does.
+        P::unbatched_relocatable_type(&self.batch)
+    }
 }
 
 /// Extension trait that exposes a [`BatchingEntrypointPolicy`]-selected batching transform as a function on a
@@ -2356,23 +2395,26 @@ impl<C: Context, P: BatchingPolicy<C>> BatchingContext<C, P> {
     }
 }
 
-/// Checks on sample values whether the batching rule behind `function` depends on its input batch axes
-/// beyond computing the batched function, which is what decides between [`Composite::with_batching`] and
-/// [`Composite::with_broadcast_sensitive_batching`] (the former is exact only for rules that do not). The function is
-/// batched once at `input_batch_axes`, and then once for each replicated input leaf with that leaf broadcast along the
-/// batch instead. Every batched output is mapped at axis `0`, and the outputs of each broadcast batch are compared with
-/// those of the first batch by `equivalence_fn` (e.g., exact equality, or equality within a numerical tolerance for a
-/// rule that uses a different but equivalent algorithm). This is the batching counterpart of
-/// [`check_gradient!`](crate::check_gradient): it observes the rule only through the
+/// Checks on sample values whether the batching rule behind `function` depends on its
+/// input batch axes beyond computing the batched function, which is what decides between
+/// [`Composite::with_batching`](crate::Composite::with_batching) and
+/// [`Composite::with_broadcast_sensitive_batching`](crate::Composite::with_broadcast_sensitive_batching) (the former
+/// is exact only for rules that do not). The function is batched once at `input_batch_axes`, and then once for each
+/// replicated input leaf with that leaf broadcast along the batch instead. Every batched output is mapped at axis `0`,
+/// and the outputs of each broadcast batch are compared with those of the first batch by `equivalence_fn` (e.g., exact
+/// equality, or equality within a numerical tolerance for a rule that uses a different but equivalent algorithm). This
+/// is the batching counterpart of [`check_gradient!`](crate::check_gradient): it observes the rule only through the
 /// public [`batch`] transform.
 ///
 /// Passing the check on samples does not prove that the rule is independent of its axes, but failing it proves that it
 /// is not, in which case the function's derivatives batched with a replicated primal whose tangent is mapped require
-/// [`Composite::with_broadcast_sensitive_batching`] to be the per-item derivatives of its batched primal.
+/// [`Composite::with_broadcast_sensitive_batching`](crate::Composite::with_broadcast_sensitive_batching) to be the
+/// per-item derivatives of its batched primal.
 ///
 /// # Parameters
 ///
-///   - `function`: Function to batch, which typically calls a [`Composite`] with a custom batching rule.
+///   - `function`: Function to batch, which typically calls a [`Composite`](crate::Composite) with a custom batching
+///     rule.
 ///   - `input`: Sample input of `function`, with every mapped leaf packed along its batch axis.
 ///   - `input_batch_axes`: Batch axis of each input leaf, with the structure of `input`.
 ///   - `batch_axis`: Batch axis specification passed to every [`batch`] call. It must supply the batch extent when
@@ -2459,9 +2501,10 @@ mod tests {
     use crate::arrays::{
         Array, ArrayBatch, ArrayBatchingPolicy, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue,
         ArrayOperation, ArrayReference, ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue,
-        DimensionVariable, Shape, ShardingDimension,
+        DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, Shape, ShardingDimension,
     };
     use crate::axes::{NamedAxes, NamedAxis};
+    use crate::captures::CapturePlacement;
     use crate::contexts::EagerContext;
     use crate::operations::{
         Add, AddOperation, AxisIndex, ConvertElementType, DimensionToScalar, Reduce, ReductionKind, composite,
@@ -2880,6 +2923,45 @@ mod tests {
                     .to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_batching_level() -> Result<(), ProgramError> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let manual_axis = NamedAxis::Mesh { axis: 0, size: 2, mesh: mesh.clone(), checks_manual_variation: true };
+        let scope = TracingScope::new(vec![("outer".to_string(), NamedAxis::Batched { size: Some(4) })], Some(mesh))
+            .with_manual_axes(vec![("x".to_string(), manual_axis)])
+            .with_capture_placement(CapturePlacement::FollowCall);
+        let items = DimensionVariable::new("items", DimensionBounds::new(1, Some(9))?);
+        let renamed_items = DimensionVariable::new("renamed", DimensionBounds::new(1, Some(9))?);
+
+        // `new` uses the default scope, `with_scope` replaces it, and `rename_identities` preserves it.
+        let default_level = BatchingLevel::new(
+            BatchingLevelExtent::Dynamic(ArrayIrType::from(DimensionType::from(items.clone()))),
+            Some("items".to_string()),
+            ShardingDimension::sharded(["x"]),
+        );
+        assert_eq!(default_level.scope(), &TracingScope::default());
+        let scoped_level = default_level.clone().with_scope(scope.clone());
+        assert_eq!(scoped_level.extent(), default_level.extent());
+        assert_eq!(scoped_level.axis_name(), Some("items"));
+        assert_eq!(scoped_level.axis_sharding(), &ShardingDimension::sharded(["x"]));
+        assert_eq!(scoped_level.scope(), &scope);
+        assert_ne!(scoped_level, default_level);
+
+        let mut renaming = TypeIdentityRenaming::new();
+        renaming.insert(items, renamed_items.clone())?;
+        let renamed = scoped_level.rename_identities(&renaming)?;
+        assert_eq!(
+            renamed,
+            BatchingLevel::new(
+                BatchingLevelExtent::Dynamic(ArrayIrType::from(DimensionType::from(renamed_items))),
+                Some("items".to_string()),
+                ShardingDimension::sharded(["x"]),
+            )
+            .with_scope(scope),
+        );
+        Ok(())
     }
 
     #[test]

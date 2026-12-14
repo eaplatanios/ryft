@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -21,6 +23,7 @@ use crate::operations::manipulation::broadcasting::BroadcastOperation;
 use crate::operations::reductions::ReductionKind;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProvider, ProgramError, RegionInterface, TypeError, Typed,
     Value, ValueDomainDispatch, ValueProjection,
@@ -33,9 +36,11 @@ pub const PARALLEL_VARY_OPERATION_NAME: &str = "parallel_vary";
 /// the axis through the mesh-form [`ParallelReduceOperation`]. The selected axis must be invariant and cannot carry
 /// reduced or unreduced state. Applying this transition twice to the same axis is an error. Multiple axes use
 /// successive operations.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelVaryOperation {
     /// Refer to the documentation of [`axis_name`](Self::axis_name) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     axis_name: String,
 }
 

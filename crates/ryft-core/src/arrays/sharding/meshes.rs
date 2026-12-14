@@ -4,13 +4,19 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use ryft_macros::Parameter;
+
 use crate::arrays::sharding::ShardingError;
+use crate::parameters::Parameter;
+use crate::programs::serialization::{deserialize_bounded_records, deserialize_bounded_string};
 
 /// [`MeshAxis`] type which controls sharding constraint propagation. Each axis in a [`LogicalMesh`] can be tagged with
 /// a [`MeshAxisType`] that tells the compiler (e.g., Shardy or [GSPMD](https://arxiv.org/abs/2105.04663)) how to treat
 /// shardings along that axis during sharding constraint propagation. This type corresponds to
 /// [`jax.sharding.AxisType`](https://docs.jax.dev/en/latest/jax.sharding.html#jax.sharding.AxisType).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MeshAxisType {
     /// Used for mesh axes whose sharding information is inferred automatically by the compiler
     /// (for example, by Shardy or [GSPMD](https://arxiv.org/abs/2105.04663)).
@@ -41,12 +47,18 @@ impl Display for MeshAxisType {
 /// Named axis in a [`LogicalMesh`]. Each axis represents one dimension of the device grid with a human-readable name,
 /// a size (i.e., the number of devices along that dimension), and a [`MeshAxisType`] that controls sharding propagation
 /// behavior for that axis.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that deserialization enforces the invariants of [`MeshAxis::new`] on each field, namely that the name is not
+/// empty and that the size is positive.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshAxis {
     /// Name of this [`MeshAxis`].
+    #[serde(deserialize_with = "deserialize_mesh_axis_name")]
     name: String,
 
     /// Number of devices along this [`MeshAxis`].
+    #[serde(deserialize_with = "deserialize_mesh_axis_size")]
     size: usize,
 
     /// Type of this [`MeshAxis`], controlling sharding propagation behavior.
@@ -109,11 +121,60 @@ struct LogicalMeshPayload {
     axis_indices: HashMap<String, usize>,
 }
 
-/// Returns all interned [`LogicalMesh`] instances.
+/// Table of interned [`LogicalMesh`] payloads. The table holds weak handles, so it never keeps a mesh alive, and it
+/// removes the entries of dropped meshes whenever it has doubled in size since it last did so. Its size therefore stays
+/// proportional to the number of live meshes, even when a process decodes many distinct meshes from untrusted input and
+/// drops them again.
+struct LogicalMeshInterner {
+    /// Weak handles to the payloads of the interned meshes, some of which may have been dropped.
+    meshes: HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>,
+
+    /// Number of entries at which the next [`Self::intern`] call first removes the entries of dropped meshes.
+    sweep_threshold: usize,
+}
+
+impl LogicalMeshInterner {
+    /// Smallest number of entries at which [`Self::intern`] removes the entries of dropped meshes.
+    const MINIMUM_SWEEP_THRESHOLD: usize = 64;
+
+    /// Creates a new empty [`LogicalMeshInterner`].
+    #[inline]
+    fn new() -> Self {
+        Self { meshes: HashMap::new(), sweep_threshold: Self::MINIMUM_SWEEP_THRESHOLD }
+    }
+
+    /// Returns the shared payload of the mesh with the provided `axes`, creating it from `axes` and `axis_indices`
+    /// when no live mesh has the same axes.
+    fn intern(&mut self, axes: Vec<MeshAxis>, axis_indices: HashMap<String, usize>) -> Arc<LogicalMeshPayload> {
+        if self.meshes.len() >= self.sweep_threshold {
+            self.meshes.retain(|_, mesh| mesh.strong_count() > 0);
+            self.sweep_threshold = (2 * self.meshes.len()).max(Self::MINIMUM_SWEEP_THRESHOLD);
+        }
+
+        match self.meshes.entry(LogicalMeshKey { axes }) {
+            Entry::Occupied(mut occupied) => {
+                if let Some(mesh) = occupied.get().upgrade() {
+                    mesh
+                } else {
+                    let mesh = Arc::new(LogicalMeshPayload { axes: occupied.key().axes.clone(), axis_indices });
+                    occupied.insert(Arc::downgrade(&mesh));
+                    mesh
+                }
+            }
+            Entry::Vacant(vacant) => {
+                let mesh = Arc::new(LogicalMeshPayload { axes: vacant.key().axes.clone(), axis_indices });
+                vacant.insert(Arc::downgrade(&mesh));
+                mesh
+            }
+        }
+    }
+}
+
+/// Returns the process-wide [`LogicalMeshInterner`].
 #[inline]
-fn interned_logical_meshes() -> &'static Mutex<HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>> {
-    static INTERNER: OnceLock<Mutex<HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>>> = OnceLock::new();
-    INTERNER.get_or_init(|| Mutex::new(HashMap::new()))
+fn interned_logical_meshes() -> &'static Mutex<LogicalMeshInterner> {
+    static INTERNER: OnceLock<Mutex<LogicalMeshInterner>> = OnceLock::new();
+    INTERNER.get_or_init(|| Mutex::new(LogicalMeshInterner::new()))
 }
 
 /// Logical mesh that represent a device topology that is to be used for sharding. A [`LogicalMesh`] captures the mesh
@@ -150,22 +211,24 @@ impl LogicalMesh {
         }
 
         let mut interner = interned_logical_meshes().lock().expect("poisoned logical mesh interner mutex");
-        match interner.entry(LogicalMeshKey { axes }) {
-            Entry::Occupied(mut occupied) => {
-                if let Some(mesh) = occupied.get().upgrade() {
-                    Ok(Self(mesh))
-                } else {
-                    let mesh = Arc::new(LogicalMeshPayload { axes: occupied.key().axes.clone(), axis_indices });
-                    occupied.insert(Arc::downgrade(&mesh));
-                    Ok(Self(mesh))
-                }
-            }
-            Entry::Vacant(vacant) => {
-                let mesh = Arc::new(LogicalMeshPayload { axes: vacant.key().axes.clone(), axis_indices });
-                vacant.insert(Arc::downgrade(&mesh));
-                Ok(Self(mesh))
-            }
-        }
+        Ok(Self(interner.intern(axes, axis_indices)))
+    }
+
+    /// Returns the canonical [`LogicalMesh`] of a single device, which has one [`MeshAxisType::Auto`] axis
+    /// named `device` of size 1. A value that is gathered from several devices onto one device (e.g., by a
+    /// [`PlaceOperation`](crate::PlaceOperation) with a [`PlacementRequest::Device`](crate::PlacementRequest::Device)
+    /// target) lives on this mesh at runtime. Backends also use this mesh for a value that they place
+    /// on a device without a configured mesh (e.g., a host value uploaded to the default device). An
+    /// [`ArrayType`](crate::ArrayType) derived from either placement carries no sharding. A named
+    /// mesh can carry sharding information even when it contains a single device.
+    #[inline]
+    pub fn single_device() -> Self {
+        // The only axis has a valid name and size, and a mesh with one axis has neither duplicate axis names
+        // nor a device count that overflows.
+        static SINGLE_DEVICE: OnceLock<LogicalMesh> = OnceLock::new();
+        SINGLE_DEVICE
+            .get_or_init(|| Self::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap())
+            .clone()
     }
 
     /// Returns this [`LogicalMesh`] with the axes named `axis_names` retyped as `r#type`, keeping the names, sizes, and
@@ -230,6 +293,14 @@ impl LogicalMesh {
         self.0.axes.iter().map(|axis| axis.size).product()
     }
 
+    /// Returns whether this is a named mesh. The canonical [`LogicalMesh::single_device`] mesh and a mesh with no axes
+    /// are anonymous, analogous to a device selected without a mesh. A function compiled for a named mesh runs there
+    /// whenever a backend applies it eagerly, and it commits its results.
+    #[inline]
+    pub fn is_named(&self) -> bool {
+        !self.axes().is_empty() && *self != Self::single_device()
+    }
+
     /// Returns `true` when this [`LogicalMesh`] and `other` define the same topology (i.e., the same axes, with the
     /// same names and sizes in the same order, irrespective of their [`MeshAxisType`]s). Axis types describe how values
     /// are typed over the mesh rather than which devices it arranges (e.g., the mesh of a `shard_map` types the axes
@@ -260,6 +331,14 @@ impl LogicalMesh {
                 .zip(other.axes())
                 .all(|(left, right)| (left.r#type == MeshAxisType::Manual) == (right.r#type == MeshAxisType::Manual))
     }
+
+    /// Returns whether this mesh has an [`Auto`](MeshAxisType::Auto) axis larger than one. Array types do not record
+    /// placement along auto axes (refer to [`ArrayType::with_sharding`](crate::ArrayType::with_sharding)), so a backend
+    /// compiler has a choice of placement along any such axis.
+    #[inline]
+    pub fn has_untracked_auto_axes(&self) -> bool {
+        self.axes().iter().any(|axis| axis.r#type() == MeshAxisType::Auto && axis.size() > 1)
+    }
 }
 
 impl Display for LogicalMesh {
@@ -287,6 +366,20 @@ impl Hash for LogicalMesh {
     }
 }
 
+impl Serialize for LogicalMesh {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.axes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LogicalMesh {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let axes = deserialize_bounded_records::<_, MeshAxis>(deserializer)?;
+        Self::new(axes).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Type alias used to represent [`Device`] IDs, which are unique among devices of the same type (e.g., CPUs, GPUs)
 /// and, on multi-host environments, are also unique across all devices and all hosts.
 pub type DeviceId = usize;
@@ -296,7 +389,7 @@ pub type ProcessIndex = usize;
 
 /// Device that belongs to a mesh topology. This type separates global device identity that is described by a
 /// [`DeviceId`], from host/process ownership, that is described by a [`ProcessIndex`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter)]
 pub struct Device {
     /// Globally (i.e., across all hosts/processes) unique [`DeviceId`].
     id: DeviceId,
@@ -329,6 +422,21 @@ impl Device {
     }
 }
 
+impl Display for Device {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Renders a `Device` as its `DeviceId`, followed by `@` and its `ProcessIndex` when that index is not 0 (e.g.,
+        // `5` for device 5 of process 0 and `5@1` for device 5 of process 1). This is the one rendering of a device,
+        // which every rendering of a device or a list of devices uses (e.g., that of a `Placement` and that of a device
+        // request of `PlaceOperation`), so that two devices that differ only in their process never render alike, as
+        // the contract of `Operation::render` requires. The renderings of single-process programs, whose devices all
+        // belong to process 0, show device IDs alone.
+        match self.process_index {
+            0 => write!(formatter, "{}", self.id),
+            process_index => write!(formatter, "{}@{}", self.id, process_index),
+        }
+    }
+}
+
 /// Mesh of devices used by sharding layouts. A [`DeviceMesh`] organizes a set of [`Device`]s into a [`LogicalMesh`].
 /// Devices are stored in **row-major order** with respect to the [`MeshAxis`] list (e.g., for a two-dimensional mesh
 /// with axes `("data"=4, "model"=2)`, the device at mesh coordinate `(i, j)` has linear index `i * 2 + j`.
@@ -337,8 +445,10 @@ pub struct DeviceMesh {
     /// Logical mesh topology that defines the names, sizes, and types of the mesh axes.
     logical_mesh: LogicalMesh,
 
-    /// Physical devices laid out in row-major order with respect to [`Self::logical_mesh`].
-    devices: Vec<Device>,
+    /// Physical devices laid out in row-major order with respect to [`Self::logical_mesh`]. They are shared so that
+    /// cloning a [`DeviceMesh`] costs the same whatever the number of devices is (e.g., one placement request is
+    /// cloned for each parameter of a structure that is placed as a whole).
+    devices: Arc<[Device]>,
 }
 
 impl DeviceMesh {
@@ -357,7 +467,7 @@ impl DeviceMesh {
             }
         }
 
-        Ok(Self { logical_mesh, devices })
+        Ok(Self { logical_mesh, devices: devices.into() })
     }
 
     /// Returns the logical mesh topology that defines the names, sizes, and types of the mesh axes.
@@ -410,6 +520,49 @@ impl DeviceMesh {
             coordinates
         })
     }
+
+    /// Returns a mesh containing the devices at coordinate zero along the axes in `axis_indices`, in their original
+    /// order. The selected axes have size one in the returned mesh, and all axis names and types are preserved.
+    /// Repeated indices select the same axis. An empty list or a list of axes already of size one returns an
+    /// equivalent mesh.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShardingError::MeshAxisIndexOutOfBounds`] if an index is greater than or equal to the rank of this
+    /// mesh.
+    pub fn at_coordinate_zero(&self, axis_indices: &[usize]) -> Result<Self, ShardingError> {
+        let rank = self.rank();
+        if let Some(index) = axis_indices.iter().copied().find(|&index| index >= rank) {
+            return Err(ShardingError::MeshAxisIndexOutOfBounds { index, rank });
+        }
+
+        let axes = self
+            .logical_mesh()
+            .axes()
+            .iter()
+            .enumerate()
+            .map(|(index, axis)| {
+                if axis_indices.contains(&index) {
+                    MeshAxis::new(axis.name(), 1, axis.r#type())
+                } else {
+                    Ok(axis.clone())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let devices = self
+            .devices()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                self.device_coordinates(*index)
+                    .is_some_and(|coordinates| axis_indices.iter().all(|&axis| coordinates[axis] == 0))
+            })
+            .map(|(_, device)| *device)
+            .collect();
+
+        Self::new(LogicalMesh::new(axes)?, devices)
+    }
 }
 
 /// Renders a [`MeshAxis`] name inside single quotes, escaping it with Rust's character escaping. [`MeshAxis::new`] only
@@ -418,6 +571,24 @@ impl DeviceMesh {
 /// turn its closing quote into an escaped one and thereby imitate the separator between two names.
 pub(crate) fn render_mesh_axis_name(name: &str) -> String {
     format!("'{}'", name.chars().flat_map(char::escape_debug).collect::<String>())
+}
+
+/// Deserializes the name of a [`MeshAxis`], which must not be empty and must fit the serialized string limit.
+fn deserialize_mesh_axis_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let name = deserialize_bounded_string(deserializer)?;
+    if name.is_empty() {
+        return Err(serde::de::Error::custom(ShardingError::EmptyMeshAxisName));
+    }
+    Ok(name)
+}
+
+/// Deserializes the size of a [`MeshAxis`], which must be positive.
+fn deserialize_mesh_axis_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let size = usize::deserialize(deserializer)?;
+    if size == 0 {
+        return Err(serde::de::Error::custom("mesh axes must have size > 0"));
+    }
+    Ok(size)
 }
 
 #[cfg(test)]
@@ -429,6 +600,19 @@ mod tests {
     #[test]
     fn test_mesh_axis_type() {
         assert_eq!(MeshAxisType::default(), MeshAxisType::Auto);
+    }
+
+    #[test]
+    fn test_mesh_axis_type_serialization() {
+        for (axis_type, json) in [
+            (MeshAxisType::Auto, r#""Auto""#),
+            (MeshAxisType::Explicit, r#""Explicit""#),
+            (MeshAxisType::Manual, r#""Manual""#),
+        ] {
+            let encoded = serde_json::to_string(&axis_type).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<MeshAxisType>(&encoded).unwrap(), axis_type);
+        }
     }
 
     #[test]
@@ -451,6 +635,51 @@ mod tests {
             MeshAxis::new("x", 0, MeshAxisType::Auto),
             Err(ShardingError::EmptyMeshAxis { name }) if name == "x",
         ));
+    }
+
+    #[test]
+    fn test_mesh_axis_serialization() {
+        for (axis, json) in [
+            (MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(), r#"{"name":"x","size":2,"type":"Auto"}"#),
+            (
+                MeshAxis::new("model", 4, MeshAxisType::Explicit).unwrap(),
+                r#"{"name":"model","size":4,"type":"Explicit"}"#,
+            ),
+        ] {
+            let encoded = serde_json::to_string(&axis).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<MeshAxis>(&encoded).unwrap(), axis);
+        }
+        assert_eq!(
+            serde_json::from_str::<MeshAxis>(r#"{"name":"","size":2,"type":"Auto"}"#).unwrap_err().to_string(),
+            "mesh axis names must not be empty at line 1 column 10",
+        );
+        assert_eq!(
+            serde_json::from_str::<MeshAxis>(r#"{"name":"x","size":0,"type":"Auto"}"#).unwrap_err().to_string(),
+            "mesh axes must have size > 0 at line 1 column 20",
+        );
+        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"x","size":2,"type":"Auto","extra":0}"#).is_err());
+    }
+
+    #[test]
+    fn test_logical_mesh_interner_intern() {
+        let axes = |name: String| vec![MeshAxis::new(name, 2, MeshAxisType::Explicit).unwrap()];
+        let indices = |name: String| HashMap::from([(name, 0)]);
+        let mut interner = LogicalMeshInterner::new();
+
+        // A live mesh is shared by every request for the same axes.
+        let live = interner.intern(axes("live".to_owned()), indices("live".to_owned()));
+        assert!(Arc::ptr_eq(&interner.intern(axes("live".to_owned()), indices("live".to_owned())), &live));
+        assert_eq!(interner.meshes.len(), 1);
+
+        // Dropped meshes are removed once the table has doubled, so the table does not grow with the number
+        // of distinct meshes that were ever interned. The live mesh survives every sweep.
+        for index in 0..1000 {
+            drop(interner.intern(axes(format!("axis_{index}")), indices(format!("axis_{index}"))));
+        }
+        assert_eq!(interner.meshes.len(), 56);
+        assert_eq!(interner.sweep_threshold, 64);
+        assert!(Arc::ptr_eq(&interner.intern(axes("live".to_owned()), indices("live".to_owned())), &live));
     }
 
     #[test]
@@ -565,6 +794,15 @@ mod tests {
     }
 
     #[test]
+    fn test_logical_mesh_single_device() {
+        let mesh = LogicalMesh::single_device();
+        assert_eq!(mesh, LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap());
+        assert_eq!(mesh.device_count(), 1);
+        assert_eq!(mesh.to_string(), "['device'=1:auto]");
+        assert!(Arc::ptr_eq(&mesh.0, &LogicalMesh::single_device().0));
+    }
+
+    #[test]
     fn test_logical_mesh_with_axis_types() {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -589,6 +827,81 @@ mod tests {
     }
 
     #[test]
+    fn test_logical_mesh_is_named() {
+        // A mesh with axes is named, whatever their sizes and types.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        assert!(mesh.is_named());
+        let explicit = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        assert!(explicit.is_named());
+
+        // The canonical mesh of a single device and a mesh without axes are anonymous.
+        assert!(!LogicalMesh::single_device().is_named());
+        assert!(!LogicalMesh::new(Vec::new()).unwrap().is_named());
+    }
+
+    #[test]
+    fn test_logical_mesh_has_untracked_auto_axes() {
+        let mesh = |r#type: MeshAxisType, size: usize| {
+            LogicalMesh::new(vec![MeshAxis::new("x", size, r#type).unwrap()]).unwrap()
+        };
+        assert!(mesh(MeshAxisType::Auto, 2).has_untracked_auto_axes());
+
+        // An auto axis of size one leaves the compiler no choice, and types record placement along other axes.
+        assert!(!mesh(MeshAxisType::Auto, 1).has_untracked_auto_axes());
+        assert!(!mesh(MeshAxisType::Explicit, 2).has_untracked_auto_axes());
+        assert!(!mesh(MeshAxisType::Manual, 2).has_untracked_auto_axes());
+        assert!(!LogicalMesh::new(Vec::new()).unwrap().has_untracked_auto_axes());
+
+        // One such axis among others is enough.
+        let mixed = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
+        ]);
+        assert!(mixed.unwrap().has_untracked_auto_axes());
+    }
+
+    #[test]
+    fn test_logical_mesh_serialization() {
+        let empty = LogicalMesh::new(Vec::new()).unwrap();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(serde_json::from_str::<LogicalMesh>("[]").unwrap(), empty);
+
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 4, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let encoded = serde_json::to_string(&mesh).unwrap();
+        assert_eq!(encoded, r#"[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":4,"type":"Manual"}]"#);
+        assert_eq!(serde_json::from_str::<LogicalMesh>(&encoded).unwrap(), mesh);
+        assert_eq!(
+            serde_json::from_str::<LogicalMesh>(
+                r#"[{"name":"x","size":2,"type":"Auto"},{"name":"x","size":2,"type":"Auto"}]"#,
+            )
+            .unwrap_err()
+            .to_string(),
+            "mesh axis name `x` appears more than once",
+        );
+    }
+
+    #[test]
+    fn test_device() {
+        let device = Device::new(5, 1);
+        assert_eq!(device.id(), 5);
+        assert_eq!(device.process_index(), 1);
+
+        // A device of process 0 renders as its ID alone, and a device of another process also renders its process, so
+        // that two devices that differ only in their process render differently.
+        assert_eq!(Device::new(5, 0).to_string(), "5");
+        assert_eq!(device.to_string(), "5@1");
+        assert_ne!(Device::new(5, 0), device);
+    }
+
+    #[test]
     fn test_device_mesh() {
         let logical_mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
@@ -598,7 +911,7 @@ mod tests {
         let devices = vec![Device::new(0, 0), Device::new(1, 0), Device::new(2, 1), Device::new(3, 1)];
         let mesh = DeviceMesh::new(logical_mesh.clone(), devices.clone()).unwrap();
         assert_eq!(&mesh.logical_mesh, &logical_mesh);
-        assert_eq!(&mesh.devices, &devices);
+        assert_eq!(mesh.devices(), &devices);
         assert_eq!(mesh.rank(), 2);
         assert_eq!(mesh.axis_size("x"), Some(2));
         assert_eq!(mesh.axis_size("y"), Some(2));
@@ -624,5 +937,34 @@ mod tests {
             ),
             Err(ShardingError::DuplicateDeviceId { id }) if id == 0,
         ));
+    }
+
+    #[test]
+    fn test_device_mesh_at_coordinate_zero() {
+        let x = |size| MeshAxis::new("x", size, MeshAxisType::Explicit).unwrap();
+        let y = |size| MeshAxis::new("y", size, MeshAxisType::Manual).unwrap();
+        let devices = [Device::new(3, 0), Device::new(2, 0), Device::new(1, 1), Device::new(0, 1)];
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![x(2), y(2)]).unwrap(), devices.to_vec()).unwrap();
+
+        assert_eq!(
+            mesh.at_coordinate_zero(&[0]),
+            DeviceMesh::new(LogicalMesh::new(vec![x(1), y(2)]).unwrap(), vec![devices[0], devices[1]]),
+        );
+        assert_eq!(
+            mesh.at_coordinate_zero(&[1]),
+            DeviceMesh::new(LogicalMesh::new(vec![x(2), y(1)]).unwrap(), vec![devices[0], devices[2]]),
+        );
+        let single_device = DeviceMesh::new(LogicalMesh::new(vec![x(1), y(1)]).unwrap(), vec![devices[0]]);
+        assert_eq!(mesh.at_coordinate_zero(&[0, 1]), single_device);
+        assert_eq!(mesh.at_coordinate_zero(&[1, 0, 1]), single_device);
+        assert_eq!(mesh.at_coordinate_zero(&[]), Ok(mesh.clone()));
+    }
+
+    #[test]
+    fn test_device_mesh_at_coordinate_zero_rejects_out_of_bounds_axes() {
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
+        let error = ShardingError::MeshAxisIndexOutOfBounds { index: 1, rank: 1 };
+        assert_eq!(mesh.at_coordinate_zero(&[0, 1]), Err(error.clone()));
+        assert_eq!(error.to_string(), "mesh axis index 1 is out of bounds for a mesh of rank 1");
     }
 }

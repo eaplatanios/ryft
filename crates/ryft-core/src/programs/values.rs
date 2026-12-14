@@ -136,6 +136,27 @@ pub trait Value: Clone + Debug + Display + Parameter + Typed + Sized {
     /// Returns the [`Domain`](Self::Domain) in which operations involving this [`Value`] bind and execute.
     fn domain(&self) -> Self::Domain;
 
+    /// Returns the type under which this value enters a transform, or [`None`] when it enters with its own type.
+    /// A value that is free to be placed elsewhere (e.g., an uncommitted array, which a call moves onto the devices
+    /// where it runs) declares no placement that it only happens to have, so this type is one that its own type refines
+    /// (refer to [`Type::is_refined_by`]) and that omits that placement. An eager linearization (e.g., of an eager
+    /// Vector-Jacobian Product) declares each known input that it creates from a concrete value with this type and
+    /// derives the tangent and cotangent types of that input from it, leaving those derivatives free to move as well.
+    /// A pullback checks the seed's actual type with
+    /// [`accepts_cotangent_seed`](crate::DifferentiableType::accepts_cotangent_seed).
+    #[inline]
+    fn relocatable_type(&self) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns whether this value can be admitted at a boundary with `declared_type` by allowing it to relocate.
+    /// This holds when the value has a [`relocatable_type`](Self::relocatable_type) that `declared_type`
+    /// [refines](Type::is_refined_by).
+    #[inline]
+    fn is_relocatable_to(&self, r#type: &Self::Type) -> bool {
+        self.relocatable_type().is_some_and(|declaration| declaration.is_refined_by(r#type))
+    }
+
     /// Returns an equivalent value whose type-identity metadata has been simultaneously renamed according to
     /// `renaming`. [`Value`] represents every kind of leaf that can participate in a [`Program`](crate::Program), not
     /// only concrete runtime payloads. Some values, such as metadata-only values and captured-value references, store
@@ -352,6 +373,16 @@ pub trait ValueProjection<T: Type>: Value {
     /// Consumes this [`Value`] and returns an owned representation of its `T`-typed member, transferring rather than
     /// copying any contained payload. Returns a [`TypeError`] when this value holds a different member kind.
     fn into_projected(self) -> Result<Self::Projected, TypeError>;
+
+    /// Returns the [relocatable type](Value::relocatable_type) of this [`Value`]'s `T`-typed member, which is
+    /// the relocatable type of this value when that type is of the `T` member kind, and [`None`] otherwise. A
+    /// [`ProjectedValue`] reports it as its own relocatable type, so that the member rules of a heterogeneous universe
+    /// admit a value that is free to be placed elsewhere as the rules of the member universe do. The default returns
+    /// [`None`], which is right for a value that is never free to be placed elsewhere (e.g., a staged [`Tracer`]).
+    #[inline]
+    fn projected_relocatable_type(&self) -> Option<T> {
+        None
+    }
 }
 
 /// Extension trait applying [`ValueProjection`] to a whole [`Parameterized`] tree at a boundary, rather than
@@ -435,12 +466,13 @@ pub struct ProjectedValue<T: Type, V> {
     /// Original value, kept intact so the program identity it carries is preserved.
     value: V,
 
-    /// Member [`Type`] validated against `value` at construction.
+    /// Member [`Type`] reported by this view.
     r#type: T,
 }
 
 impl<T: Type, V> ProjectedValue<T, V> {
-    /// Creates a new [`ProjectedValue`] after the caller has validated `type` against `value`.
+    /// Creates a new [`ProjectedValue`] after the caller has validated `type` against `value`. Use
+    /// [`Self::validate_type`] to check a view received from another caller before discarding its member type.
     #[inline]
     pub fn new(value: V, r#type: T) -> Self {
         Self { value, r#type }
@@ -450,6 +482,22 @@ impl<T: Type, V> ProjectedValue<T, V> {
     #[inline]
     pub fn value(&self) -> &V {
         &self.value
+    }
+
+    /// Checks that the member type reported by this view matches the one obtained by projecting the wrapped value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] if the value cannot be projected onto `T` or if the two member types differ.
+    #[inline]
+    pub fn validate_type(&self) -> Result<(), TypeError>
+    where
+        V: ValueProjection<T>,
+    {
+        if self.value.projected()?.r#type().as_ref() != &self.r#type {
+            return Err(TypeError::invalid("inconsistent projected member type"));
+        }
+        Ok(())
     }
 
     /// Consumes this [`ProjectedValue`] and returns the original value.
@@ -501,6 +549,13 @@ where
     #[inline]
     fn reference_id(&self) -> Option<ReferenceId> {
         self.value.reference_id()
+    }
+
+    #[inline]
+    fn relocatable_type(&self) -> Option<T> {
+        // A member of a value that is free to be placed elsewhere is free to be placed elsewhere too,
+        // and the projection of the value knows how to narrow its relocatable type to that member.
+        <V as ValueProjection<T>>::projected_relocatable_type(&self.value)
     }
 }
 
@@ -565,8 +620,52 @@ mod tests {
     };
     use crate::contexts::EagerContext;
     use crate::operations::{Add, Mul};
+    use crate::tests::{ProjectedMemberOperation, ProjectedMemberType, ProjectedMemberValue};
 
     use super::*;
+
+    type SyntheticProjectionParent = ProjectedMemberType<4>;
+    type SyntheticProjectionMember = ProjectedMemberType<3>;
+
+    impl From<SyntheticProjectionMember> for SyntheticProjectionParent {
+        fn from(_: SyntheticProjectionMember) -> Self {
+            ProjectedMemberType
+        }
+    }
+
+    impl From<ProjectedMemberOperation<3>> for ProjectedMemberOperation<4> {
+        fn from(operation: ProjectedMemberOperation<3>) -> Self {
+            match operation {
+                ProjectedMemberOperation::Identity => Self::Identity,
+                ProjectedMemberOperation::Add => Self::Add,
+                ProjectedMemberOperation::Scoped => Self::Scoped,
+            }
+        }
+    }
+
+    impl OperationProjection<SyntheticProjectionMember> for ProjectedMemberOperation<4> {
+        type Projected = ProjectedMemberOperation<3>;
+    }
+
+    impl ValueProjection<SyntheticProjectionMember> for ProjectedMemberValue<4> {
+        type Projected = ProjectedMemberValue<3>;
+        type ProjectedRef<'v> = Self::Projected;
+
+        fn from_projected(value: Self::Projected) -> Self {
+            Self(value.0)
+        }
+
+        fn projected<'v>(&'v self) -> Result<Self::ProjectedRef<'v>, TypeError>
+        where
+            SyntheticProjectionMember: 'v,
+        {
+            Ok(ProjectedMemberValue(self.0))
+        }
+
+        fn into_projected(self) -> Result<Self::Projected, TypeError> {
+            Ok(ProjectedMemberValue(self.0))
+        }
+    }
 
     #[test]
     fn test_value() {
@@ -607,6 +706,7 @@ mod tests {
             TestValue { r#type: ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(source.clone())])) };
         assert_eq!(value.validate_as_constant(), Ok(()));
         assert!(!value.is_zero());
+        assert_eq!(value.relocatable_type(), None);
         assert_eq!(value.rename_type_identities(&TypeIdentityRenaming::new()), Ok(value.clone()));
 
         let mut renaming = TypeIdentityRenaming::new();
@@ -675,5 +775,93 @@ mod tests {
         assert_eq!(projected.r#type(), Cow::Borrowed(&r#type));
         assert_eq!(projected.to_string(), value);
         assert_eq!(projected.into_value(), &value);
+    }
+
+    #[test]
+    fn test_projected_value_validate_type() {
+        let value = ArrayIrValue::Array(Array::scalar(1.0f32).unwrap());
+        let scalar = ArrayType::scalar(DataType::F32);
+        assert_eq!(ProjectedValue::new(value.clone(), scalar.clone()).validate_type(), Ok(()));
+        assert_eq!(
+            ProjectedValue::new(value, ArrayType::scalar(DataType::I32)).validate_type(),
+            Err(TypeError::invalid("inconsistent projected member type")),
+        );
+
+        let dimension = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
+        assert_eq!(
+            ProjectedValue::new(dimension, scalar).validate_type(),
+            Err(TypeError::invalid("expected array type but got dimension type")),
+        );
+    }
+
+    #[test]
+    fn test_projected_value_synthesizes_member_type() {
+        // The parent has its own type and constructs member metadata from scratch.
+        type Parent = SyntheticProjectionParent;
+        type Member = SyntheticProjectionMember;
+
+        #[derive(Clone, Debug)]
+        struct View(usize);
+
+        impl Display for View {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                Display::fmt(&self.0, formatter)
+            }
+        }
+
+        impl Parameter for View {}
+
+        impl Typed for View {
+            type Type = Parent;
+
+            fn r#type(&self) -> Cow<'_, Parent> {
+                Cow::Owned(ProjectedMemberType)
+            }
+        }
+
+        struct ViewDomain;
+
+        impl Domain for ViewDomain {
+            type Type = Parent;
+            type Value = View;
+            type Constant = ProjectedMemberValue<4>;
+            type Operation = ProjectedMemberOperation<4>;
+        }
+
+        impl Value for View {
+            type Dispatch = ValueDirectDispatch;
+            type Domain = ViewDomain;
+
+            fn domain(&self) -> Self::Domain {
+                ViewDomain
+            }
+        }
+
+        impl ValueProjection<Member> for View {
+            type Projected = ProjectedValue<Member, Self>;
+            type ProjectedRef<'v> = ProjectedValue<Member, &'v Self>;
+
+            fn from_projected(value: Self::Projected) -> Self {
+                value.into_value()
+            }
+
+            fn projected<'v>(&'v self) -> Result<Self::ProjectedRef<'v>, TypeError>
+            where
+                Member: 'v,
+            {
+                Ok(ProjectedValue::new(self, ProjectedMemberType))
+            }
+
+            fn into_projected(self) -> Result<Self::Projected, TypeError> {
+                Ok(ProjectedValue::new(self, ProjectedMemberType))
+            }
+        }
+
+        let projected = View(7).into_projected().unwrap();
+        assert_eq!(projected.validate_type(), Ok(()));
+        assert_eq!(projected.r#type().into_owned(), ProjectedMemberType::<3>);
+        assert_eq!(Value::relocatable_type(&projected), None);
+        let _: ProjectedContext<ViewDomain, Member> = projected.domain();
+        assert_eq!(View::from_projected(projected).0, 7);
     }
 }

@@ -3,12 +3,14 @@ use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayElement, ArrayExtentBatchingPolicy, ArrayIrContext,
     ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, DataType, Dimension, DimensionVariable, LinearResiduals,
-    Shape, Sharding, ShardingDimension,
+    SerializedArray, Shape, Sharding, ShardingDimension,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -36,6 +38,9 @@ use crate::operations::manipulation::scattering::{
 };
 use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     LiteralIdentity, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface,
     TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
@@ -79,6 +84,36 @@ impl<V: Value<Type = ArrayType>> GatherMode<V> {
     }
 }
 
+impl GatherMode<Array> {
+    /// Encodes this [`GatherMode`] into its [`SerializedGatherMode`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedGatherMode, SerializationError> {
+        Ok(match self {
+            Self::PromiseInBounds => SerializedGatherMode::PromiseInBounds,
+            Self::Clip => SerializedGatherMode::Clip,
+            Self::Fill { value } => SerializedGatherMode::Fill(
+                value.as_deref().map(|value| value.encode(encoder).map(Box::new)).transpose()?,
+            ),
+        })
+    }
+
+    /// Reconstructs and validates a [`GatherMode`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedGatherMode,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        Ok(match wire {
+            SerializedGatherMode::PromiseInBounds => Self::PromiseInBounds,
+            SerializedGatherMode::Clip => Self::Clip,
+            SerializedGatherMode::Fill(value) => {
+                Self::Fill { value: value.map(|value| Array::decode(*value, decoder).map(Box::new)).transpose()? }
+            }
+        })
+    }
+}
+
 impl<V: Value<Type = ArrayType>> Display for GatherMode<V> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -117,6 +152,22 @@ impl<V: Value<Type = ArrayType> + LiteralIdentity> Hash for GatherMode<V> {
     }
 }
 
+/// Wire representation of a [`GatherMode<Array>`]. [`GatherMode`] uses [`SerializedGatherMode`] rather than deriving
+/// [`Serialize`] and [`Deserialize`] directly because [`GatherMode::Fill`] carries an [`Array`] literal that requires
+/// [`SerializedArray`]'s shared identity table and literal byte budget state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedGatherMode {
+    /// [`GatherMode::PromiseInBounds`].
+    PromiseInBounds,
+
+    /// [`GatherMode::Clip`].
+    Clip,
+
+    /// [`GatherMode::Fill`], holding its optional serialized fill scalar.
+    Fill(Option<Box<SerializedArray>>),
+}
+
 /// Specification of how the index input and the sliced windows map onto the input and output axes of a [`Gather`]
 /// operation, following StableHLO's [`gather`](https://openxla.org/stablehlo/spec#gather) dimension numbers. The index
 /// vector dimension is implicit and always the last axis of the indices input (the indices input has shape `[batch...,
@@ -126,19 +177,24 @@ impl<V: Value<Type = ArrayType> + LiteralIdentity> Hash for GatherMode<V> {
 /// [`offset_dimensions`](Self::offset_dimensions) carries one sliced window axis (in input-axis order, skipping the
 /// collapsed and batching axes). The remaining output axes carry the indices' batch axes in order. See [`Gather`]
 /// for diagrams and examples of axis mapping, window sizes, and paired batching.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatherDimensionNumbers {
     /// Refer to the documentation of [`offset_dimensions`](Self::offset_dimensions) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     offset_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`collapsed_slice_dimensions`](Self::collapsed_slice_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     collapsed_slice_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`start_index_map`](Self::start_index_map) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     start_index_map: Vec<usize>,
 
     /// Refer to the documentation of [`batching_dimensions`](Self::batching_dimensions) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     batching_dimensions: Vec<(usize, usize)>,
 }
 
@@ -563,6 +619,51 @@ impl<V: Value<Type = ArrayType>> GatherOperation<V> {
             .with_indices_are_sorted(self.options.indices_are_sorted)
             .with_unique_indices(self.options.unique_indices)
             .with_output_sharding(output_sharding)
+    }
+}
+
+impl GatherOperation<Array> {
+    /// Encodes this [`GatherOperation`] into its [`SerializedGatherOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedGatherOperation, SerializationError> {
+        encoder.reserve_records(self.dimensions.offset_dimensions.len())?;
+        encoder.reserve_records(self.dimensions.collapsed_slice_dimensions.len())?;
+        encoder.reserve_records(self.dimensions.start_index_map.len())?;
+        encoder.reserve_records(self.dimensions.batching_dimensions.len())?;
+        encoder.reserve_records(self.slice_sizes.len())?;
+        if let Some(sharding) = self.output_sharding() {
+            encoder.validate_sharding(sharding)?;
+        }
+        Ok(SerializedGatherOperation {
+            dimensions: self.dimensions.clone(),
+            slice_sizes: self.slice_sizes.clone(),
+            mode: self.mode().encode(encoder)?,
+            indices_are_sorted: self.indices_are_sorted(),
+            unique_indices: self.unique_indices(),
+            output_sharding: self.output_sharding().cloned().map(Box::new),
+        })
+    }
+
+    /// Reconstructs and validates a [`GatherOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedGatherOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.dimensions.offset_dimensions.len())?;
+        decoder.reserve_records(wire.dimensions.collapsed_slice_dimensions.len())?;
+        decoder.reserve_records(wire.dimensions.start_index_map.len())?;
+        decoder.reserve_records(wire.dimensions.batching_dimensions.len())?;
+        decoder.reserve_records(wire.slice_sizes.len())?;
+        if let Some(sharding) = &wire.output_sharding {
+            decoder.reserve_records(sharding.record_count())?;
+        }
+        Ok(Self::new(wire.dimensions, wire.slice_sizes)
+            .with_mode(GatherMode::decode(wire.mode, decoder)?)
+            .with_indices_are_sorted(wire.indices_are_sorted)
+            .with_unique_indices(wire.unique_indices)
+            .with_output_sharding(wire.output_sharding.map(|sharding| *sharding)))
     }
 }
 
@@ -1033,6 +1134,32 @@ where
 
         Ok(vec![DifferentiationDual::new(output_primal, tangent)?])
     }
+}
+
+/// Wire representation of a [`GatherOperation<Array>`]. [`GatherOperation`] uses [`SerializedGatherOperation`] rather
+/// than deriving [`Serialize`] and [`Deserialize`] directly because its [`GatherMode`] may carry an [`Array`] fill
+/// literal that requires [`SerializedArray`]'s shared identity table and literal byte budget state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedGatherOperation {
+    /// Gather dimension numbers.
+    dimensions: GatherDimensionNumbers,
+
+    /// Window extent along each input axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    slice_sizes: Vec<usize>,
+
+    /// Handling of windows that extend outside the input.
+    mode: SerializedGatherMode,
+
+    /// Whether the caller promises sorted start index vectors.
+    indices_are_sorted: bool,
+
+    /// Whether the caller promises non-overlapping windows.
+    unique_indices: bool,
+
+    /// Optional requested output [`Sharding`].
+    output_sharding: Option<Box<Sharding>>,
 }
 
 /// Reads "windows" from an array at positions supplied by an integer index array. The receiver is the data source.
@@ -2105,6 +2232,7 @@ mod tests {
     use crate::operations::collectives::parallel_vary::ParallelVaryOperation;
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use crate::programs::{
         EffectClasses, EmptyRegionDriver, OperationProvider, Program, ProgramBuilder, ReferenceDischargeContext,
         ReferenceDischargeValue, ReferenceDischargeableOperation, TypedProgram, ValueDirectDispatch,
@@ -2262,6 +2390,72 @@ mod tests {
     }
 
     #[test]
+    fn test_gather_mode_encode() {
+        // Fill literals encode their exact bytes, including NaN payloads.
+        let nan_fill = Array::scalar(f32::from_bits(0x7fc0_0001)).unwrap();
+        for (mode, expected_json) in [
+            (GatherMode::PromiseInBounds, serde_json::json!("PromiseInBounds")),
+            (GatherMode::Clip, serde_json::json!("Clip")),
+            (GatherMode::Fill { value: None }, serde_json::json!({ "Fill": null })),
+            (
+                GatherMode::Fill { value: Some(Box::new(nan_fill)) },
+                serde_json::json!({
+                    "Fill": {
+                        "type": {
+                            "data_type": "F32",
+                            "shape": [],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                        "bytes": "0100c07f",
+                    }
+                }),
+            ),
+        ] {
+            let wire = mode.encode(&mut SerializationEncoder::new()).unwrap();
+            assert_eq!(serde_json::to_value(&wire).unwrap(), expected_json);
+        }
+    }
+
+    #[test]
+    fn test_gather_mode_decode() {
+        // Fill literals decode to their exact bytes, including NaN payloads, and unknown variants are rejected by
+        // serde.
+        let nan_fill = Array::scalar(f32::from_bits(0x7fc0_0001)).unwrap();
+        for (expected_json, mode) in [
+            (serde_json::json!("PromiseInBounds"), GatherMode::PromiseInBounds),
+            (serde_json::json!("Clip"), GatherMode::Clip),
+            (serde_json::json!({ "Fill": null }), GatherMode::Fill { value: None }),
+            (
+                serde_json::json!({
+                    "Fill": {
+                        "type": {
+                            "data_type": "F32",
+                            "shape": [],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                        "bytes": "0100c07f",
+                    }
+                }),
+                GatherMode::Fill { value: Some(Box::new(nan_fill)) },
+            ),
+        ] {
+            let wire = serde_json::from_value::<SerializedGatherMode>(expected_json).unwrap();
+            let decoded = GatherMode::decode(wire, &SerializationDecoder::new(Vec::new())).unwrap();
+            assert_eq!(decoded, mode);
+            if let (GatherMode::Fill { value: Some(actual) }, GatherMode::Fill { value: Some(expected) }) =
+                (&decoded, &mode)
+            {
+                assert_eq!(actual.logical_bytes(), expected.logical_bytes());
+            }
+        }
+        assert!(serde_json::from_str::<SerializedGatherMode>(r#"{"Unknown":null}"#).is_err());
+    }
+
+    #[test]
     fn test_gather_dimension_numbers_new() {
         let dimensions = GatherDimensionNumbers::new(vec![1], vec![0], vec![0]);
         assert_eq!(dimensions.offset_dimensions(), &[1]);
@@ -2285,6 +2479,30 @@ mod tests {
         assert_eq!(dimensions.collapsed_slice_dimensions(), &[1]);
         assert_eq!(dimensions.start_index_map(), &[1]);
         assert_eq!(dimensions.batching_dimensions(), &[(0, 1)]);
+    }
+
+    #[test]
+    fn test_gather_dimension_numbers_serialization() {
+        let dimensions =
+            GatherDimensionNumbers::new(vec![1, 2], vec![0], vec![0, 2]).with_batching_dimensions(vec![(1, 0)]);
+        let encoded = serde_json::to_value(&dimensions).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "offset_dimensions": [1, 2],
+                "collapsed_slice_dimensions": [0],
+                "start_index_map": [0, 2],
+                "batching_dimensions": [[1, 0]],
+            }),
+        );
+        assert_eq!(serde_json::from_value::<GatherDimensionNumbers>(encoded).unwrap(), dimensions);
+        assert!(
+            serde_json::from_str::<GatherDimensionNumbers>(concat!(
+                r#"{"offset_dimensions":[],"collapsed_slice_dimensions":[],"#,
+                r#""start_index_map":[],"batching_dimensions":[],"extra":1}"#,
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2450,6 +2668,139 @@ mod tests {
         let operation = operation.with_options(GatherOptions::new());
         assert_eq!(operation.mode(), &GatherMode::PromiseInBounds);
         assert!(!operation.unique_indices());
+    }
+
+    #[test]
+    fn test_gather_operation_encode() {
+        let dimensions = GatherDimensionNumbers::new(vec![1], vec![0], vec![0]).with_batching_dimensions(vec![(2, 0)]);
+        let plain = GatherOperation::<Array>::new(dimensions.clone(), vec![1, 2, 1]);
+        let plain_wire = plain.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&plain_wire).unwrap(),
+            serde_json::json!({
+                "dimensions": serde_json::to_value(&dimensions).unwrap(),
+                "slice_sizes": [1, 2, 1],
+                "mode": "PromiseInBounds",
+                "indices_are_sorted": false,
+                "unique_indices": false,
+                "output_sharding": null,
+            }),
+        );
+
+        // Every configured option appears in the wire record.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let configured = GatherOperation::new(dimensions.clone(), vec![1, 2, 1])
+            .with_mode(GatherMode::Fill { value: Some(Box::new(Array::scalar(-1.5f32).unwrap())) })
+            .with_indices_are_sorted(true)
+            .with_unique_indices(true)
+            .with_output_sharding(sharding.clone());
+        let wire = configured.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "dimensions": serde_json::to_value(&dimensions).unwrap(),
+                "slice_sizes": [1, 2, 1],
+                "mode": {
+                    "Fill": {
+                        "type": {
+                            "data_type": "F32",
+                            "shape": [],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                        "bytes": "0000c0bf",
+                    }
+                },
+                "indices_are_sorted": true,
+                "unique_indices": true,
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+
+        // Record budgets account for `dimensions`, `slice_sizes`, `output_sharding`, and the fill literal's shape.
+        let total_records = 4 + 3 + 4;
+        let mut budget_encoder = SerializationEncoder::new();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - total_records).unwrap();
+        configured.encode(&mut budget_encoder).unwrap();
+        assert_eq!(
+            budget_encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
+    fn test_gather_operation_decode() {
+        let dimensions = GatherDimensionNumbers::new(vec![1], vec![0], vec![0]).with_batching_dimensions(vec![(2, 0)]);
+        let plain_wire = serde_json::from_value::<SerializedGatherOperation>(serde_json::json!({
+            "dimensions": serde_json::to_value(&dimensions).unwrap(),
+            "slice_sizes": [1, 2, 1],
+            "mode": "PromiseInBounds",
+            "indices_are_sorted": false,
+            "unique_indices": false,
+            "output_sharding": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            GatherOperation::decode(plain_wire, &SerializationDecoder::new(Vec::new())),
+            Ok(GatherOperation::<Array>::new(dimensions.clone(), vec![1, 2, 1])),
+        );
+
+        // Every configured option is restored from the wire record, and unknown fields are rejected by serde.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let configured = GatherOperation::new(dimensions.clone(), vec![1, 2, 1])
+            .with_mode(GatherMode::Fill { value: Some(Box::new(Array::scalar(-1.5f32).unwrap())) })
+            .with_indices_are_sorted(true)
+            .with_unique_indices(true)
+            .with_output_sharding(sharding.clone());
+        let configured_json = serde_json::json!({
+            "dimensions": serde_json::to_value(&dimensions).unwrap(),
+            "slice_sizes": [1, 2, 1],
+            "mode": {
+                "Fill": {
+                    "type": { "data_type": "F32", "shape": [], "layout": null, "memory": "Device", "sharding": null },
+                    "bytes": "0000c0bf",
+                }
+            },
+            "indices_are_sorted": true,
+            "unique_indices": true,
+            "output_sharding": serde_json::to_value(&sharding).unwrap(),
+        });
+        assert_eq!(
+            GatherOperation::decode(
+                serde_json::from_value::<SerializedGatherOperation>(configured_json.clone()).unwrap(),
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(configured.clone()),
+        );
+        assert!(
+            serde_json::from_str::<SerializedGatherOperation>(concat!(
+                r#"{"dimensions":{"offset_dimensions":[],"collapsed_slice_dimensions":[],"#,
+                r#""start_index_map":[],"batching_dimensions":[]},"slice_sizes":[],"#,
+                r#""mode":"Clip","indices_are_sorted":false,"unique_indices":false,"extra":1}"#,
+            ))
+            .is_err()
+        );
+
+        // Record budgets account for `dimensions`, `slice_sizes`, `output_sharding`, and the fill literal's shape.
+        let total_records = 4 + 3 + 4;
+        let budget_decoder = SerializationDecoder::new(Vec::new());
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - total_records).unwrap();
+        assert_eq!(
+            GatherOperation::decode(
+                serde_json::from_value::<SerializedGatherOperation>(configured_json).unwrap(),
+                &budget_decoder,
+            ),
+            Ok(configured),
+        );
+        assert_eq!(
+            budget_decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
     }
 
     #[test]

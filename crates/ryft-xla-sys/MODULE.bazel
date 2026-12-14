@@ -1,0 +1,198 @@
+module(
+    name = "ryft-xla-sys",
+    bazel_compatibility = [">=9.0.0"],
+)
+
+bazel_dep(name = "abseil-cpp", version = "20260526.0", repo_name = "com_google_absl")
+bazel_dep(name = "apple_support", version = "2.8.0")
+bazel_dep(name = "buildifier_prebuilt", version = "8.2.0.2")
+bazel_dep(name = "jax")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "protobuf", version = "33.6", repo_name = "com_google_protobuf")
+bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_ml_toolchain")
+bazel_dep(name = "rules_python", version = "2.4.5")
+bazel_dep(name = "xla")
+
+XLA_COMMIT = "81e0dbf11b269cffad51cfc546dab6f078249227"
+
+XLA_SHA256 = "c4c7718897102ca5436bf823fa15746389144d0a5fe9ab5798248b5c27b04456"
+
+JAX_COMMIT = "9564ca1d3df0d312cad4346458b8d41ce5204ff7"
+
+JAX_SHA256 = "b19d4509c7c07b7e320ec7fca98e55103498b7665b66d2d6814b555b3f7c0031"
+
+TRITON_COMMIT = "5155a9a3901a8243f36b6af3377d8260c6e8405a"
+
+archive_override(
+    module_name = "xla",
+    patch_strip = 1,
+    patches = [
+        "//patches:xla-embedded-constants-target.patch",
+        "//patches:xla-fp6-nan-predicate.patch",
+        "//patches:xla-llvm-sharded-op-defs.patch",
+        "//patches:xla-triton-nvidia-llvm-bit-cast.patch",
+        "//patches:xla-xnnpack-integer-min-max.patch",
+    ],
+    sha256 = XLA_SHA256,
+    strip_prefix = "xla-{commit}".format(commit = XLA_COMMIT),
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/openxla/xla/archive/{commit}.tar.gz".format(commit = XLA_COMMIT),
+        "https://github.com/openxla/xla/archive/{commit}.tar.gz".format(commit = XLA_COMMIT),
+    ],
+)
+
+archive_override(
+    module_name = "jax",
+    patch_strip = 1,
+    patches = [
+        "//patches:jax-mosaic-c-api-visibility.patch",
+        "//patches:jax-mosaic-gpu-mbarrier-serde.patch",
+        "//patches:jax-mosaic-gpu-runtime-symbols.patch",
+        "//patches:jax-mosaic-xla-target-lowering.patch",
+    ],
+    sha256 = JAX_SHA256,
+    strip_prefix = "jax-{commit}".format(commit = JAX_COMMIT),
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/jax-ml/jax/archive/{commit}.tar.gz".format(commit = JAX_COMMIT),
+        "https://github.com/jax-ml/jax/archive/{commit}.tar.gz".format(commit = JAX_COMMIT),
+    ],
+)
+
+# Module overrides apply only at the root. Use XLA's pinned patches and the source integrity from each BCR release.
+XLA_PATCH_URL = "https://raw.githubusercontent.com/openxla/xla/{}/third_party/".format(XLA_COMMIT)
+
+archive_override(
+    module_name = "rules_ml_toolchain",
+    integrity = "sha256-DyPpivV94o/rvCzthoVGLPacEFAnC3V4ryqqE/6Qdks=",
+    strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz"],
+)
+
+archive_override(
+    module_name = "grpc",
+    integrity = "sha256-QbaVYUsmZS/56XzlDP1KbHo9Ran+WY0UVEB3Rkmbvyw=",
+    remote_patch_strip = 1,
+    remote_patches = {
+        XLA_PATCH_URL + "grpc/grpc.patch": "sha256-d9icuZ5+qp4MeXfaezP3OTgIx8PZAf4T65MBLlM3hlg=",
+    },
+    strip_prefix = "grpc-1.81.0",
+    urls = ["https://github.com/grpc/grpc/archive/refs/tags/v1.81.0.tar.gz"],
+)
+
+archive_override(
+    module_name = "abseil-cpp",
+    integrity = "sha256-bhruU1RzQUFkv4Pk68QCQN7HGkcB+KZC2QbpW+oa6gw=",
+    remote_patch_strip = 1,
+    remote_patches = {
+        XLA_PATCH_URL + "absl/btree.patch": "sha256-9o4+aaLOh2YJFuIldSP16HG/RCOISe0eQZwVZrELkxU=",
+        XLA_PATCH_URL + "absl/endian.patch": "sha256-Jzor9FSK1TorgorYrRrfHDsGByKMYxYPCCLOELQPNi4=",
+        XLA_PATCH_URL + "absl/raw_hash_set.patch": "sha256-BUHpq5sbSsfJZ9Ah2DdbScWGTQ1tMkKtRCMkOHjipaE=",
+    },
+    strip_prefix = "abseil-cpp-20260526.0",
+    urls = ["https://github.com/abseil/abseil-cpp/releases/download/20260526.0/abseil-cpp-20260526.0.tar.gz"],
+)
+
+archive_override(
+    module_name = "protobuf",
+    integrity = "sha256-uku+afeItvb6x5OPq2gfIaIimY0+6zbwG9jG+OcBupA=",
+    remote_patch_strip = 1,
+    remote_patches = {
+        XLA_PATCH_URL + "protobuf/bazel9.patch": "sha256-ymfpDZaE7a8wH761kg0eYllLNpPpJSymssclIvRCPUw=",
+        XLA_PATCH_URL + "protobuf/protobuf_arena.patch": "sha256-jA0cyctrzh4f2IgKd03ouX8AnMmdsEi+Vn5ZHgFB1DY=",
+        XLA_PATCH_URL + "protobuf/fix_message_lite_incomplete_type.patch": "sha256-AJfbvbOHjbhm4vzkg6jKI0sIUB3gZnIWzXdzYd0TVYM=",
+    },
+    strip_prefix = "protobuf-33.6",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protobuf-33.6.bazel.tar.gz"],
+)
+
+archive_override(
+    module_name = "rules_python",
+    integrity = "sha256-BQiEAvo1avCXBk28zXCCoGEXHvOfvXSPq5Rul3X0ahY=",
+    remote_patch_strip = 1,
+    remote_patches = {
+        # BCR sets the version in the upstream MODULE.bazel. Apply its patch before XLA's patches.
+        "https://bcr.bazel.build/modules/rules_python/2.4.5/patches/module_dot_bazel_version.patch": "sha256-QX+R0y8/Ngj8Z+TgH5Vz/GoQaCnVQ9t6Ou9/nz+R3yM=",
+        XLA_PATCH_URL + "py/rules_python_freethreaded.patch": "sha256-dFId6Vtk6Fv4PaZ9jIaXV2jXmZNy+6/LBlPVgQjnUkk=",
+        XLA_PATCH_URL + "py/rules_python_scope.patch": "sha256-O4dmdaMpqC4H2sR6tS2awp/nqJ1alLwUps8zvJk+C0Q=",
+    },
+    strip_prefix = "rules_python-2.4.5",
+    urls = ["https://github.com/bazel-contrib/rules_python/releases/download/2.4.5/rules_python-2.4.5.tar.gz"],
+)
+
+# JAX's FlatBuffers build uses the Bazel 9 compatible esbuild rules.
+single_version_override(
+    module_name = "aspect_rules_esbuild",
+    version = "0.25.1",
+)
+
+# Reuse XLA's extension instances so all consumers see one copy of LLVM, the dialects, and the toolchains.
+llvm = use_extension("@xla//third_party/extensions:llvm.bzl", "llvm_extension")
+use_repo(llvm, "llvm-project")
+
+third_party = use_extension("@xla//third_party/extensions:third_party.bzl", "third_party_ext")
+use_repo(third_party, "shardy", "stablehlo", "triton")
+
+cuda = use_extension("@rules_ml_toolchain//extensions:cuda_configure.bzl", "cuda_configure_ext")
+use_repo(cuda, "local_config_cuda")
+
+cuda_redist = use_extension("@rules_ml_toolchain//extensions:cuda_redist_init.bzl", "cuda_redist_init_ext")
+
+cccl = use_extension("@xla//third_party/cccl:cccl_extension.bzl", "cccl_extension")
+use_repo(cccl, "cuda_cccl")
+
+override_repo(
+    cuda_redist,
+    cuda_cccl = "cuda_cccl",
+)
+
+rocm = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
+use_repo(rocm, "config_rocm_hipcc", "local_config_rocm")
+
+rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
+
+override_repo(
+    rocm_hermetic,
+    config_rocm_hipcc = "config_rocm_hipcc",
+)
+
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+use_repo(pip, pypi = "xla_pypi")
+
+override_repo(
+    pip,
+    rules_ml_toolchain_pypi = "pypi",
+)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.defaults(
+    python_version = "3.11",
+    python_version_env = "HERMETIC_PYTHON_VERSION",
+)
+python.toolchain(python_version = "3.11")
+
+cc_configure = use_extension("@rules_cc//cc:extensions.bzl", "cc_configure_extension")
+use_repo(cc_configure, "local_config_cc")
+
+register_toolchains(
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_cuda",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_rocm",
+    "@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64",
+    "@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda",
+)
+
+apple_cc = use_extension("@apple_support//crosstool:setup.bzl", "apple_cc_configure_extension")
+use_repo(apple_cc, "local_config_apple_cc", "local_config_apple_cc_toolchains")
+
+register_toolchains("@local_config_apple_cc_toolchains//:all")
+
+source_revisions_repository = use_repo_rule("//bazel:source_revisions.bzl", "source_revisions_repository")
+
+source_revisions_repository(
+    name = "ryft_source_revisions",
+    expected_triton_commit = TRITON_COMMIT,
+    jax_commit = JAX_COMMIT,
+    xla_commit = XLA_COMMIT,
+    xla_triton_workspace = "@xla//third_party/triton:workspace.bzl",
+)

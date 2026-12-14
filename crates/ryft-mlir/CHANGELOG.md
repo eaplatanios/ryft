@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added support for the `transform` dialect.
 - Added support for the `ub` dialect.
 - Added support for the `vector` dialect.
-- Added support for the Triton `tt` dialect.
+- Added support for the Triton `tt` and `ttg` dialects.
 - Added support for the Mosaic GPU dialect.
 - Added support for the Mosaic TPU dialect.
 - Added support for the `erf` operation from the `chlo` dialect.
@@ -50,11 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   operations.
 - Added the Shardy `ReductionOperation` enum along with the new reduction operation accessors and constructor
   parameters for tensor sharding attributes and the `all_reduce` and `reduce_scatter` operations.
+- Added `shardy::is_elementwise` for querying Shardy's sharding propagation behavior on MLIR operations.
+- Exposed the GPU object-selection constructor and destructor priority and the `gpu-attach-select-object` pass.
+- Added typed wrappers for the Triton `tt.clmul` and `tt.fpsan_compact_exp2` operations.
+- Extended StableHLO `dot_general` to accept extra operands and typed block scaling and sparsity configurations.
 
 ### Changed
 
-- Upgraded to the LLVM, StableHLO (v1.24.0), Shardy, and Triton revisions pinned by OpenXLA commit
-  `f824cdd4dce2f2c0ce092fb7cfdc7ad1ebc92163` and JAX commit `9564ca1d3df0d312cad4346458b8d41ce5204ff7`.
+- Upgraded to the LLVM, StableHLO (v1.27.2), Shardy, and Triton revisions pinned by OpenXLA commit
+  `81e0dbf11b269cffad51cfc546dab6f078249227` and JAX commit `9564ca1d3df0d312cad4346458b8d41ce5204ff7`.
 - Changed all `OperationBuilder::add_*` functions to return `Result<Self, Error>` and report context mismatches
   immediately. Callers must now handle each addition's result (for example, using `?` in builder chains). A failed
   addition consumes the builder and destroys its owned regions, including any rejected regions passed to that addition.
@@ -65,8 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Updated GPU target-attachment passes for LLVM's split native registration families while preserving bulk registration.
 - Made LLVM masked load, store, gather, and scatter alignments optional `i64` attributes. Omitting alignment selects
   the element type's ABI alignment.
-- Updated canonical printer expectations for module visibility, function calls, LLVM operations, and Mosaic GPU
-  properties.
+- Updated canonical printer expectations for module visibility, function calls, LLVM operations, Mosaic GPU
+  properties, and Vector operations.
 - Updated Index, NVVM, NVGPU, and `sparse_tensor` enum attributes to the LLVM enum attribute syntax.
 
 ### Removed

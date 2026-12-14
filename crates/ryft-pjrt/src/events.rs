@@ -45,10 +45,10 @@ pub struct Event<O> {
 }
 
 impl<O> Event<O> {
-    /// Constructs a new [`Event`] from the provided [`PJRT_Event`] handle that came from a function in the PJRT C API.
-    /// The provided `output` represents a "payload" for the resulting [`Event`], that is returned when the underlying
-    /// computation finishes executing (e.g., it could be a buffer that is being populated asynchronously and the event
-    /// represents the completion of the buffer population).
+    /// Constructs an [`Event`] from a [`PJRT_Event`](ffi::PJRT_Event) handle returned by the PJRT C API. The provided
+    /// `output` represents a "payload" for the resulting [`Event`], that is returned when the underlying computation
+    /// finishes executing (e.g., it could be a buffer that is being populated asynchronously and the event represents
+    /// the completion of the buffer population).
     pub(crate) unsafe fn from_c_api(handle: *mut ffi::PJRT_Event, api: Api, output: O) -> Result<Self, Error> {
         unsafe { Self::from_c_api_with_output(handle, api, EventOutput::Owned(Some(output))) }
     }
@@ -76,7 +76,7 @@ impl<O> Event<O> {
         Ok(event)
     }
 
-    /// Constructs a new [`Event`] from the provided [`PJRT_Event`] handle and payload storage.
+    /// Constructs an [`Event`] from the provided [`PJRT_Event`](ffi::PJRT_Event) handle and payload storage.
     unsafe fn from_c_api_with_output(
         handle: *mut ffi::PJRT_Event,
         api: Api,

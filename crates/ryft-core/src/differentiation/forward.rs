@@ -1,8 +1,7 @@
-use std::rc::Rc;
-
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ryft_macros::Parameter;
@@ -60,22 +59,27 @@ impl<V: Value<Type: DifferentiableType>> DifferentiationDual<V> {
     ///
     /// # Errors
     ///
-    /// Returns a [`DifferentiationError`] if `primal` has no tangent representation or if the type of a live `tangent`
-    /// is not interchangeable with the tangent type required by `primal` (refer to
-    /// [`Type::is_interchangeable_with`]), so a tangent may be stored differently than that type describes (e.g., with
-    /// the explicit layout of its primal).
+    /// Returns a [`DifferentiationError`] if `primal` has no tangent representation or if the
+    /// type of a live `tangent` is not interchangeable with the tangent type required by `primal` (refer to
+    /// [`Type::is_interchangeable_with`]), so a tangent may be stored differently than that type describes (e.g.,
+    /// with the explicit layout of its primal), and if `tangent` cannot relocate to that type either (refer to
+    /// [`Value::is_relocatable_to`]). A tangent that is free to be placed elsewhere (e.g., an uncommitted array)
+    /// is admitted wherever it lives, and the operations that consume it determine where to use it.
     #[inline]
     pub fn new<T: Into<MaybeZero<V>>>(primal: V, tangent: T) -> Result<Self, DifferentiationError> {
-        let tangent_type = primal.r#type().tangent()?;
+        let primal_type = primal.r#type();
+        let tangent_type = primal_type.tangent()?;
         let tangent = match tangent.into() {
             MaybeZero::Zero(_) => MaybeZero::Zero(tangent_type),
             MaybeZero::Value(tangent) => {
-                if !tangent_type.is_interchangeable_with(tangent.r#type().as_ref()) {
+                if !tangent_type.is_interchangeable_with(tangent.r#type().as_ref())
+                    && !tangent.is_relocatable_to(&tangent_type)
+                {
                     return Err(TypeError::invalid(format!(
                         "tangent type {} does not match type {} required by primal type {}",
-                        tangent.r#type().as_ref(),
+                        tangent.r#type(),
                         tangent_type,
-                        primal.r#type().as_ref(),
+                        primal_type,
                     ))
                     .into());
                 }
@@ -140,6 +144,20 @@ impl<V: Value<Type: DifferentiableType>> DifferentiationDual<V> {
                 can_materialize_zero_tangent_from_type(self.primal.r#type().as_ref(), tangent_type)
                     && !tangent_type.is_zero_space()
             }
+        }
+    }
+
+    /// Converts a validated dual through a value projection that preserves its representation and device assignment.
+    pub(super) fn map_projected_values<W: Value<Type: DifferentiableType>, F: Fn(V) -> Result<W, TypeError>>(
+        self,
+        map_fn: F,
+    ) -> Result<DifferentiationDual<W>, DifferentiationError> {
+        let primal = map_fn(self.primal)?;
+        match self.tangent {
+            MaybeZero::Value(tangent) => {
+                Ok(DifferentiationDual { primal, tangent: MaybeZero::Value(map_fn(tangent)?) })
+            }
+            MaybeZero::Zero(_) => DifferentiationDual::new_with_zero_tangent(primal),
         }
     }
 }
@@ -657,6 +675,11 @@ pub struct Pushforward<C: Context, Input, Output: Parameterized<C::Value>> {
     /// is a zero differential space.
     primal_input_types: Vec<C::Type>,
 
+    /// One flag per public primal input that is set when that input was declared with its
+    /// [`relocatable_type`](Value::relocatable_type). Such an input may be placed anywhere,
+    /// so [`apply`](Self::apply) accepts for it a tangent whose type refines its declared tangent type.
+    relocatable_inputs: Vec<bool>,
+
     /// Complete public primal output boundary. The executable pushforward omits the outputs that
     /// [`tangent_output_slots`](Self::tangent_output_slots) does not flag.
     primal_output_types: Vec<C::Type>,
@@ -694,8 +717,8 @@ impl<
     /// therefore cannot recover the omitted values' positions or types, and the tangent-type mapping is not generally
     /// invertible. `primal_input_types` preserves the complete public input boundary so that [`apply`](Self::apply)
     /// can validate and filter its tangent arguments. `tangent_reconstruction` independently preserves the
-    /// reconstruction plan for omitted output values, while `primal_output_types` validates the compact
-    /// program boundary and remains available to reverse mode conversion.
+    /// reconstruction plan for omitted output values. The staged declarations in `primal_output_types` validate
+    /// the compact program boundary, and the concrete types remain available to reverse mode conversion.
     ///
     /// This function validates the relationship among all three boundaries. In particular, the program must consume
     /// one leading input for every non-zero tangent in `primal_input_types`, followed by one input for every residual,
@@ -714,8 +737,11 @@ impl<
     ///     [`apply`](Self::apply), or [`None`] for a pushforward that is only transposed and never applied.
     ///   - `primal_input_types`: Complete flattened input-type boundary of the original primal function, including
     ///     leaves whose tangent spaces contain only zero and which are consequently absent from `program`.
-    ///   - `primal_output_types`: Complete flattened output-type boundary of the original primal function, including
-    ///     the leaves whose tangents are absent from `program`.
+    ///   - `relocatable_inputs`: One flag per entry of `primal_input_types`, set when that type is the input's
+    ///     [`relocatable_type`](Value::relocatable_type).
+    ///   - `primal_output_types`: Concrete type and optional staged declaration for each primal output leaf, including
+    ///     the leaves whose tangents are absent from `program`. A leaf without a declaration uses its concrete type
+    ///     to validate the tangent program.
     ///   - `tangent_output_slots`: One flag per entry of `primal_output_types`, set when `program` has an output for
     ///     that primal output's tangent.
     ///   - `primal_references`: Contains the canonical identities of every reference bound at the primal boundary,
@@ -729,11 +755,20 @@ impl<
         residuals: Vec<C::Value>,
         tangent_reconstruction: Option<ZeroBoundaryReconstruction<C::Value>>,
         primal_input_types: Vec<C::Type>,
-        primal_output_types: Vec<C::Type>,
+        relocatable_inputs: Vec<bool>,
+        primal_output_types: Vec<(C::Type, Option<C::Type>)>,
         tangent_output_slots: Vec<bool>,
         primal_references: ReferenceBoundary<DifferentiationBoundaryPosition>,
         output_structure: Output::ParameterStructure,
     ) -> Result<Self, ProgramError> {
+        if relocatable_inputs.len() != primal_input_types.len() {
+            return Err(ProgramError::MalformedProgram(format!(
+                "pushforward has {} relocatable input flags for {} primal inputs",
+                relocatable_inputs.len(),
+                primal_input_types.len(),
+            )));
+        }
+
         let tangent_input_count = program.input_ids().len().checked_sub(residuals.len()).ok_or_else(|| {
             ProgramError::MalformedProgram(format!(
                 "pushforward program consumes {} inputs which is fewer than its {} residuals",
@@ -741,8 +776,10 @@ impl<
                 residuals.len(),
             ))
         })?;
+
+        // A saved primal can refine the type with which the tangent program uses it.
         for (index, (input, residual)) in program.inputs().skip(tangent_input_count).zip(&residuals).enumerate() {
-            if input.r#type().as_ref() != residual.r#type().as_ref() {
+            if !input.r#type().is_refined_by(&residual.r#type()) {
                 return Err(ProgramError::MalformedProgram(format!(
                     "pushforward residual {} has type {} in the pushforward program \
                      but carries a value of type {}",
@@ -752,6 +789,7 @@ impl<
                 )));
             }
         }
+
         let live_input_tangent_types = primal_input_types
             .iter()
             .map(DifferentiableType::tangent)
@@ -767,6 +805,7 @@ impl<
                 live_input_tangent_types.len(),
             )));
         }
+
         for (index, (input, tangent_type)) in program.inputs().zip(&live_input_tangent_types).enumerate() {
             if input.r#type().as_ref() != tangent_type {
                 return Err(ProgramError::MalformedProgram(format!(
@@ -777,6 +816,7 @@ impl<
                 )));
             }
         }
+
         if tangent_output_slots.len() != primal_output_types.len() {
             return Err(ProgramError::MalformedProgram(format!(
                 "pushforward has {} tangent output slot flags for {} primal outputs",
@@ -784,19 +824,34 @@ impl<
                 primal_output_types.len(),
             )));
         }
+
         let mut live_output_tangent_types = Vec::with_capacity(primal_output_types.len());
-        for (index, (primal_type, &has_slot)) in primal_output_types.iter().zip(&tangent_output_slots).enumerate() {
-            let tangent_type = primal_type.tangent()?;
+        for (index, ((primal_type, declaration), &has_slot)) in
+            primal_output_types.iter().zip(&tangent_output_slots).enumerate()
+        {
+            let declaration = declaration.as_ref();
+            if let Some(declaration) = declaration
+                && !declaration.is_refined_by(primal_type)
+            {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "pushforward primal output {index} of type {primal_type} does not refine \
+                     its declaration {declaration}",
+                )));
+            }
+
+            let tangent_type = declaration.unwrap_or(primal_type).tangent()?;
             if has_slot && tangent_type.is_zero_space() {
                 return Err(ProgramError::MalformedProgram(format!(
                     "pushforward gives primal output {index} a tangent output but its tangent type {tangent_type} is a \
                      zero differential space",
                 )));
             }
+
             if has_slot {
                 live_output_tangent_types.push(tangent_type);
             }
         }
+
         if let Some(reconstruction) = &tangent_reconstruction
             && !reconstruction.matches_tangent_output_slots(&tangent_output_slots)
         {
@@ -804,6 +859,7 @@ impl<
                 "pushforward output tangent reconstruction does not match its tangent output slots".to_string(),
             ));
         }
+
         if live_output_tangent_types.len() != program.output_ids().len() {
             return Err(ProgramError::MalformedProgram(format!(
                 "pushforward program produces {} tangent outputs but its public boundary has {} outputs with tangent \
@@ -812,24 +868,27 @@ impl<
                 live_output_tangent_types.len(),
             )));
         }
+
         for (index, (output, tangent_type)) in program.outputs().zip(&live_output_tangent_types).enumerate() {
             if output.r#type().as_ref() != tangent_type {
                 return Err(ProgramError::MalformedProgram(format!(
-                    "pushforward program tangent output {} has type {} but its public boundary requires tangent \
-                     type {}",
+                    "pushforward program tangent output {} has type {} but its public boundary \
+                     requires tangent type {}",
                     index,
                     output.r#type().as_ref(),
                     tangent_type,
                 )));
             }
         }
+
         Ok(Self {
             context,
             program,
             residuals,
             tangent_reconstruction,
             primal_input_types,
-            primal_output_types,
+            relocatable_inputs,
+            primal_output_types: primal_output_types.into_iter().map(|(r#type, _)| r#type).collect(),
             tangent_output_slots,
             primal_references,
             output_structure,
@@ -849,6 +908,13 @@ impl<
     #[inline]
     pub fn residuals(&self) -> &[C::Value] {
         &self.residuals
+    }
+
+    /// Returns one flag per public primal input that is set when that input was declared with its
+    /// [`relocatable_type`](Value::relocatable_type), for which a tangent may refine the declared tangent type.
+    #[inline]
+    pub(crate) fn relocatable_inputs(&self) -> &[bool] {
+        &self.relocatable_inputs
     }
 
     /// Returns one flag per public primal output that is set when [`program`](Self::program) has an output for that
@@ -959,12 +1025,19 @@ impl<
         )?;
 
         // Validate every public tangent against the tangent type derived from its primal leaf, which a tangent that
-        // is stored differently (e.g., with the explicit layout of its primal) still satisfies. Forward only the
-        // information-carrying values because the compact program has no SSA input for a zero differential space.
+        // is stored differently (e.g., with the explicit layout of its primal) still satisfies. Forward only live
+        // differential spaces, which are the compact program's inputs.
         let mut program_inputs = Vec::new();
-        for (index, (value, primal_type)) in public_tangents.into_iter().zip(&self.primal_input_types).enumerate() {
+        for (index, ((value, primal_type), &relocatable)) in
+            public_tangents.into_iter().zip(&self.primal_input_types).zip(&self.relocatable_inputs).enumerate()
+        {
             let tangent_type = primal_type.tangent()?;
-            if !tangent_type.is_interchangeable_with(value.r#type().as_ref()) {
+            let actual_type = value.r#type();
+            let interchangeable = tangent_type.is_interchangeable_with(&actual_type);
+            if !interchangeable
+                && !(relocatable && tangent_type.is_refined_by(&actual_type))
+                && !value.is_relocatable_to(&tangent_type)
+            {
                 return Err(ProgramError::MalformedProgram(format!(
                     "pushforward tangent {} has type {} but its primal boundary requires tangent type {}",
                     index,
@@ -981,7 +1054,8 @@ impl<
         for residual in &self.residuals {
             program_inputs.push(context.import(residual.clone())?);
         }
-        let tangent_outputs = self.program.interpret_in_context(context, program_inputs)?.into_iter();
+        let tangent_outputs =
+            self.program.entry_region_ref().interpret_in_context(context, program_inputs)?.into_iter();
 
         // Reconstruct the complete flattened public output boundary. Consume one program result for each tangent output
         // slot and materialize a typed zero, sized from the imported retained extents, for every omitted leaf.
@@ -1016,6 +1090,7 @@ impl<C: Context> Pushforward<C, Vec<C::Value>, Vec<C::Value>> {
             residuals: self.residuals,
             tangent_reconstruction: self.tangent_reconstruction,
             primal_input_types: self.primal_input_types,
+            relocatable_inputs: self.relocatable_inputs,
             primal_output_types: self.primal_output_types,
             tangent_output_slots: self.tangent_output_slots,
             primal_references: self.primal_references,
@@ -1443,6 +1518,7 @@ pub trait DifferentiationDriver<C: Context>: RegionDriver<C::Constant, C::Operat
             input_known,
             true,
             true,
+            true,
             Some(required_known_outputs),
             Some(residual_placement),
         )?;
@@ -1594,6 +1670,7 @@ where
             region.transform::<JvpPartitionTransform, _, DifferentiationError>(arguments, |region, arguments| {
                 let (partition, _) = region.partition_with_configuration(
                     &arguments.input_known,
+                    true,
                     true,
                     true,
                     Some(&arguments.required_known_outputs),
@@ -1840,6 +1917,12 @@ impl<C: Context, P: DifferentiationPolicy<C>> Value for DifferentiationTracer<C,
     #[inline]
     fn domain(&self) -> DifferentiationContext<C, P> {
         self.context().clone()
+    }
+
+    #[inline]
+    fn relocatable_type(&self) -> Option<C::Type> {
+        // A differentiation tracer is free to be placed elsewhere exactly when its primal is.
+        self.primal().relocatable_type()
     }
 }
 
@@ -2601,6 +2684,17 @@ where
                         let tangent = match tangent {
                             MaybeZero::Value(tangent) => tangent,
                             MaybeZero::Zero(_) if zero_producer_outputs[output_atom.index()] => primal.clone(),
+                            MaybeZero::Zero(tangent_type)
+                                if let Some(operation) = O::zero_operation_with_exemplar(&tangent_type) =>
+                            {
+                                // A family that sizes a symbolic zero from an exemplar of its own type, and so declares
+                                // no residuals for it, takes the primal of the output as that exemplar.
+                                validate_zero_exemplar(&tangent_type, primal)?;
+                                let mut outputs =
+                                    context.stage_operation(operation, Vec::new(), std::slice::from_ref(primal))?;
+                                check_count!("output", outputs, 1, ProgramError);
+                                outputs.remove(0)
+                            }
                             MaybeZero::Zero(tangent_type) => {
                                 let residuals = capture_and_validate_zero_residual_values(
                                     &context,
@@ -3400,6 +3494,16 @@ pub trait ForwardModeDifferentiate: Context<Type: DifferentiableType> {
                         }
                         .into());
                     }
+                    MaybeZero::Zero(r#type)
+                        if let Some(operation) = C::Operation::zero_operation_with_exemplar(&r#type) =>
+                    {
+                        // A family that sizes a symbolic zero from an exemplar of its own type, and so declares no
+                        // residuals for it, takes the primal of the output as that exemplar.
+                        validate_zero_exemplar(&r#type, &primal)?;
+                        let mut outputs = primal_context.bind(operation, Vec::new(), std::slice::from_ref(&primal))?;
+                        check_count!("output", outputs, 1, ProgramError);
+                        outputs.remove(0)
+                    }
                     MaybeZero::Zero(r#type) => {
                         let residuals = capture_and_validate_zero_residual_values(
                             primal_context,
@@ -3581,7 +3685,15 @@ where
         capture_values.iter(),
     )?;
 
-    let input_types = primal_values.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+    // A value that is free to be placed elsewhere enters with its relocatable type (refer to
+    // `Value::relocatable_type`), which its known input declares and from which its tangent and cotangent types derive.
+    let declarations = primal_values.iter().map(Value::relocatable_type).collect::<Vec<_>>();
+    let input_types = primal_values
+        .iter()
+        .zip(&declarations)
+        .map(|(value, declaration)| declaration.clone().unwrap_or_else(|| value.r#type().into_owned()))
+        .collect::<Vec<_>>();
+    let relocatable_inputs = declarations.iter().map(Option::is_some).collect::<Vec<_>>();
 
     // Active primals receive unknown tangent inputs. Captures are known primal inputs paired with structural zeros,
     // so they can be residualized when needed without increasing the pushforward's tangent arity.
@@ -3595,9 +3707,13 @@ where
     let input_duals = primal_values
         .iter()
         .cloned()
-        .map(|value| {
-            let primal_type = value.r#type().into_owned();
-            let tangent_type = primal_type.tangent()?;
+        .zip(declarations)
+        .map(|(value, declaration)| {
+            let mut primal = PartialEvaluationValue::known_input(value);
+            if let Some(declaration) = &declaration {
+                primal.set_declared_type(declaration)?;
+            }
+            let tangent_type = primal.r#type().tangent()?;
             let tangent = if !tangent_type.is_zero_space() {
                 let tangent = evaluation_context.unknown_input(tangent_type.clone(), tangent_index);
                 tangent_index += 1;
@@ -3605,10 +3721,8 @@ where
             } else {
                 MaybeZero::Zero(tangent_type)
             };
-            let dual = DifferentiationDual::new(
-                PartialTracer::new(primal_evaluation_context.clone(), PartialEvaluationValue::known_input(value)),
-                tangent,
-            )?;
+            let primal = PartialTracer::new(primal_evaluation_context.clone(), primal);
+            let dual = DifferentiationDual::new(primal, tangent)?;
             Ok::<_, ProgramError>(DifferentiationTracer::new(dual, differentiation_context.clone()))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -3636,7 +3750,9 @@ where
     let mut output_types = Vec::with_capacity(output_duals.len());
     for (output_index, output_dual) in output_duals.into_iter().enumerate() {
         let (primal, tangent) = output_dual.into_dual().into_parts();
-        let primal = match primal.into_value()?.value() {
+        let primal = primal.into_value()?;
+        let declaration = if tangent.is_zero() { None } else { primal.declared_type().cloned() };
+        let primal = match primal.value() {
             PartialValue::Known(value) => value.clone(),
             PartialValue::Unknown(_) => {
                 return Err(ProgramError::MalformedProgram(
@@ -3648,7 +3764,7 @@ where
             }
         };
         let tangent_type = tangent.r#type().into_owned();
-        output_types.push(primal.r#type().into_owned());
+        output_types.push((primal.r#type().into_owned(), declaration));
         if tangent_type.is_zero_space() {
             tangent_output_slots.push(false);
             primal_outputs.push(primal);
@@ -3689,9 +3805,12 @@ where
     // Only an applied pushforward rebuilds the omitted output tangents. A pullback converts the pushforward and
     // returns input cotangents instead, so transposition captures no runtime dimensions for the output tangents.
     let tangent_reconstruction = match rule {
-        DifferentiationRule::Jvp => {
-            Some(ZeroBoundaryReconstruction::capture(context, &primal_outputs, &output_types, &tangent_output_slots)?)
-        }
+        DifferentiationRule::Jvp => Some(ZeroBoundaryReconstruction::capture(
+            context,
+            &primal_outputs,
+            output_types.iter().map(|(r#type, _)| r#type),
+            &tangent_output_slots,
+        )?),
         DifferentiationRule::JvpForTranspose => None,
     };
 
@@ -3777,6 +3896,7 @@ where
         residuals,
         tangent_reconstruction,
         input_types,
+        relocatable_inputs,
         output_types,
         tangent_output_slots,
         primal_references,
@@ -3912,6 +4032,21 @@ impl<C: Context<Type: DifferentiableType>> TangentActivity<C> {
             .filter_map(|(slot, (_, live))| live.then_some(slot))
             .collect()
     }
+}
+
+/// Validates that `exemplar` can size a structural zero of `r#type`, which requires it to have exactly that type.
+/// Refer to [`ResidualZeroProvider::zero_operation_with_exemplar`] for more information.
+fn validate_zero_exemplar<V: Value>(r#type: &V::Type, exemplar: &V) -> Result<(), ProgramError> {
+    let exemplar_type = exemplar.r#type();
+    if exemplar_type.as_ref() != r#type {
+        return Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "cannot materialize a zero of type {type} from the primal output of type {exemplar_type}, which is \
+                 not exactly that type",
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Captures the program atoms needed to materialize a zero of `r#type` and verifies the provider's declaration.
@@ -4137,7 +4272,8 @@ pub(crate) mod tests {
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReference, ArrayReferenceTransform,
         ArrayReferenceTransformIndex, ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue,
-        DimensionVariable, Layout, Shape, ShardingDimension, StridedLayout,
+        DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding, ShardingDimension,
+        StridedLayout,
     };
     use crate::batching::{BatchAxis, BatchedProgram, ProgramBatchingOutputAxesPolicy, batch};
     use crate::contexts::{Context, EagerContext};
@@ -4370,21 +4506,27 @@ pub(crate) mod tests {
     ) -> Result<Pushforward<EagerContext<Array, ArrayOperation<Array>>, Vec<Array>, Vec<Array>>, ProgramError> {
         let context = EagerContext::new();
         let input_types = inputs.iter().map(|value| value.r#type().into_owned()).collect();
-        let output_types = outputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+        let relocatable_inputs = vec![false; inputs.len()];
+        let output_types = outputs.iter().map(|value| (value.r#type().into_owned(), None)).collect::<Vec<_>>();
         let references = ReferenceBoundary::new_for_differentiation(&context, inputs, &[], &[])?;
         let tangent_output_slots = output_types
             .iter()
-            .map(|r#type| Ok(!r#type.tangent()?.is_zero_space()))
+            .map(|(r#type, _)| Ok(!r#type.tangent()?.is_zero_space()))
             .collect::<Result<Vec<_>, DifferentiationError>>()
             .map_err(|error| ProgramError::MalformedProgram(error.to_string()))?;
-        let reconstruction =
-            ZeroBoundaryReconstruction::capture(&context, outputs, &output_types, &tangent_output_slots)?;
+        let reconstruction = ZeroBoundaryReconstruction::capture(
+            &context,
+            outputs,
+            output_types.iter().map(|(r#type, _)| r#type),
+            &tangent_output_slots,
+        )?;
         Pushforward::new(
             context,
             program,
             residuals,
             Some(reconstruction),
             input_types,
+            relocatable_inputs,
             output_types,
             tangent_output_slots,
             references,
@@ -4476,6 +4618,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_differentiation_dual_rejects_mismatched_tangent_sharding() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let placed_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let placed = Array::from_elements(placed_type.clone(), &[1f32]).unwrap();
+        let plain = Array::scalar(2f32).unwrap();
+        let message =
+            format!("tangent type f32[] does not match type {placed_type} required by primal type {placed_type}");
+        assert!(matches!(
+            DifferentiationDual::new(placed.clone(), plain.clone()),
+            Err(DifferentiationError::Program(ProgramError::Type(TypeError::Invalid { message: actual })))
+                if actual == message,
+        ));
+        let message = format!("tangent type {placed_type} does not match type f32[] required by primal type f32[]");
+        assert!(matches!(
+            DifferentiationDual::new(plain.clone(), placed.clone()),
+            Err(DifferentiationError::Program(ProgramError::Type(TypeError::Invalid { message: actual })))
+                if actual == message,
+        ));
+        let message = format!(
+            "pushforward program tangent input 0 has type f32[] but its public boundary requires tangent type {placed_type}"
+        );
+        assert!(matches!(
+            pushforward_with_boundary(boundary_program(&[DataType::F32], &[]), Vec::new(), std::slice::from_ref(&placed), &[]),
+            Err(ProgramError::MalformedProgram(actual)) if actual == message,
+        ));
+        let message = format!(
+            "pushforward program tangent output 0 has type f32[] but its public boundary requires tangent type {placed_type}"
+        );
+        assert!(matches!(
+            pushforward_with_boundary(boundary_program(&[], &[plain]), Vec::new(), &[], &[placed]),
+            Err(ProgramError::MalformedProgram(actual)) if actual == message,
+        ));
+    }
+
+    #[test]
     fn test_pushforward_apply_interchangeable_tangents() {
         // The tangent type of a primal with an explicit layout has none, and a pushforward accepts a tangent that is
         // stored like its primal as well as one that is not.
@@ -4489,6 +4666,45 @@ pub(crate) mod tests {
             assert!(plain.is_interchangeable_with(output.r#type().as_ref()));
             assert_eq!(output.elements::<f32>().unwrap(), vec![1.0, 6.0, 15.0, 28.0]);
         }
+    }
+
+    #[test]
+    fn test_pushforward_apply_relocatable_input_tangents() {
+        // Only an input declared with its relocatable type accepts a tangent that refines its declared tangent type
+        // (e.g., with any placement). Another data type is still rejected.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let placed_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let placed = Array::from_elements(placed_type.clone(), &[1f32]).unwrap();
+        let new = |relocatable: bool| {
+            let context = EagerContext::<Array, ArrayOperation<Array>>::new();
+            let reconstruction = ZeroBoundaryReconstruction::capture(&context, &[], std::iter::empty(), &[]).unwrap();
+            let references = ReferenceBoundary::new_for_differentiation(&context, &[], &[], &[]).unwrap();
+            Pushforward::<_, Vec<Array>, Vec<Array>>::new(
+                context,
+                boundary_program(&[DataType::F32], &[]),
+                Vec::new(),
+                Some(reconstruction),
+                vec![ArrayType::scalar(DataType::F32)],
+                vec![relocatable],
+                Vec::new(),
+                Vec::new(),
+                references,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        assert_eq!(new(true).apply(vec![placed.clone()]).unwrap(), Vec::<Array>::new());
+        let message = "pushforward tangent 0 has type f64[] but its primal boundary requires tangent type f32[]";
+        assert!(matches!(
+            new(true).apply(vec![Array::scalar(1f64).unwrap()]),
+            Err(ProgramError::MalformedProgram(actual)) if actual == message,
+        ));
+        let message =
+            format!("pushforward tangent 0 has type {placed_type} but its primal boundary requires tangent type f32[]");
+        assert!(matches!(
+            new(false).apply(vec![placed]),
+            Err(ProgramError::MalformedProgram(actual)) if actual == message,
+        ));
     }
 
     #[test]
@@ -4878,7 +5094,7 @@ pub(crate) mod tests {
             let reconstruction = ZeroBoundaryReconstruction::capture(
                 &context,
                 std::slice::from_ref(&output),
-                std::slice::from_ref(&output_type),
+                std::iter::once(&output_type),
                 reconstructed_slots,
             )?;
             let references = ReferenceBoundary::new_for_differentiation(&context, &[], &[], &[])?;
@@ -4888,7 +5104,8 @@ pub(crate) mod tests {
                 Vec::new(),
                 Some(reconstruction),
                 Vec::new(),
-                vec![output_type],
+                Vec::new(),
+                vec![(output_type, None)],
                 tangent_output_slots,
                 references,
                 vec![Placeholder],

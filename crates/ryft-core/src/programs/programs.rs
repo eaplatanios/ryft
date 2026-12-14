@@ -251,6 +251,16 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         Input::To::<Atom<V>>::from_parameters(self.input_structure.clone(), self.inputs().cloned())
     }
 
+    /// Returns the structured `Input` of this [`Program`] parameterized by the types of its inputs.
+    #[inline]
+    pub fn input_type(&self) -> Result<Input::To<V::Type>, ParameterError>
+    where
+        V::Type: Parameter,
+        Input::Family: ParameterizedFamily<V::Type>,
+    {
+        Input::To::<V::Type>::from_parameters(self.input_structure.clone(), self.entry_region().input_types())
+    }
+
     /// Returns the [`AtomId`]s of the [`Atom`]s that correspond to the outputs (i.e., return values)
     /// of this [`Program`].
     #[inline]
@@ -272,6 +282,16 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         Output::Family: ParameterizedFamily<Atom<V>>,
     {
         Output::To::<Atom<V>>::from_parameters(self.output_structure.clone(), self.outputs().cloned())
+    }
+
+    /// Returns the structured `Output` of this [`Program`] parameterized by the types of its outputs.
+    #[inline]
+    pub fn output_type(&self) -> Result<Output::To<V::Type>, ParameterError>
+    where
+        V::Type: Parameter,
+        Output::Family: ParameterizedFamily<V::Type>,
+    {
+        Output::To::<V::Type>::from_parameters(self.output_structure.clone(), self.entry_region().output_types())
     }
 
     /// Returns the ordered sequence of [`Instruction`]s that make up the computational graph of this [`Program`]'s
@@ -732,13 +752,25 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     /// contribute to the [`Program`]'s output removed. [`Instruction`]s with an observable consequence when unused
     /// (e.g., explicit assertion, I/O, or opaque state effects, or reference accesses, whether intrinsic or in an
     /// attached computation region) are kept alive together with the instructions producing their inputs even when no
-    /// program output consumes their results, in their original relative order, so that simplification never eliminates
-    /// or reorders observable [`EffectClass`](crate::EffectClass)es. [`Instruction`]s that carry deferred work (refer
-    /// to the [Deferred Work](crate::Effects#deferred-work) section of the [`Effects`](crate::Effects) documentation
-    /// for more information) are kept alive the same way, including in ordinary primal-only programs, so that
-    /// simplification never discharges a selected transformation obligation. A reference allocation that nothing
-    /// accesses has no such consequence and is removed like pure work when none of its outputs is used, together with
-    /// its dead alias family.
+    /// program output consumes their results, so that simplification never eliminates an observable
+    /// [`EffectClass`](crate::EffectClass). [`Instruction`]s that carry deferred work (refer to the
+    /// [Deferred Work](crate::Effects#deferred-work) section of the [`Effects`](crate::Effects) documentation for more
+    /// information) are kept alive the same way, including in ordinary primal-only programs, so that simplification
+    /// never discharges a selected transformation obligation. A reference allocation that nothing accesses has no such
+    /// consequence and is removed like pure work when none of its outputs is used, together with its dead alias
+    /// family.
+    ///
+    /// The [`Instruction`]s that remain keep their program order, as in [`Self::into_pruned`], so simplification never
+    /// moves an instruction across another one. The validity of an instruction can depend on its position even when
+    /// it has no observable consequence of its own (e.g., one that takes a reference must precede the instruction that
+    /// consumes the allocation of that reference, whether or not it declares an access, and an allocation starts a
+    /// lifetime where it stands). The [`Atom`]s are numbered in that order, with the inputs first, then each constant
+    /// where it is first used and each instruction output where it is defined. Simplifying a program that is already
+    /// numbered that way and has no dead work changes nothing.
+    ///
+    /// A constant that nothing uses is removed, unless its type defines a [`TypeIdentity`](crate::TypeIdentity) that
+    /// the type of a constant that remains refers to (e.g., a captured dimension that is the extent of a captured
+    /// array). Such constants are kept after the other [`Atom`]s of their region, in their existing order.
     ///
     /// Live [`Atom`]s, [`Instruction`]s, and parameter structures move into the returned [`Program`], and regions that
     /// simplification leaves unchanged keep their sealed contents. Clone this [`Program`] first to keep the original.
@@ -763,33 +795,72 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         // only removes internal dead work. Retained instructions keep their attached-region references, and regions
         // that lose their last reference are dropped afterward by compaction, which also rewrites the surviving
         // references.
-        let mut effectful_instructions = self
+        let mut live_instructions = self
             .regions
             .iter()
             .enumerate()
             .map(|(region_index, region)| {
                 if identity_bodies[region_index] {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
-                region
-                    .instructions
-                    .iter()
+
+                // Walk backward from the region outputs and the inputs of instructions retained when unused.
+                let region_id = RegionId::new(region_index);
+                let instruction_by_output = region.instruction_by_output();
+                let mut needed_atoms = vec![false; region.atoms().len()];
+                let mut live_instructions = vec![false; region.instructions().len()];
+                let mut pending_atoms = region.output_ids().to_vec();
+                for (instruction_index, instruction) in region.instructions().iter().enumerate() {
+                    let instruction_id = InstructionId::new(region_id, instruction_index);
+                    if self.instruction_effects(instruction_id).unwrap().is_retained_when_unused() {
+                        live_instructions[instruction_index] = true;
+                        pending_atoms.extend_from_slice(instruction.inputs());
+                    }
+                }
+
+                while let Some(atom) = pending_atoms.pop() {
+                    needed_atoms[atom.index()] = true;
+                    let Some(instruction_index) = instruction_by_output.get(atom.index()).copied().flatten() else {
+                        continue;
+                    };
+                    if !std::mem::replace(&mut live_instructions[instruction_index], true) {
+                        pending_atoms.extend_from_slice(region.instructions()[instruction_index].inputs());
+                    }
+                }
+
+                // Constants that the constants that remain need only for their types are moved after the others,
+                // in atom order, so that simplifying the result again numbers them in the same way. The inputs of
+                // the region all remain, so they satisfy whatever depends on them.
+                for input in region.input_ids() {
+                    needed_atoms[input.index()] = true;
+                }
+
+                let dependencies = self.regions.constant_type_dependencies(region_id).unwrap();
+                let identity_constants =
+                    dependencies.mark_live(needed_atoms.as_mut_slice(), |_, providers| Some(providers[0]));
+                let live_instructions = live_instructions
+                    .into_iter()
                     .enumerate()
-                    .filter(|(instruction_index, _)| {
-                        self.instruction_effects(InstructionId::new(RegionId::new(region_index), *instruction_index))
-                            .unwrap()
-                            .is_retained_when_unused()
-                    })
-                    .map(|(instruction_index, instruction)| (instruction_index, instruction.outputs().to_vec()))
-                    .collect::<Vec<_>>()
+                    .filter_map(|(instruction_index, live)| live.then_some(instruction_index))
+                    .collect();
+
+                (live_instructions, identity_constants)
             })
             .collect::<Vec<_>>();
         let callees = self.regions.callee_entries().map(|(id, callee)| (id, callee.clone())).collect::<Vec<_>>();
+
         let Self { regions, input_structure, output_structure, entry, .. } = self;
         let (regions, entry, preserved, region_ids) =
             regions.try_rebuild_regions(&identity_bodies, entry, |region_id, region| {
-                let effectful_instructions = std::mem::take(&mut effectful_instructions[region_id.index()]);
-                let instruction_by_output = region.instruction_by_output();
+                // Simplification leaves the contents of this region unchanged, so it is rebuilt only because one of
+                // its descendants changed. It keeps its atoms and instructions exactly as they are, and only the
+                // metadata that depends on its descendants is derived again.
+                if identity_bodies[region_id.index()] {
+                    let Region { atoms, input_ids, output_ids, instructions, .. } = region;
+                    return Ok((Region::new(atoms, input_ids, output_ids, instructions), None));
+                }
+
+                let (live_instructions, identity_constants) = std::mem::take(&mut live_instructions[region_id.index()]);
                 let shape = RegionSimplificationShape::of(&region);
                 let Region { atoms, input_ids, output_ids, instructions, transform_cache } = region;
                 let mut atoms = atoms.into_iter().map(Some).collect::<Vec<_>>();
@@ -817,68 +888,37 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                     atom_id_mapping[input_id.index()] = Some(new_input);
                 }
 
-                // Make sure that effectful instructions and their transitive dependencies are processed in original
-                // instruction order before the outputs, so that instructions with observable effects survive even
-                // when dead and ordered effects keep their relative order.
-                for (instruction_index, outputs) in effectful_instructions {
-                    if outputs.is_empty() {
-                        let instruction = instructions[instruction_index].take().ok_or_else(|| {
-                            ProgramError::MalformedProgram("instruction was already moved".to_string())
-                        })?;
-                        let inputs = instruction
-                            .inputs()
-                            .iter()
-                            .copied()
-                            .map(|input| {
-                                move_atom_to_program(
-                                    &mut atom_id_mapping,
-                                    input,
-                                    atoms.as_mut_slice(),
-                                    instructions.as_mut_slice(),
-                                    instruction_by_output.as_slice(),
-                                    &mut new_atoms,
-                                    &mut new_instructions,
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        new_instructions.push(
-                            Instruction::new(instruction.operation, inputs, Vec::new(), instruction.regions)
-                                .with_provenance(instruction.provenance),
-                        );
-                        continue;
-                    }
-                    for root in outputs {
-                        move_atom_to_program(
-                            &mut atom_id_mapping,
-                            root,
-                            atoms.as_mut_slice(),
-                            instructions.as_mut_slice(),
-                            instruction_by_output.as_slice(),
-                            &mut new_atoms,
-                            &mut new_instructions,
-                        )?;
-                    }
+                // Move the live instructions in program order, so that simplification removes instructions and never
+                // reorders the ones that it keeps. The validity of an instruction can depend on its position (e.g., one
+                // that takes a reference must precede the instruction that consumes the allocation of that reference,
+                // whether or not it declares an access). Each constant is moved where it is first used.
+                for instruction_index in live_instructions {
+                    move_instruction_to_program(
+                        &mut atom_id_mapping,
+                        instruction_index,
+                        atoms.as_mut_slice(),
+                        instructions.as_mut_slice(),
+                        &mut new_atoms,
+                        &mut new_instructions,
+                    )?;
                 }
 
                 let output_ids = output_ids
                     .into_iter()
                     .map(|output| {
-                        move_atom_to_program(
-                            &mut atom_id_mapping,
-                            output,
-                            atoms.as_mut_slice(),
-                            instructions.as_mut_slice(),
-                            instruction_by_output.as_slice(),
-                            &mut new_atoms,
-                            &mut new_instructions,
-                        )
+                        move_operand_to_program(&mut atom_id_mapping, output, atoms.as_mut_slice(), &mut new_atoms)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+
+                for constant in identity_constants {
+                    move_operand_to_program(&mut atom_id_mapping, constant, atoms.as_mut_slice(), &mut new_atoms)?;
+                }
 
                 let rebuilt = Region::new(new_atoms, new_input_ids, output_ids, new_instructions);
                 let source_cache = shape.is_identity_rebuild(&atom_id_mapping, &rebuilt).then_some(transform_cache);
                 Ok((rebuilt, source_cache))
             })?;
+
         let program = Self::from_sealed_regions(input_structure, output_structure, regions, entry)?;
         Ok(program.with_preserved_callees(callees, &preserved, &region_ids))
     }
@@ -895,9 +935,10 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     /// them with different uses, but instructions whose regions and kept boundaries agree share one pruned copy.
     ///
     /// Instructions that nothing uses are removed as in [`Self::into_simplified`], including in the pruned regions,
-    /// while instructions with effects that remain observable when unused or that carry deferred work are kept. When
-    /// no instruction prunes its boundary, this returns the program unchanged, retaining its transform caches.
-    /// Otherwise, the rebuilt regions start over with no derived transforms.
+    /// while instructions with effects that remain observable when unused or that carry deferred work are kept. So are
+    /// the region inputs and constants that the types of the remaining constants depend on. When no instruction prunes
+    /// its boundary, this returns the program unchanged, retaining its transform caches. Otherwise, the rebuilt regions
+    /// start over with no derived transforms.
     ///
     /// Pruning is separate from [`Self::into_simplified`] because it changes the interfaces of region-carrying
     /// instructions and unshares their regions, which most transforms rely on staying as traced (e.g., a shared callee
@@ -953,17 +994,37 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
 
     /// Consumes this [`Program`] and rebuilds it as a flat subprogram over a chosen input/output boundary. The rebuilt
     /// program keeps only the [`Instruction`]s reachable from `outputs`, from the provided `keep_alive` atoms, or from
-    /// observable effects or deferred work (refer to [`Self::into_simplified`]), and lifts embedded constants directly
-    /// into the result. Entries of `inputs` that are not reachable from any requested output, keep-alive atom, or
-    /// retained instruction are dropped. The returned index vector lists, in order, the positions of `inputs` that
-    /// remain live and become the public inputs of the rebuilt program, so that callers can map rebuilt inputs back to
-    /// the original boundary.
+    /// observable effects or deferred work (refer to [`Self::into_simplified`]), in their program order, and lifts
+    /// embedded constants directly into the result. Entries of `inputs` that are not reachable from any requested
+    /// output, keep-alive atom, or retained instruction are dropped. The returned index vector lists, in order, the
+    /// positions of `inputs` that remain live and become the public inputs of the rebuilt program, so that callers can
+    /// map rebuilt inputs back to the original boundary.
+    ///
+    /// The types of the retained constants are the one exception. Such a type can refer to a
+    /// [`TypeIdentity`](crate::TypeIdentity) that another constant defines or that inputs of this program establish,
+    /// and the rebuilt program must establish it too. A retained input whose type mentions the identity does that.
+    /// So does the constant that defines it, which is retained when no retained input mentions the identity. When
+    /// neither applies, one of the entries of `inputs` that are inputs of this program and establish the identity is
+    /// kept. An entry that is the only one to establish some such identity is kept first, and each identity that is
+    /// still not established then takes the first entry of `inputs` that establishes it. The choice does not depend on
+    /// the order of the constants, and it is not always the smallest possible set of inputs. An entry of `inputs` that
+    /// an [`Instruction`] produces is never kept for its type alone, because keeping it can change which constants and
+    /// instructions remain. List it in `keep_alive` to have it establish the identities that its type mentions.
     ///
     /// Each [`Atom::Variable`] reachable from an output or keep-alive atom must either appear in `inputs` or be
     /// produced by an [`Instruction`] of this program. Reaching any other source variable (e.g., an original program
-    /// input that was not selected) is reported as a [`ProgramError::MalformedProgram`]. Every entry of `inputs` must
-    /// be an [`Atom::Variable`] and must appear at most once. [`Atom::Constant`]s are rebuilt automatically and need
-    /// not be listed.
+    /// input that was not selected) is reported as a [`ProgramError::MalformedProgram`]. So is a retained constant
+    /// whose type refers to a [`TypeIdentity`](crate::TypeIdentity) that nothing establishes under the rules above.
+    /// When several such identities are missing, the error names the first one in the original input signature. Every
+    /// entry of `inputs` must be an [`Atom::Variable`] and must appear at most once. [`Atom::Constant`]s are rebuilt
+    /// automatically and need not be listed.
+    ///
+    /// An entry of `inputs` that an [`Instruction`] of this program produces cuts the program there. The rebuilt
+    /// program takes that atom as an input, and the instruction is removed when nothing else retains it. The selection
+    /// is rejected with a [`ProgramError::MalformedProgram`] when something uses the selected atom and its instruction
+    /// remains (i.e., it has observable effects or deferred work, or another of its outputs is needed), because the
+    /// atom would then have two definitions. For the same reason, sealing rejects a rebuilt program in which a selected
+    /// input establishes a [`TypeIdentity`](crate::TypeIdentity) that a retained instruction or constant also defines.
     ///
     /// This is the graph-projection primitive used by transforms that carve a subgraph out of an already-traced program
     /// over a known input boundary, such as separating a primal residual computation from a transposed cotangent
@@ -982,7 +1043,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         outputs: &[AtomId],
         keep_alive: &[AtomId],
     ) -> Result<(Program<V, O, Vec<V>, Vec<V>>, Vec<usize>), ProgramError> {
-        let ProgramLivenessAnalysis { instruction_by_output, input_liveness, mut effectful_instruction_indices } =
+        let ProgramLivenessAnalysis { input_liveness, mut live_instruction_indices, identity_constants } =
             self.analyze_liveness(inputs, outputs, keep_alive)?;
         let entry = self.entry;
         let callees = self.regions.callee_entries().map(|(id, callee)| (id, callee.clone())).collect::<Vec<_>>();
@@ -992,7 +1053,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         let (regions, entry, preserved, region_ids) =
             self.regions.try_rebuild_regions(&identity_bodies, entry, |region_id, region| {
                 debug_assert_eq!(region_id, entry);
-                let effectful_instruction_indices = std::mem::take(&mut effectful_instruction_indices);
+                let live_instruction_indices = std::mem::take(&mut live_instruction_indices);
                 let Region { atoms, instructions, .. } = region;
                 let mut atoms = atoms.into_iter().map(Some).collect::<Vec<_>>();
                 let mut instructions = instructions.into_iter().map(Some).collect::<Vec<_>>();
@@ -1021,79 +1082,32 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                     live_input_indices.push(position);
                 }
 
-                // Process effectful instructions first, in original order, so dead effects survive and ordered effects
-                // retain their relative order. Instructions without outputs need explicit rebuilding because they
-                // cannot be reached through the instruction-by-output map.
-                for instruction_index in effectful_instruction_indices {
-                    if instructions[instruction_index].as_ref().unwrap().outputs().is_empty() {
-                        let instruction = instructions[instruction_index].take().ok_or_else(|| {
-                            ProgramError::MalformedProgram("instruction was already moved".to_string())
-                        })?;
-                        let effect_inputs = instruction
-                            .inputs()
-                            .iter()
-                            .copied()
-                            .map(|input| {
-                                move_atom_to_program(
-                                    &mut atom_id_mapping,
-                                    input,
-                                    atoms.as_mut_slice(),
-                                    instructions.as_mut_slice(),
-                                    instruction_by_output.as_slice(),
-                                    &mut new_atoms,
-                                    &mut new_instructions,
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        new_instructions.push(
-                            Instruction::new(instruction.operation, effect_inputs, Vec::new(), instruction.regions)
-                                .with_provenance(instruction.provenance),
-                        );
-                    } else {
-                        // Moving one output may consume its producing instruction, so retain the small output-ID list
-                        // before mutating the instruction table.
-                        let effect_outputs = instructions[instruction_index].as_ref().unwrap().outputs().to_vec();
-                        for root in effect_outputs {
-                            move_atom_to_program(
-                                &mut atom_id_mapping,
-                                root,
-                                atoms.as_mut_slice(),
-                                instructions.as_mut_slice(),
-                                instruction_by_output.as_slice(),
-                                &mut new_atoms,
-                                &mut new_instructions,
-                            )?;
-                        }
-                    }
-                }
-
-                for root in keep_alive.iter().copied() {
-                    move_atom_to_program(
+                // Move the live instructions in program order, as `Self::into_simplified` does. That moves every
+                // producer that the atoms to keep alive and the outputs need, so the moves below only add constants.
+                for instruction_index in live_instruction_indices {
+                    move_instruction_to_program(
                         &mut atom_id_mapping,
-                        root,
+                        instruction_index,
                         atoms.as_mut_slice(),
                         instructions.as_mut_slice(),
-                        instruction_by_output.as_slice(),
                         &mut new_atoms,
                         &mut new_instructions,
                     )?;
                 }
 
+                for root in keep_alive.iter().copied() {
+                    move_operand_to_program(&mut atom_id_mapping, root, atoms.as_mut_slice(), &mut new_atoms)?;
+                }
+
                 let output_ids = outputs
                     .iter()
                     .copied()
-                    .map(|id| {
-                        move_atom_to_program(
-                            &mut atom_id_mapping,
-                            id,
-                            atoms.as_mut_slice(),
-                            instructions.as_mut_slice(),
-                            instruction_by_output.as_slice(),
-                            &mut new_atoms,
-                            &mut new_instructions,
-                        )
-                    })
+                    .map(|id| move_operand_to_program(&mut atom_id_mapping, id, atoms.as_mut_slice(), &mut new_atoms))
                     .collect::<Result<Vec<_>, _>>()?;
+
+                for constant in identity_constants.iter().copied() {
+                    move_operand_to_program(&mut atom_id_mapping, constant, atoms.as_mut_slice(), &mut new_atoms)?;
+                }
 
                 Ok((Region::new(new_atoms, new_input_ids, output_ids, new_instructions), None))
             })?;
@@ -1466,26 +1480,23 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
             *slot = Some(position);
         }
 
+        // An instruction that is retained when unused is live whether or not anything uses its outputs, even when
+        // they are selected inputs, so its inputs are roots.
         let instruction_by_output = self.instruction_by_output();
-        let effectful_instruction_indices = self
-            .instructions()
-            .iter()
-            .enumerate()
-            .filter(|(instruction_index, _)| {
-                self.instruction_effects(InstructionId::new(self.entry, *instruction_index))
-                    .unwrap()
-                    .is_retained_when_unused()
-            })
-            .map(|(instruction_index, _)| instruction_index)
-            .collect::<Vec<_>>();
+        let mut live_instructions = vec![false; self.instructions().len()];
+        let mut effect_roots = Vec::new();
+        for (instruction_index, instruction) in self.instructions().iter().enumerate() {
+            let instruction_id = InstructionId::new(self.entry, instruction_index);
+            if self.instruction_effects(instruction_id)?.is_retained_when_unused() {
+                live_instructions[instruction_index] = true;
+                effect_roots.extend_from_slice(instruction.inputs());
+            }
+        }
+
         let mut needed = vec![false; self.atoms().len()];
         let mut input_liveness = vec![false; inputs.len()];
         let mut stack = Vec::new();
-        let effect_roots = effectful_instruction_indices.iter().flat_map(|instruction_index| {
-            let instruction = &self.instructions()[*instruction_index];
-            if instruction.outputs().is_empty() { instruction.inputs() } else { instruction.outputs() }
-        });
-        for output in outputs.iter().chain(keep_alive).chain(effect_roots).copied() {
+        for output in outputs.iter().chain(keep_alive).chain(effect_roots.iter()).copied() {
             if output.index() >= self.atoms().len() {
                 return Err(ProgramError::UnboundAtomId { id: output });
             }
@@ -1495,11 +1506,14 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
             }
         }
 
+        // A selected input replaces its atom for everything that uses it, so the walk stops there and never reaches
+        // the instruction that produces that atom, if any.
         while let Some(atom_id) = stack.pop() {
             if let Some(position) = input_position[atom_id.index()] {
                 input_liveness[position] = true;
                 continue;
             }
+
             match &self.atoms()[atom_id.index()] {
                 Atom::Constant(_) => {}
                 Atom::Variable(_) => {
@@ -1509,17 +1523,116 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                                 "filter atom {atom_id} is not a selected input and has no producer",
                             ))
                         })?;
-                    for input in self.instructions()[instruction_index].inputs.iter().copied() {
-                        if !needed[input.index()] {
-                            needed[input.index()] = true;
-                            stack.push(input);
+
+                    // The inputs of an instruction that is already live were visited when it became live.
+                    if !std::mem::replace(&mut live_instructions[instruction_index], true) {
+                        for input in self.instructions()[instruction_index].inputs.iter().copied() {
+                            if !needed[input.index()] {
+                                needed[input.index()] = true;
+                                stack.push(input);
+                            }
                         }
                     }
                 }
             }
         }
 
-        Ok(ProgramLivenessAnalysis { instruction_by_output, input_liveness, effectful_instruction_indices })
+        // The type of a constant can refer to an identity that another constant defines or that inputs of this
+        // program establish (e.g., a constant whose extent is a dimension that an input provides). Nothing needs to
+        // read the value of that constant or input, so the walk above can miss it. The dependencies that were recorded
+        // when this program was sealed name the atoms that establish each such identity, and a live one of them
+        // satisfies the dependency. So does a selected instruction result that is used and whose type mentions the
+        // identity. A constant that defines that identity is then not retained, because an identity has one
+        // definition, and neither is whatever only the type of that constant refers to.
+        let dependencies = self.regions.constant_type_dependencies(self.entry).unwrap();
+        let mut result_identities = None;
+        let mut unestablished = Vec::new();
+        let identity_constants = dependencies.mark_live(needed.as_mut_slice(), |identity, providers| {
+            let result_identities = result_identities.get_or_insert_with(|| {
+                let mut identities = Vec::new();
+                for (input, _) in inputs.iter().zip(&input_liveness).filter(|(_, live)| **live) {
+                    if instruction_by_output[input.index()].is_some() {
+                        let r#type = self.atoms()[input.index()].r#type();
+                        for (_, identity) in r#type.identities() {
+                            if !identities.contains(identity) {
+                                identities.push(identity.clone());
+                            }
+                        }
+                    }
+                }
+                identities
+            });
+
+            if result_identities.contains(identity) {
+                None
+            } else if self.atoms()[providers[0].index()].as_constant().is_some() {
+                Some(providers[0])
+            } else {
+                unestablished.push((identity, providers));
+                None
+            }
+        });
+
+        // What remains are identities that only inputs of this program establish, none of which is used. Keeping
+        // one of those inputs cannot affect anything else, because the identities that its type mentions have no
+        // other definition. An input that is the only selected one to establish an identity is kept first, and each
+        // identity that is still not established then takes the first selected input that establishes it. Neither
+        // step depends on the order of the constants. An instruction result is never kept for its type alone,
+        // because keeping it can change which constants and instructions remain.
+        let mut alternatives = Vec::new();
+        let mut missing = Vec::new();
+        for (identity, providers) in unestablished {
+            let mut positions = providers.iter().filter_map(|provider| input_position[provider.index()]);
+            match positions.clone().min() {
+                Some(first) if positions.nth(1).is_none() => input_liveness[first] = true,
+                Some(first) => alternatives.push((first, providers)),
+                None => missing.push((providers[0], identity)),
+            }
+        }
+
+        // The identity that is reported is the first one that the type of the earliest formal input mentions, so that
+        // the error does not depend on the order of the constants or of the atom table.
+        if let Some(&input) =
+            self.input_ids().iter().find(|&&input| missing.iter().any(|&(candidate, _)| candidate == input))
+        {
+            let r#type = self.atoms()[input.index()].r#type();
+            let is_missing = |identity| missing.contains(&(input, identity));
+            let identity = r#type.identities().map(|(_, identity)| identity).find(|identity| is_missing(*identity));
+            return Err(ProgramError::MalformedProgram(format!(
+                "a retained constant refers to type identity {}, which neither a used input nor a selected input of \
+                 this program establishes",
+                identity.unwrap(),
+            )));
+        }
+
+        alternatives.sort_unstable_by_key(|(first, _)| *first);
+        for (first, providers) in alternatives {
+            let is_established = providers
+                .iter()
+                .any(|provider| input_position[provider.index()].is_some_and(|position| input_liveness[position]));
+            if !is_established {
+                input_liveness[first] = true;
+            }
+        }
+
+        // A selected input that something uses takes the place of the definition of its atom, so the instruction
+        // that produces that atom cannot remain.
+        for (input, _) in inputs.iter().zip(&input_liveness).filter(|(_, live)| **live) {
+            if instruction_by_output[input.index()]
+                .is_some_and(|instruction_index| live_instructions[instruction_index])
+            {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "filter input atom {input} is produced by an instruction that the filtered program retains",
+                )));
+            }
+        }
+
+        let live_instruction_indices = live_instructions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(instruction_index, live)| live.then_some(instruction_index))
+            .collect();
+        Ok(ProgramLivenessAnalysis { input_liveness, live_instruction_indices, identity_constants })
     }
 
     /// Returns whether simplification preserves every region's complete contents and ordering. The sealed effect
@@ -1804,199 +1917,27 @@ impl<'o, V: Value, O: Operation<Type = V::Type>> RegionPruningAnalysis<'o, V, O>
         }
         instructions.reverse();
 
+        // The types of the live constants can depend on inputs and constants that nothing reads, which are kept too.
+        let dependencies = arena.constant_type_dependencies(region).unwrap();
+        dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0]));
+
         let region_pruning = Rc::new(RegionPruning { live_atoms: live, instructions });
         self.prunings[region.index()].insert(used_outputs.to_vec(), region_pruning.clone());
         Ok(region_pruning)
     }
 }
 
-/// Drops the [`Region`]s in `regions` that are not reachable from `entry` (following [`Instruction`] attached-region
-/// references), compacts the surviving regions' identifiers while preserving their relative order, and rewrites every
-/// surviving instruction's references accordingly. Returns the compacted arena together with the remapped entry
-/// [`RegionId`]. Order preservation keeps the sealed-before-referenced invariant intact, so the compacted arena
-/// remains valid for ascending-order recursive metadata derivation by [`RegionArena`].
-pub(super) fn compact_regions<V: Typed + Parameter, O>(
-    regions: Vec<Region<V, O>>,
-    entry: RegionId,
-) -> (Vec<Region<V, O>>, RegionId) {
-    let remapping = compacted_region_ids(&regions, entry);
-    let mut compacted = Vec::with_capacity(remapping.iter().flatten().count());
-    for (index, mut region) in regions.into_iter().enumerate() {
-        if remapping[index].is_none() {
-            continue;
-        }
-        for instruction in &mut region.instructions {
-            for attached in &mut instruction.regions {
-                *attached = remapping[attached.index()].unwrap();
-            }
-        }
-        compacted.push(region);
-    }
-    (compacted, remapping[entry.index()].unwrap())
-}
-
-/// Returns the [`RegionId`] that [`compact_regions`] assigns to each region of `regions`, or [`None`] for the regions
-/// that it drops because they are not reachable from `entry`.
-fn compacted_region_ids<V: Typed + Parameter, O>(regions: &[Region<V, O>], entry: RegionId) -> Vec<Option<RegionId>> {
-    let reachable = reachable_region_mask(regions.len(), [entry], |id| &regions[id.index()]);
-    let mut remapping = vec![None; regions.len()];
-    let mut kept = 0usize;
-    for (index, is_reachable) in reachable.iter().copied().enumerate() {
-        if is_reachable {
-            remapping[index] = Some(RegionId::new(kept));
-            kept += 1;
-        }
-    }
-    remapping
-}
-
-/// Entry-[`Region`] liveness analysis result shared by the borrowing and consuming [`Program`] filter implementations.
+/// Entry-[`Region`] liveness analysis result of [`Program::into_filtered`].
 struct ProgramLivenessAnalysis {
-    /// Source [`Instruction`] index producing each entry-[`Region`] [`Atom`], or [`None`] for atoms without a producer.
-    instruction_by_output: Vec<Option<usize>>,
-
     /// Liveness flag for each input [`Atom`], in caller-provided input order.
     input_liveness: Vec<bool>,
 
-    /// Indices of effectful entry-[`Region`] [`Instruction`]s, retained in original [`Program`] order.
-    effectful_instruction_indices: Vec<usize>,
-}
+    /// Indices of the live entry-[`Region`] [`Instruction`]s, in [`Program`] order.
+    live_instruction_indices: Vec<usize>,
 
-/// Moves the [`Atom`] that corresponds to `atom_id` (and its transitive producers) out of `atoms`/`instructions`
-/// into `new_atoms`/`new_instructions`, memoizing the old-to-new [`AtomId`] mapping in `atom_id_mapping`, whose slots
-/// correspond to source atom positions. It relocates owned [`Atom`]s and [`Instruction`]s, including their unchanged
-/// attached-region references, instead of cloning them, so each is taken from its slot at most once. Atoms already
-/// present in the mapping (e.g., rebuilt region inputs) are reused, and a reachable variable that is neither mapped
-/// nor produced by an instruction is reported as a [`ProgramError::MalformedProgram`]. Unreferenced regions are
-/// dropped and identifiers rewritten afterward by [`RegionArena::try_rebuild_regions`].
-///
-/// The traversal is a post-order walk of the use-def graph — the standard data flow view in which each consumed
-/// [`Atom`] (i.e., a _use_) points back at the [`Instruction`] that produces it (i.e., its _definition_) — so an
-/// instruction's inputs are moved left-to-right before the instruction itself is emitted. The walk is driven by an
-/// explicit worklist rather than recursion, because its depth grows with the length of the longest instruction chain
-/// and recursing would overflow the stack for programs with a few hundred chained instructions. The walk also
-/// defensively tracks the instructions it scheduled and reports a [`ProgramError::MalformedProgram`] instead of
-/// looping forever if it reaches an instruction twice.
-fn move_atom_to_program<V: Value, O: Operation<Type = V::Type>>(
-    atom_id_mapping: &mut [Option<AtomId>],
-    atom_id: AtomId,
-    atoms: &mut [Option<Atom<V>>],
-    instructions: &mut [Option<Instruction<O>>],
-    instruction_by_output: &[Option<usize>],
-    new_atoms: &mut Vec<Atom<V>>,
-    new_instructions: &mut Vec<Instruction<O>>,
-) -> Result<AtomId, ProgramError> {
-    /// One pending step of the worklist. Visiting an [`Atom`] schedules its producing [`Instruction`]'s inputs, and
-    /// emitting an [`Instruction`] (identified by its index in the source [`Region`]) relocates it once every one of
-    /// its inputs has been mapped.
-    enum Step {
-        /// Ensures the [`Atom`] with this [`AtomId`] is present in the mapping, scheduling its producer if needed.
-        Visit(AtomId),
-
-        /// Relocates the [`Instruction`] at this index after all of its inputs have been visited.
-        Emit(usize),
-    }
-
-    if let Some(mapped) = atom_id_mapping.get(atom_id.index()).copied().flatten() {
-        return Ok(mapped);
-    }
-
-    let mut pending_steps = vec![Step::Visit(atom_id)];
-    let mut scheduled = vec![false; instructions.len()];
-    while let Some(step) = pending_steps.pop() {
-        match step {
-            Step::Visit(atom_id) if atom_id_mapping.get(atom_id.index()).is_some_and(Option::is_some) => continue,
-            Step::Visit(atom_id) => {
-                let atom = atoms.get_mut(atom_id.index()).ok_or(ProgramError::UnboundAtomId { id: atom_id })?;
-                match atom {
-                    None => {
-                        return Err(ProgramError::MalformedProgram(format!(
-                            "atom {atom_id} was already moved while rebuilding program",
-                        )));
-                    }
-                    Some(Atom::Constant(_)) => {
-                        let Some(Atom::Constant(value)) = atom.take() else {
-                            unreachable!("constant atom kind was checked immediately above");
-                        };
-                        let new_atom = AtomId::new(new_atoms.len());
-                        new_atoms.push(Atom::Constant(value));
-                        atom_id_mapping[atom_id.index()] = Some(new_atom);
-                    }
-                    Some(Atom::Variable(_)) => {
-                        let instruction_index =
-                            instruction_by_output.get(atom_id.index()).copied().flatten().ok_or_else(|| {
-                                ProgramError::MalformedProgram("variable atom has no owning instruction".to_string())
-                            })?;
-
-                        // Emission maps every output of an instruction before any sibling branch of the walk is
-                        // explored, so a well-formed region schedules each instruction at most once and reaching one
-                        // twice means the use-def graph is cyclic.
-                        if std::mem::replace(&mut scheduled[instruction_index], true) {
-                            return Err(ProgramError::MalformedProgram(format!(
-                                "instruction {instruction_index} was scheduled twice, \
-                                 which indicates a cyclic use-def graph",
-                            )));
-                        }
-
-                        // The emit step runs after the input visits pushed on top of it, and those visits map every
-                        // input (or fail) before it pops, preserving the recursive post-order emission.
-                        let instruction = instructions[instruction_index].as_ref().ok_or_else(|| {
-                            ProgramError::MalformedProgram("instruction was already moved".to_string())
-                        })?;
-                        pending_steps.push(Step::Emit(instruction_index));
-                        pending_steps.extend(instruction.inputs.iter().rev().copied().map(Step::Visit));
-                    }
-                }
-            }
-            Step::Emit(instruction_index) => {
-                let instruction = instructions[instruction_index]
-                    .take()
-                    .ok_or_else(|| ProgramError::MalformedProgram("instruction was already moved".to_string()))?;
-                let inputs = instruction
-                    .inputs
-                    .iter()
-                    .map(|input| {
-                        atom_id_mapping.get(input.index()).copied().flatten().ok_or_else(|| {
-                            ProgramError::MalformedProgram(
-                                "moved instruction input was missing from the mapping".to_string(),
-                            )
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                let mut outputs = Vec::with_capacity(instruction.outputs.len());
-                for output in instruction.outputs.iter().copied() {
-                    let output_atom = atoms
-                        .get_mut(output.index())
-                        .ok_or(ProgramError::UnboundAtomId { id: output })?
-                        .take()
-                        .ok_or_else(|| {
-                            ProgramError::MalformedProgram("instruction output atom was already moved".to_string())
-                        })?;
-                    let Atom::Variable(output_type) = output_atom else {
-                        return Err(ProgramError::MalformedProgram(
-                            "instruction output atom was not a variable".to_string(),
-                        ));
-                    };
-                    let new_output = AtomId::new(new_atoms.len());
-                    new_atoms.push(Atom::Variable(output_type));
-                    atom_id_mapping[output.index()] = Some(new_output);
-                    outputs.push(new_output);
-                }
-
-                new_instructions.push(
-                    Instruction::new(instruction.operation, inputs, outputs, instruction.regions)
-                        .with_provenance(instruction.provenance),
-                );
-            }
-        }
-    }
-
-    atom_id_mapping
-        .get(atom_id.index())
-        .copied()
-        .flatten()
-        .ok_or_else(|| ProgramError::MalformedProgram("remapped instruction output was missing".to_string()))
+    /// Constants that nothing uses and that are retained for the [`TypeIdentity`](crate::TypeIdentity)s that their
+    /// types define.
+    identity_constants: Vec<AtomId>,
 }
 
 /// State of [`Program::into_pruned`], which determines the pruning of regions under sets of used outputs and emits
@@ -2090,7 +2031,8 @@ impl<'o, V: Value, O: Operation<Type = V::Type>> BoundaryPruner<'o, V, O> {
         }
 
         // Atoms of the copy are created as they are defined or first used, so that the atoms of removed instructions,
-        // dropped inputs, and dropped outputs disappear, and constants are copied only when something uses them.
+        // dropped inputs, and dropped outputs disappear, and constants are copied only when something uses them or
+        // needs them for its type.
         let source_atoms = source.atoms();
         let mut atoms = Vec::new();
         let mut mapping = vec![None; source_atoms.len()];
@@ -2174,6 +2116,19 @@ impl<'o, V: Value, O: Operation<Type = V::Type>> BoundaryPruner<'o, V, O> {
             .filter(|(_, kept)| **kept)
             .map(|(output, _)| resolve(*output, &mut atoms, &mut mapping))
             .collect::<Result<Vec<_>, _>>()?;
+
+        // A constant that nothing uses is copied too when the type of a copied constant depends on it. Such constants
+        // follow the other atoms, in atom order.
+        let mut dependencies = source
+            .constant_type_dependencies()
+            .providers()
+            .filter(|dependency| region_pruning.live_atoms[dependency.index()])
+            .filter(|dependency| source_atoms[dependency.index()].as_constant().is_some())
+            .collect::<Vec<_>>();
+        dependencies.sort_unstable_by_key(|dependency| dependency.index());
+        for dependency in dependencies {
+            resolve(dependency, &mut atoms, &mut mapping)?;
+        }
 
         self.regions.push(Region::new(atoms, input_ids, output_ids, instructions));
         let copy = RegionId::new(self.regions.len() - 1);
@@ -2439,6 +2394,125 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionLiveness for AttachedRegionLi
     }
 }
 
+/// Drops the [`Region`]s in `regions` that are not reachable from `entry` (following [`Instruction`] attached-region
+/// references), compacts the surviving regions' identifiers while preserving their relative order, and rewrites every
+/// surviving instruction's references accordingly. Returns the compacted arena together with the remapped entry
+/// [`RegionId`]. Order preservation keeps the sealed-before-referenced invariant intact, so the compacted arena
+/// remains valid for ascending-order recursive metadata derivation by [`RegionArena`].
+pub(super) fn compact_regions<V: Typed + Parameter, O>(
+    regions: Vec<Region<V, O>>,
+    entry: RegionId,
+) -> (Vec<Region<V, O>>, RegionId) {
+    let remapping = compacted_region_ids(&regions, entry);
+    let mut compacted = Vec::with_capacity(remapping.iter().flatten().count());
+    for (index, mut region) in regions.into_iter().enumerate() {
+        if remapping[index].is_none() {
+            continue;
+        }
+        for instruction in &mut region.instructions {
+            for attached in &mut instruction.regions {
+                *attached = remapping[attached.index()].unwrap();
+            }
+        }
+        compacted.push(region);
+    }
+    (compacted, remapping[entry.index()].unwrap())
+}
+
+/// Returns the [`RegionId`] that [`compact_regions`] assigns to each region of `regions`, or [`None`] for the regions
+/// that it drops because they are not reachable from `entry`.
+fn compacted_region_ids<V: Typed + Parameter, O>(regions: &[Region<V, O>], entry: RegionId) -> Vec<Option<RegionId>> {
+    let reachable = reachable_region_mask(regions.len(), [entry], |id| &regions[id.index()]);
+    let mut remapping = vec![None; regions.len()];
+    let mut kept = 0usize;
+    for (index, is_reachable) in reachable.iter().copied().enumerate() {
+        if is_reachable {
+            remapping[index] = Some(RegionId::new(kept));
+            kept += 1;
+        }
+    }
+    remapping
+}
+
+/// Moves the [`Instruction`] at `instruction_index` out of `instructions` and appends it to `new_instructions`. Its
+/// output [`Atom`]s, and each constant that it is the first to use, move out of `atoms` and are appended to
+/// `new_atoms`, and `atom_id_mapping`, whose slots correspond to source atom positions, records where each one went.
+/// Atoms and instructions are relocated instead of cloned, including the unchanged attached-region references of the
+/// instruction, so each is taken from its slot at most once. Unreferenced regions are dropped and identifiers
+/// rewritten afterward by [`RegionArena::try_rebuild_regions`].
+///
+/// Callers move the live instructions of a region in program order. That keeps their relative order, and it means
+/// that every variable input is already in the mapping, because a sealed region defines each atom before its uses and
+/// the producers of a live instruction are live (refer to [`move_operand_to_program`]). The work is proportional to
+/// the size of the instruction, whatever the size of the region.
+fn move_instruction_to_program<V: Value, O: Operation<Type = V::Type>>(
+    atom_id_mapping: &mut [Option<AtomId>],
+    instruction_index: usize,
+    atoms: &mut [Option<Atom<V>>],
+    instructions: &mut [Option<Instruction<O>>],
+    new_atoms: &mut Vec<Atom<V>>,
+    new_instructions: &mut Vec<Instruction<O>>,
+) -> Result<(), ProgramError> {
+    let instruction = instructions
+        .get_mut(instruction_index)
+        .and_then(Option::take)
+        .ok_or_else(|| ProgramError::MalformedProgram("instruction was already moved".to_string()))?;
+    let inputs = instruction
+        .inputs
+        .iter()
+        .map(|input| move_operand_to_program(atom_id_mapping, *input, atoms, new_atoms))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut outputs = Vec::with_capacity(instruction.outputs.len());
+    for output in instruction.outputs.iter().copied() {
+        let output_atom =
+            atoms.get_mut(output.index()).ok_or(ProgramError::UnboundAtomId { id: output })?.take().ok_or_else(
+                || ProgramError::MalformedProgram("instruction output atom was already moved".to_string()),
+            )?;
+        if !output_atom.is_variable() {
+            return Err(ProgramError::MalformedProgram("instruction output atom was not a variable".to_string()));
+        }
+        let new_output = AtomId::new(new_atoms.len());
+        new_atoms.push(output_atom);
+        atom_id_mapping[output.index()] = Some(new_output);
+        outputs.push(new_output);
+    }
+
+    new_instructions.push(
+        Instruction::new(instruction.operation, inputs, outputs, instruction.regions)
+            .with_provenance(instruction.provenance),
+    );
+
+    Ok(())
+}
+
+/// Returns where the source [`Atom`] with the provided `atom_id` is in the rebuilt [`Region`], for something that
+/// uses it (i.e., an [`Instruction`] or the region outputs). An atom that is already in `atom_id_mapping` is reused. A
+/// constant that is not is moved out of `atoms`, appended to `new_atoms`, and recorded in the mapping, so each
+/// constant is numbered where it is first used. Any other atom is a variable that is used before the instruction
+/// that defines it was moved, which is reported as a [`ProgramError::MalformedProgram`].
+fn move_operand_to_program<V: Value>(
+    atom_id_mapping: &mut [Option<AtomId>],
+    atom_id: AtomId,
+    atoms: &mut [Option<Atom<V>>],
+    new_atoms: &mut Vec<Atom<V>>,
+) -> Result<AtomId, ProgramError> {
+    if let Some(mapped) = atom_id_mapping.get(atom_id.index()).copied().flatten() {
+        return Ok(mapped);
+    }
+    let constant = atoms
+        .get_mut(atom_id.index())
+        .ok_or(ProgramError::UnboundAtomId { id: atom_id })?
+        .take_if(|atom| matches!(atom, Atom::Constant(_)))
+        .ok_or_else(|| {
+            ProgramError::MalformedProgram(format!("variable atom {atom_id} is used before it is defined"))
+        })?;
+    let new_atom = AtomId::new(new_atoms.len());
+    new_atoms.push(constant);
+    atom_id_mapping[atom_id.index()] = Some(new_atom);
+    Ok(new_atom)
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -2456,12 +2530,14 @@ mod tests {
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, DataType, Dimension,
         DimensionBounds, DimensionType, DimensionVariable, Shape,
     };
+    use crate::captures::CaptureReference;
     use crate::contexts::EagerContext;
     use crate::macros::check_count;
     use crate::operations::{
-        AddOperation, CompareOperation, ComparisonDirection, ConditionOperation, DivOperation, MulOperation,
-        NegOperation, PrintOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceWriteOperation,
-        ScanOperation, WhileOperation, ZeroLikeOperation,
+        AddOperation, CompareOperation, ComparisonDirection, ConditionOperation, DimensionFromScalarOperation,
+        DivOperation, DynamicBroadcastOperation, MulOperation, NegOperation, PrintOperation, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, ScanOperation, SortDirection,
+        SortOperation, WhileOperation, ZeroLikeOperation,
     };
     use crate::parameters::Placeholder;
     use crate::programs::builders::ProgramBuilder;
@@ -2469,6 +2545,7 @@ mod tests {
     use crate::programs::operations::{OperationBoundaryPruning, OperationFormatter};
     use crate::programs::provenance::{Provenance, ProvenanceScope};
     use crate::programs::references::ReferenceType;
+    use crate::programs::regions::tests::{StructuralIdentity, StructuralOperation, StructuralType};
     use crate::programs::regions::{InputRegionProvenance, RegionInterface, RegionLiveness, RegionSlot};
     use crate::programs::types::TypeError;
     use crate::programs::values::ValueDirectDispatch;
@@ -2485,6 +2562,303 @@ mod tests {
 
     type TestValue = ArrayIrValue<Array>;
     type TestIrOperation = ArrayIrOperation<Array>;
+    type TestCapture = CaptureReference<ArrayIrType>;
+    type TestCaptureProgram = Program<TestCapture, TestIrOperation, Vec<TestCapture>, Vec<TestCapture>>;
+
+    /// Number of programs that each randomized test in this module generates.
+    const RANDOM_PROGRAM_COUNT: usize = 2_000;
+
+    /// Deterministic source of the choices that the randomized tests in this module make, so that every run generates
+    /// the same programs.
+    struct TestRandom(u64);
+
+    impl TestRandom {
+        /// Creates the source that every randomized test starts from.
+        fn new() -> Self {
+            Self(0x9E37_79B9_7F4A_7C15)
+        }
+
+        /// Returns the next choice, which is less than `bound`.
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+    }
+
+    /// Program that [`random_capture_program`] generates, with what the randomized tests need to choose boundaries.
+    struct RandomCaptureProgram {
+        /// Generated program.
+        program: TestCaptureProgram,
+
+        /// Atoms of `program` that the generator tracked, which are all of them except the results of prints.
+        atoms: Vec<AtomId>,
+
+        /// Atoms of `program` that instructions produce.
+        instruction_outputs: Vec<AtomId>,
+
+        /// Outputs of `program`.
+        outputs: Vec<AtomId>,
+    }
+
+    /// Generates a program whose types share dimensions in every way that rebuilding a program must preserve. Its
+    /// inputs are scalars, vectors and matrices with symbolic extents, and dimensions. Its constants are captured
+    /// dimensions, which define an extent, and captured vectors, whose types refer to an extent that an input or a
+    /// captured dimension establishes. Its instructions are checked conversions to dimensions, broadcasts to one or
+    /// two extents, arithmetic, and prints, which are retained when unused. Returns [`None`] when the generated
+    /// program is not well-formed.
+    fn random_capture_program(random: &mut TestRandom) -> Option<RandomCaptureProgram> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Scalar,
+            Integer,
+            Vector(usize),
+            Dimension(usize),
+            Matrix,
+        }
+
+        fn pick(
+            random: &mut TestRandom,
+            atoms: &[(AtomId, Kind)],
+            accepts: impl Fn(Kind) -> bool,
+        ) -> Option<(AtomId, Kind)> {
+            let candidates = atoms.iter().copied().filter(|(_, kind)| accepts(*kind)).collect::<Vec<_>>();
+            (!candidates.is_empty()).then(|| candidates[random.below(candidates.len())])
+        }
+
+        let is_array = |kind: Kind| matches!(kind, Kind::Scalar | Kind::Vector(_));
+
+        let is_dimension = |kind: Kind| matches!(kind, Kind::Dimension(_));
+
+        let variable = |index: usize| {
+            DimensionVariable::new(format!("d{index}").as_str(), DimensionBounds::positive(Some(8)).unwrap())
+        };
+
+        let vector = |variable: &DimensionVariable| {
+            ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(variable.clone())])))
+        };
+
+        let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
+        let mut variables = Vec::new();
+        let mut atoms = Vec::new();
+        let mut instruction_outputs = Vec::new();
+        let mut capture_count = 0;
+        for _ in 0..1 + random.below(3) {
+            atoms.push((builder.add_input(ArrayType::scalar(DataType::F64).into()), Kind::Scalar));
+        }
+
+        for _ in 0..random.below(3) {
+            atoms.push((builder.add_input(ArrayType::scalar(DataType::I32).into()), Kind::Integer));
+        }
+
+        for _ in 0..random.below(3) {
+            if variables.is_empty() || random.below(2) == 0 {
+                variables.push(variable(variables.len()));
+            }
+
+            let index = random.below(variables.len());
+            atoms.push((builder.add_input(vector(&variables[index])), Kind::Vector(index)));
+        }
+
+        for _ in 0..random.below(3) {
+            if !variables.is_empty() {
+                let extents = [random.below(variables.len()), random.below(variables.len())];
+                let shape =
+                    Shape::new(extents.iter().map(|index| Dimension::Dynamic(variables[*index].clone())).collect());
+                atoms.push((builder.add_input(ArrayType::new(DataType::F64, shape).into()), Kind::Matrix));
+            }
+        }
+
+        for _ in 0..random.below(2) {
+            variables.push(variable(variables.len()));
+            let r#type = DimensionType::from(variables[variables.len() - 1].clone());
+            atoms.push((builder.add_input(r#type.into()), Kind::Dimension(variables.len() - 1)));
+        }
+
+        let input_count = atoms.len();
+        for _ in 0..random.below(10) {
+            match random.below(12) {
+                0 | 8 | 9 => {
+                    variables.push(variable(variables.len()));
+                    let r#type = DimensionType::from(variables[variables.len() - 1].clone());
+                    let capture = builder.add_constant(CaptureReference::new(capture_count, r#type.into()));
+                    atoms.push((capture, Kind::Dimension(variables.len() - 1)));
+                    capture_count += 1;
+                }
+                1 | 10 | 11 if !variables.is_empty() => {
+                    let index = random.below(variables.len());
+                    let capture = builder.add_constant(CaptureReference::new(capture_count, vector(&variables[index])));
+                    atoms.push((capture, Kind::Vector(index)));
+                    capture_count += 1;
+                }
+                2 => {
+                    if let Some((operand, _)) = pick(random, &atoms, |kind| kind == Kind::Integer) {
+                        variables.push(variable(variables.len()));
+                        let r#type = DimensionType::from(variables[variables.len() - 1].clone());
+                        let operation = DimensionFromScalarOperation::new(r#type);
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![operand], None) {
+                            atoms.push((outputs[0], Kind::Dimension(variables.len() - 1)));
+                            instruction_outputs.push(outputs[0]);
+                        }
+                    }
+                }
+                3 => {
+                    let value = pick(random, &atoms, |kind| kind == Kind::Scalar);
+                    let first = pick(random, &atoms, is_dimension);
+                    let second = pick(random, &atoms, is_dimension).filter(|_| random.below(2) == 0);
+                    if let (Some((value, _)), Some((first, Kind::Dimension(index)))) = (value, first) {
+                        let (operands, kind) = match second {
+                            Some((second, kind)) if kind != Kind::Dimension(index) => {
+                                (vec![value, first, second], Kind::Matrix)
+                            }
+                            _ => (vec![value, first], Kind::Vector(index)),
+                        };
+
+                        let operation = DynamicBroadcastOperation::new(Vec::new());
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), operands, None) {
+                            atoms.push((outputs[0], kind));
+                            instruction_outputs.push(outputs[0]);
+                        }
+                    }
+                }
+                4 => {
+                    if let Some((operand, kind)) = pick(random, &atoms, is_array) {
+                        let operation = ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new()));
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![operand], None) {
+                            atoms.push((outputs[0], kind));
+                            instruction_outputs.push(outputs[0]);
+                        }
+                    }
+                }
+                5 => {
+                    if let Some((left, kind)) = pick(random, &atoms, is_array)
+                        && let Some((right, _)) = pick(random, &atoms, |candidate| candidate == kind)
+                    {
+                        let operation = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![left, right], None) {
+                            atoms.push((outputs[0], kind));
+                            instruction_outputs.push(outputs[0]);
+                        }
+                    }
+                }
+                6 => {
+                    if let Some((operand, _)) = pick(random, &atoms, is_array) {
+                        let operation = ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("x")));
+                        builder.add_instruction(operation, Vec::new(), vec![operand], None).ok()?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let atoms = atoms.into_iter().map(|(atom, _)| atom).collect::<Vec<_>>();
+        let outputs = (0..random.below(4)).map(|_| atoms[random.below(atoms.len())]).collect::<Vec<_>>();
+        let program = builder
+            .build(outputs.clone(), vec![Placeholder; input_count], vec![Placeholder; outputs.len()])
+            .ok()?;
+
+        Some(RandomCaptureProgram { program, atoms, instruction_outputs, outputs })
+    }
+
+    /// Returns a program whose only instruction is a condition with `program` as both of its branches and that returns
+    /// some of the results of that condition, or [`None`] when `program` cannot be such a branch.
+    fn random_condition_program(random: &mut TestRandom, program: &TestCaptureProgram) -> Option<TestCaptureProgram> {
+        if program.entry_region().output_ids().is_empty() {
+            return None;
+        }
+
+        let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
+        let branch = builder.import_program(program.clone());
+        let mut operands = vec![builder.add_input(ArrayType::scalar(DataType::Boolean).into())];
+        for input in program.entry_region().input_ids() {
+            operands.push(builder.add_input(program.atoms()[input.index()].r#type().into_owned()));
+        }
+
+        let input_count = operands.len();
+        let results = builder
+            .add_instruction(ConditionOperation::<ArrayIrType>::new(), vec![branch, branch], operands, None)
+            .ok()?
+            .to_vec();
+        let outputs = results.into_iter().filter(|_| random.below(2) == 0).collect::<Vec<_>>();
+        let output_count = outputs.len();
+        builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count]).ok()
+    }
+
+    /// Returns a copy of `program`, which must have no nested regions, that declares all its constants before its
+    /// instructions, in the opposite order if `reversed` is set, together with the atom of that copy for each atom of
+    /// `program`. The copies for both values of `reversed` number their other atoms in the same way.
+    fn with_constants_first(program: &TestCaptureProgram, reversed: bool) -> (TestCaptureProgram, Vec<AtomId>) {
+        let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
+        let mut atoms = vec![None; program.atoms().len()];
+        for input in program.input_ids() {
+            atoms[input.index()] = Some(builder.add_input(program.atoms()[input.index()].r#type().into_owned()));
+        }
+
+        let mut constants = (0..program.atoms().len()).collect::<Vec<_>>();
+        if reversed {
+            constants.reverse();
+        }
+
+        for index in constants {
+            if let Atom::Constant(value) = &program.atoms()[index] {
+                atoms[index] = Some(builder.add_constant(value.clone()));
+            }
+        }
+
+        for instruction in program.instructions() {
+            let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
+            let outputs =
+                builder.add_instruction(instruction.operation().clone(), Vec::new(), inputs, None).unwrap().to_vec();
+            for (source, output) in instruction.outputs().iter().zip(outputs) {
+                atoms[source.index()] = Some(output);
+            }
+        }
+
+        let outputs = program.output_ids().iter().map(|output| atoms[output.index()].unwrap()).collect::<Vec<_>>();
+        let input_count = program.input_ids().len();
+        let output_count = outputs.len();
+        let copy = builder
+            .build::<Vec<TestCapture>, Vec<TestCapture>>(
+                outputs,
+                vec![Placeholder; input_count],
+                vec![Placeholder; output_count],
+            )
+            .unwrap();
+
+        (copy, atoms.into_iter().map(Option::unwrap).collect())
+    }
+
+    /// Replays `program` into a new program over inputs of the same types, which fails when `program` lost something
+    /// that its types depend on.
+    fn replay_capture_program(program: &TestCaptureProgram) -> Result<(), ProgramError> {
+        let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
+        let inputs = program
+            .entry_region()
+            .input_ids()
+            .iter()
+            .map(|input| builder.add_input(program.atoms()[input.index()].r#type().into_owned()))
+            .collect::<Vec<_>>();
+        let outputs = builder.splice_program(program, &inputs)?;
+        let output_count = outputs.len();
+        builder
+            .build::<Vec<TestCapture>, Vec<TestCapture>>(
+                outputs,
+                vec![Placeholder; inputs.len()],
+                vec![Placeholder; output_count],
+            )
+            .map(|_| ())
+    }
+
+    /// Returns whether the instructions of the entry region of `rebuilt` are instructions of the entry region of
+    /// `source` in the same relative order.
+    fn keeps_instruction_order(rebuilt: &TestCaptureProgram, source: &TestCaptureProgram) -> bool {
+        let mut source = source.instructions().iter().map(|instruction| format!("{:?}", instruction.operation()));
+        rebuilt
+            .instructions()
+            .iter()
+            .all(|instruction| source.any(|operation| operation == format!("{:?}", instruction.operation())))
+    }
 
     /// Effectful test operation with no results, used to pin simplification's zero-output liveness behavior.
     #[derive(Clone, Debug)]
@@ -3006,6 +3380,34 @@ mod tests {
             Err(ProgramError::MalformedProgram(message))
                 if message == "region ^0 is not reachable from the program entry region",
         ));
+    }
+
+    #[test]
+    fn test_program_input_type() {
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let i0 = builder.add_input(ArrayType::scalar(DataType::F64));
+        builder.add_input(ArrayType::scalar(DataType::F32));
+        let program =
+            builder.build::<(Array, Vec<Array>), Array>(vec![i0], (Placeholder, vec![Placeholder]), Placeholder);
+        let program = program.unwrap();
+        assert_eq!(
+            program.input_type(),
+            Ok((ArrayType::scalar(DataType::F64), vec![ArrayType::scalar(DataType::F32)])),
+        );
+    }
+
+    #[test]
+    fn test_program_output_type() {
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let i0 = builder.add_input(ArrayType::scalar(DataType::F64));
+        let c0 = builder.add_constant(Array::scalar(3.0f32).unwrap());
+        let program =
+            builder.build::<Array, (Array, Vec<Array>)>(vec![i0, c0], Placeholder, (Placeholder, vec![Placeholder]));
+        let program = program.unwrap();
+        assert_eq!(
+            program.output_type(),
+            Ok((ArrayType::scalar(DataType::F64), vec![ArrayType::scalar(DataType::F32)])),
+        );
     }
 
     #[test]
@@ -3748,9 +4150,9 @@ mod tests {
         assert!(effects.has_observable_effects_when_unused());
         let expected = indoc! {"
             lambda %0:f64[] .
-            let %1:f64[] = print [label=x] %0
-                %2:f64[] = add %0 %0
-            in (%2)
+            let %1:f64[] = add %0 %0
+                %2:f64[] = print [label=x] %0
+            in (%1)
         "}
         .trim_end();
         assert_eq!(effectful.into_simplified().unwrap().to_string(), expected);
@@ -3797,7 +4199,7 @@ mod tests {
     }
 
     #[test]
-    fn test_program_into_simplified_identity_refuses_reordered_roots() {
+    fn test_program_into_simplified_identity_keeps_program_order() {
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
         let first = builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
@@ -3805,15 +4207,18 @@ mod tests {
         let program = builder
             .build::<Vec<Array>, Vec<Array>>(vec![second, first], vec![Placeholder], vec![Placeholder; 2])
             .unwrap();
-        assert!(!program.simplification_is_identity());
+
+        // The outputs name the instructions against program order. Simplification keeps program order, so this
+        // program is already in simplified form.
+        assert!(program.simplification_is_identity());
         let simplified = program.into_simplified().unwrap();
         assert_eq!(
             simplified.to_string(),
             indoc! {"
                 lambda %0:f64[] .
-                let %1:f64[] = add %0 %0
-                    %2:f64[] = neg %0
-                in (%1, %2)
+                let %1:f64[] = neg %0
+                    %2:f64[] = add %0 %0
+                in (%2, %1)
             "}
             .trim_end(),
         );
@@ -3888,6 +4293,30 @@ mod tests {
     }
 
     #[test]
+    fn test_program_into_simplified_keeps_program_order_around_effects() {
+        // The first pure instruction precedes the state access, and only the output of the program uses its result.
+        // Simplification removes the dead pure instruction and never moves the instructions that it keeps, so the
+        // live pure instruction stays ahead of the access.
+        let mut builder = ProgramBuilder::<Array, TestOrderedStateOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F64));
+        let output =
+            builder.add_instruction(TestOrderedStateOperation::Pure, Vec::new(), vec![input], None).unwrap()[0];
+        builder.add_instruction(TestOrderedStateOperation::Pure, Vec::new(), vec![input], None).unwrap();
+        builder.add_instruction(TestOrderedStateOperation::State(0), Vec::new(), vec![input], None).unwrap();
+        let program = builder.build::<Array, Array>(vec![output], Placeholder, Placeholder).unwrap();
+        assert_eq!(
+            program
+                .into_simplified()
+                .unwrap()
+                .instructions()
+                .iter()
+                .map(|instruction| instruction.operation().clone())
+                .collect::<Vec<_>>(),
+            vec![TestOrderedStateOperation::Pure, TestOrderedStateOperation::State(0)],
+        );
+    }
+
+    #[test]
     fn test_program_into_simplified_removes_unused_reference_new_but_keeps_reference_read() {
         // Create a program with two allocations: one that nothing accesses and one whose (unused) read is retained.
         // An allocation has no observable consequence when unused, so the first allocation disappears, while a read
@@ -3943,6 +4372,38 @@ mod tests {
         };
         let expected = vec!["reference_new", "reference_read", "reference_new", "reference_write", "reference_new"];
         assert_eq!(names(build_program().into_simplified().unwrap()), expected);
+    }
+
+    #[test]
+    fn test_program_into_simplified_keeps_allocations_in_program_order() {
+        // Both allocations precede both writes, and the second allocation is written first. An allocation has no
+        // observable consequence when unused, and a live one still keeps its place, so the lifetimes that the
+        // program was written with are the lifetimes of its simplified form.
+        let mut builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let first = builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+        builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap();
+        let second = builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), Vec::new(), vec![second, input], None)
+            .unwrap();
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), Vec::new(), vec![first, input], None)
+            .unwrap();
+        let program =
+            builder.build::<Vec<TestValue>, Vec<TestValue>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
+        assert_eq!(
+            program.into_simplified().unwrap().to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:ref<f32[]> = reference_new %0
+                    %2:ref<f32[]> = reference_new %0
+                    () = reference_write %2 %0
+                    () = reference_write %1 %0
+                in ()
+            "}
+            .trim_end(),
+        );
     }
 
     #[test]
@@ -4081,6 +4542,19 @@ mod tests {
         // (i.e., a registered but unselected derivative) retain it.
         assert_eq!(simplified(RULE, &effectful(EffectClass::OrderedIo)), Vec::<&str>::new());
         assert_eq!(simplified(RULE, &deferred), Vec::<&str>::new());
+
+        // A deferred rule region retains the application when a later transform that executes it would have an
+        // observable consequence. An allocation that nothing uses has none, so one pass removes both the allocation
+        // and the application, and the result does not depend on what simplification removes from the region.
+        const DEFERRED_RULE: &[RegionSlot] = &[RegionSlot::deferred_rule("backward")];
+        assert_eq!(simplified(DEFERRED_RULE, &effectful(EffectClass::OrderedIo)), vec!["allocate_with"]);
+        assert_eq!(simplified(DEFERRED_RULE, &deferred), vec!["allocate_with"]);
+        assert_eq!(
+            simplified(DEFERRED_RULE, &|builder, input| {
+                builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap();
+            }),
+            Vec::<&str>::new(),
+        );
     }
 
     #[test]
@@ -4141,7 +4615,12 @@ mod tests {
         );
         assert_eq!(simplified.instructions()[0].regions(), &[RegionId::new(0)]);
         assert_eq!(simplified.instructions()[1].operation(), &TestRegionOperation::Add);
-        assert!(!simplified.region(RegionId::new(0)).unwrap().instructions()[0].operation().effects().is_pure());
+        assert!(
+            simplified.region(RegionId::new(0)).unwrap().instructions()[0]
+                .operation()
+                .effects()
+                .has_execution_effects(),
+        );
     }
 
     #[test]
@@ -4188,8 +4667,8 @@ mod tests {
     fn test_program_into_simplified_refuses_cache_adoption_for_reordered_instructions() {
         // Atom evidence pins instruction order only when the source numbers its atoms in instruction order. This
         // hand-built region numbers them against it (the first instruction produces atom 2 and the second produces
-        // atom 1), so the rebuild (which follows output order) emits the two data-independent instructions in the
-        // opposite order under an identity atom mapping. That rebuild is not the identity and must not adopt.
+        // atom 1). The rebuild keeps the two instructions in program order and numbers their outputs in that order,
+        // so it is not the identity and must not adopt.
         let scalar = ArrayType::scalar(DataType::F64);
         let region = Region::new(
             vec![Atom::Variable(scalar.clone()), Atom::Variable(scalar.clone()), Atom::Variable(scalar)],
@@ -4226,7 +4705,6 @@ mod tests {
         // including the nested-scope, fused, and unknown shapes, while the dead pure multiplication drops together
         // with its provenance.
         let expected = vec![
-            ("print", Provenance::scope(ProvenanceScope::new("effectful"), Provenance::unknown())),
             (
                 "neg",
                 Provenance::scope(
@@ -4242,6 +4720,7 @@ mod tests {
                 ]),
             ),
             ("add", Provenance::unknown()),
+            ("print", Provenance::scope(ProvenanceScope::new("effectful"), Provenance::unknown())),
         ];
         assert_eq!(
             provenance_preservation_fixture()
@@ -4502,6 +4981,116 @@ mod tests {
     }
 
     #[test]
+    fn test_program_into_simplified_keeps_constants_that_constant_types_depend_on() {
+        // Nothing uses the values of the captured dimensions, and they are the extents of the captured vectors, which
+        // are returned against the order in which they were added.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let width = DimensionVariable::new("width", DimensionBounds::positive(Some(8)).unwrap());
+
+        let vector = |extent: &DimensionVariable| {
+            ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent.clone())])))
+        };
+
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        builder.add_constant(CaptureReference::new(0, DimensionType::from(length.clone()).into()));
+        let first = builder.add_constant(CaptureReference::new(1, vector(&length)));
+        builder.add_constant(CaptureReference::new(2, DimensionType::from(width.clone()).into()));
+        let second = builder.add_constant(CaptureReference::new(3, vector(&width)));
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![second, first],
+                Vec::new(),
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        let simplified = program.into_simplified().unwrap();
+        assert_eq!(
+            simplified.to_string(),
+            indoc! {"
+                lambda  .
+                let %0:f64[width] = const capture#3:f64[width]
+                    %1:f64[length] = const capture#1:f64[length]
+                    %2:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
+                    %3:dimension<width ∈ [1, 8)> = const capture#2:dimension<width ∈ [1, 8)>
+                in (%0, %1)"},
+        );
+
+        // The dimensions keep their order, so simplifying the result again changes nothing.
+        assert_eq!(simplified.clone().into_simplified().unwrap().to_string(), simplified.to_string());
+    }
+
+    #[test]
+    fn test_program_into_simplified_keeps_random_programs_sealed() {
+        // Simplification succeeds on every generated program, on its own and as the branches of a condition. The
+        // result keeps the order of the instructions, is unchanged by a second simplification, and can be replayed.
+        let mut random = TestRandom::new();
+        for case in 0..RANDOM_PROGRAM_COUNT {
+            let Some(RandomCaptureProgram { program, .. }) = random_capture_program(&mut random) else {
+                continue;
+            };
+            let condition = random_condition_program(&mut random, &program);
+            for program in [Some(program), condition].into_iter().flatten() {
+                let simplified = program.clone().into_simplified();
+                assert_eq!(simplified.as_ref().map(|_| ()), Ok(()), "case {case}:\n{program}");
+                let simplified = simplified.unwrap();
+                assert!(keeps_instruction_order(&simplified, &program), "case {case}:\n{program}");
+                assert_eq!(
+                    simplified.clone().into_simplified().map(|program| program.to_string()),
+                    Ok(simplified.to_string()),
+                    "case {case}:\n{program}",
+                );
+                assert_eq!(replay_capture_program(&simplified), Ok(()), "case {case}:\n{program}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_program_into_simplified_keeps_parent_order_when_only_a_child_changes() {
+        // The entry region has no dead work and returns its results against its instruction order. Only the branch
+        // of its condition changes, by losing an allocation that nothing uses.
+        let mut child_builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
+        let input = child_builder.add_input(ArrayType::scalar(DataType::F64).into());
+        child_builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap();
+        let child = child_builder
+            .build::<Vec<TestValue>, Vec<TestValue>>(vec![input], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mut builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
+        let child = builder.import_program(child);
+        let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
+        let input = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let negated = builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new())),
+                Vec::new(),
+                vec![input],
+                None,
+            )
+            .unwrap()[0];
+        let selected = builder
+            .add_instruction(ConditionOperation::<ArrayIrType>::new(), vec![child, child], vec![predicate, input], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<TestValue>, Vec<TestValue>>(
+                vec![selected, negated],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        assert!(program.entry_region().simplification_is_identity());
+        let simplified = program.into_simplified().unwrap();
+        assert!(simplified.regions()[0].instructions().is_empty());
+        assert_eq!(
+            simplified
+                .instructions()
+                .iter()
+                .map(|instruction| instruction.operation().name())
+                .collect::<Vec<_>>(),
+            vec!["neg", "condition"],
+        );
+        assert_eq!(simplified.output_ids(), &[selected, negated]);
+    }
+
+    #[test]
     fn test_program_into_simplified_retains_interned_callees_for_identity_rebuilds() {
         // An interned callee whose region simplification leaves unchanged stays interned, so that importing the
         // simplified program still shares it, while a callee whose region simplification rewrites is no longer
@@ -4549,6 +5138,234 @@ mod tests {
         // Pruning keeps the signature and the semantics of the program.
         let inputs = vec![Array::scalar(true).unwrap(), Array::scalar(2.0f64).unwrap(), Array::scalar(3.0f64).unwrap()];
         assert_eq!(pruned.interpret(inputs.clone()).unwrap(), program.interpret(inputs).unwrap());
+    }
+
+    #[test]
+    fn test_program_into_pruned_keeps_constants_that_constant_types_depend_on() {
+        // Nothing in the branch uses the value of the captured dimension, and it is the extent of the captured
+        // vector that the branch prints. Pruning the second output of the condition rebuilds the branch.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
+        let neg = || ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new()));
+        let mut branch_builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let first = branch_builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let second = branch_builder.add_input(ArrayType::scalar(DataType::F64).into());
+        branch_builder.add_constant(CaptureReference::new(0, DimensionType::from(length).into()));
+        let captured = branch_builder.add_constant(CaptureReference::new(1, vector.into()));
+        branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("x"))),
+                Vec::new(),
+                vec![captured],
+                None,
+            )
+            .unwrap();
+        let first = branch_builder.add_instruction(neg(), Vec::new(), vec![first], None).unwrap()[0];
+        let second = branch_builder.add_instruction(neg(), Vec::new(), vec![second], None).unwrap()[0];
+        let branch = branch_builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![first, second],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let branch = builder.import_program(branch);
+        let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
+        let x = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let y = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let outputs = builder
+            .add_instruction(
+                ConditionOperation::<ArrayIrType>::new(),
+                vec![branch, branch],
+                vec![predicate, x, y],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![outputs[0]],
+                vec![Placeholder; 3],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(
+            program.into_pruned().unwrap().to_string(),
+            indoc! {"
+                lambda %0:bool[], %1:f64[], %2:f64[] .
+                let %3:f64[] = condition %0 %1 [
+                    true=^0={
+                        lambda %0:f64[] .
+                        let %1:f64[length] = const capture#1:f64[length]
+                            %2:f64[length] = print [label=x] %1
+                            %3:f64[] = neg %0
+                            %4:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
+                        in (%3)
+                    },
+                    false=^0,
+                ]
+                in (%3)"},
+        );
+    }
+
+    #[test]
+    fn test_program_into_pruned_keeps_inputs_that_constant_types_depend_on() {
+        // Nothing in the branch reads its first input, which establishes the extent of the captured vector that the
+        // branch prints. That input and the operand that feeds it are kept.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length)])));
+        let mut branch_builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        branch_builder.add_input(vector.clone());
+        let scalar = branch_builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let captured = branch_builder.add_constant(CaptureReference::new(0, vector.clone()));
+        branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("x"))),
+                Vec::new(),
+                vec![captured],
+                None,
+            )
+            .unwrap();
+        let negated = branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new())),
+                Vec::new(),
+                vec![scalar],
+                None,
+            )
+            .unwrap()[0];
+        let branch = branch_builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![negated],
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let branch = builder.import_program(branch);
+        let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
+        let x = builder.add_input(vector);
+        let y = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let outputs = builder
+            .add_instruction(
+                ConditionOperation::<ArrayIrType>::new(),
+                vec![branch, branch],
+                vec![predicate, x, y],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                outputs,
+                vec![Placeholder; 3],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(
+            program.into_pruned().unwrap().to_string(),
+            indoc! {"
+                lambda %0:bool[], %1:f64[length], %2:f64[] .
+                let %3:f64[] = condition %0 %1 %2 [
+                    true=^0={
+                        lambda %0:f64[length], %1:f64[] .
+                        let %2:f64[length] = const capture#0:f64[length]
+                            %3:f64[length] = print [label=x] %2
+                            %4:f64[] = neg %1
+                        in (%4)
+                    },
+                    false=^0,
+                ]
+                in (%3)"},
+        );
+
+        // When the branch reads another input with the same extent, that input already establishes it, and the
+        // input that nothing reads is pruned with the operand that feeds it.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length)])));
+        let mut branch_builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        branch_builder.add_input(vector.clone());
+        let used = branch_builder.add_input(vector.clone());
+        let captured = branch_builder.add_constant(CaptureReference::new(0, vector.clone()));
+        branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("x"))),
+                Vec::new(),
+                vec![captured],
+                None,
+            )
+            .unwrap();
+        let negated = branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new())),
+                Vec::new(),
+                vec![used],
+                None,
+            )
+            .unwrap()[0];
+        let branch = branch_builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![negated],
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let branch = builder.import_program(branch);
+        let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
+        let x = builder.add_input(vector.clone());
+        let y = builder.add_input(vector);
+        let outputs = builder
+            .add_instruction(
+                ConditionOperation::<ArrayIrType>::new(),
+                vec![branch, branch],
+                vec![predicate, x, y],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                outputs,
+                vec![Placeholder; 3],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(
+            program.into_pruned().unwrap().to_string(),
+            indoc! {"
+                lambda %0:bool[], %1:f64[length], %2:f64[length] .
+                let %3:f64[length] = condition %0 %2 [
+                    true=^0={
+                        lambda %0:f64[length] .
+                        let %1:f64[length] = const capture#0:f64[length]
+                            %2:f64[length] = print [label=x] %1
+                            %3:f64[length] = neg %0
+                        in (%3)
+                    },
+                    false=^0,
+                ]
+                in (%3)"},
+        );
+    }
+
+    #[test]
+    fn test_program_into_pruned_keeps_random_programs_sealed() {
+        // Boundary pruning succeeds on every generated program, on its own and as the branches of a condition of
+        // which only some results are used, and its result can be replayed.
+        let mut random = TestRandom::new();
+        for case in 0..RANDOM_PROGRAM_COUNT {
+            let Some(RandomCaptureProgram { program, .. }) = random_capture_program(&mut random) else {
+                continue;
+            };
+            let condition = random_condition_program(&mut random, &program);
+            for program in [Some(program), condition].into_iter().flatten() {
+                let pruned = program.clone().into_pruned();
+                assert_eq!(pruned.as_ref().map(|_| ()), Ok(()), "case {case}:\n{program}");
+                assert_eq!(replay_capture_program(&pruned.unwrap()), Ok(()), "case {case}:\n{program}");
+            }
+        }
     }
 
     #[test]
@@ -5101,7 +5918,6 @@ mod tests {
                 .map(|instruction| (instruction.operation().name(), instruction.provenance().clone()))
                 .collect::<Vec<_>>(),
             vec![
-                ("print", Provenance::scope(ProvenanceScope::new("effectful"), Provenance::unknown())),
                 (
                     "neg",
                     Provenance::scope(
@@ -5116,6 +5932,7 @@ mod tests {
                         Provenance::scope(ProvenanceScope::new("b"), Provenance::unknown()),
                     ]),
                 ),
+                ("print", Provenance::scope(ProvenanceScope::new("effectful"), Provenance::unknown())),
             ],
         );
     }
@@ -5142,6 +5959,462 @@ mod tests {
         let callees = interned_callees(&filtered);
         assert!(callees[0].as_ref().is_some_and(|callee| Arc::ptr_eq(callee, &simplified_callee)));
         assert!(callees[1].as_ref().is_some_and(|callee| Arc::ptr_eq(callee, &unsimplified_callee)));
+    }
+
+    #[test]
+    fn test_program_into_filtered_keeps_inputs_that_constant_types_depend_on() {
+        // Nothing reads the value of either input, and the type of the returned constant refers to the dimension
+        // that both of them establish. The first one is kept, so that the rebuilt program still establishes it.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(length)]));
+        let mut builder = ProgramBuilder::<ArrayType, TestRegionOperation>::new();
+        let first = builder.add_input(vector.clone());
+        let second = builder.add_input(vector.clone());
+        let constant = builder.add_constant(vector.clone());
+        let program = builder
+            .build::<Vec<ArrayType>, Vec<ArrayType>>(vec![constant], vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+        let (filtered, live) = program.clone().into_filtered(&[first, second], &[constant], &[]).unwrap();
+        assert_eq!(live, vec![0]);
+        assert_eq!(filtered.input_types().as_ref(), std::slice::from_ref(&vector));
+        assert_eq!(filtered.output_types().as_ref(), &[vector]);
+
+        // An input that is kept for another reason and establishes the dimension is enough.
+        let (_, live) = program.into_filtered(&[first, second], &[constant], &[second]).unwrap();
+        assert_eq!(live, vec![1]);
+    }
+
+    #[test]
+    fn test_program_into_filtered_rejects_used_inputs_that_retained_instructions_produce() {
+        let rejection = |input: AtomId| {
+            Err(ProgramError::MalformedProgram(format!(
+                "filter input atom {input} is produced by an instruction that the filtered program retains",
+            )))
+        };
+
+        // The swap has an observable effect, so it remains, and its result cannot also be an input that is used.
+        let mut builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let replacement = builder.add_constant(TestValue::Array(Array::scalar(11.0f64).unwrap()));
+        let reference =
+            builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+        let previous = builder
+            .add_instruction(ReferenceSwapOperation::new(), Vec::new(), vec![reference, replacement], None)
+            .unwrap()[0];
+        let read =
+            builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<TestValue>, Vec<TestValue>>(vec![read, previous], vec![Placeholder], vec![Placeholder; 2])
+            .unwrap();
+        assert_eq!(
+            program.clone().into_filtered(&[input, previous], &[read, previous], &[]).map(|(_, live)| live),
+            rejection(previous),
+        );
+
+        // When nothing uses that input it is dropped, and the swap is still performed.
+        let (filtered, live) = program.into_filtered(&[input, previous], &[read], &[]).unwrap();
+        assert_eq!(live, vec![0]);
+        assert_eq!(
+            filtered.instructions().iter().map(|instruction| instruction.operation().name()).collect::<Vec<_>>(),
+            vec!["reference_new", "reference_swap", "reference_read"],
+        );
+        assert_eq!(
+            filtered.interpret(vec![TestValue::Array(Array::scalar(7.0f64).unwrap())]),
+            Ok(vec![TestValue::Array(Array::scalar(11.0f64).unwrap())]),
+        );
+
+        // A checked conversion to a dimension remains for its check, so its result cannot be a used input either.
+        let extent = DimensionType::from(DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap()));
+        let mut builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
+        let scalar = builder.add_input(ArrayType::scalar(DataType::I32).into());
+        let dimension = builder
+            .add_instruction(DimensionFromScalarOperation::new(extent), Vec::new(), vec![scalar], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<TestValue>, Vec<TestValue>>(vec![dimension], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(
+            program.into_filtered(&[scalar, dimension], &[dimension], &[]).map(|(_, live)| live),
+            rejection(dimension),
+        );
+
+        // The sort remains for its second result, so its first result cannot be a used input.
+        let vector = ArrayType::new_static(DataType::F64, [3]);
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let keys = builder.add_input(vector.clone());
+        let values = builder.add_input(vector);
+        let sorted = builder
+            .add_instruction(SortOperation::new(0, SortDirection::Ascending), Vec::new(), vec![keys, values], None)
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<Array>, Vec<Array>>(sorted.clone(), vec![Placeholder; 2], vec![Placeholder; 2])
+            .unwrap();
+        assert_eq!(
+            program.clone().into_filtered(&[keys, values, sorted[0]], &sorted, &[]).map(|(_, live)| live),
+            rejection(sorted[0]),
+        );
+
+        // When every result is an input, nothing retains the sort and the program is cut there.
+        let (filtered, live) = program.into_filtered(&[keys, values, sorted[0], sorted[1]], &sorted, &[]).unwrap();
+        assert_eq!(live, vec![2, 3]);
+        assert!(filtered.instructions().is_empty());
+    }
+
+    #[test]
+    fn test_program_into_filtered_keeps_constants_that_constant_types_depend_on() {
+        // The captured vector has the captured dimension as its extent. The broadcast result has that extent too
+        // and is offered as an input, but nothing uses it.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let dimension = builder.add_constant(CaptureReference::new(0, DimensionType::from(length).into()));
+        let captured = builder.add_constant(CaptureReference::new(1, vector.into()));
+        let broadcast = builder
+            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![input, dimension], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![dimension, captured],
+                vec![Placeholder],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+
+        // The retained dimension already defines the extent, so no input is kept for it.
+        let (filtered, live) = program.clone().into_filtered(&[input, broadcast], &[dimension, captured], &[]).unwrap();
+        assert_eq!(live, Vec::<usize>::new());
+        assert_eq!(
+            filtered.to_string(),
+            indoc! {"
+                lambda  .
+                let %0:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
+                    %1:f64[length] = const capture#1:f64[length]
+                in (%0, %1)"},
+        );
+
+        // The dimension is retained for the vector even when nothing uses its value.
+        let (filtered, live) = program.into_filtered(&[input, broadcast], &[captured], &[]).unwrap();
+        assert_eq!(live, Vec::<usize>::new());
+        assert_eq!(
+            filtered.to_string(),
+            indoc! {"
+                lambda  .
+                let %0:f64[length] = const capture#1:f64[length]
+                    %1:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
+                in (%0)"},
+        );
+
+        // The matrix is the only selected input, and nothing uses it. It is the result of an instruction, so it is
+        // not kept for the extent that only an input of the program establishes. Once it is listed as kept alive,
+        // it establishes both extents, so the captured dimension that defines the other one is not retained.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let width = DimensionVariable::new("width", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = |extent: &DimensionVariable| {
+            ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent.clone())])))
+        };
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let rows = builder.add_input(DimensionType::from(length.clone()).into());
+        let columns = builder.add_constant(CaptureReference::new(0, DimensionType::from(width.clone()).into()));
+        let first = builder.add_constant(CaptureReference::new(1, vector(&length)));
+        let second = builder.add_constant(CaptureReference::new(2, vector(&width)));
+        let matrix = builder
+            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![input, rows, columns], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![first, second],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        assert!(matches!(
+            program.clone().into_filtered(&[matrix], &[first, second], &[]),
+            Err(ProgramError::MalformedProgram(message))
+                if message == "a retained constant refers to type identity length, which neither a used input nor a \
+                               selected input of this program establishes",
+        ));
+        let (filtered, live) = program.into_filtered(&[matrix], &[first, second], &[matrix]).unwrap();
+        assert_eq!(live, vec![0]);
+        assert_eq!(
+            filtered.to_string(),
+            indoc! {"
+                lambda %0:f64[length, width] .
+                let %1:f64[length] = const capture#1:f64[length]
+                    %2:f64[width] = const capture#2:f64[width]
+                in (%1, %2)"},
+        );
+    }
+
+    #[test]
+    fn test_program_into_filtered_drops_what_only_dropped_constants_depend_on() {
+        // The returned constant refers to `second`. The constant that defines `second` refers to `first`, which only
+        // the input of the program establishes. The selected result of the instruction establishes `second`, so
+        // neither that constant nor anything that establishes `first` is needed.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        let input = builder.add_input(StructuralType::reference(first.clone()));
+        builder.add_constant(StructuralType { definitions: vec![second.clone()], references: vec![first] });
+        let constant = builder.add_constant(StructuralType::reference(second.clone()));
+        let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![constant], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                vec![constant, result],
+                vec![Placeholder],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        for inputs in [vec![result], vec![result, input]] {
+            let (filtered, live) = program.clone().into_filtered(&inputs, &[constant, result], &[]).unwrap();
+            assert_eq!(live, vec![0]);
+            assert_eq!(
+                filtered.atoms(),
+                &[
+                    Atom::Variable(StructuralType::reference(second.clone())),
+                    Atom::Constant(StructuralType::reference(second.clone())),
+                ],
+            );
+            assert!(filtered.instructions().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_program_into_filtered_keeps_inputs_independently_of_constant_order() {
+        // The returned constants refer to `first` and `second` and one of them defines `third`. Of the inputs of
+        // the program, the first one establishes `first`, the second one `first` and `second`, and the third one
+        // `first`. The result of the instruction mentions `first` and `third`.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let third = StructuralIdentity::new("third");
+        let references = |identities: &[&StructuralIdentity]| StructuralType {
+            definitions: Vec::new(),
+            references: identities.iter().map(|identity| (*identity).clone()).collect(),
+        };
+        for reversed in [false, true] {
+            let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+            let x = builder.add_input(references(&[&first]));
+            let y = builder.add_input(references(&[&first, &second]));
+            let z = builder.add_input(references(&[&first]));
+            let mut constants = vec![references(&[&first]), references(&[&second])];
+            if reversed {
+                constants.reverse();
+            }
+
+            let mut outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
+            outputs.push(builder.add_constant(StructuralType::definition(third.clone())));
+            let operand = builder.add_constant(references(&[&first, &third]));
+            let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![operand], None).unwrap()[0];
+            let program = builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                    outputs.clone(),
+                    vec![Placeholder; 3],
+                    vec![Placeholder; 3],
+                )
+                .unwrap();
+
+            // Only one selected input establishes `second`, and it establishes `first` too, so nothing else is kept,
+            // in whatever order the constants were declared. The result of the instruction is never kept for its
+            // type, which would give `third` a second definition.
+            let filter = |inputs: &[AtomId], outputs: &[AtomId]| {
+                program.clone().into_filtered(inputs, outputs, &[]).map(|(_, live)| live)
+            };
+            assert_eq!(filter(&[result, x, y, z], &outputs), Ok(vec![2]));
+            assert_eq!(filter(&[result, z, y, x], &outputs), Ok(vec![2]));
+
+            // Several selected inputs establish `first`, and the first of them is kept.
+            let first_output = outputs[usize::from(reversed)];
+            assert_eq!(filter(&[result, z, x], &[first_output]), Ok(vec![1]));
+            assert_eq!(filter(&[result, x, y, z], &[first_output]), Ok(vec![1]));
+
+            // An input that is used establishes `first` already.
+            assert_eq!(filter(&[result, x, z], &[first_output, z]), Ok(vec![2]));
+
+            // No selected input of the program establishes `second`.
+            assert_eq!(
+                filter(&[result, x, z], &outputs),
+                Err(ProgramError::MalformedProgram(
+                    "a retained constant refers to type identity second, which neither a used input nor a selected \
+                     input of this program establishes"
+                        .to_string()
+                )),
+            );
+
+            // When no input is selected, the first input that establishes either identity is `x` for `first` and
+            // `y` for `second`, and the one that is reported is the one whose input comes first.
+            assert_eq!(
+                filter(&[result], &outputs),
+                Err(ProgramError::MalformedProgram(
+                    "a retained constant refers to type identity first, which neither a used input nor a selected \
+                     input of this program establishes"
+                        .to_string()
+                )),
+            );
+
+            // The first formal input mentions `second` before `first`. The other input has a smaller atom number
+            // and establishes `third`, which is missing too.
+            let mut atoms = vec![Atom::Variable(references(&[&third])), Atom::Variable(references(&[&second, &first]))];
+            let mut constants = vec![references(&[&first]), references(&[&second]), references(&[&third])];
+            if reversed {
+                constants.reverse();
+            }
+
+            atoms.extend(constants.into_iter().map(Atom::Constant));
+            let outputs = [2, 3, 4].map(AtomId::new);
+            let region = Region::new(atoms, vec![AtomId::new(1), AtomId::new(0)], outputs.to_vec(), Vec::new());
+            let program = Program::<_, StructuralOperation, Vec<StructuralType>, Vec<StructuralType>>::new(
+                vec![Placeholder; 2],
+                vec![Placeholder; 3],
+                vec![region],
+                RegionId::new(0),
+            )
+            .unwrap();
+            assert_eq!(
+                program.into_filtered(&[], &outputs, &[]).map(|(_, live)| live),
+                Err(ProgramError::MalformedProgram(
+                    "a retained constant refers to type identity second, which neither a used input nor a selected \
+                     input of this program establishes"
+                        .to_string()
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn test_program_into_filtered_keeps_instruction_results_only_when_asked() {
+        // One returned constant refers to `second`, which another constant defines with a type that refers to
+        // `third`. The other returned constant refers to `first`. The inputs of the program establish `first` and
+        // `third`, and neither is selected. The result of the instruction mentions `first` and `second`.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let third = StructuralIdentity::new("third");
+        for reversed in [false, true] {
+            let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+            builder.add_input(StructuralType::reference(first.clone()));
+            builder.add_input(StructuralType::reference(third.clone()));
+            let mut constants =
+                vec![StructuralType::reference(second.clone()), StructuralType::reference(first.clone())];
+            if reversed {
+                constants.reverse();
+            }
+
+            let outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
+            builder.add_constant(StructuralType { definitions: vec![second.clone()], references: vec![third.clone()] });
+            let operand = builder.add_constant(StructuralType {
+                definitions: Vec::new(),
+                references: vec![first.clone(), second.clone()],
+            });
+            let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![operand], None).unwrap()[0];
+            let program = builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                    outputs.clone(),
+                    vec![Placeholder; 2],
+                    vec![Placeholder; 2],
+                )
+                .unwrap();
+
+            // Keeping the result would establish `first` and `second` and make `third` unnecessary, but the filter
+            // does not choose that on its own. The identity that it reports does not depend on the order of the
+            // constants.
+            assert!(matches!(
+                program.clone().into_filtered(&[result], &outputs, &[]),
+                Err(ProgramError::MalformedProgram(message))
+                    if message == "a retained constant refers to type identity first, which neither a used input nor \
+                                   a selected input of this program establishes",
+            ));
+
+            // The caller chooses it by keeping it alive.
+            let (filtered, live) = program.clone().into_filtered(&[result], &outputs, &[result]).unwrap();
+            assert_eq!(live, vec![0]);
+            assert_eq!(filtered.atoms().len(), 3);
+            assert_eq!(filtered.atoms().iter().filter(|atom| atom.is_variable()).count(), 1);
+            assert!(filtered.instructions().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_program_into_filtered_keeps_random_programs_sealed() {
+        let mut random = TestRandom::new();
+        for case in 0..RANDOM_PROGRAM_COUNT {
+            let Some(RandomCaptureProgram { program, atoms, instruction_outputs, outputs }) =
+                random_capture_program(&mut random)
+            else {
+                continue;
+            };
+            let entry_inputs = program.entry_region().input_ids().to_vec();
+            // The constants are returned more often than the generator returns them, because what a filter must
+            // keep for types depends on which constants remain.
+            let is_constant = |atom: &AtomId| program.atoms()[atom.index()].as_constant().is_some();
+            let mut outputs = outputs.into_iter().filter(|_| random.below(3) != 0).collect::<Vec<_>>();
+            outputs.extend(atoms.iter().copied().filter(|atom| is_constant(atom) && random.below(2) == 0));
+            let keep_alive = if random.below(4) == 0 { vec![atoms[random.below(atoms.len())]] } else { Vec::new() };
+
+            // A filter over the inputs of the program succeeds whatever it is asked to return. Its result keeps the
+            // order of the instructions and can be replayed.
+            let filtered = program.clone().into_filtered(&entry_inputs, &outputs, &keep_alive);
+            assert_eq!(filtered.as_ref().map(|_| ()), Ok(()), "case {case}:\n{program}");
+            let (filtered, _) = filtered.unwrap();
+            assert!(keeps_instruction_order(&filtered, &program), "case {case}:\n{program}");
+            assert_eq!(replay_capture_program(&filtered), Ok(()), "case {case}:\n{program}");
+
+            // A filter that omits inputs of the program or cuts it at results of its instructions either succeeds,
+            // with a result that can be replayed, or is rejected for one of the documented reasons.
+            let mut inputs = entry_inputs.into_iter().filter(|_| random.below(4) != 0).collect::<Vec<_>>();
+            inputs.extend(instruction_outputs.into_iter().filter(|_| random.below(3) == 0));
+            let filtered = program.clone().into_filtered(&inputs, &outputs, &keep_alive);
+
+            // Declaring the constants in the opposite order changes neither which inputs and instructions the filter
+            // keeps nor the reason for which it rejects the selection. Sealing reports the first constant that
+            // defines an identity again, which follows the order of the constants, so its message is not compared.
+            let [ordered, reversed] = [false, true].map(|reversed| {
+                let (copy, copy_atoms) = with_constants_first(&program, reversed);
+                let copy_atoms =
+                    |atoms: &[AtomId]| atoms.iter().map(|atom| copy_atoms[atom.index()]).collect::<Vec<_>>();
+                copy.into_filtered(&copy_atoms(&inputs), &copy_atoms(&outputs), &copy_atoms(&keep_alive))
+                    .map(|(filtered, live)| (live, filtered.instructions().len()))
+                    .map_err(|error| match error {
+                        ProgramError::MalformedProgram(message) => message,
+                        _ => String::new(),
+                    })
+            });
+            assert_eq!(reversed, ordered, "case {case}:\n{program}");
+            assert_eq!(
+                ordered.as_ref().map(|(live, _)| live).ok(),
+                filtered.as_ref().map(|(_, live)| live).ok(),
+                "case {case}:\n{program}",
+            );
+
+            match filtered {
+                Ok((filtered, _)) => {
+                    assert_eq!(replay_capture_program(&filtered), Ok(()), "case {case}:\n{program}");
+                }
+                Err(error) => {
+                    let message = match &error {
+                        ProgramError::MalformedProgram(message) => message.as_str(),
+                        ProgramError::Type(TypeError::Invalid { message }) => message.as_str(),
+                        _ => "",
+                    };
+                    assert!(
+                        message.ends_with("is produced by an instruction that the filtered program retains")
+                            || message.ends_with("is not a selected input and has no producer")
+                            || message.ends_with("nor a selected input of this program establishes")
+                            || message.ends_with("more than once in this region"),
+                        "case {case}: {error:?}\n{program}",
+                    );
+
+                    // The filter chooses among the selected inputs of the program on its own, so keeping all of
+                    // them alive cannot succeed instead.
+                    let mut keep_alive = keep_alive.clone();
+                    keep_alive.extend(inputs.iter().copied().filter(|input| program.input_ids().contains(input)));
+                    assert!(
+                        program.clone().into_filtered(&inputs, &outputs, &keep_alive).is_err(),
+                        "case {case}: {error:?}\n{program}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -6070,7 +7343,7 @@ mod tests {
             assert_eq!(liveness.used_region_inputs(0, &[true]), Err(expected));
         }
 
-        // Querying a valid static region must still validate the inferred boundary of a nonqueried sibling.
+        // Querying a valid static region must still validate the inferred boundary of a non-queried sibling.
         let mut builder = ProgramBuilder::<Array, TestRegionOperation>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
         let single =

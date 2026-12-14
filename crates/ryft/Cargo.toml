@@ -34,15 +34,14 @@ ryft-core.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
-ryft-xla = { workspace = true, optional = true }
 
 [features]
 default = ["xla"]
-xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla"]
-cuda-12 = ["xla", "ryft-xla/cuda-12"]
-cuda-13 = ["xla", "ryft-xla/cuda-13"]
-rocm-10 = ["xla", "ryft-xla/rocm-10"]
-tpu = ["xla", "ryft-xla/tpu"]
-neuron = ["xla", "ryft-xla/neuron"]
-metal = ["xla", "ryft-xla/metal"]
-mps = ["xla", "ryft-xla/mps"]
+xla = ["ryft-mlir", "ryft-pjrt"]
+cuda-12 = ["xla"]
+cuda-13 = ["xla"]
+rocm-10 = ["xla"]
+tpu = ["xla"]
+neuron = ["xla"]
+metal = ["xla"]
+mps = ["xla"]

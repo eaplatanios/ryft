@@ -82,6 +82,7 @@
 //! [`InterpretationDriver`]. A new replay meaning normally requires no second interpreter: define a [`Context`]
 //! whose [`Context::bind`] implements that meaning and call [`Program::interpret_in_context`].
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Debug;
 
@@ -426,7 +427,8 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     ///   - `inputs`: Flat input values aligned with [`Self::input_ids`].
     ///   - `lift_fn`: Closure that lifts an [`Atom::Constant`]'s carried `V` into the runtime leaf type `Value`. This
     ///     closure receives the constant's [`AtomId`] for callers that surface diagnostics or maintain parallel atom
-    ///     tables and is invoked at most once per live constant atom, in atom-index order.
+    ///     tables and is invoked at most once per live constant atom, in atom-index order. A constant is live when an
+    ///     instruction or output reads it, or when the type of a live constant depends on it.
     ///   - `interpret_fn`: Closure that interprets one [`Instruction`]'s [`Operation`] to its already-lifted inputs and
     ///     returns the instruction's outputs. The full [`Instruction`] is provided so that the closure can inspect the
     ///     operation's expected output [`Atom`] IDs when needed (e.g., to look up output [`Type`]s).
@@ -462,9 +464,29 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionRef<'_, V, O> {
         context: &C,
         inputs: Vec<C::Value>,
     ) -> Result<Vec<C::Value>, ProgramError> {
+        self.interpret_in_context_refining_with_declared_input_types(context, inputs, &[])
+    }
+
+    /// Interprets this borrowed [`Region`](crate::Region) as [`Self::interpret_in_context`] does, using the declared
+    /// type for input refinement at each position whose flag in `use_declared_input_types` is set. Missing flags are
+    /// treated as unset. A pullback sets the flag for a compatible seed whose placement differs from its declared
+    /// type so that the transposed instructions receive the seed on its actual devices.
+    pub(crate) fn interpret_in_context_refining_with_declared_input_types<
+        C: Context<Type = V::Type, Constant = V, Operation = O>,
+    >(
+        self,
+        context: &C,
+        inputs: Vec<C::Value>,
+        use_declared_input_types: &[bool],
+    ) -> Result<Vec<C::Value>, ProgramError> {
         // Eager and symbolic replay share one traversal. Eager values establish their relationships at the boundary,
         // while symbolic replay binds the family's guard to preserve relationships that still need runtime checks.
-        let mut interpretation = RegionInterpreter::new(context.clone(), self, inputs)?;
+        let mut interpretation = RegionInterpreter::new_refining_with_declared_input_types(
+            context.clone(),
+            self,
+            inputs,
+            use_declared_input_types,
+        )?;
         while !interpretation.is_complete() {
             interpretation = interpretation.step()?;
         }
@@ -976,10 +998,23 @@ impl<'r, C: Context> RegionInterpreter<'r, C> {
     /// [`ProgramError::UnboundAtomId`] when a region input identifier lies outside its atom table, and a
     /// [`ProgramError::Type`] error when the input types do not satisfy the declared input signature.
     /// Failures of type identity renaming and of lifting constants through `context` are propagated.
+    #[inline]
     pub fn new(
         context: C,
         region: RegionRef<'r, C::Constant, C::Operation>,
+        inputs: Vec<C::Value>,
+    ) -> Result<Self, ProgramError> {
+        Self::new_refining_with_declared_input_types(context, region, inputs, &[])
+    }
+
+    /// Creates a new [`RegionInterpreter`] as [`Self::new`] does, using the declared type for input refinement at each
+    /// position whose flag in `use_declared_input_types` is set. Missing flags are treated as unset. The caller
+    /// validates flagged values against its own boundary contract. Replay binds the original values.
+    fn new_refining_with_declared_input_types(
+        context: C,
+        region: RegionRef<'r, C::Constant, C::Operation>,
         mut inputs: Vec<C::Value>,
+        use_declared_input_types: &[bool],
     ) -> Result<Self, ProgramError> {
         // Both direct region calls and structured Program calls arrive here with flat values.
         // Check their count before validating types or binding instructions.
@@ -994,20 +1029,39 @@ impl<'r, C: Context> RegionInterpreter<'r, C> {
             }
         }
 
+        // A flag selects the declared type for input refinement. An unflagged input also uses its declared type if
+        // its actual type fails refinement and it can relocate (refer to `Value::is_relocatable_to`). Every other
+        // input contributes its actual type. The region's operations receive the values from wherever they live.
+        let input_types = input_ids
+            .iter()
+            .zip(&inputs)
+            .enumerate()
+            .map(|(index, (id, input))| {
+                let declared = region.atoms()[id.index()].r#type();
+                let use_declared_type = use_declared_input_types.get(index) == Some(&true);
+                if use_declared_type
+                    || (!declared.is_refined_by(input.r#type().as_ref()) && input.is_relocatable_to(declared.as_ref()))
+                {
+                    declared.into_owned()
+                } else {
+                    input.r#type().into_owned()
+                }
+            })
+            .collect::<Vec<_>>();
+
         // Equal boundary types carry no additional refinement facts, so avoid constructing a refinement environment
         // in the common staging/replay case. More precise actual types (e.g., a static extent supplied for a dynamic
         // dimension) must be checked as one complete signature so repeated identities agree across inputs.
-        let refinements = if input_ids.len() == inputs.len()
-            && input_ids
-                .iter()
-                .zip(&inputs)
-                .all(|(id, actual)| region.atoms()[id.index()].r#type().as_ref() == actual.r#type().as_ref())
+        let refinements = if input_ids
+            .iter()
+            .zip(&input_types)
+            .all(|(id, actual)| region.atoms()[id.index()].r#type().as_ref() == actual)
         {
             <C::Type as Type>::Refinements::default()
         } else {
             <C::Type as Type>::Refinements::new(
                 input_ids.iter().map(|id| region.atoms()[id.index()].r#type()),
-                inputs.iter().map(Typed::r#type),
+                input_types.iter(),
             )
             .map_err(|error| Self::contextualize_refinement_error(region, error, input_ids, &inputs, "input"))?
         };
@@ -1027,7 +1081,6 @@ impl<'r, C: Context> RegionInterpreter<'r, C> {
         // renaming applies to declared output types during validation; it does not equate unrelated dimensions
         // with equal names.
         let region_mappings = RegionReplayMappings::new();
-        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
 
         // A symbolic entry must be checked before strict structural renaming, and its prepared values must enter the
         // body. Reference handles retain their types; ordinary operands can adopt the checked representation. Exact
@@ -1220,8 +1273,24 @@ impl<'r, C: Context> RegionInterpreter<'r, C> {
                 .iter()
                 .map(|identity| renaming.rename(identity))
                 .collect::<Vec<_>>();
+
+            // A value that is free to be placed elsewhere satisfies the declared type when it may be placed as that
+            // type states (refer to `Value::is_relocatable_to`), as it does at the input boundary in `Self::new`.
+            let actual = outputs
+                .iter()
+                .zip(declared.iter().map(Some).chain(std::iter::repeat(None)))
+                .map(|(output, declared)| match declared {
+                    Some(declared)
+                        if !declared.is_refined_by(output.r#type().as_ref()) && output.is_relocatable_to(declared) =>
+                    {
+                        Cow::Borrowed(declared)
+                    }
+                    _ => output.r#type(),
+                })
+                .collect::<Vec<_>>();
+
             refinements
-                .validate_refinement(declared.iter(), outputs.iter().map(Typed::r#type), &closed_identities)
+                .validate_refinement(declared.iter(), actual, &closed_identities)
                 .map_err(|error| Self::contextualize_refinement_error(region, error, output_ids, &outputs, "output"))?;
         }
         Ok(outputs)
@@ -1345,10 +1414,19 @@ impl<'r, V: Value, O: Operation<Type = V::Type>, RuntimeValue: Clone> RegionInte
             *slot = Some(input);
         }
 
-        // Materialize literal constants that are live. Dead constants can remain unset because no instruction
-        // or region output will read them.
+        // Materialize literal constants that are live, in atom order. Dead constants can remain unset because no
+        // instruction or region output will read them. A constant that nothing reads is live too when the type of a
+        // live constant depends on it (e.g., a captured dimension that is the extent of a captured array), so that
+        // a replay that stages what it lifts also stages the definition that this type needs.
+        let dependencies = region.constant_type_dependencies();
+        let mut live_for_types = Vec::new();
+        if !dependencies.is_empty() {
+            live_for_types = remaining_uses.iter().map(|remaining_uses| *remaining_uses > 0).collect();
+            dependencies.mark_live(live_for_types.as_mut_slice(), |_, providers| Some(providers[0]));
+        }
+
         for (atom_index, atom) in atoms.iter().enumerate() {
-            if remaining_uses[atom_index] == 0 {
+            if remaining_uses[atom_index] == 0 && !live_for_types.get(atom_index).is_some_and(|live| *live) {
                 continue;
             }
             if let Atom::Constant(value) = atom {
@@ -1770,6 +1848,33 @@ mod tests {
                 ("neg", Provenance::scope(ProvenanceScope::new("outer"), Provenance::unknown())),
             ],
         );
+    }
+
+    #[test]
+    fn test_program_interpret_lifts_constants_that_constant_types_depend_on() {
+        // Nothing reads the constant that defines the identity, and the type of the constant that is returned
+        // refers to it. The third constant is not needed at all.
+        let identity = StructuralIdentity::new("identity");
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        let definition = builder.add_constant(StructuralType::definition(identity.clone()));
+        builder.add_constant(StructuralType::definition(StructuralIdentity::new("unrelated")));
+        let reference = builder.add_constant(StructuralType::reference(identity));
+        let program = builder
+            .build::<Vec<StructuralType>, Vec<StructuralType>>(vec![reference], Vec::new(), vec![Placeholder])
+            .unwrap();
+        let mut lifted_constants = Vec::new();
+        assert_eq!(
+            program.interpret_with(
+                Vec::new(),
+                |atom_id, _| {
+                    lifted_constants.push(atom_id);
+                    Ok::<_, ProgramError>(atom_id)
+                },
+                |_, _| Ok(Vec::new()),
+            ),
+            Ok(vec![reference]),
+        );
+        assert_eq!(lifted_constants, vec![definition, reference]);
     }
 
     #[test]

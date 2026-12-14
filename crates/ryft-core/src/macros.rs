@@ -53,6 +53,8 @@ macro_rules! check_count {
 ///   - `@boolean_or_numeric`: Accepts [`DataType::Boolean`](crate::DataType::Boolean) together with every type that
 ///     `@numeric` accepts.
 ///   - `@integer`: Accepts signed and unsigned sub-byte and primitive integer [`DataType`](crate::DataType)s.
+///   - `@boolean_or_integer`: Accepts [`DataType::Boolean`](crate::DataType::Boolean) together with every type that
+///     `@integer` accepts.
 ///   - `@float`: Accepts floating-point and complex [`DataType`](crate::DataType)s.
 ///   - `@real`: Excludes complex [`DataType`](crate::DataType)s and is intended to refine `@numeric` or `@float`.
 ///   - `@no_unreduced`: Rejects [`ArrayType`](crate::ArrayType)s carrying any unreduced mesh axes.
@@ -211,6 +213,14 @@ macro_rules! check_types {
     // This internal helper selects the integer subset independently, so it composes with every other predicate.
     (@matches_data_type $input_type:ident; @integer $($selectors:tt)*) => {
         $input_type.is_integer() && $crate::check_types!(@matches_data_type $input_type; $($selectors)*)
+    };
+
+    // This internal helper accepts Booleans together with the integer subset, which is the element domain of the
+    // operations that are logical on Booleans and bitwise on integers. It recurses so that later selectors can
+    // refine that universe.
+    (@matches_data_type $input_type:ident; @boolean_or_integer $($selectors:tt)*) => {
+        ($input_type.is_boolean() || $input_type.is_integer())
+            && $crate::check_types!(@matches_data_type $input_type; $($selectors)*)
     };
 
     // This internal helper accepts real floating-point and complex types as one float-capable universe. Keeping this
@@ -778,13 +788,16 @@ macro_rules! define_arithmetic_dimension_capability {
 ///     with `new` (default accuracy), `with_accuracy`, and `accuracy` functions. The default accuracy renders as the
 ///     bare operation name, while every other accuracy renders as a bracketed `accuracy` field
 ///     (e.g., `sin [accuracy=highest]`).
+///   - `@rounding_method`: Optional flag after `@unary` that gives the operation a
+///     [`RoundingMethod`](crate::RoundingMethod) field, with `with_rounding_method` and `rounding_method` functions.
+///     Only non-default methods render a field.
 ///   - `$(#[$documentation])*`: Documentation attributes attached to the generated operation struct.
 ///   - `$operation`: Identifier of the generated type-parameterized operation marker (e.g., `SinOperation`).
 ///   - `$name`: Identifier of an existing operation-name constant (e.g., `SIN_OPERATION_NAME`).
 ///   - `$capability`: Identifier of the value-level capability trait bound by the generated
 ///     [`InterpretableOperation`](crate::InterpretableOperation) implementation (e.g., `Sin`).
-///   - `$method`: Identifier of the capability trait method used for interpretation (e.g., `sin`). With `@accuracy`,
-///     it names the capability function that receives the operation's accuracy (e.g., `sin_with_accuracy`).
+///   - `$method`: Identifier of the capability trait method used for interpretation (e.g., `sin`). With
+///     `@accuracy` or `@rounding_method`, it names the function that receives the attribute (e.g., `sin_with_accuracy`).
 ///   - `infer_data_types`: Optional callable expression with signature `Fn(&[DataType]) -> Result<Vec<DataType>,
 ///     TypeError>`. It receives the operation's validated input data types and returns its single output data type.
 ///     Both closures and function paths are accepted. When omitted, unary operations preserve their input data type
@@ -801,8 +814,7 @@ macro_rules! define_arithmetic_dimension_capability {
 #[macro_export]
 macro_rules! define_elementwise_operation {
     // This public branch defines a unary elementwise operation and its shared interpretation and inference machinery.
-    // The optional `@accuracy` flag gives the operation a result `Accuracy` field, in which case `$method` names the
-    // capability function that receives that accuracy.
+    // With an attribute, `$method` names the capability function that receives it.
     (
         @unary $(@$flag:ident)?
         $(#[$documentation:meta])*
@@ -1031,44 +1043,51 @@ macro_rules! define_elementwise_operation {
         $crate::define_elementwise_operation!(@marker [$($documentation)*] $operation, $name);
     };
 
-    // This internal branch defines a type-indexed unary operation that carries a result accuracy. The default accuracy
-    // renders as the bare operation name, so existing programs keep their renderings, while every other accuracy is
-    // rendered as a bracketed field because program renderings also key compilation caches.
+    // Select the type, default variant, and builder for each unary attribute.
     (@unary_marker [accuracy] [$($documentation:tt)*] $operation:ident, $name:ident) => {
+        $crate::define_elementwise_operation!(@attribute_marker [$($documentation)*] $operation, $name,
+            accuracy: Accuracy::Default, with_accuracy);
+    };
+
+    (@unary_marker [rounding_method] [$($documentation:tt)*] $operation:ident, $name:ident) => {
+        $crate::define_elementwise_operation!(@attribute_marker [$($documentation)*] $operation, $name,
+            rounding_method: RoundingMethod::ToNearestEven, with_rounding_method);
+    };
+
+    // The default attribute keeps its bare rendering. A non-default attribute must appear in the program text
+    // because program renderings also key compilation caches.
+    (@attribute_marker [$($documentation:tt)*] $operation:ident, $name:ident,
+        $attribute:ident: $attribute_type:ident::$default:ident, $with_attribute:ident) => {
         $($documentation)*
-        #[derive(Clone, PartialEq, Eq, Hash)]
+        #[derive(Clone, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize)]
+        #[serde(transparent, bound = "")]
         pub struct $operation<__T: $crate::Type> {
-            /// [`Accuracy`](crate::Accuracy) requested from the backend implementation of this operation.
-            accuracy: $crate::Accuracy,
+            #[doc = ::std::concat!("The [`", ::std::stringify!($attribute_type), "`] selected for this operation.")]
+            $attribute: $crate::operations::$attribute_type,
 
             /// [`PhantomData`](::std::marker::PhantomData) marker tying this operation to its type universe.
+            #[serde(skip)]
             marker: ::std::marker::PhantomData<fn() -> __T>,
         }
 
         impl<__T: $crate::Type> $operation<__T> {
-            #[doc = ::std::concat!(
-                "Creates a new [`", ::std::stringify!($operation), "`] with the default ",
-                "[`Accuracy`](crate::Accuracy).",
-            )]
+            #[doc = ::std::concat!("Creates a new [`", ::std::stringify!($operation), "`] with the default [`",
+                ::std::stringify!($attribute_type), "`].")]
             pub const fn new() -> Self {
-                Self { accuracy: $crate::operations::Accuracy::Default, marker: ::std::marker::PhantomData }
+                Self { $attribute: $crate::operations::$attribute_type::$default, marker: ::std::marker::PhantomData }
             }
 
-            #[doc = ::std::concat!(
-                "Returns this [`", ::std::stringify!($operation), "`] with the provided result ",
-                "[`Accuracy`](crate::Accuracy).",
-            )]
-            pub const fn with_accuracy(self, accuracy: $crate::operations::Accuracy) -> Self {
-                Self { accuracy, marker: ::std::marker::PhantomData }
+            #[doc = ::std::concat!("Returns this [`", ::std::stringify!($operation), "`] with the provided [`",
+                ::std::stringify!($attribute_type), "`].")]
+            pub const fn $with_attribute(self, $attribute: $crate::operations::$attribute_type) -> Self {
+                Self { $attribute, marker: ::std::marker::PhantomData }
             }
 
-            #[doc = ::std::concat!(
-                "Returns the result [`Accuracy`](crate::Accuracy) of this [`",
-                ::std::stringify!($operation), "`].",
-            )]
+            #[doc = ::std::concat!("Returns the [`", ::std::stringify!($attribute_type), "`] of this [`",
+                ::std::stringify!($operation), "`].")]
             #[inline]
-            pub fn accuracy(&self) -> $crate::operations::Accuracy {
-                self.accuracy
+            pub fn $attribute(&self) -> $crate::operations::$attribute_type {
+                self.$attribute
             }
         }
 
@@ -1081,10 +1100,11 @@ macro_rules! define_elementwise_operation {
 
         impl<__T: $crate::Type> ::std::fmt::Debug for $operation<__T> {
             fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                if self.accuracy == $crate::operations::Accuracy::Default {
+                if self.$attribute == $crate::operations::$attribute_type::$default {
                     formatter.write_str(::std::stringify!($operation))
                 } else {
-                    formatter.debug_struct(::std::stringify!($operation)).field("accuracy", &self.accuracy).finish()
+                    formatter.debug_struct(::std::stringify!($operation))
+                        .field(::std::stringify!($attribute), &self.$attribute).finish()
                 }
             }
         }
@@ -1092,37 +1112,34 @@ macro_rules! define_elementwise_operation {
         impl<__T: $crate::Type> ::std::fmt::Display for $operation<__T> {
             fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 formatter.write_str($name)?;
-                if self.accuracy != $crate::operations::Accuracy::Default {
-                    ::std::write!(formatter, " [accuracy={}]", self.accuracy)?;
+                if self.$attribute != $crate::operations::$attribute_type::$default {
+                    ::std::write!(formatter, " [{}={}]", ::std::stringify!($attribute), self.$attribute)?;
                 }
                 Ok(())
             }
         }
     };
 
-    // This internal branch keeps the default rendering for a unary operation without an accuracy attribute.
+    // A stateless unary operation uses the default rendering and a receiver-only capability.
     (@unary_render [] $name:ident) => {};
 
-    // This internal branch renders a non-default accuracy as the only bracketed field of a unary operation.
-    (@unary_render [accuracy] $name:ident) => {
-        fn render(&self, formatter: &mut ::std::fmt::Formatter<'_>, indentation: usize) -> ::std::fmt::Result {
-            let operation = $crate::programs::operations::OperationFormatter::new(formatter, indentation, $name)?;
-            if self.accuracy == $crate::operations::Accuracy::Default {
-                return Ok(());
-            }
-            operation.bracketed(|operation| operation.field("accuracy", self.accuracy))
-        }
-    };
-
-    // This internal branch interprets a unary operation without an accuracy attribute through its capability.
     (@unary_interpret [] $operation:ident, $input:expr, $method:ident) => {
         $input.$method()
     };
 
-    // This internal branch interprets a unary operation with an accuracy attribute, forwarding that accuracy to the
-    // capability so that backend domains with several implementations honor it.
-    (@unary_interpret [accuracy] $operation:ident, $input:expr, $method:ident) => {
-        $input.$method($operation.accuracy())
+    // Forward the attribute to the capability and render its non-default value as a bracketed field.
+    (@unary_render [$attribute:ident] $name:ident) => {
+        fn render(&self, formatter: &mut ::std::fmt::Formatter<'_>, indentation: usize) -> ::std::fmt::Result {
+            let operation = $crate::programs::operations::OperationFormatter::new(formatter, indentation, $name)?;
+            if self.$attribute == ::std::default::Default::default() {
+                return Ok(());
+            }
+            operation.bracketed(|operation| operation.field(::std::stringify!($attribute), self.$attribute))
+        }
+    };
+
+    (@unary_interpret [$attribute:ident] $operation:ident, $input:expr, $method:ident) => {
+        $input.$method($operation.$attribute())
     };
 
     // This internal branch defines the zero-sized, type-indexed marker shared by both public operation arities.
@@ -1986,8 +2003,8 @@ macro_rules! impl_differentiable_operation {
         $crate::impl_non_transposable_operation!($operation);
     };
 
-    // This internal helper begins collecting an explicitly bounded transposition rule while retaining the complete
-    // normalized JVP. The transposition body supplies the unambiguous end marker for its predicates.
+    // This internal helper emits the complete JVP before collecting the transposition predicates.
+    // The transposition body supplies the unambiguous end marker for its predicates.
     (
         @jvp_ready [$($generic:ident),*] [$context:ident] [$operation:ty] [$($jvp_bounds:tt)*]
         { |$self:ident, $jvp_context:ident, $jvp_driver:ident, $inputs:ident| $jvp_body:block }
@@ -1996,10 +2013,17 @@ macro_rules! impl_differentiable_operation {
         $($tail:tt)*
     ) => {
         $crate::impl_differentiable_operation! {
+            @impl_jvp
+            impl<$context $(, $generic)*> $operation
+            where { $($jvp_bounds)* }
+            |$self, $jvp_context, $jvp_driver, $inputs| {
+                $jvp_body
+            }
+        }
+
+        $crate::impl_differentiable_operation! {
             @collect_transpose_where
-            [$($generic),*] [$context] [$operation] [$($jvp_bounds)*]
-            [$self] [$jvp_context] [$jvp_driver] [$inputs] [$jvp_body]
-            [$value] [$operations] [] $($tail)*
+            [$($generic),*] [$operation] [$value] [$operations] [] $($tail)*
         }
     };
 
@@ -2042,12 +2066,10 @@ macro_rules! impl_differentiable_operation {
         }
     };
 
-    // This internal helper ends transposition bound collection and emits the retained JVP and transposition rules.
+    // This internal helper ends transposition bound collection and emits the transposition rule.
     (
         @collect_transpose_where
-        [$($generic:ident),*] [$context:ident] [$operation:ty] [$($jvp_bounds:tt)*]
-        [$self:ident] [$jvp_context:ident] [$jvp_driver:ident] [$inputs:ident] [$jvp_body:block]
-        [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
+        [$($generic:ident),*] [$operation:ty] [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
         {
             |
                 $transpose_self:ident,
@@ -2058,15 +2080,6 @@ macro_rules! impl_differentiable_operation {
                 $accumulators:ident
             | $transpose_body:block } $(,)?
     ) => {
-        $crate::impl_differentiable_operation! {
-            @impl_jvp
-            impl<$context $(, $generic)*> $operation
-            where { $($jvp_bounds)* }
-            |$self, $jvp_context, $jvp_driver, $inputs| {
-                $jvp_body
-            }
-        }
-
         $crate::impl_differentiable_operation! {
             @impl_transpose
             impl<$value, $operations $(, $generic)*> $operation
@@ -2087,16 +2100,12 @@ macro_rules! impl_differentiable_operation {
     // the four-token arm below advance without ever consuming the body as a predicate token.
     (
         @collect_transpose_where
-        [$($generic:ident),*] [$context:ident] [$operation:ty] [$($jvp_bounds:tt)*]
-        [$self:ident] [$jvp_context:ident] [$jvp_driver:ident] [$inputs:ident] [$jvp_body:block]
-        [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
+        [$($generic:ident),*] [$operation:ty] [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
         $first:tt { $($body:tt)* } $($tail:tt)*
     ) => {
         $crate::impl_differentiable_operation! {
             @collect_transpose_where
-            [$($generic),*] [$context] [$operation] [$($jvp_bounds)*]
-            [$self] [$jvp_context] [$jvp_driver] [$inputs] [$jvp_body]
-            [$value] [$operations] [$($transpose_bounds)* $first] { $($body)* } $($tail)*
+            [$($generic),*] [$operation] [$value] [$operations] [$($transpose_bounds)* $first] { $($body)* } $($tail)*
         }
     };
 
@@ -2105,16 +2114,12 @@ macro_rules! impl_differentiable_operation {
     // the four-token arm below advance without ever consuming the body as a predicate token.
     (
         @collect_transpose_where
-        [$($generic:ident),*] [$context:ident] [$operation:ty] [$($jvp_bounds:tt)*]
-        [$self:ident] [$jvp_context:ident] [$jvp_driver:ident] [$inputs:ident] [$jvp_body:block]
-        [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
+        [$($generic:ident),*] [$operation:ty] [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
         $first:tt $second:tt { $($body:tt)* } $($tail:tt)*
     ) => {
         $crate::impl_differentiable_operation! {
             @collect_transpose_where
-            [$($generic),*] [$context] [$operation] [$($jvp_bounds)*]
-            [$self] [$jvp_context] [$jvp_driver] [$inputs] [$jvp_body]
-            [$value] [$operations] [$($transpose_bounds)* $first $second] { $($body)* } $($tail)*
+            [$($generic),*] [$operation] [$value] [$operations] [$($transpose_bounds)* $first $second] { $($body)* } $($tail)*
         }
     };
 
@@ -2123,16 +2128,12 @@ macro_rules! impl_differentiable_operation {
     // the four-token arm below advance without ever consuming the body as a predicate token.
     (
         @collect_transpose_where
-        [$($generic:ident),*] [$context:ident] [$operation:ty] [$($jvp_bounds:tt)*]
-        [$self:ident] [$jvp_context:ident] [$jvp_driver:ident] [$inputs:ident] [$jvp_body:block]
-        [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
+        [$($generic:ident),*] [$operation:ty] [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
         $first:tt $second:tt $third:tt { $($body:tt)* } $($tail:tt)*
     ) => {
         $crate::impl_differentiable_operation! {
             @collect_transpose_where
-            [$($generic),*] [$context] [$operation] [$($jvp_bounds)*]
-            [$self] [$jvp_context] [$jvp_driver] [$inputs] [$jvp_body]
-            [$value] [$operations] [$($transpose_bounds)* $first $second $third] { $($body)* } $($tail)*
+            [$($generic),*] [$operation] [$value] [$operations] [$($transpose_bounds)* $first $second $third] { $($body)* } $($tail)*
         }
     };
 
@@ -2141,16 +2142,12 @@ macro_rules! impl_differentiable_operation {
     // and the look-ahead arms above guarantee that the rule body is never consumed as a predicate token.
     (
         @collect_transpose_where
-        [$($generic:ident),*] [$context:ident] [$operation:ty] [$($jvp_bounds:tt)*]
-        [$self:ident] [$jvp_context:ident] [$jvp_driver:ident] [$inputs:ident] [$jvp_body:block]
-        [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
+        [$($generic:ident),*] [$operation:ty] [$value:ident] [$operations:ident] [$($transpose_bounds:tt)*]
         $first:tt $second:tt $third:tt $fourth:tt $($rest:tt)+
     ) => {
         $crate::impl_differentiable_operation! {
             @collect_transpose_where
-            [$($generic),*] [$context] [$operation] [$($jvp_bounds)*]
-            [$self] [$jvp_context] [$jvp_driver] [$inputs] [$jvp_body]
-            [$value] [$operations] [$($transpose_bounds)* $first $second $third $fourth] $($rest)*
+            [$($generic),*] [$operation] [$value] [$operations] [$($transpose_bounds)* $first $second $third $fourth] $($rest)*
         }
     };
 
@@ -2318,7 +2315,7 @@ macro_rules! impl_differentiable_operation {
 ///
 /// ```rust,ignore
 /// impl_differentiable_elementwise_operation!(@non_differentiable CompareOperation);
-/// impl_differentiable_elementwise_operation!(@constant SignOperation);
+/// impl_differentiable_elementwise_operation!(@non_differentiable FloorOperation);
 /// impl_differentiable_elementwise_operation!(@constant <T> ZeroLikeOperation<T>);
 /// impl_differentiable_elementwise_operation! {
 ///     @linear<T>
@@ -3826,7 +3823,7 @@ macro_rules! impl_nullary_batchable_operation {
                 context: &$crate::BatchingContext<__C, $policy>,
                 _driver: &__D,
                 inputs: &[<$policy as $crate::BatchingPolicy<__C>>::Batch],
-            ) -> Result<Vec<<$policy as $crate::BatchingPolicy<__C>>::Batch>, $crate::BatchingError> {
+            ) -> Result<Option<Vec<<$policy as $crate::BatchingPolicy<__C>>::Batch>>, $crate::BatchingError> {
                 for (index, input) in inputs.iter().enumerate() {
                     let axis = <$policy as $crate::BatchingPolicy<__C>>::batch_axis(input);
                     if !axis.is_replicated() {
@@ -3844,12 +3841,13 @@ macro_rules! impl_nullary_batchable_operation {
                     .iter()
                     .map(|input| <$policy as $crate::BatchingPolicy<__C>>::value(input).clone())
                     .collect::<Vec<_>>();
-                Ok(context
+                let outputs = context
                     .parent()
                     .bind(self.clone(), Vec::new(), inputs.as_slice())?
                     .into_iter()
                     .map(<$policy as $crate::BatchingPolicy<__C>>::replicated)
-                    .collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                Ok(Some(outputs))
             }
         }
     };

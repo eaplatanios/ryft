@@ -9,9 +9,6 @@ use crate::partial::values::{PartialEvaluationInput, PartialEvaluationOutput, Pa
 use crate::programs::{Operation, Program, ProgramError, RegionRef, Type, Typed, Value};
 use crate::tracing::TracingContext;
 
-#[cfg(doc)]
-use crate::programs::ProgramBuilder;
-
 /// Result of partially evaluating a [`Program`] against a known-side [`Context`]. The residual program operates in
 /// the *staged constant* space `C::Constant`, while the feeders that connect it to the known side flow as `C::Value`s.
 /// Under an eager known-side context the two coincide and every [`PartialEvaluationInput::Known`] carries a concrete
@@ -151,6 +148,8 @@ where
     /// program, so specialization does not read or mutate live reference state. With a staging context, folding records
     /// work in the parent program instead of executing it, so reference placement adds no restriction. Disabling effect
     /// folding retains all effectful operations in the residual program in either case; pure known work can still fold.
+    /// The residual program can be executed many times, so disabling copy folding retains operations whose results must
+    /// have storage of their own for every execution (e.g., a placement that forces a copy).
     ///
     /// # Parameters
     ///
@@ -159,6 +158,9 @@ where
     ///   - `allow_effect_folding`: Specifies whether effects may fold into the parent when input knownness, reference
     ///     placement, and execution order constraints permit it. When `false`, every effectful operation remains
     ///     residual.
+    ///   - `allow_copy_folding`: Specifies whether operations whose results must have storage of their own for every
+    ///     execution may fold. Specialization passes `false`, and nested partial evaluations pass the setting of their
+    ///     enclosing context. Refer to [`PartialEvaluationContext::with_allow_copy_folding`] for more information.
     ///
     /// # Errors
     ///
@@ -168,13 +170,15 @@ where
         context: &C,
         inputs: &[PartialValue<C::Value>],
         allow_effect_folding: bool,
+        allow_copy_folding: bool,
     ) -> Result<PartialEvaluation<C>, ProgramError>
     where
         O: PartiallyEvaluatableOperation<C> + PartiallyEvaluatableOperation<TracingContext<V, O>>,
     {
         let context = PartialEvaluationContext::new(context.clone())
             .with_reference_placement(ReferencePlacement::Stage)
-            .with_allow_effect_folding(allow_effect_folding);
+            .with_allow_effect_folding(allow_effect_folding)
+            .with_allow_copy_folding(allow_copy_folding);
         let seed = context.prepare_root_inputs(self, inputs)?;
         let outputs = context.inline_region(self, seed, &HashSet::new(), None, None)?;
         context.into_evaluation(outputs)
@@ -193,20 +197,20 @@ where
     /// trace.
     ///
     /// Partial evaluation classifies each [`Atom`](crate::Atom) as *known* (i.e., computable _now_ from the provided
-    /// values) or *unknown* (i.e., dependent on a runtime input), folds the known subcomputation away, and carves the
+    /// values) or _unknown_ (i.e., dependent on a runtime input), folds the known subcomputation away, and carves the
     /// remaining unknown subcomputation into a residual [`Program`] that consumes the unknown inputs plus the known
     /// values it needs. During partial evaluation, each instruction is first offered to its own
     /// [`PartiallyEvaluatableOperation::partially_evaluate`] implementation, which may override the default behavior.
     /// For example, a `condition` with a concretizable known predicate calls
     /// [`partially_evaluate_region`](crate::PartialEvaluationDriver::partially_evaluate_region) to inline its selected
     /// branch through the branch's guarded entry in place of the operation, so that the condition disappears from the
-    /// residual program. Building the residual program with a [`ProgramBuilder`] (rather than projecting the original)
-    /// is what lets these rules emit *transformed* work; flat instructions with no override are emitted unchanged. The
-    /// walk is flat per program but can recurse through operation rules into inlined nested programs, such as a
-    /// selected `condition` branch; an instruction carrying a nested program that is *not* inlined is folded only when
-    /// all of its inputs are known and is otherwise emitted unchanged.
+    /// residual program. Building the residual program with a [`ProgramBuilder`](crate::ProgramBuilder) (rather than
+    /// projecting the original) is what lets these rules emit *transformed* work; flat instructions with no override
+    /// are emitted unchanged. The walk is flat per program but can recurse through operation rules into inlined nested
+    /// programs, such as a selected `condition` branch; an instruction carrying a nested program that is *not* inlined
+    /// is folded only when all of its inputs are known and is otherwise emitted unchanged.
     ///
-    /// Each known *variable* a residualized instruction consumes, whether a program input or a folded intermediate,
+    /// Each known _variable_ a residualized instruction consumes, whether a program input or a folded intermediate,
     /// becomes a residual input of the residual program. Literal constants are rebuilt inline as residual-program
     /// constants (their staged payload is recovered through [`Context::resolve`]), so they are never residual inputs.
     /// The resulting [`PartialEvaluation`] carries everything a caller needs to reassemble the original outputs once
@@ -222,7 +226,7 @@ where
     /// # Relationship to [`partially_evaluate_in_context`](Self::partially_evaluate_in_context)
     ///
     /// This function is the **eager** convenience form of partial evaluation: it evaluates known work under an
-    /// [`EagerContext`], holding concrete known values and *folding the known subcomputation away* (through
+    /// [`EagerContext`], holding concrete known values and _folding the known subcomputation away_ (through
     /// [`Context::bind`]) while applying per-operation rewrite rules, and yields a single residual [`Program`] with the
     /// folded output and residual-input *values*. Use it to **specialize or constant-fold** a program against inputs
     /// that are known. [`partially_evaluate_in_context`](Self::partially_evaluate_in_context) is the context-generic
@@ -268,7 +272,7 @@ where
     where
         O: PartiallyEvaluatableOperation<C> + PartiallyEvaluatableOperation<TracingContext<V, O>>,
     {
-        self.entry_region_ref().partially_evaluate_in_context(context, inputs, true)
+        self.entry_region_ref().partially_evaluate_in_context(context, inputs, true, false)
     }
 }
 
@@ -452,6 +456,7 @@ mod tests {
             .partially_evaluate_in_context(
                 &outer,
                 &[PartialValue::Known(first.clone()), PartialValue::Known(second)],
+                false,
                 false,
             )
             .unwrap();
@@ -1669,12 +1674,12 @@ mod tests {
                 retained_identities=[a, b],
             ] %0 %1 %2 %3
                 %6:f32[a] = reference_read %0
-                %7:f32[b] = reference_read %1
-                %8:f32[a] = zero [type=f32[a]] %4
-                %9:f32[a] = add %6 %8
+                %7:f32[a] = zero [type=f32[a]] %4
+                %8:f32[a] = add %6 %7
+                %9:f32[b] = reference_read %1
                 %10:f32[b] = zero [type=f32[b]] %5
-                %11:f32[b] = add %7 %10
-            in (%9, %11)"#},
+                %11:f32[b] = add %9 %10
+            in (%8, %11)"#},
         );
         let context = EagerContext::<TestValue, TestOperation>::new();
         let first = TestValue::Reference(ArrayReference::new(Array::vector(vec![1f32; 2]).unwrap()));
@@ -1972,9 +1977,8 @@ mod tests {
                 .iter()
                 .map(|instruction| (instruction.operation().name(), instruction.provenance().clone()))
                 .collect::<Vec<_>>(),
-            // The effectful `print` residualizes ahead of the pure chain, which is a placement property of partial
-            // evaluation; what matters here is that each residual instruction carries its own source provenance.
-            vec![("print", scoped("printed")), ("mul", scoped("scaled")), ("add", scoped("shifted"))],
+            // Each residual instruction carries its own source provenance, and the residual keeps program order.
+            vec![("mul", scoped("scaled")), ("add", scoped("shifted")), ("print", scoped("printed"))],
         );
     }
 

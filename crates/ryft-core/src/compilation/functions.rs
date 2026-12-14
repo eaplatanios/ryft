@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -8,12 +8,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::axes::{MeshContext, NamedAxes};
-use crate::captures::{CapturingContext, ClosedProgram, ImportingContext};
-use crate::compilation::domains::{CompilationDomain, DispatchInputs, StatefulCompilationDomain};
-use crate::compilation::operations::StagedCallOperation;
+use crate::captures::{CapturePlacementContext, CapturingContext, ClosedProgram, ImportingContext};
+use crate::compilation::domains::{CompilationDomain, DispatchInputs};
 use crate::contexts::{Context, Domain, StagingContext};
 use crate::macros::{check_builders, check_count};
-use crate::parameters::{Parameterized, ParameterizedFamily, Placeholder};
+use crate::operations::CallOperation;
+use crate::parameters::{ParameterPath, Parameterized, ParameterizedFamily, Placeholder};
 use crate::programs::{
     AttachedRegions, FlatProgram, ProgramError, ReferenceCompletion, Type, TypeError, TypeRefinements, Typed,
     TypedProgram, Value, validate_reference_boundary,
@@ -43,6 +43,14 @@ pub struct StagedProgram<C: CompilationDomain> {
 
     /// Memoized source program with runtime captures lifted into leading flat inputs.
     lifted_program: OnceLock<Arc<FlatProgram<C>>>,
+
+    /// Memoized operation that calls this program, before the result identities of any one call are instantiated.
+    /// Refer to [`CompilationDomain::call_operation`] for more information.
+    call_operation: OnceLock<CallOperation<C::Type>>,
+
+    /// Whether this program is a staged specialization of a [`CompiledFunctionDispatcher`].
+    /// Refer to [`CompilationDomain::call_operation`] for more information.
+    dispatched: bool,
 }
 
 impl<C: CompilationDomain> StagedProgram<C> {
@@ -92,9 +100,11 @@ impl<C: CompilationDomain> StagedProgram<C> {
     /// # Parameters
     ///
     ///   - `function`: Fallible closure to trace with symbolic captures and flat inputs.
-    ///   - `captures`: Runtime values to register in the source program's capture table.
+    ///   - `captures`: Runtime values to register in the source program's capture table, except those that
+    ///     [`CompilationDomain::capture_constant`] stages as constants instead.
     ///   - `input_types`: Flat abstract public input signature.
-    ///   - `options`: Options retained for lowering and compilation.
+    ///   - `options`: Options retained for lowering and compilation, whose capture placement (refer to
+    ///     [`CompilationDomain::capture_placement`]) replaces that of `scope`.
     ///   - `scope`: [`TracingScope`] to trace in.
     ///
     /// # Errors
@@ -122,12 +132,23 @@ impl<C: CompilationDomain> StagedProgram<C> {
         validate_reference_boundary(std::iter::empty(), captures.iter()).map_err(ProgramError::from)?;
 
         // A fresh context isolates this trace. Runtime captures stay in its side table, while the program stores typed
-        // references to their slots. The closure receives both those constant payloads and their tracers.
-        let context = DomainTracingContext::<C, C::Value>::new().with_scope(scope);
+        // references to their slots. The closure receives both those constant payloads and their tracers. The capture
+        // placement that the domain selects for `options` replaces that of `scope`, because the function receives its
+        // captures as it is compiled wherever it is staged.
+        let scope = scope.with_capture_placement(C::capture_placement(&options));
+
+        // Under `CapturePlacement::FollowCall`, every runtime value that enters the trace, an explicit capture and an
+        // import alike, takes the constant that `CompilationDomain::capture_constant` gives it, if any (refer to
+        // `CapturingContext::capture`).
+        let context = DomainTracingContext::<C, C::Value>::new()
+            .with_scope(scope)
+            .with_capture_constant(C::capture_constant);
         let capture_table = context.captures().clone();
         let builder = context.builder().clone();
-        let capture_constants =
-            captures.into_iter().map(|capture| context.capture(capture)).collect::<Result<Vec<_>, _>>()?;
+        let capture_constants = captures
+            .into_iter()
+            .map(|capture| context.capture(capture).map_err(C::Error::from))
+            .collect::<Result<Vec<_>, C::Error>>()?;
         let capture_tracers = capture_constants
             .iter()
             .cloned()
@@ -175,7 +196,15 @@ impl<C: CompilationDomain> StagedProgram<C> {
         // Validate every capture reference against its runtime slot and type, then prune unused captures and renumber
         // the surviving references together with their table entries to keep the closed program consistent.
         let source_program = ClosedProgram::new(program, captures)?.without_unused_captures()?;
-        Ok(Self { source_program, input_types, output_types, options, lifted_program: OnceLock::new() })
+        Ok(Self {
+            source_program,
+            input_types,
+            output_types,
+            options,
+            lifted_program: OnceLock::new(),
+            call_operation: OnceLock::new(),
+            dispatched: false,
+        })
     }
 
     /// Returns the flat source program and its runtime captures.
@@ -217,6 +246,74 @@ impl<C: CompilationDomain> StagedProgram<C> {
         }
         let program = Arc::new(self.source_program.to_program_with_lifted_captures()?);
         Ok(self.lifted_program.get_or_init(|| program).clone())
+    }
+
+    /// Calls this program in `context` with its flat public `inputs` and returns its flat outputs. The call imports
+    /// captures through [`ImportingContext`] and passes them ahead of `inputs`. An explicit context supports empty
+    /// `inputs`, including nullary and capture-only calls. The [`CompilationDomain::call_operation`] hook records
+    /// boundary information from this program and its options on the operation bound in `context`.
+    ///
+    /// # Errors
+    /// Returns an error if importing a capture, preparing the callee, or binding the call fails. A reference that
+    /// the callee allocates cannot escape as a call output.
+    pub fn call_in_context<V, CallerContext, Path>(
+        &self,
+        context: &CallerContext,
+        inputs: Vec<V>,
+    ) -> Result<Vec<V>, ProgramError>
+    where
+        C::Operation: From<CallOperation<C::Type>>,
+        V: Value<Type = C::Type>,
+        CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
+            + ImportingContext<C, Path>,
+    {
+        let mut flat_inputs = self
+            .source_program()
+            .captures()
+            .iter()
+            .cloned()
+            .map(|capture| context.import(capture))
+            .collect::<Result<Vec<_>, _>>()?;
+        let capture_count = flat_inputs.len();
+        flat_inputs.extend(inputs);
+        let callee = self.lifted_program()?;
+
+        // Reference discharge needs an allocation in the caller to receive each reference output. A callee can
+        // forward a reference received as an input or capture. Returning a reference it allocates itself is an error.
+        if self.output_types().iter().any(Type::is_reference) {
+            let analysis = callee.reference_analysis(capture_count)?;
+            for (index, root) in analysis.output_roots().iter().enumerate() {
+                if let Some(root) = root
+                    && analysis.external_source(*root).is_none()
+                {
+                    return Err(ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "output {index} of the called function is a reference that the function allocates itself, \
+                             which a nested call cannot return; allocate the reference in the caller and pass it to \
+                             the function instead",
+                        ),
+                    });
+                }
+            }
+        }
+
+        // The backend derives the call of this program once (refer to `CompilationDomain::call_operation`), and each
+        // call instantiates the result identities of its own call site, which a callee without identities lacks.
+        let operation = self
+            .call_operation
+            .get_or_init(|| {
+                let operation = CallOperation::new(capture_count);
+                C::call_operation(operation, &callee, self.options(), self.dispatched)
+            })
+            .clone();
+
+        let operation = if callee.entry_region_ref().type_identity_signature().identities().is_empty() {
+            operation
+        } else {
+            operation.with_callee_type_signature(&callee.input_types(), &callee.output_types())?
+        };
+
+        context.bind(C::Operation::from(operation), AttachedRegions::Callees(&[callee]), flat_inputs.as_slice())
     }
 }
 
@@ -398,7 +495,7 @@ where
     #[inline]
     pub fn call<V, Path>(&self, inputs: Input::To<V>) -> Result<Output::To<V>, ProgramError>
     where
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         V::Domain:
             Context<Type = C::Type, Constant = C::Constant, Operation = C::Operation> + ImportingContext<C, Path>,
@@ -427,7 +524,7 @@ where
         inputs: Input::To<V>,
     ) -> Result<Output::To<V>, ProgramError>
     where
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
             + ImportingContext<C, Path>,
@@ -436,66 +533,15 @@ where
         Output: Parameterized<C::Type, Family: ParameterizedFamily<V>>,
         Output::To<V>: Parameterized<V, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        let outputs = self.call_flat_in_context(context, inputs.into_parameters().collect())?;
+        let outputs = self.staged_program().call_in_context(context, inputs.into_parameters().collect())?;
         Output::To::<V>::from_parameters(self.state.output_structure.clone(), outputs).map_err(Into::into)
     }
 
-    /// Calls this function in the provided `context` with flat `inputs` and returns its flat outputs, binding one
-    /// staged-call operation exactly as [`Self::call_in_context`] does. Use it when the caller holds the flat leaves
-    /// of the input structure rather than the structured inputs. Explicit context selection supports empty `inputs`,
-    /// including nullary and capture-only calls.
-    pub fn call_flat_in_context<V, CallerContext, Path>(
-        &self,
-        context: &CallerContext,
-        inputs: Vec<V>,
-    ) -> Result<Vec<V>, ProgramError>
-    where
-        C::Operation: StagedCallOperation<C::Constant>,
-        V: Value<Type = C::Type>,
-        CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
-            + ImportingContext<C, Path>,
-    {
-        let mut flat_inputs = self
-            .state
-            .program
-            .source_program()
-            .captures()
-            .iter()
-            .cloned()
-            .map(|capture| context.import(capture))
-            .collect::<Result<Vec<_>, _>>()?;
-        let capture_count = flat_inputs.len();
-        flat_inputs.extend(inputs);
-        let callee = self.callee_program()?;
-        let operation =
-            C::Operation::staged_call_with_types(capture_count, &callee.input_types(), &callee.output_types())?;
-        context.bind(operation, AttachedRegions::Callees(&[callee]), flat_inputs.as_slice())
-    }
-
-    /// Returns the lifted program of this function (i.e., [`Self::lifted_program`]) for embedding as the callee of a
-    /// nested call. Reference discharge cannot publish a reference that a callee allocates itself, because the caller
-    /// has no allocation that could receive it, so this function rejects such outputs here with a diagnostic that
-    /// names the offending output. Outputs that forward a reference received as an input or capture remain allowed.
-    fn callee_program(&self) -> Result<Arc<FlatProgram<C>>, ProgramError> {
-        let callee = self.lifted_program()?;
-        if self.output_types().iter().any(Type::is_reference) {
-            let capture_count = self.source_program().captures().len();
-            let analysis = callee.reference_analysis(capture_count)?;
-            for (index, root) in analysis.output_roots().iter().enumerate() {
-                if let Some(root) = root
-                    && analysis.external_source(*root).is_none()
-                {
-                    return Err(ProgramError::UnsupportedOperation {
-                        message: format!(
-                            "output {index} of the called function is a reference that the function allocates itself, \
-                             which a nested call cannot return; allocate the reference in the caller and pass it to \
-                             the function instead",
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(callee)
+    /// Returns this function marked as a staged specialization of a [`CompiledFunctionDispatcher`], which its calls
+    /// pass to [`CompilationDomain::call_operation`]. The function must not have been cloned yet.
+    fn into_dispatched(mut self) -> Self {
+        Arc::get_mut(&mut self.state).unwrap().program.dispatched = true;
+        self
     }
 }
 
@@ -610,7 +656,7 @@ where
     #[inline]
     pub fn call<V, Path>(&self, inputs: Input::To<V>) -> Result<Output::To<V>, ProgramError>
     where
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         V::Domain:
             Context<Type = C::Type, Constant = C::Constant, Operation = C::Operation> + ImportingContext<C, Path>,
@@ -636,7 +682,7 @@ where
         inputs: Input::To<V>,
     ) -> Result<Output::To<V>, ProgramError>
     where
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
             + ImportingContext<C, Path>,
@@ -677,6 +723,41 @@ pub struct ExecutableFunction<C: CompilationDomain, Input: Parameterized<C::Type
 impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<C::Type>>
     ExecutableFunction<C, Input, Output>
 {
+    /// Creates a function that invokes `program` with the runtime `captures` before its public inputs, validates the
+    /// number of its public inputs against `input_types`, and reassembles its flat outputs into `output_structure`.
+    /// Backends use it to make a callable handle for a compiled program that has no staged source, such as one loaded
+    /// from a portable artifact. Functions with a staged source are made by [`StagedFunction::lower`] and
+    /// [`LoweredFunction::compile`] instead.
+    ///
+    /// This function does not check compatibility, so the caller must establish it first. `program` must accept
+    /// `[captures..., public inputs...]` inputs, with one public input of each of `input_types` in order, and its
+    /// output types must have one entry per leaf of `output_structure`. A backend that breaks these invariants produces
+    /// a function whose calls fail or return values of unexpected types.
+    ///
+    /// # Parameters
+    ///
+    ///   - `program`: Compiled program that calls of the function execute.
+    ///   - `captures`: Runtime values that every call supplies before its public inputs.
+    ///   - `input_types`: Flat public input types, excluding the captures, against which calls validate their inputs.
+    ///   - `output_structure`: Parameter structure into which calls reassemble the flat outputs of `program`.
+    #[inline]
+    pub fn new(
+        program: Arc<C::CompiledProgram>,
+        captures: Vec<C::Value>,
+        input_types: Vec<C::Type>,
+        output_structure: Output::ParameterStructure,
+    ) -> Self {
+        Self {
+            state: Arc::new(ExecutableFunctionState {
+                program,
+                captures,
+                input_types,
+                output_structure,
+                input: PhantomData,
+            }),
+        }
+    }
+
     /// Returns a function that invokes `program` instead of this function's current compiled program, while keeping
     /// this function's runtime captures, flat public input types, and output parameter structure. Backends use it to
     /// swap in an equivalent executable, such as one deserialized from a persistent cache or recompiled with profile
@@ -706,7 +787,13 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
         &self.state.program
     }
 
-    /// Returns the concrete runtime captures supplied before public inputs on every call.
+    /// Returns the concrete runtime values supplied before public inputs on every call, which are the
+    /// captures of the staged source program followed by the hidden captures that lowering introduced (refer to
+    /// [`CompilationDomain::compile`]). A captured value for which [`CompilationDomain::capture_constant`] gives a
+    /// constant is not a capture of the source program, and when the program refers to it through that constant, the
+    /// backend may supply it as a hidden capture instead (e.g., the XLA backend holds every captured array whose type
+    /// records nothing beyond replication as a session constant, and its executable receives each such array that the
+    /// program uses among the hidden captures).
     #[inline]
     pub fn captures(&self) -> &[C::Value] {
         &self.state.captures
@@ -731,8 +818,9 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
     }
 
     /// Executes this function on the structured runtime `inputs` through `domain` and returns its structured outputs.
-    /// Backend output values may still represent pending execution. Functions that bind external mutable references
-    /// must use [`Self::execute_statefully`] or [`Self::execute_statefully_and_wait`].
+    /// Backend output values may still represent pending execution. A function that binds external mutable references
+    /// instead waits for the completion of the whole invocation, as [`CompilationDomain::execute`] describes. Use
+    /// [`Self::execute_async`] to submit any function without waiting.
     #[inline]
     pub fn execute(&self, domain: &C, inputs: Input::To<C::Value>) -> Result<Output::To<C::Value>, C::Error>
     where
@@ -749,17 +837,12 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
             .map_err(ProgramError::from)?)
     }
 
-    /// Submits this function on structured runtime `inputs` through the stateful `domain` and returns a
-    /// [`StatefulExecution`] tracking completion of the whole invocation. Submission happens before this function
-    /// returns. Await the result to observe execution failures. Dropping it does not cancel submitted work. Reference
-    /// state publication follows [`StatefulCompilationDomain::execute_statefully`].
-    pub fn execute_statefully(
-        &self,
-        domain: &C,
-        inputs: Input::To<C::Value>,
-    ) -> StatefulExecution<Output::To<C::Value>, C::Error>
+    /// Submits this function on structured runtime `inputs` through `domain` and returns an [`Execution`] tracking
+    /// completion of the whole invocation. Submission happens before this function returns. Await the result to
+    /// observe execution failures. Dropping it does not cancel submitted work. Reference state publication follows
+    /// [`CompilationDomain::execute_async`].
+    pub fn execute_async(&self, domain: &C, inputs: Input::To<C::Value>) -> Execution<Output::To<C::Value>, C::Error>
     where
-        C: StatefulCompilationDomain,
         Input::Family: ParameterizedFamily<C::Value>,
         Input::To<C::Value>: Parameterized<C::Value>,
         Output::Family: ParameterizedFamily<C::Value>,
@@ -768,33 +851,14 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
     {
         let inputs = inputs.into_parameters().collect::<Vec<_>>();
         if let Err(error) = self.validate_input_count(inputs.len()) {
-            return StatefulExecution::ready(Err(error.into()));
+            return Execution::ready(Err(error.into()));
         }
         domain
-            .execute_statefully(self.compiled_program(), self.inputs_with_captures(inputs))
+            .execute_async(self.compiled_program(), self.inputs_with_captures(inputs))
             .and_then(|outputs| {
                 Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
                     .map_err(ProgramError::from)?)
             })
-    }
-
-    /// Executes this function on the structured runtime `inputs` through the stateful `domain` and waits for the whole
-    /// invocation to complete. This is the blocking convenience form of [`Self::execute_statefully`].
-    #[inline]
-    pub fn execute_statefully_and_wait(
-        &self,
-        domain: &C,
-        inputs: Input::To<C::Value>,
-    ) -> Result<Output::To<C::Value>, C::Error>
-    where
-        C: StatefulCompilationDomain,
-        Input::Family: ParameterizedFamily<C::Value>,
-        Input::To<C::Value>: Parameterized<C::Value>,
-        Output::Family: ParameterizedFamily<C::Value>,
-        Output::To<C::Value>:
-            Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
-    {
-        self.execute_statefully(domain, inputs).r#await()
     }
 
     /// Validates that `input_count` matches the number of flat public inputs, excluding hidden captures.
@@ -897,7 +961,7 @@ where
 
     /// Returns the shared backend executable.
     #[inline]
-    pub fn compiled_program(&self) -> &C::CompiledProgram {
+    pub fn program(&self) -> &C::CompiledProgram {
         self.executable.compiled_program()
     }
 
@@ -952,7 +1016,7 @@ where
     #[inline]
     pub fn call<V, Path>(&self, inputs: Input::To<V>) -> Result<Output::To<V>, ProgramError>
     where
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         V::Domain:
             Context<Type = C::Type, Constant = C::Constant, Operation = C::Operation> + ImportingContext<C, Path>,
@@ -978,7 +1042,7 @@ where
         inputs: Input::To<V>,
     ) -> Result<Output::To<V>, ProgramError>
     where
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
             + ImportingContext<C, Path>,
@@ -1062,9 +1126,9 @@ impl<Static, Structure, Key> ExecutableSpecializationKey<Static, Structure, Key>
 /// Key of one retained staged specialization of a [`CompiledFunctionDispatcher`] (refer to
 /// [`CompiledFunctionDispatcher::call_in_context`]). Like [`ExecutableSpecializationKey`], it includes static
 /// parameters and input structure. It uses the effective staged input types and calling scope, because the closure
-/// resolves named axes and the default mesh against that scope. These types come from a [`DispatchInputs::Types`]
-/// signature (refer to [`CompilationDomain::dispatch_signature`]). The callee is lowered and dispatched as part of its
-/// enclosing computation, so executable dispatch policies such as shape bucketing do not apply to it.
+/// resolves named axes and the default mesh against that scope. These types come from a [`DispatchInputs::Call`]
+/// signature (refer to [`CompilationDomain::dispatch_signature`]). The callee is lowered and dispatched as part
+/// of its enclosing computation, so executable dispatch policies such as shape bucketing do not apply to it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct StagedSpecializationKey<Static, Structure, T> {
     /// Host values declared static for the keyed specialization.
@@ -1074,7 +1138,7 @@ struct StagedSpecializationKey<Static, Structure, T> {
     input_structure: Structure,
 
     /// Effective staged input types.
-    input_types: Vec<T>,
+    input_types: Arc<[T]>,
 
     /// Scope of the calling context (i.e., its named axes and default mesh).
     scope: TracingScope,
@@ -1119,7 +1183,7 @@ struct StagedSpecializationKey<Static, Structure, T> {
 /// structurally from those field types. Recursive dispatch on one thread of the specialization currently being produced
 /// is rejected with an error. Concurrent cold misses for one specialization on different threads instead deliberately
 /// duplicate the frontend work, because staging and lowering are cheap and inserts are idempotent, while the shared
-/// [`CompilationContext`](crate::CompilationContext) of the domain still coordinates the expensive backend compilation.
+/// [`CompilationCache`](crate::CompilationCache) of the domain still coordinates the expensive backend compilation.
 ///
 /// # Retained JIT Lifecycle
 ///
@@ -1145,7 +1209,7 @@ struct StagedSpecializationKey<Static, Structure, T> {
 ///     ┌┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┘      │ lower            ▲
 ///     ▼ `call` in an active context              ▼                  │ restore or compile
 /// ┌────────────────────────────┐       ┌────────────────────┐   ┌───┴─────────────────────────┐
-/// │ Nested Call Operation      │       │ `LoweredFunction`  ├──▶│ Shared `CompilationContext` │
+/// │ Nested Call Operation      │       │ `LoweredFunction`  ├──▶│ Shared `CompilationCache`   │
 /// └────────────────────────────┘       └────────────────────┘   └─────────────────────────────┘
 /// ```
 ///
@@ -1184,6 +1248,10 @@ pub struct CompiledFunctionDispatcher<
 {
     /// State shared by every clone of this dispatcher.
     state: Arc<CompiledFunctionDispatcherState<C, Static, Input, Output, F>>,
+
+    /// Hook that explains the specialization misses of this handle, installed via [`Self::with_miss_reporter`].
+    /// It belongs to this handle rather than to the shared state, and clones of this handle copy it.
+    miss_reporter: Option<Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>>,
 }
 
 impl<C, Static: Clone + Debug + Eq + Hash, Input, Output, F> CompiledFunctionDispatcher<C, Static, Input, Output, F>
@@ -1229,6 +1297,7 @@ where
                 staged_specializations: SpecializationCache::new(capacity),
                 statistics: DispatcherStatisticsAccumulator::default(),
             }),
+            miss_reporter: None,
         }
     }
 
@@ -1241,7 +1310,9 @@ where
     /// `dimension<n>` input and an `f32[n]` input) must agree at runtime. Every call validates its inputs against the
     /// declared types before dispatching, and rejects a violation (including inputs whose structure differs from the
     /// declaration) rather than producing another specialization. The declared types are created once by the caller,
-    /// so their identities, and thus the dispatch keys, remain unchanged across calls.
+    /// so their identities, and thus the dispatch keys, remain unchanged across calls. The staged closure sees the type
+    /// that the dispatch signature of the compilation domain returns for a declaration, which can be a normalized form
+    /// of it (e.g., one without the replicated sharding of an argument that the domain may relocate).
     ///
     /// # Errors
     ///
@@ -1262,6 +1333,18 @@ where
             types: staged_input_types.into_parameters().collect(),
         });
         Ok(self)
+    }
+
+    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses, replacing
+    /// any previously installed reporter. On every miss of the executable or staged specialization cache, and before
+    /// tracing, the reporter receives a [`DispatchMissExplanation`] that compares the requested specialization with
+    /// the closest one that is still retained. Dispatch hits never call it, and a miss without a reporter costs only
+    /// the check for one. The reporter belongs to this handle rather than to the specialization caches that clones
+    /// share, so clones made after this call copy it while earlier clones keep their own reporters.
+    #[inline]
+    pub fn with_miss_reporter(mut self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
+        self.miss_reporter = Some(reporter);
+        self
     }
 
     /// Returns the compilation domain used by this dispatcher, or [`None`] while a global dispatcher's domain has
@@ -1295,6 +1378,14 @@ where
     #[inline]
     pub fn executable_specialization_count(&self) -> usize {
         self.state.executable_specializations.len()
+    }
+
+    /// Returns the executable specializations currently retained by this dispatcher, from most to least recently used.
+    /// A backend uses this function to report state that it keeps in their compiled programs (e.g., the progress of
+    /// their recompilation). Reading them neither refreshes their recency nor counts as a dispatch.
+    #[inline]
+    pub fn executable_specializations(&self) -> Vec<ExecutableFunction<C, Input, Output>> {
+        self.state.executable_specializations.artifacts()
     }
 
     /// Returns the maximum number of specializations retained in each of this dispatcher's two caches.
@@ -1352,18 +1443,17 @@ where
         executable.execute(domain, inputs)
     }
 
-    /// Executes a specialization through its domain's stateful execution capability and returns a [`StatefulExecution`]
-    /// tracking completion of the whole invocation. Submission publishes the domain's reference dependencies before
-    /// this function returns. The returned completion must be awaited to observe asynchronous failure, and dropping
-    /// it does not cancel the invocation.
+    /// Submits a specialization, compiling it on a specialization miss, and returns an [`Execution`] tracking
+    /// completion of the whole invocation. Submission publishes the domain's reference dependencies before this
+    /// function returns. The returned completion must be awaited to observe asynchronous failure, and dropping it
+    /// does not cancel the invocation.
     #[inline]
-    pub fn execute_statefully(
+    pub fn execute_async(
         &self,
         static_parameters: Static,
         inputs: Input::To<C::Value>,
-    ) -> StatefulExecution<Output::To<C::Value>, C::Error>
+    ) -> Execution<Output::To<C::Value>, C::Error>
     where
-        C: StatefulCompilationDomain,
         C::Options: Clone,
         Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<CompilationTracer<C>>,
         Input::To<C::Value>: Parameterized<
@@ -1383,42 +1473,9 @@ where
     {
         let (domain, executable) = match self.executable_specialization(static_parameters, &inputs) {
             Ok(specialization) => specialization,
-            Err(error) => return StatefulExecution::ready(Err(error)),
+            Err(error) => return Execution::ready(Err(error)),
         };
-        executable.execute_statefully(domain, inputs)
-    }
-
-    /// Executes a specialization statefully and waits for the whole invocation to complete. This is the blocking
-    /// convenience form of [`Self::execute_statefully`]. This routes through
-    /// [`ExecutableFunction::execute_statefully_and_wait`], preserving the domain's reference
-    /// sequencing and reporting asynchronous execution errors before returning.
-    #[inline]
-    pub fn execute_statefully_and_wait(
-        &self,
-        static_parameters: Static,
-        inputs: Input::To<C::Value>,
-    ) -> Result<Output::To<C::Value>, C::Error>
-    where
-        C: StatefulCompilationDomain,
-        C::Options: Clone,
-        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<CompilationTracer<C>>,
-        Input::To<C::Value>: Parameterized<
-                C::Value,
-                Family = Input::Family,
-                ParameterStructure = Input::ParameterStructure,
-                To<C::Type> = Input,
-            >,
-        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<CompilationTracer<C>>,
-        Output::To<C::Value>:
-            Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
-        Output::To<CompilationTracer<C>>:
-            Parameterized<CompilationTracer<C>, To<C::Type> = Output, To<C::Constant> = Output::To<C::Constant>>,
-        F: Fn(Static, Input::To<CompilationTracer<C>>) -> Result<Output::To<CompilationTracer<C>>, C::Error>,
-        DomainTracingContext<C, C::Value>:
-            StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
-    {
-        let (domain, executable) = self.executable_specialization(static_parameters, &inputs)?;
-        executable.execute_statefully_and_wait(domain, inputs)
+        executable.execute_async(domain, inputs)
     }
 
     /// Calls the specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` in the
@@ -1434,12 +1491,13 @@ where
     pub fn call<V, Path>(&self, static_parameters: Static, inputs: Input::To<V>) -> Result<Output::To<V>, C::Error>
     where
         C::Options: Clone,
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         V::Domain: Context<Type = C::Type, Constant = C::Constant, Operation = C::Operation>
             + ImportingContext<C, Path>
             + NamedAxes
-            + MeshContext,
+            + MeshContext
+            + CapturePlacementContext,
         Input::Family: ParameterizedFamily<V> + ParameterizedFamily<CompilationTracer<C>>,
         Input::To<V>: Parameterized<V, Family = Input::Family, ParameterStructure = Input::ParameterStructure>,
         Output::Family: ParameterizedFamily<V> + ParameterizedFamily<CompilationTracer<C>>,
@@ -1467,16 +1525,19 @@ where
     /// the dispatcher traces its closure into a staged specialization and retains it in a cache separate from its
     /// executables. The calling scope is the [`TracingScope`] of `context` (i.e., its named axes and default mesh),
     /// and the closure is traced in that scope so that it resolves them as it would if it were inlined. The effective
-    /// staged input types are the abstract input types after the declarations of [`Self::with_staged_input_types`] and
-    /// the [`DispatchInputs::Types`] signature of [`CompilationDomain::dispatch_signature`], which need no domain
-    /// instance, so a dispatcher that infers its domain need not have selected one. Host side effects of the closure
-    /// therefore run once per staged specialization. [`Self::clear_cache`] and [`Self::invalidate_specializations`]
-    /// remove staged specializations together with executable ones.
+    /// staged input types come from validating and applying the declarations of [`Self::with_staged_input_types`]
+    /// and deriving the [`DispatchInputs::Call`] signature of [`CompilationDomain::dispatch_signature`] with any
+    /// available runtime values. A dispatcher can stage a call before selecting its execution domain. Host side
+    /// effects of the closure run once per staged specialization. [`Self::clear_cache`] and
+    /// [`Self::invalidate_specializations`] remove staged specializations together with executable ones. A staged
+    /// specialization owns the specialized options that [`CompilationDomain::dispatch_signature`] returns, or the
+    /// options of this dispatcher when it returns none, and its calls pass those to
+    /// [`CompilationDomain::call_operation`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the inputs do not satisfy the declared staged input types, when the domain rejects the
-    /// staged input types, when tracing the closure fails, when the same thread recursively requests a staged
+    /// Returns an error when the inputs do not satisfy the declared staged input types, when the domain rejects
+    /// the staged input types, when tracing the closure fails, when the same thread recursively requests a staged
     /// specialization that it is still producing, or when binding the call fails in `context`.
     pub fn call_in_context<V, CallerContext, Path>(
         &self,
@@ -1486,12 +1547,13 @@ where
     ) -> Result<Output::To<V>, C::Error>
     where
         C::Options: Clone,
-        C::Operation: StagedCallOperation<C::Constant>,
+        C::Operation: From<CallOperation<C::Type>>,
         V: Value<Type = C::Type>,
         CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
             + ImportingContext<C, Path>
             + NamedAxes
-            + MeshContext,
+            + MeshContext
+            + CapturePlacementContext,
         Input::Family: ParameterizedFamily<V> + ParameterizedFamily<CompilationTracer<C>>,
         Input::To<V>: Parameterized<V, Family = Input::Family, ParameterStructure = Input::ParameterStructure>,
         Output::Family: ParameterizedFamily<V> + ParameterizedFamily<CompilationTracer<C>>,
@@ -1501,13 +1563,19 @@ where
             StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
     {
         let input_structure = inputs.parameter_structure();
-        let input_types = inputs.parameters().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        let staged = self.staged_specialization(
-            static_parameters,
-            input_structure,
-            input_types,
-            TracingScope::from_context(context),
-        )?;
+        let staged = {
+            let mut call_inputs = inputs
+                .parameters()
+                .map(|input| (input.r#type().into_owned(), context.as_source_value(input)))
+                .collect::<Vec<_>>();
+            self.apply_staged_input_types(&input_structure, call_inputs.iter_mut().map(|(r#type, _)| r#type))?;
+            self.staged_specialization(
+                static_parameters,
+                input_structure,
+                DispatchInputs::Call(call_inputs),
+                TracingScope::from_context(context),
+            )?
+        };
         staged.call_in_context(context, inputs).map_err(Into::into)
     }
 
@@ -1578,14 +1646,11 @@ where
         };
 
         let input_structure = inputs.parameter_structure();
-        let mut runtime_input_types = inputs.parameters().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        self.apply_staged_input_types(&input_structure, &mut runtime_input_types)?;
-
-        let mut runtime_inputs = inputs.parameters();
-        let (dispatch_key, effective_input_types, specialized_options) = C::dispatch_signature(
-            DispatchInputs::Values { values: &mut runtime_inputs, types: runtime_input_types },
-            &self.state.options,
-        )?;
+        let mut runtime_inputs =
+            inputs.parameters().map(|input| (input.r#type().into_owned(), input)).collect::<Vec<_>>();
+        self.apply_staged_input_types(&input_structure, runtime_inputs.iter_mut().map(|(r#type, _)| r#type))?;
+        let (dispatch_key, effective_input_types, specialized_options) =
+            C::dispatch_signature(DispatchInputs::Values(runtime_inputs), &self.state.options)?;
 
         // Backend normalization can share dispatch keys, but static values and container structures remain distinct.
         let key = ExecutableSpecializationKey::new(static_parameters.clone(), input_structure, dispatch_key);
@@ -1610,6 +1675,9 @@ where
             }
             Ok(SpecializationCacheEntry::Vacant(producer)) => {
                 statistics.dispatch_misses.fetch_add(1, Ordering::Relaxed);
+                if let Some(reporter) = &self.miss_reporter {
+                    reporter(&self.explain_executable_miss(producer.key()));
+                }
                 producer
             }
             Err(_) => {
@@ -1651,14 +1719,13 @@ where
     }
 
     /// Acquires or produces the staged specialization of [`Self::call_in_context`] for `static_parameters`, the
-    /// abstract `input_types` of inputs with `input_structure`, and the calling `scope`. It is independent of the
-    /// caller's context and value types, so every caller of this dispatcher shares one instantiation of its tracing
-    /// and caching code.
+    /// validated `inputs` with `input_structure` and the calling `scope`. Every caller of this dispatcher shares
+    /// this tracing and caching code.
     fn staged_specialization(
         &self,
         static_parameters: Static,
         input_structure: Input::ParameterStructure,
-        mut input_types: Vec<C::Type>,
+        inputs: DispatchInputs<'_, C::Value>,
         scope: TracingScope,
     ) -> Result<StagedFunction<C, Input, Output>, C::Error>
     where
@@ -1669,10 +1736,7 @@ where
         DomainTracingContext<C, C::Value>:
             StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
     {
-        self.apply_staged_input_types(&input_structure, &mut input_types)?;
-        let (_, input_types, specialized_options) =
-            C::dispatch_signature(DispatchInputs::Types(input_types), &self.state.options)?;
-        let input_types = input_types.to_vec();
+        let (_, input_types, specialized_options) = C::dispatch_signature(inputs, &self.state.options)?;
         let key = StagedSpecializationKey {
             static_parameters: static_parameters.clone(),
             input_structure,
@@ -1690,8 +1754,12 @@ where
             }
             Ok(SpecializationCacheEntry::Vacant(producer)) => {
                 statistics.staged_cache_misses.fetch_add(1, Ordering::Relaxed);
-                let StagedSpecializationKey { input_structure, input_types, scope, .. } = producer.key().clone();
-                let input_types = Input::from_parameters(input_structure, input_types).map_err(ProgramError::from)?;
+                if let Some(reporter) = &self.miss_reporter {
+                    reporter(&self.explain_staged_miss(producer.key()));
+                }
+                let StagedSpecializationKey { input_structure, input_types, scope, .. } = producer.key();
+                let input_types = Input::from_parameters(input_structure.clone(), input_types.iter().cloned())
+                    .map_err(ProgramError::from)?;
                 statistics.traces.fetch_add(1, Ordering::Relaxed);
                 let tracing_start = Instant::now();
                 let staged = StagedFunction::<C, Input, Output>::stage_in_scope(
@@ -1699,10 +1767,10 @@ where
                     Vec::new(),
                     input_types,
                     specialized_options.unwrap_or_else(|| self.state.options.clone()),
-                    scope,
+                    scope.clone(),
                 );
                 accumulate_duration(tracing_start.elapsed(), &statistics.tracing_nanoseconds);
-                producer.insert(staged?)
+                producer.insert(staged?.into_dispatched())
             }
             Err(_) => {
                 statistics.staged_cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -1720,11 +1788,14 @@ where
     /// Replaces the types of `input_types` that [`Self::with_staged_input_types`] declares with their declared staged
     /// types, after validating that each replaced type refines its declaration. Execution and calls share this
     /// contract, so that a declaration means the same thing for both. Inputs without declarations keep their types.
-    fn apply_staged_input_types(
+    fn apply_staged_input_types<'t, T: Iterator<Item = &'t mut C::Type>>(
         &self,
         input_structure: &Input::ParameterStructure,
-        input_types: &mut [C::Type],
-    ) -> Result<(), ProgramError> {
+        input_types: T,
+    ) -> Result<(), ProgramError>
+    where
+        C::Type: 't,
+    {
         let Some(StagedInputTypes { structure, types }) = &self.state.staged_input_types else {
             return Ok(());
         };
@@ -1739,15 +1810,16 @@ where
 
         let declared = types
             .iter()
+            .zip(input_types)
             .enumerate()
-            .filter_map(|(index, r#type)| Some((index, r#type.as_ref()?)))
+            .filter_map(|(index, (staged_type, input_type))| Some((index, staged_type.as_ref()?, input_type)))
             .collect::<Vec<_>>();
-        for &(index, staged_type) in &declared {
-            if !staged_type.is_refined_by(&input_types[index]) {
-                let (path, _) = structure.named_parameters().nth(index).unwrap();
+        for (index, staged_type, input_type) in &declared {
+            if !staged_type.is_refined_by(input_type) {
+                let (path, _) = structure.named_parameters().nth(*index).unwrap();
                 return Err(ProgramError::from(TypeError::invalid(format!(
                     "compilation input `{}` has type `{}`, which does not refine its declared staged type `{}`",
-                    path, input_types[index], staged_type,
+                    path, input_type, staged_type,
                 ))));
             }
         }
@@ -1755,18 +1827,91 @@ where
         // Check the declarations together before replacing any types. Individual refinement checks cannot detect
         // conflicting runtime extents for an identity shared by multiple inputs, such as a dimension and an array.
         <C::Type as Type>::Refinements::new(
-            declared.iter().map(|(_, staged_type)| *staged_type),
-            declared.iter().map(|(index, _)| &input_types[*index]),
+            declared.iter().map(|(_, staged_type, _)| *staged_type),
+            declared.iter().map(|(_, _, input_type)| &**input_type),
         )
         .map_err(ProgramError::from)?;
 
         // Declared leaves specialize at their staged types so compatible runtime values reuse a trace.
         // Undeclared leaves keep their runtime types. Validate before lookup so cache hits obey the same contract.
-        for (index, staged_type) in declared {
-            input_types[index] = staged_type.clone();
+        for (_, staged_type, input_type) in declared {
+            *input_type = staged_type.clone();
         }
 
         Ok(())
+    }
+
+    /// Explains why the executable specialization cache has no entry for `key` by comparing it with the closest
+    /// retained key. Refer to [`closest_retained_key`] for more information on how the closest retained key is
+    /// determined.
+    fn explain_executable_miss(
+        &self,
+        key: &ExecutableSpecializationKey<Static, Input::ParameterStructure, C::DispatchKey>,
+    ) -> DispatchMissExplanation {
+        let cache = &self.state.executable_specializations;
+        let retained = cache.keys();
+        let closest = closest_retained_key(&retained, &key.static_parameters, &key.input_structure, |retained| {
+            (&retained.static_parameters, &retained.input_structure)
+        });
+        let reason = match closest {
+            None => DispatchMissReason::NoRetainedSpecializations,
+            Some(closest) => explain_static_parameters_or_input_structure(
+                (&key.static_parameters, &key.input_structure),
+                (&closest.static_parameters, &closest.input_structure),
+            )
+            .unwrap_or_else(|| {
+                let paths = key.input_structure.named_parameters().map(|(path, _)| path).collect::<Vec<_>>();
+                let differences = C::dispatch_key_differences(&key.dispatch_key, &closest.dispatch_key)
+                    .into_iter()
+                    .map(|difference| {
+                        let path = difference.input().and_then(|input| paths.get(input).cloned());
+                        (path, difference.description().to_string())
+                    })
+                    .collect();
+                DispatchMissReason::DispatchKey { differences }
+            }),
+        };
+        DispatchMissExplanation::new(DispatchCacheKind::Executable, retained.len(), cache.capacity(), reason)
+    }
+
+    /// Explains why the staged specialization cache has no entry for `key` by comparing it with the closest retained
+    /// key. Refer to [`closest_retained_key`] for more information on how the closest retained key is determined.
+    fn explain_staged_miss(
+        &self,
+        key: &StagedSpecializationKey<Static, Input::ParameterStructure, C::Type>,
+    ) -> DispatchMissExplanation {
+        let cache = &self.state.staged_specializations;
+        let retained = cache.keys();
+        let closest = closest_retained_key(&retained, &key.static_parameters, &key.input_structure, |retained| {
+            (&retained.static_parameters, &retained.input_structure)
+        });
+        let reason = match closest {
+            None => DispatchMissReason::NoRetainedSpecializations,
+            Some(closest) => explain_static_parameters_or_input_structure(
+                (&key.static_parameters, &key.input_structure),
+                (&closest.static_parameters, &closest.input_structure),
+            )
+            .unwrap_or_else(|| {
+                // Equal structures have equal leaf paths, so the input types of both keys align with these paths.
+                let differences = key
+                    .input_structure
+                    .named_parameters()
+                    .map(|(path, _)| path)
+                    .zip(key.input_types.iter().zip(closest.input_types.iter()))
+                    .filter(|(_, (requested, retained))| requested != retained)
+                    .map(|(path, (requested, retained))| (path, describe_type_difference(requested, retained)))
+                    .collect::<Vec<_>>();
+                if differences.is_empty() {
+                    DispatchMissReason::Scope {
+                        requested: format!("{:?}", key.scope),
+                        closest: format!("{:?}", closest.scope),
+                    }
+                } else {
+                    DispatchMissReason::InputTypes { differences }
+                }
+            }),
+        };
+        DispatchMissExplanation::new(DispatchCacheKind::Staged, retained.len(), cache.capacity(), reason)
     }
 }
 
@@ -1783,7 +1928,7 @@ where
 {
     #[inline]
     fn clone(&self) -> Self {
-        Self { state: self.state.clone() }
+        Self { state: self.state.clone(), miss_reporter: self.miss_reporter.clone() }
     }
 }
 
@@ -1855,15 +2000,15 @@ struct StagedInputTypes<T, Structure> {
     types: Vec<Option<T>>,
 }
 
-/// Completion-bearing result of one externally stateful [`CompiledFunction`] invocation. The public result may be
-/// reconstructed immediately from pending backend values, but [`Self::await`] always observes the whole invocation
-/// completion before exposing that result. Completion includes every predecessor dependency of the references used by
-/// the invocation, not only the most recently submitted backend event. Dropping this wrapper never cancels submitted
-/// work or rolls reference state back, so callers that need to observe asynchronous failure must await it. A backend
-/// may also record a failure that happens after submission on the affected mutated references, so that later accesses
-/// report the same cause for their poisoned state.
-#[must_use = "stateful execution errors are observed by awaiting this completion"]
-pub struct StatefulExecution<Output, Error> {
+/// Completion-bearing result of one submitted [`CompiledFunction`] invocation. The public result may be reconstructed
+/// immediately from pending backend values, and [`Self::await`] always observes the whole invocation completion before
+/// exposing that result. Completion includes every predecessor dependency of the references used by the invocation,
+/// not only the most recently submitted backend event. Dropping this wrapper never cancels submitted work or rolls
+/// reference state back, so callers that need to observe asynchronous failure must await it. A backend may also record
+/// a failure that happens after submission on the affected mutated references, so that later accesses report the same
+/// cause for their poisoned state.
+#[must_use = "execution errors are observed by awaiting this completion"]
+pub struct Execution<Output, Error> {
     /// Public output or reconstruction failure prepared after submission.
     result: Result<Output, Error>,
 
@@ -1871,9 +2016,19 @@ pub struct StatefulExecution<Output, Error> {
     completion: Option<(ReferenceCompletion, fn(Arc<str>) -> Error)>,
 }
 
-impl<Output, Error> StatefulExecution<Output, Error> {
-    /// Creates an already-completed stateful invocation result, which returns `result` without waiting when awaited.
-    /// Backends use it when a stateful call finishes synchronously or fails before submitting any work. A backend must
+impl<Output, Error> Execution<Output, Error> {
+    /// Checks whether the whole execution and its cumulative dependencies have completed, without blocking.
+    /// Returns `Ok(false)` while any of that work is pending, `Ok(true)` once it has succeeded, or its failure.
+    #[inline]
+    pub fn is_ready(&self) -> Result<bool, Error> {
+        match &self.completion {
+            Some((completion, completion_error)) => completion.is_ready().map_err(completion_error),
+            None => Ok(true),
+        }
+    }
+
+    /// Creates an already-completed invocation result, which returns `result` without waiting when awaited.
+    /// Backends use it when a call finishes synchronously or fails before submitting any work. A backend must
     /// not use this function once work that reads or replaces a [`Reference`](crate::Reference) has been submitted,
     /// because the result would then hide the completion of that work and any asynchronous failure that it reports.
     /// Use [`Self::pending`] for submitted work instead.
@@ -1917,8 +2072,17 @@ impl<Output, Error> StatefulExecution<Output, Error> {
 
     /// Applies `function` to the output of this invocation without changing its completion status.
     #[inline]
-    pub fn and_then<T>(self, function: impl FnOnce(Output) -> Result<T, Error>) -> StatefulExecution<T, Error> {
-        StatefulExecution { result: self.result.and_then(function), completion: self.completion }
+    pub fn and_then<T>(self, function: impl FnOnce(Output) -> Result<T, Error>) -> Execution<T, Error> {
+        Execution { result: self.result.and_then(function), completion: self.completion }
+    }
+
+    /// Returns the output of this invocation without waiting for its completion. The output may consist of pending
+    /// backend values, which are immediately usable (e.g., as the inputs of further invocations). The failure of
+    /// an invocation that is still pending is then reported only by those values and by the references that the
+    /// invocation mutated.
+    #[inline]
+    pub fn into_output(self) -> Result<Output, Error> {
+        self.result
     }
 }
 
@@ -1939,7 +2103,7 @@ impl<Output, Error> StatefulExecution<Output, Error> {
 /// exceed elapsed wall-clock time. Backend compilation time is not included, because a compilation request may be
 /// served by a compilation cache. Refer to
 /// [`CompilationCacheStatistics::compilation_duration`](crate::CompilationCacheStatistics::compilation_duration)
-/// for the backend compilation activity of a shared [`CompilationContext`](crate::CompilationContext).
+/// for the backend compilation activity of a shared [`CompilationCache`](crate::CompilationCache).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatcherStatistics {
     /// Executions served by a retained executable specialization.
@@ -1980,6 +2144,176 @@ pub struct DispatcherStatistics {
     /// Calls that found no retained staged specialization, including recursive calls that requested a staged
     /// specialization that was still being produced and were therefore rejected.
     pub staged_cache_misses: u64,
+}
+
+/// Specialization cache of a [`CompiledFunctionDispatcher`] that a [`DispatchMissExplanation`] concerns.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DispatchCacheKind {
+    /// Cache of executable specializations, which [`CompiledFunctionDispatcher::execute`] and its stateful variants
+    /// consult.
+    Executable,
+
+    /// Cache of staged specializations, which [`CompiledFunctionDispatcher::call`] and
+    /// [`CompiledFunctionDispatcher::call_in_context`] consult.
+    Staged,
+}
+
+/// Reason for which a specialization cache of a [`CompiledFunctionDispatcher`] missed, stated relative to the closest
+/// retained specialization. The closest retained specialization is the most recently used one among those with equal
+/// static parameters and input structure, or else among those with equal static parameters, or else among all retained
+/// specializations. Each variant names the first component, in key order, in which the two specializations differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchMissReason {
+    /// The cache retains no specialization, either because this is the first call or because every specialization was
+    /// evicted, invalidated, or cleared.
+    NoRetainedSpecializations,
+
+    /// The static parameters differ from those of the closest retained specialization.
+    StaticParameters {
+        /// [`Debug`] rendering of the requested static parameters.
+        requested: String,
+
+        /// [`Debug`] rendering of the static parameters of the closest retained specialization.
+        closest: String,
+    },
+
+    /// The structure of the dynamic input differs from that of the closest retained specialization.
+    InputStructure {
+        /// Description of the first difference (i.e., the first differing leaf path, the differing leaf counts, or the
+        /// fact that only empty substructure differs).
+        description: String,
+    },
+
+    /// The [`CompilationDomain::DispatchKey`] of an executable specialization differs from that of the closest
+    /// retained specialization, as described by [`CompilationDomain::dispatch_key_differences`].
+    DispatchKey {
+        /// Path of the input that each difference concerns, if any, together with the description of the difference.
+        /// It is empty when the domain does not describe dispatch key differences.
+        differences: Vec<(Option<ParameterPath>, String)>,
+    },
+
+    /// The effective staged input types of a staged specialization differ from those of the closest retained
+    /// specialization.
+    InputTypes {
+        /// Path of each input whose type differs, together with the description of the difference.
+        differences: Vec<(ParameterPath, String)>,
+    },
+
+    /// The calling scope (i.e., the named axes and default mesh of the calling context) of a staged specialization
+    /// differs from that of the closest retained specialization.
+    Scope {
+        /// [`Debug`] rendering of the requested calling scope.
+        requested: String,
+
+        /// [`Debug`] rendering of the calling scope of the closest retained specialization.
+        closest: String,
+    },
+}
+
+/// Explanation of one specialization cache miss of a [`CompiledFunctionDispatcher`], which the dispatcher passes to the
+/// reporter installed via [`CompiledFunctionDispatcher::with_miss_reporter`]. It names the cache that missed, how full
+/// that cache was, and the [`DispatchMissReason`] relative to the closest retained specialization. A full cache hints
+/// that the missing specialization may have been evicted, in which case a larger capacity (e.g., via
+/// [`jit_with_options_and_capacity`](crate::jit_with_options_and_capacity)) avoids recompiling it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchMissExplanation {
+    /// Specialization cache that missed.
+    cache: DispatchCacheKind,
+
+    /// Number of specializations that the cache retained when it missed.
+    retained_specialization_count: usize,
+
+    /// Maximum number of specializations that the cache retains.
+    cache_capacity: usize,
+
+    /// Reason for the miss, relative to the closest retained specialization.
+    reason: DispatchMissReason,
+}
+
+impl DispatchMissExplanation {
+    /// Creates a new [`DispatchMissExplanation`].
+    #[inline]
+    fn new(
+        cache: DispatchCacheKind,
+        retained_specialization_count: usize,
+        cache_capacity: usize,
+        reason: DispatchMissReason,
+    ) -> Self {
+        Self { cache, retained_specialization_count, cache_capacity, reason }
+    }
+
+    /// Returns the specialization cache that missed.
+    #[inline]
+    pub fn cache(&self) -> DispatchCacheKind {
+        self.cache
+    }
+
+    /// Returns the number of specializations that the cache retained when it missed.
+    #[inline]
+    pub fn retained_specialization_count(&self) -> usize {
+        self.retained_specialization_count
+    }
+
+    /// Returns the maximum number of specializations that the cache retains.
+    #[inline]
+    pub fn cache_capacity(&self) -> usize {
+        self.cache_capacity
+    }
+
+    /// Returns the reason for the miss, relative to the closest retained specialization.
+    #[inline]
+    pub fn reason(&self) -> &DispatchMissReason {
+        &self.reason
+    }
+}
+
+impl Display for DispatchMissExplanation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cache = match self.cache {
+            DispatchCacheKind::Executable => "executable",
+            DispatchCacheKind::Staged => "staged",
+        };
+        write!(
+            formatter,
+            "{cache} specialization cache miss with {} of {} specializations retained: ",
+            self.retained_specialization_count, self.cache_capacity,
+        )?;
+        match &self.reason {
+            DispatchMissReason::NoRetainedSpecializations => write!(formatter, "no specialization is retained"),
+            DispatchMissReason::StaticParameters { requested, closest } => write!(
+                formatter,
+                "the static parameters are `{requested}`, while those of the closest retained specialization are \
+                 `{closest}`",
+            ),
+            DispatchMissReason::InputStructure { description } => write!(
+                formatter,
+                "the input structure differs from that of the closest retained specialization because {description}",
+            ),
+            DispatchMissReason::DispatchKey { differences } => {
+                write!(formatter, "the dispatch key differs from that of the closest retained specialization")?;
+                for (index, (path, description)) in differences.iter().enumerate() {
+                    let separator = if index == 0 { " because " } else { ", and " };
+                    match path {
+                        Some(path) => write!(formatter, "{separator}{description} (input `{path}`)")?,
+                        None => write!(formatter, "{separator}{description}")?,
+                    }
+                }
+                Ok(())
+            }
+            DispatchMissReason::InputTypes { differences } => {
+                write!(formatter, "the input types differ from those of the closest retained specialization")?;
+                for (index, (path, description)) in differences.iter().enumerate() {
+                    let separator = if index == 0 { " because " } else { ", and " };
+                    write!(formatter, "{separator}{description} (input `{path}`)")?;
+                }
+                Ok(())
+            }
+            DispatchMissReason::Scope { requested, closest } => write!(
+                formatter,
+                "the calling scope is `{requested}`, while that of the closest retained specialization is `{closest}`",
+            ),
+        }
+    }
 }
 
 /// Lock-free counters underlying [`DispatcherStatistics`]. Durations accumulate in nanoseconds.
@@ -2063,26 +2397,98 @@ pub(super) fn accumulate_duration(duration: Duration, counter: &AtomicU64) {
         .unwrap();
 }
 
+/// Returns the retained key closest to a requested key with `static_parameters` and `input_structure`, which is the
+/// first key of `retained` with equal static parameters and input structure, or else the first one with equal static
+/// parameters, or else the first one. [`SpecializationCache::keys`] lists keys from most to least recently used, so
+/// ties go to the most recently used key.
+///
+/// # Parameters
+///
+///   - `retained`: Retained keys, from most to least recently used.
+///   - `static_parameters`: Static parameters of the requested key.
+///   - `input_structure`: Input structure of the requested key.
+///   - `components`: Returns the static parameters and input structure of a retained key.
+fn closest_retained_key<'k, K, Static: Eq, Structure: Eq>(
+    retained: &'k [K],
+    static_parameters: &Static,
+    input_structure: &Structure,
+    components: impl Fn(&K) -> (&Static, &Structure),
+) -> Option<&'k K> {
+    retained
+        .iter()
+        .find(|key| components(key) == (static_parameters, input_structure))
+        .or_else(|| retained.iter().find(|key| components(key).0 == static_parameters))
+        .or_else(|| retained.first())
+}
+
+/// Returns the [`DispatchMissReason`] of a requested key whose static parameters or input structure differ from those
+/// of the closest retained key, or [`None`] when both are equal and the remaining key components must explain the
+/// miss. Each argument pairs the static parameters of a key with its input structure.
+fn explain_static_parameters_or_input_structure<Static: Debug + Eq, Structure: Eq + Parameterized<Placeholder>>(
+    (requested_static_parameters, requested_input_structure): (&Static, &Structure),
+    (closest_static_parameters, closest_input_structure): (&Static, &Structure),
+) -> Option<DispatchMissReason> {
+    if requested_static_parameters != closest_static_parameters {
+        return Some(DispatchMissReason::StaticParameters {
+            requested: format!("{requested_static_parameters:?}"),
+            closest: format!("{closest_static_parameters:?}"),
+        });
+    }
+
+    if requested_input_structure == closest_input_structure {
+        return None;
+    }
+
+    // Leaf paths cannot see empty substructure, which is why structures can differ even when all of their paths agree.
+    let requested_paths = requested_input_structure.named_parameters().map(|(path, _)| path).collect::<Vec<_>>();
+    let closest_paths = closest_input_structure.named_parameters().map(|(path, _)| path).collect::<Vec<_>>();
+    let description = match requested_paths.iter().zip(&closest_paths).find(|(requested, closest)| requested != closest)
+    {
+        Some((requested, closest)) => {
+            format!("the first differing leaf is `{requested}` now and `{closest}` before")
+        }
+        None if requested_paths.len() != closest_paths.len() => {
+            format!("the input has {} leaves now and {} before", requested_paths.len(), closest_paths.len())
+        }
+        None => "only empty substructure differs".to_string(),
+    };
+
+    Some(DispatchMissReason::InputStructure { description })
+}
+
+/// Describes how the `requested` type of an input differs from its `retained` type, which [`Display`] cannot show
+/// when unequal types render identically (e.g., because they refer to distinct identities with equal names).
+fn describe_type_difference<T: Display>(requested: &T, retained: &T) -> String {
+    let requested = requested.to_string();
+    let retained = retained.to_string();
+    if requested == retained {
+        format!("the type is `{requested}` now and an unequal type with the same rendering before")
+    } else {
+        format!("the type is `{requested}` now and `{retained}` before")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::hash::{Hash, Hasher};
     use std::rc::Rc;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
     use std::thread;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_macros::Operation;
 
     use crate::arrays::{
-        Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayType, DataType, DimensionBounds, DimensionError,
-        DimensionType, DimensionValue, LogicalMesh, MeshAxis, MeshAxisType, Shape,
+        Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayType, DataType, Device, DeviceMesh, DimensionBounds,
+        DimensionError, DimensionType, DimensionValue, LogicalMesh, MeshAxis, MeshAxisType, Shape,
     };
     use crate::axes::NamedAxis;
-    use crate::captures::CaptureReference;
+    use crate::captures::{CapturePlacement, CaptureReference};
     use crate::compilation::domains::{Compile, jit};
     use crate::compilation::tests::{
         CarriedDomain, CarriedOptions, TestCompiledProgram, TestDomain, TestOptions, compile_from_one_call_site,
@@ -2090,7 +2496,7 @@ mod tests {
     use crate::contexts::EagerContext;
     use crate::interpretation::InterpretableOperation;
     use crate::operations::{NegOperation, ZeroOperation};
-    use crate::programs::{EmptyRegionDriver, Operation, RegionInterface, RegionSlot, TypeError};
+    use crate::programs::{EmptyRegionDriver, TypeError};
 
     use super::*;
 
@@ -2134,12 +2540,11 @@ mod tests {
         type Error = ProgramError;
 
         fn dispatch_signature(
-            inputs: DispatchInputs<'_, '_, Self::Value>,
+            inputs: DispatchInputs<'_, Self::Value>,
             _options: &Self::Options,
         ) -> Result<(Self::DispatchKey, Arc<[ArrayIrType]>, Option<Self::Options>), Self::Error> {
             let input_types = inputs.into_types();
-            let input_types: Arc<[ArrayIrType]> = input_types.into();
-            Ok((input_types.clone(), input_types, None))
+            Ok((Arc::clone(&input_types), input_types, None))
         }
 
         fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, ProgramError> {
@@ -2178,45 +2583,12 @@ mod tests {
         }
     }
 
-    /// Call to a staged function, whose results are the results of its callee.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    struct TestCallOperation {
-        /// Number of leading inputs that hold the lifted captures of the callee.
-        capture_count: usize,
-    }
-
-    impl Operation for TestCallOperation {
-        type Type = ArrayType;
-
-        fn name(&self) -> &'static str {
-            "call"
-        }
-
-        fn region_slots(&self) -> &'static [RegionSlot] {
-            const { &[RegionSlot::computation("callee")] }
-        }
-
-        fn infer_output_types(
-            &self,
-            _input_types: &[ArrayType],
-            region_interfaces: &[RegionInterface<ArrayType>],
-        ) -> Result<Vec<ArrayType>, TypeError> {
-            Ok(region_interfaces[0].output_types().to_vec())
-        }
-    }
-
     /// Operation family of [`TestCallDomain`], which negates values and calls staged functions.
     #[derive(Clone, Debug, Operation)]
     #[ryft(type(ArrayType), constant(CaptureReference<ArrayType>))]
     enum TestCallFamily {
         Neg(NegOperation<ArrayType>),
-        Call(TestCallOperation),
-    }
-
-    impl StagedCallOperation<CaptureReference<ArrayType>> for TestCallFamily {
-        fn staged_call(capture_count: usize) -> Self {
-            Self::Call(TestCallOperation { capture_count })
-        }
+        Call(CallOperation<ArrayType>),
     }
 
     /// Compilation domain over [`Array`] values whose operation family can stage calls to staged functions. The tests
@@ -2239,12 +2611,68 @@ mod tests {
         type Error = ProgramError;
 
         fn dispatch_signature(
-            inputs: DispatchInputs<'_, '_, Self::Value>,
+            inputs: DispatchInputs<'_, Self::Value>,
             _options: &(),
         ) -> Result<(Self::DispatchKey, Arc<[ArrayType]>, Option<Self::Options>), ProgramError> {
+            // All dispatcher calls in this fixture use symbolic inputs from the enclosing trace.
+            assert!(matches!(&inputs, DispatchInputs::Call(inputs) if inputs.iter().all(|(_, value)| value.is_none())));
             let input_types = inputs.into_types();
-            let input_types: Arc<[ArrayType]> = input_types.into();
-            Ok((input_types.clone(), input_types, None))
+            Ok((Arc::clone(&input_types), input_types, None))
+        }
+
+        fn lower(&self, _staged: &StagedProgram<Self>) -> Result<FlatProgram<Self>, ProgramError> {
+            Err(ProgramError::UnsupportedOperation { message: "the test call domain does not lower programs".into() })
+        }
+
+        fn compile(&self, _program: &FlatProgram<Self>) -> Result<(Arc<FlatProgram<Self>>, Vec<Array>), ProgramError> {
+            unreachable!("the test call domain never lowers programs")
+        }
+
+        fn execute(&self, _program: &FlatProgram<Self>, _inputs: Vec<Array>) -> Result<Vec<Array>, ProgramError> {
+            unreachable!("the test call domain never lowers programs")
+        }
+    }
+
+    /// Compilation domain like [`TestCallDomain`], whose calls record the marker of the [`CarriedOptions`] of their
+    /// callee through [`CompilationDomain::call_operation`] as the identifier of the only device of the mesh of the
+    /// callee, and keep the placements of their inputs when the callee is a staged specialization of a dispatcher. The
+    /// tests that use it only stage programs, so it rejects lowering.
+    #[derive(Clone)]
+    struct TestMarkedCallDomain;
+
+    impl Domain for TestMarkedCallDomain {
+        type Type = ArrayType;
+        type Value = Array;
+        type Constant = CaptureReference<ArrayType>;
+        type Operation = TestCallFamily;
+    }
+
+    impl CompilationDomain for TestMarkedCallDomain {
+        type DispatchKey = Arc<[ArrayType]>;
+        type LoweredProgram = FlatProgram<Self>;
+        type CompiledProgram = FlatProgram<Self>;
+        type Options = CarriedOptions;
+        type Error = ProgramError;
+
+        fn dispatch_signature(
+            inputs: DispatchInputs<'_, Self::Value>,
+            _options: &CarriedOptions,
+        ) -> Result<(Self::DispatchKey, Arc<[ArrayType]>, Option<Self::Options>), ProgramError> {
+            let input_types = inputs.into_types();
+            Ok((Arc::clone(&input_types), input_types, None))
+        }
+
+        fn call_operation(
+            operation: CallOperation<ArrayType>,
+            callee: &FlatProgram<Self>,
+            options: &CarriedOptions,
+            dispatched: bool,
+        ) -> CallOperation<ArrayType> {
+            let _ = callee;
+            let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+            let mesh = DeviceMesh::new(mesh, vec![Device::new(options.marker, 0)]).unwrap();
+            let operation = operation.with_boundary(Some(&mesh), Vec::new(), Vec::new());
+            if dispatched { operation.with_kept_input_placements() } else { operation }
         }
 
         fn lower(&self, _staged: &StagedProgram<Self>) -> Result<FlatProgram<Self>, ProgramError> {
@@ -2286,7 +2714,7 @@ mod tests {
         CompiledFunction::from_parts(LoweredFunction { program: program.clone(), staged }, program, Vec::new())
     }
 
-    /// Converts a reference completion failure into the error type of the [`StatefulExecution`] tests.
+    /// Converts a reference completion failure into the error type of the [`Execution`] tests.
     fn reference_completion_error(reason: Arc<str>) -> ProgramError {
         ProgramError::InvalidArgument { message: reason.to_string() }
     }
@@ -2384,6 +2812,96 @@ mod tests {
         .unwrap();
         assert_eq!(observed.into_inner(), Some((named_axes, Some(mesh))));
         assert_eq!(staged.output_types(), &[ArrayType::scalar(DataType::F64)]);
+
+        // The capture placement that the domain selects for the options replaces that of the scope, so a function of a
+        // domain that preserves capture types preserves them inside a scope that follows the call.
+        let observed = Cell::new(None);
+        StagedProgram::<TestDomain>::stage_in_scope(
+            |_, _, inputs| {
+                observed.set(Some(inputs[0].context().capture_placement()));
+                Ok(inputs)
+            },
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            TestOptions::default(),
+            TracingScope::default().with_capture_placement(CapturePlacement::FollowCall),
+        )
+        .unwrap();
+        assert_eq!(observed.get(), Some(CapturePlacement::Preserve));
+    }
+
+    #[test]
+    fn test_staged_program_call_in_context() {
+        // The captures of the callee enter the caller through its context, so the caller captures them and passes them
+        // to the call ahead of the flat inputs.
+        let callee = StagedProgram::<TestCallDomain>::stage(
+            |_, captures, _| Ok(captures),
+            vec![Array::scalar(7.0).unwrap()],
+            vec![ArrayType::scalar(DataType::F64)],
+            (),
+        )
+        .unwrap();
+        let caller = StagedProgram::<TestCallDomain>::stage(
+            |_, _, inputs| {
+                let context = inputs[0].context().clone();
+                callee.call_in_context(&context, inputs)
+            },
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            (),
+        )
+        .unwrap();
+        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
+        assert_eq!(
+            caller.source_program().program().to_string(),
+            indoc! {"
+                lambda %0:f64[] .
+                let %1:f64[] = const capture#0:f64[]
+                    %2:f64[] = call [capture_count=1] %1 %0 [
+                        callee={
+                            lambda %0:f64[], %1:f64[] .
+                            in (%0)
+                        },
+                    ]
+                in (%2)"},
+        );
+    }
+
+    #[test]
+    fn test_staged_program_call_in_context_records_options() {
+        // The flat call binds the operation that `CompilationDomain::call_operation` returns for the options of the
+        // callee, and that operation receives the captures of the callee ahead of the flat inputs.
+        let callee = StagedProgram::<TestMarkedCallDomain>::stage(
+            |_, captures, _| Ok(captures),
+            vec![Array::scalar(7.0).unwrap()],
+            vec![ArrayType::scalar(DataType::F64)],
+            CarriedOptions { marker: 3 },
+        )
+        .unwrap();
+        let caller = StagedProgram::<TestMarkedCallDomain>::stage(
+            |_, _, inputs| {
+                let context = inputs[0].context().clone();
+                callee.call_in_context(&context, inputs)
+            },
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            CarriedOptions { marker: 5 },
+        )
+        .unwrap();
+        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
+        assert_eq!(
+            caller.source_program().program().to_string(),
+            indoc! {"
+                lambda %0:f64[] .
+                let %1:f64[] = const capture#0:f64[]
+                    %2:f64[] = call [capture_count=1, devices=[3]] %1 %0 [
+                        callee={
+                            lambda %0:f64[], %1:f64[] .
+                            in (%0)
+                        },
+                    ]
+                in (%2)"},
+        );
     }
 
     #[test]
@@ -2437,7 +2955,7 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[], %3:f64[] = call %1 %0 [
+                    %2:f64[], %3:f64[] = call [capture_count=1] %1 %0 [
                         callee={
                             lambda %0:f64[], %1:f64[] .
                             let %2:f64[] = neg %1
@@ -2489,7 +3007,7 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[] = call %1 [
+                    %2:f64[] = call [capture_count=1] %1 [
                         callee={
                             lambda %0:f64[] .
                             in (%0)
@@ -2500,33 +3018,32 @@ mod tests {
     }
 
     #[test]
-    fn test_staged_function_call_flat_in_context() {
-        // The captures of the callee enter the caller through its context, so the caller captures them and passes them
-        // to the call ahead of the flat inputs.
-        let callee: StagedFunction<TestCallDomain, ArrayType, ArrayType> = StagedFunction::stage(
-            |_, mut captures: Vec<CompilationTracer<TestCallDomain>>, _input| Ok(captures.remove(0)),
+    fn test_staged_function_call_in_context_records_options() {
+        // The call binds the operation that `CompilationDomain::call_operation` returns for the options of the callee,
+        // which are the options of the callee rather than those of the caller.
+        let callee: StagedFunction<TestMarkedCallDomain, ArrayType, ArrayType> = StagedFunction::stage(
+            |_, mut captures: Vec<CompilationTracer<TestMarkedCallDomain>>, _input| Ok(captures.remove(0)),
             vec![Array::scalar(7.0).unwrap()],
             ArrayType::scalar(DataType::F64),
-            (),
+            CarriedOptions { marker: 3 },
         )
         .unwrap();
-        let caller = StagedProgram::<TestCallDomain>::stage(
-            |_, _, inputs| {
-                let context = inputs[0].context().clone();
-                callee.call_flat_in_context(&context, inputs)
+        let caller: StagedFunction<TestMarkedCallDomain, ArrayType, ArrayType> = StagedFunction::stage(
+            |_, _, input: CompilationTracer<TestMarkedCallDomain>| {
+                let context = input.context().clone();
+                callee.call_in_context(&context, input)
             },
             Vec::new(),
-            vec![ArrayType::scalar(DataType::F64)],
-            (),
+            ArrayType::scalar(DataType::F64),
+            CarriedOptions { marker: 5 },
         )
         .unwrap();
-        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
         assert_eq!(
             caller.source_program().program().to_string(),
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[] = call %1 %0 [
+                    %2:f64[] = call [capture_count=1, devices=[3]] %1 %0 [
                         callee={
                             lambda %0:f64[], %1:f64[] .
                             in (%0)
@@ -2608,7 +3125,7 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[], %3:f64[] = call %1 %0 [
+                    %2:f64[], %3:f64[] = call [capture_count=1] %1 %0 [
                         callee={
                             lambda %0:f64[], %1:f64[] .
                             let %2:f64[] = neg %1
@@ -2644,7 +3161,7 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[] = call %1 [
+                    %2:f64[] = call [capture_count=1] %1 [
                         callee={
                             lambda %0:f64[] .
                             in (%0)
@@ -2652,6 +3169,28 @@ mod tests {
                     ]
                 in (%2)"},
         );
+    }
+
+    #[test]
+    fn test_executable_function_new() {
+        let domain = TestDomain::new();
+        let negate = compile_from_one_call_site(&domain, true).into_executable();
+        let function = ExecutableFunction::<TestDomain, ArrayType, ArrayType>::new(
+            Arc::new(TestCompiledProgram {
+                program: negate.compiled_program().program.clone(),
+                output_types: negate.output_types().to_vec(),
+            }),
+            Vec::new(),
+            negate.input_types().to_vec(),
+            Placeholder,
+        );
+
+        // The function runs the provided program with the provided signature and output structure.
+        assert_eq!(function.input_types(), negate.input_types());
+        assert_eq!(function.captures(), &[] as &[Array]);
+        assert_eq!(function.output_structure(), &Placeholder);
+        assert_eq!(function.execute(&domain, Array::scalar(3.0).unwrap()).unwrap(), Array::scalar(-3.0).unwrap());
+        assert_eq!(function.validate_input_count(2), Err(ProgramError::InvalidInputCount { expected: 1, actual: 2 }));
     }
 
     #[test]
@@ -2671,7 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn test_executable_function_execute_statefully() {
+    fn test_executable_function_execute_async() {
         let domain = CarriedDomain::new();
         let staged: StagedFunction<CarriedDomain, ArrayType, ArrayType> = domain
             .stage(
@@ -2681,11 +3220,73 @@ mod tests {
             )
             .unwrap();
         let executable = staged.lower(&domain).unwrap().compile(&domain).unwrap().into_executable();
-        assert_eq!(executable.execute_statefully(&domain, domain.scalar(2.0)).r#await(), Ok(domain.scalar(-2.0)));
+
+        // The domain does not override the submission, so it returns the result of its `execute` as completed.
+        let execution = executable.execute_async(&domain, domain.scalar(2.0));
+        assert_eq!(execution.is_ready(), Ok(true));
+        assert_eq!(execution.r#await(), Ok(domain.scalar(-2.0)));
     }
 
     #[test]
-    fn test_executable_function_execute_statefully_and_wait() {
+    fn test_executable_function_execute_async_delegates_to_domain_overrides() {
+        #[derive(Clone)]
+        struct OverriddenDomain {
+            inner: CarriedDomain,
+            submissions: Arc<AtomicUsize>,
+        }
+
+        impl Domain for OverriddenDomain {
+            type Type = <CarriedDomain as Domain>::Type;
+            type Value = <CarriedDomain as Domain>::Value;
+            type Constant = <CarriedDomain as Domain>::Constant;
+            type Operation = <CarriedDomain as Domain>::Operation;
+        }
+
+        impl CompilationDomain for OverriddenDomain {
+            type DispatchKey = <CarriedDomain as CompilationDomain>::DispatchKey;
+            type LoweredProgram = <CarriedDomain as CompilationDomain>::LoweredProgram;
+            type CompiledProgram = <CarriedDomain as CompilationDomain>::CompiledProgram;
+            type Options = <CarriedDomain as CompilationDomain>::Options;
+            type Error = <CarriedDomain as CompilationDomain>::Error;
+
+            fn dispatch_signature(
+                inputs: DispatchInputs<'_, Self::Value>,
+                options: &Self::Options,
+            ) -> Result<(Self::DispatchKey, Arc<[Self::Type]>, Option<Self::Options>), Self::Error> {
+                CarriedDomain::dispatch_signature(inputs, options)
+            }
+
+            fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, Self::Error> {
+                let _ = staged;
+                unreachable!("executable test compiles through `CarriedDomain`")
+            }
+
+            fn compile(
+                &self,
+                program: &Self::LoweredProgram,
+            ) -> Result<(Arc<Self::CompiledProgram>, Vec<Self::Value>), Self::Error> {
+                self.inner.compile(program)
+            }
+
+            fn execute(
+                &self,
+                program: &Self::CompiledProgram,
+                inputs: Vec<Self::Value>,
+            ) -> Result<Vec<Self::Value>, Self::Error> {
+                let _ = (program, inputs);
+                panic!("`execute_async` must delegate to the domain's override")
+            }
+
+            fn execute_async(
+                &self,
+                program: &Self::CompiledProgram,
+                inputs: Vec<Self::Value>,
+            ) -> Execution<Vec<Self::Value>, Self::Error> {
+                self.submissions.fetch_add(1, Ordering::Relaxed);
+                self.inner.execute_async(program, inputs)
+            }
+        }
+
         let domain = CarriedDomain::new();
         let staged: StagedFunction<CarriedDomain, ArrayType, ArrayType> = domain
             .stage(
@@ -2694,8 +3295,21 @@ mod tests {
                 CarriedOptions::default(),
             )
             .unwrap();
-        let executable = staged.lower(&domain).unwrap().compile(&domain).unwrap().into_executable();
-        assert_eq!(executable.execute_statefully_and_wait(&domain, domain.scalar(2.0)), Ok(domain.scalar(-2.0)));
+        let compiled = staged.lower(&domain).unwrap().compile(&domain).unwrap();
+        let executable = compiled.clone().into_executable();
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let overridden = OverriddenDomain { inner: domain.clone(), submissions: Arc::clone(&submissions) };
+        let overridden_executable: ExecutableFunction<OverriddenDomain, ArrayType, ArrayType> = ExecutableFunction::new(
+            Arc::new(compiled.program().clone()),
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            executable.output_structure().clone(),
+        );
+        assert_eq!(
+            overridden_executable.execute_async(&overridden, domain.scalar(3.0)).r#await(),
+            Ok(domain.scalar(-3.0)),
+        );
+        assert_eq!(submissions.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2780,7 +3394,7 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[], %3:f64[] = call %1 %0 [
+                    %2:f64[], %3:f64[] = call [capture_count=1] %1 %0 [
                         callee={
                             lambda %0:f64[], %1:f64[] .
                             let %2:f64[] = neg %1
@@ -2816,7 +3430,7 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = const capture#0:f64[]
-                    %2:f64[] = call %1 [
+                    %2:f64[] = call [capture_count=1] %1 [
                         callee={
                             lambda %0:f64[] .
                             in (%0)
@@ -3023,6 +3637,173 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_function_dispatcher_with_miss_reporter() {
+        let domain = TestDomain::new();
+        let explanations = Arc::new(Mutex::new(Vec::new()));
+        let function: CompiledFunctionDispatcher<TestDomain, bool, Vec<Vec<ArrayType>>, Vec<ArrayType>, _> = domain
+            .jit(|_, inputs: Vec<Vec<CompilationTracer<TestDomain>>>| Ok(inputs.into_iter().flatten().collect()))
+            .with_miss_reporter({
+                let explanations = explanations.clone();
+                Arc::new(move |explanation: &DispatchMissExplanation| {
+                    explanations.lock().unwrap().push(explanation.clone());
+                })
+            });
+        let scalar = |value: f64| Array::scalar(value).unwrap();
+
+        // The first call misses an empty cache, and hits never reach the reporter.
+        function.execute(false, vec![vec![scalar(1.0)]]).unwrap();
+        function.execute(false, vec![vec![scalar(2.0)]]).unwrap();
+
+        // Unequal static parameters explain the miss before any other key component.
+        function.execute(true, vec![vec![scalar(1.0)]]).unwrap();
+
+        // Unequal input structures report differing leaf counts, the first differing leaf path, or that only empty
+        // substructure differs. The closest key has equal static parameters, and ties go to the most recently used.
+        function.execute(false, vec![vec![scalar(1.0)], vec![scalar(2.0)]]).unwrap();
+        function.execute(false, vec![Vec::new(), vec![scalar(2.0)]]).unwrap();
+        function.execute(false, vec![vec![scalar(1.0)]]).unwrap();
+        function.execute(false, vec![vec![scalar(1.0)], Vec::new()]).unwrap();
+
+        // With equal static parameters and structure, the domain describes how the dispatch keys differ, and clones
+        // copy the reporter.
+        function.clone().execute(false, vec![vec![Array::scalar(1f32).unwrap()]]).unwrap();
+
+        let capacity = function.cache_capacity();
+        let explanation =
+            |count, reason| DispatchMissExplanation::new(DispatchCacheKind::Executable, count, capacity, reason);
+        let explanations = explanations.lock().unwrap().clone();
+        assert_eq!(
+            explanations,
+            vec![
+                explanation(0, DispatchMissReason::NoRetainedSpecializations),
+                explanation(
+                    1,
+                    DispatchMissReason::StaticParameters {
+                        requested: "true".to_string(),
+                        closest: "false".to_string()
+                    },
+                ),
+                explanation(
+                    2,
+                    DispatchMissReason::InputStructure {
+                        description: "the input has 2 leaves now and 1 before".to_string(),
+                    },
+                ),
+                explanation(
+                    3,
+                    DispatchMissReason::InputStructure {
+                        description: "the first differing leaf is `$[1][0]` now and `$[0][0]` before".to_string(),
+                    },
+                ),
+                explanation(
+                    4,
+                    DispatchMissReason::InputStructure { description: "only empty substructure differs".to_string() },
+                ),
+                explanation(
+                    5,
+                    DispatchMissReason::DispatchKey {
+                        differences: vec![(
+                            Some(ParameterPath::root().index(0).index(0)),
+                            "the type is `f32[]` now and `f64[]` before".to_string(),
+                        )],
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            explanations[0].to_string(),
+            "executable specialization cache miss with 0 of 256 specializations retained: no specialization is \
+             retained",
+        );
+        assert_eq!(
+            explanations[1].to_string(),
+            "executable specialization cache miss with 1 of 256 specializations retained: the static parameters are \
+             `true`, while those of the closest retained specialization are `false`",
+        );
+        assert_eq!(
+            explanations[5].to_string(),
+            "executable specialization cache miss with 5 of 256 specializations retained: the dispatch key differs \
+             from that of the closest retained specialization because the type is `f32[]` now and `f64[]` before \
+             (input `$[0][0]`)",
+        );
+        assert_eq!(explanations[5].cache(), DispatchCacheKind::Executable);
+        assert_eq!(explanations[5].retained_specialization_count(), 5);
+        assert_eq!(explanations[5].cache_capacity(), 256);
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_with_miss_reporter_staged_calls() {
+        let explanations = Arc::new(Mutex::new(Vec::new()));
+        let function: CompiledFunctionDispatcher<TestCallDomain, (), ArrayType, ArrayType, _> = TestCallDomain
+            .jit(|(), input: CompilationTracer<TestCallDomain>| Ok(input.unary(NegOperation::new())))
+            .with_miss_reporter({
+                let explanations = explanations.clone();
+                Arc::new(move |explanation: &DispatchMissExplanation| {
+                    explanations.lock().unwrap().push(explanation.clone());
+                })
+            });
+        let stage_caller = |named_axes: Vec<(String, NamedAxis)>, data_type: DataType| {
+            StagedFunction::<TestCallDomain, ArrayType, ArrayType>::stage_in_scope(
+                |_, _, input: CompilationTracer<TestCallDomain>| {
+                    let context = input.context().clone();
+                    function.call_in_context(&context, (), input)
+                },
+                Vec::new(),
+                ArrayType::scalar(data_type),
+                (),
+                TracingScope::new(named_axes, None),
+            )
+            .unwrap()
+        };
+        let named_axes = vec![("items".to_string(), NamedAxis::Batched { size: Some(3) })];
+
+        // The first call misses an empty cache, and hits never reach the reporter.
+        stage_caller(Vec::new(), DataType::F64);
+        stage_caller(Vec::new(), DataType::F64);
+
+        // Unequal staged input types are reported per input.
+        stage_caller(Vec::new(), DataType::F32);
+
+        // With equal input types, the calling scope explains the miss. The repeated call makes the closest retained
+        // specialization the one with equal input types.
+        stage_caller(Vec::new(), DataType::F64);
+        stage_caller(named_axes.clone(), DataType::F64);
+
+        let capacity = function.cache_capacity();
+        let explanation =
+            |count, reason| DispatchMissExplanation::new(DispatchCacheKind::Staged, count, capacity, reason);
+        let explanations = explanations.lock().unwrap().clone();
+        assert_eq!(
+            explanations,
+            vec![
+                explanation(0, DispatchMissReason::NoRetainedSpecializations),
+                explanation(
+                    1,
+                    DispatchMissReason::InputTypes {
+                        differences: vec![(
+                            ParameterPath::root(),
+                            "the type is `f32[]` now and `f64[]` before".to_string(),
+                        )],
+                    },
+                ),
+                explanation(
+                    2,
+                    DispatchMissReason::Scope {
+                        requested: format!("{:?}", TracingScope::new(named_axes, None)),
+                        closest: format!("{:?}", TracingScope::new(Vec::new(), None)),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            explanations[1].to_string(),
+            "staged specialization cache miss with 1 of 256 specializations retained: the input types differ from \
+             those of the closest retained specialization because the type is `f32[]` now and `f64[]` before \
+             (input `$`)",
+        );
+    }
+
+    #[test]
     fn test_compiled_function_dispatcher_domain() {
         // An explicit dispatcher reports its domain from construction.
         let domain = CarriedDomain::new();
@@ -3040,6 +3821,29 @@ mod tests {
         assert_eq!(inferred.domain(), Some(&domain));
         inferred.clear_cache();
         assert_eq!(clone.domain(), Some(&domain));
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_executable_specializations() {
+        let domain = TestDomain::new();
+        let function: CompiledFunctionDispatcher<TestDomain, bool, ArrayType, ArrayType, _> =
+            domain.jit(|negate, input: CompilationTracer<TestDomain>| {
+                Ok(if negate { input.unary(NegOperation::new()) } else { input })
+            });
+        assert_eq!(function.executable_specializations().len(), 0);
+
+        // The retained specializations are returned from most to least recently used, and each of them executes on its
+        // own like the dispatch that produced it.
+        assert_eq!(function.execute(true, Array::scalar(2.0).unwrap()), Ok(Array::scalar(-2.0).unwrap()));
+        assert_eq!(function.execute(false, Array::scalar(2.0).unwrap()), Ok(Array::scalar(2.0).unwrap()));
+        let specializations = function.executable_specializations();
+        assert_eq!(specializations.len(), 2);
+        assert_eq!(specializations[0].execute(&domain, Array::scalar(3.0).unwrap()), Ok(Array::scalar(3.0).unwrap()));
+        assert_eq!(specializations[1].execute(&domain, Array::scalar(3.0).unwrap()), Ok(Array::scalar(-3.0).unwrap()));
+
+        // Reading them is not a dispatch.
+        let statistics = function.statistics();
+        assert_eq!((statistics.dispatch_hits, statistics.dispatch_misses), (0, 2));
     }
 
     #[test]
@@ -3470,7 +4274,7 @@ mod tests {
         });
 
         // Cross-thread same-key cold misses deliberately race and may duplicate frontend production; both inserts are
-        // idempotent and exactly one retained entry remains, while the shared compilation context deduplicates the
+        // idempotent and exactly one retained entry remains, while the shared compilation cache deduplicates the
         // backend compilation itself.
         assert_eq!(function.executable_specialization_count(), 1);
         let statistics = function.statistics();
@@ -3515,26 +4319,14 @@ mod tests {
     }
 
     #[test]
-    fn test_compiled_function_dispatcher_execute_statefully() {
+    fn test_compiled_function_dispatcher_execute_async() {
         let first_domain = CarriedDomain::new();
         let second_domain = CarriedDomain::new();
         let function: CompiledFunctionDispatcher<CarriedDomain, (), ArrayType, ArrayType, _> =
             jit(|(), input: CompilationTracer<CarriedDomain>| Ok(input.unary(NegOperation::new())));
-        assert_eq!(function.execute_statefully((), first_domain.scalar(1.0)).r#await(), Ok(first_domain.scalar(-1.0)));
+        assert_eq!(function.execute_async((), first_domain.scalar(1.0)).r#await(), Ok(first_domain.scalar(-1.0)));
         assert_eq!(function.domain(), Some(&first_domain));
-        assert_eq!(function.execute_statefully((), second_domain.scalar(2.0)).r#await(), Ok(first_domain.scalar(-2.0)));
-        assert_eq!(function.statistics().dispatch_hits, 1);
-    }
-
-    #[test]
-    fn test_compiled_function_dispatcher_execute_statefully_and_wait() {
-        let first_domain = CarriedDomain::new();
-        let second_domain = CarriedDomain::new();
-        let function: CompiledFunctionDispatcher<CarriedDomain, (), ArrayType, ArrayType, _> =
-            jit(|(), input: CompilationTracer<CarriedDomain>| Ok(input.unary(NegOperation::new())));
-        assert_eq!(function.execute_statefully_and_wait((), first_domain.scalar(1.0)), Ok(first_domain.scalar(-1.0)));
-        assert_eq!(function.domain(), Some(&first_domain));
-        assert_eq!(function.execute_statefully_and_wait((), second_domain.scalar(2.0)), Ok(first_domain.scalar(-2.0)));
+        assert_eq!(function.execute_async((), second_domain.scalar(2.0)).r#await(), Ok(first_domain.scalar(-2.0)));
         assert_eq!(function.statistics().dispatch_hits, 1);
     }
 
@@ -3623,6 +4415,44 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_function_dispatcher_call_in_context_records_options() {
+        // The call binds the operation that `CompilationDomain::call_operation` returns for the options of the staged
+        // specialization, which are the options of the dispatcher, including when the specialization is reused, and
+        // tells the domain that the callee is a staged specialization of a dispatcher.
+        let function: CompiledFunctionDispatcher<TestMarkedCallDomain, (), ArrayType, ArrayType, _> =
+            TestMarkedCallDomain.jit_with_options(
+                |(), input: CompilationTracer<TestMarkedCallDomain>| Ok(input.unary(NegOperation::new())),
+                CarriedOptions { marker: 4 },
+            );
+        let stage_caller = || {
+            StagedFunction::<TestMarkedCallDomain, ArrayType, ArrayType>::stage(
+                |_, _, input: CompilationTracer<TestMarkedCallDomain>| {
+                    let context = input.context().clone();
+                    function.call_in_context(&context, (), input)
+                },
+                Vec::new(),
+                ArrayType::scalar(DataType::F64),
+                CarriedOptions { marker: 5 },
+            )
+            .unwrap()
+        };
+        let expected = indoc! {"
+            lambda %0:f64[] .
+            let %1:f64[] = call [devices=[4], keeps_input_placements=true] %0 [
+                callee={
+                    lambda %0:f64[] .
+                    let %1:f64[] = neg %0
+                    in (%1)
+                },
+            ]
+            in (%1)"};
+        assert_eq!(stage_caller().source_program().program().to_string(), expected);
+        assert_eq!(stage_caller().source_program().program().to_string(), expected);
+        let statistics = function.statistics();
+        assert_eq!((statistics.staged_cache_hits, statistics.staged_cache_misses, statistics.traces), (1, 1, 1));
+    }
+
+    #[test]
     fn test_compiled_function_dispatcher_invalidate_specializations() {
         let domain = TestDomain::new();
         let function: CompiledFunctionDispatcher<TestDomain, bool, ArrayType, ArrayType, _> =
@@ -3653,29 +4483,29 @@ mod tests {
     }
 
     #[test]
-    fn test_stateful_execution_ready() {
+    fn test_execution_ready() {
         // A ready execution carries no completion at all, so awaiting it just yields the stored result.
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::ready(Ok(7));
+        let execution: Execution<u32, ProgramError> = Execution::ready(Ok(7));
         assert_eq!(execution.r#await(), Ok(7));
 
-        let execution: StatefulExecution<u32, ProgramError> =
-            StatefulExecution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
+        let execution: Execution<u32, ProgramError> =
+            Execution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
         let expected = Err(ProgramError::MalformedProgram("specialization failed".to_string()));
         assert_eq!(execution.r#await(), expected);
     }
 
     #[test]
-    fn test_stateful_execution_pending() {
+    fn test_execution_pending() {
         // A successful completion never rewrites the reconstructed public output.
-        let execution: StatefulExecution<u32, ProgramError> =
-            StatefulExecution::pending(Ok(11), ReferenceCompletion::ready(Ok(())), reference_completion_error);
+        let execution: Execution<u32, ProgramError> =
+            Execution::pending(Ok(11), ReferenceCompletion::ready(Ok(())), reference_completion_error);
         assert_eq!(execution.r#await(), Ok(11));
     }
 
     #[test]
-    fn test_stateful_execution_await_prioritizes_completion_failure() {
+    fn test_execution_await_prioritizes_completion_failure() {
         // A completion failure may invalidate every pending output, so it replaces the reconstruction error.
-        let execution: StatefulExecution<(), ProgramError> = StatefulExecution::pending(
+        let execution: Execution<(), ProgramError> = Execution::pending(
             Err(ProgramError::MalformedProgram("public reconstruction failed".to_string())),
             ReferenceCompletion::ready(Err("execution failed".into())),
             reference_completion_error,
@@ -3685,12 +4515,27 @@ mod tests {
     }
 
     #[test]
-    fn test_stateful_execution_and_then() {
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::ready(Ok(7));
+    fn test_execution_into_output() {
+        // The output is returned as it is, without consulting the completion.
+        let execution: Execution<u32, ProgramError> = Execution::pending(
+            Ok(7),
+            ReferenceCompletion::ready(Err("execution failed".into())),
+            reference_completion_error,
+        );
+        assert_eq!(execution.into_output(), Ok(7));
+
+        let execution: Execution<u32, ProgramError> =
+            Execution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
+        assert_eq!(execution.into_output(), Err(ProgramError::MalformedProgram("specialization failed".to_string())),);
+    }
+
+    #[test]
+    fn test_execution_and_then() {
+        let execution: Execution<u32, ProgramError> = Execution::ready(Ok(7));
         assert_eq!(execution.and_then(|output| Ok(output + 1)).r#await(), Ok(8));
 
         // The mapped execution keeps the completion, whose failure still replaces the mapped output.
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::pending(
+        let execution: Execution<u32, ProgramError> = Execution::pending(
             Ok(7),
             ReferenceCompletion::ready(Err("execution failed".into())),
             reference_completion_error,

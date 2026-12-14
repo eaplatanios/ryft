@@ -3,6 +3,8 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use ryft_macros::Parameter;
 
 use crate::batching::{BatchAxis, BatchingError};
@@ -10,6 +12,7 @@ use crate::parameters::Parameter;
 use crate::programs::ProgramError;
 use crate::programs::effects::ReferenceAccessMode;
 use crate::programs::references::types::ReferenceType;
+use crate::programs::serialization::SerializableReferenceTransform;
 use crate::programs::types::{Type, TypeError};
 use crate::programs::values::ValueId;
 
@@ -396,6 +399,25 @@ impl<T: Type, U: Type> Hash for NoReferenceTransform<T, U> {
     }
 }
 
+impl<T: Type, U: Type> Serialize for NoReferenceTransform<T, U> {
+    #[inline]
+    fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Never(never, _) => match *never {},
+        }
+    }
+}
+
+impl<'de, T: Type, U: Type> Deserialize<'de> for NoReferenceTransform<T, U> {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Uninhabited {}
+
+        match Uninhabited::deserialize(deserializer)? {}
+    }
+}
+
 impl<T: 'static + Type, U: 'static + Type> ReferenceTransform for NoReferenceTransform<T, U> {
     type Type = U;
     type Referent = T;
@@ -435,6 +457,14 @@ impl<T: 'static + Type, U: 'static + Type> ReferenceTransform for NoReferenceTra
 
 impl<T: 'static + Type, U: 'static + Type> BatchableReferenceTransform for NoReferenceTransform<T, U> {
     fn batch(&self, _type: &U, _batch_axis: BatchAxis) -> Result<(Self, BatchAxis), BatchingError> {
+        match self {
+            Self::Never(never, _) => match *never {},
+        }
+    }
+}
+
+impl<T: 'static + Type, U: 'static + Type> SerializableReferenceTransform for NoReferenceTransform<T, U> {
+    fn record_count(&self) -> usize {
         match self {
             Self::Never(never, _) => match *never {},
         }
@@ -792,6 +822,15 @@ pub(crate) mod tests {
             ),
             Ok((Vec::new(), BatchAxis::new(0))),
         );
+    }
+
+    #[test]
+    fn test_no_reference_transform_serialization() {
+        let empty: Vec<NoReferenceTransform<ArrayType, ArrayIrType>> = Vec::new();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(serde_json::from_str::<Vec<NoReferenceTransform<ArrayType, ArrayIrType>>>("[]").unwrap(), empty,);
+        assert!(serde_json::from_str::<NoReferenceTransform<ArrayType, ArrayIrType>>("null").is_err());
+        assert!(serde_json::from_str::<NoReferenceTransform<ArrayType, ArrayIrType>>(r#""Never""#).is_err());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{ArrayIrType, ArrayType};
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError,
@@ -82,12 +84,14 @@ pub const LINEAR_CALL_OPERATION_NAME: &str = "linear_call";
 /// represented by a [`CompositeTransposeOperation`](crate::CompositeTransposeOperation) instead, whose transposition
 /// applies that rule inline rather than swapping regions. Keeping such maps out of this operation means that every
 /// consumer of a linear call can rely on its forward region.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct LinearCallOperation<T: DifferentiableType> {
     /// Number of leading residual inputs.
     residual_count: usize,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`](crate::Type) universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 

@@ -67,6 +67,13 @@ unsafe extern "C" {
 
     pub fn mlirAttributeIsAGpuSelectObjectAttr(attribute: MlirAttribute) -> bool;
     pub fn mlirGpuSelectObjectAttrGet(context: MlirContext, target: MlirAttribute) -> MlirAttribute;
+    pub fn mlirGpuSelectObjectAttrGetWithPriority(
+        context: MlirContext,
+        target: MlirAttribute,
+        priority: u16,
+    ) -> MlirAttribute;
+    pub fn mlirGpuSelectObjectAttrGetTarget(attribute: MlirAttribute) -> MlirAttribute;
+    pub fn mlirGpuSelectObjectAttrGetPriority(attribute: MlirAttribute) -> u16;
 
     pub fn mlirAttributeIsAGpuEnumAttr(attribute: MlirAttribute, kind: MlirGpuEnumAttribute) -> bool;
     pub fn mlirGpuEnumAttrGet(context: MlirContext, kind: MlirGpuEnumAttribute, value: MlirStringRef) -> MlirAttribute;

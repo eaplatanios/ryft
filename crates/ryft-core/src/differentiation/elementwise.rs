@@ -21,7 +21,7 @@ use crate::differentiation::forward::{DifferentiationContext, DifferentiationDua
 use crate::differentiation::types::DifferentiableType;
 use crate::macros::check_count;
 use crate::operations::{
-    Add, Broadcast, ConvertElementType, Reduce, ReductionKind, Reshape, Reshard, Transpose, ZeroLike,
+    Add, Broadcast, BroadcastLike, ConvertElementType, Reduce, ReductionKind, Reshape, Reshard, Transpose,
 };
 use crate::programs::{MaybeZero, Operation, ProgramError, Type, TypeError, Typed, Value};
 
@@ -88,7 +88,7 @@ impl<V: Value<Type = DataType> + ConvertElementType> ElementwiseDerivativeAlignm
 }
 
 impl<
-    V: Value<Type = ArrayType> + ZeroLike + Add + Broadcast + ConvertElementType + Reshape + Transpose + Reduce + Reshard,
+    V: Value<Type = ArrayType> + Broadcast + BroadcastLike + ConvertElementType + Reshape + Transpose + Reduce + Reshard,
 > ElementwiseDerivativeAlignment<ArrayType> for V
 {
     #[inline]
@@ -113,8 +113,6 @@ impl<
             return Ok(value);
         }
 
-        let requires_reshard = value.r#type().sharding() != target.sharding();
-
         let rank = value.r#type().rank();
         if rank > target.rank() {
             return Err(TypeError::invalid(format!(
@@ -126,6 +124,7 @@ impl<
         }
 
         let offset = target.rank() - rank;
+        let output_axes = (offset..target.rank()).collect::<Vec<_>>();
 
         // Replicating into a target axis whose extent is only known at run time is not a metadata-only broadcast.
         // That operation stores its output type in its payload, and program replay refines boundary types rather than
@@ -146,16 +145,10 @@ impl<
                 .into());
             }
 
-            // The zero carries the exemplar's runtime extents, so adding it replicates this value through exactly the
-            // implicit broadcast that the elementwise operation being differentiated performs on its own inputs.
-            let exemplar = if exemplar_type.data_type() == target.data_type() {
-                exemplar.clone()
-            } else {
-                exemplar.convert_element_type(target.data_type())?
-            };
-            value.add(&exemplar.zero_like()?)?
+            // Copy each coefficient at the exemplar's runtime extents. Arithmetic with an exemplar-shaped zero
+            // would turn a negative zero into positive zero before a derivative such as x^(y-1) consumes it.
+            value.broadcast_like(exemplar, &output_axes)?
         } else {
-            let output_axes = (0..rank).map(|axis| axis + offset).collect::<Vec<_>>();
             let sharding = value
                 .r#type()
                 .sharding()
@@ -167,15 +160,16 @@ impl<
             value.broadcast(output_type, output_axes.as_slice())?
         };
 
-        // Broadcasting preserves input placement. Explicit redistribution is a separate operation as manual variation
-        // has already been made explicit by forward input binding and is never repaired here.
-        if requires_reshard && let Some(sharding) = target.sharding() {
+        // The exemplar broadcast takes its sharding from the exemplar. Redistribute explicitly if the broadcast
+        // still has a different placement. Forward binding already made manual variation explicit.
+        if value.r#type().sharding() != target.sharding()
+            && let Some(sharding) = target.sharding()
+        {
             value = value.reshard(&sharding.without_manual_reduction_axes())?;
         }
 
-        // The exemplar path infers its result type from its inputs, so pin any remaining metadata-only difference
-        // (e.g., a memory placement that the addition did not carry) with an axis-identity broadcast, which maps
-        // every axis from an identical input dimension and therefore accepts runtime extents.
+        // Pin any remaining metadata-only difference with an axis-identity broadcast. Each input dimension passes
+        // through to the identical output dimension, including runtime extents.
         if requires_runtime_shape && !target.is_interchangeable_with(value.r#type().as_ref()) {
             let output_axes = (0..target.rank()).collect::<Vec<_>>();
             value = value.broadcast(target.clone(), output_axes.as_slice())?;
@@ -223,68 +217,88 @@ pub trait BroadcastDerivativeAlignment: ElementwiseDerivativeAlignment<ArrayType
 
 impl<V> BroadcastDerivativeAlignment for V
 where
-    V: Value<Type = ArrayType> + Add + Broadcast + ConvertElementType + Reshape + Transpose + Reshard,
-    V: Reduce + ZeroLike,
+    V: Value<Type = ArrayType>
+        + Broadcast
+        + BroadcastLike
+        + ConvertElementType
+        + Reshape
+        + Transpose
+        + Reduce
+        + Reshard,
 {
+    #[inline]
     fn unalign_cotangent_along(&self, target: &ArrayType, output_axes: &[usize]) -> Result<Self, DifferentiationError> {
-        let mut contribution = reduce_broadcast_cotangent(self, target, output_axes)?;
-
-        // Reinstate stretched unit axes and any statically proven extent refinements. A homogeneous reshape
-        // cannot change a dynamic shape, but a broadcast can reinsert unit axes without reading runtime extents.
-        if contribution.r#type().shape() != target.shape() {
-            if contribution.r#type().static_shape().is_some() && target.static_shape().is_some() {
-                contribution = contribution.reshape(target.shape().clone())?;
-            } else {
-                let value_type = self.r#type();
-                let surviving_axes = output_axes
-                    .iter()
-                    .enumerate()
-                    .filter(|(axis, output_axis)| {
-                        target.dimension(*axis) != Dimension::Static(1)
-                            || value_type.dimension(**output_axis).bounds() == Dimension::Static(1).bounds()
-                    })
-                    .map(|(axis, _)| axis)
-                    .collect::<Vec<_>>();
-                let output_type = target.clone().with_data_type(contribution.r#type().data_type()).with_layout(None);
-                contribution = contribution.broadcast(output_type, &surviving_axes)?;
-            }
-        }
-
-        // Convert back to the input's cotangent element type (the adjoint of the element-type promotion the
-        // broadcast side performed).
-        if contribution.r#type().data_type() != target.data_type() {
-            contribution = contribution.convert_element_type(target.data_type())?;
-        }
-
-        // Redistribute the contribution onto the input cotangent's placement. Like in `align_tangent`, this is a
-        // semantic redistribution that must be staged explicitly rather than relabeled by backend lowering.
-        if contribution.r#type().sharding() != target.sharding()
-            && let Some(sharding) = target.sharding()
-        {
-            contribution = contribution.reshard(&sharding.without_manual_reduction_axes())?;
-        }
-
-        // Pin any remaining metadata-only difference (e.g., a memory placement that no step above can attach) with
-        // an axis-identity broadcast, which carries its full requested output type. A contribution that is only
-        // stored differently than the target describes needs none.
-        if !target.is_interchangeable_with(contribution.r#type().as_ref()) {
-            let output_axes = (0..target.rank()).collect::<Vec<_>>();
-            contribution = contribution.broadcast(target.clone(), output_axes.as_slice())?;
-        }
-
-        // As a defensive final check, report a mismatch instead of returning a mistyped cotangent, because a wrong
-        // cotangent type would surface much later as a confusing accumulation or interpretation error.
-        if !target.is_interchangeable_with(contribution.r#type().as_ref()) {
-            return Err(TypeError::invalid(format!(
-                "unaligned cotangent type {} does not match required input cotangent type {}",
-                contribution.r#type().as_ref(),
-                target,
-            ))
-            .into());
-        }
-
-        Ok(contribution)
+        unalign_broadcast_cotangent(self, target, output_axes)
     }
+}
+
+/// Restores the input cotangent of an explicit or implicit broadcast. This adjoint only reduces and reshapes
+/// existing values, so it can be staged in operation families without a runtime exemplar broadcast.
+pub(crate) fn unalign_broadcast_cotangent<V>(
+    cotangent: &V,
+    target: &ArrayType,
+    output_axes: &[usize],
+) -> Result<V, DifferentiationError>
+where
+    V: Value<Type = ArrayType> + Reduce + Transpose + Reshape + Broadcast + ConvertElementType + Reshard,
+{
+    let mut contribution = reduce_broadcast_cotangent(cotangent, target, output_axes)?;
+
+    // Reinstate stretched unit axes and any statically proven extent refinements. A homogeneous reshape
+    // cannot change a dynamic shape, but a broadcast can reinsert unit axes without reading runtime extents.
+    if contribution.r#type().shape() != target.shape() {
+        if contribution.r#type().static_shape().is_some() && target.static_shape().is_some() {
+            contribution = contribution.reshape(target.shape().clone())?;
+        } else {
+            let value_type = cotangent.r#type();
+            let surviving_axes = output_axes
+                .iter()
+                .enumerate()
+                .filter(|(axis, output_axis)| {
+                    target.dimension(*axis) != Dimension::Static(1)
+                        || value_type.dimension(**output_axis).bounds() == Dimension::Static(1).bounds()
+                })
+                .map(|(axis, _)| axis)
+                .collect::<Vec<_>>();
+            let output_type = target.clone().with_data_type(contribution.r#type().data_type()).with_layout(None);
+            contribution = contribution.broadcast(output_type, &surviving_axes)?;
+        }
+    }
+
+    // Convert back to the input's cotangent element type (the adjoint of the element-type promotion the
+    // broadcast side performed).
+    if contribution.r#type().data_type() != target.data_type() {
+        contribution = contribution.convert_element_type(target.data_type())?;
+    }
+
+    // Redistribute the contribution onto the input cotangent's placement. Like in `align_tangent`, this is a
+    // semantic redistribution that must be staged explicitly rather than relabeled by backend lowering.
+    if contribution.r#type().sharding() != target.sharding()
+        && let Some(sharding) = target.sharding()
+    {
+        contribution = contribution.reshard(&sharding.without_manual_reduction_axes())?;
+    }
+
+    // Pin any remaining metadata-only difference (e.g., a memory placement that no step above can attach) with
+    // an axis-identity broadcast, which carries its full requested output type. A contribution that is only
+    // stored differently than the target describes needs none.
+    if !target.is_interchangeable_with(contribution.r#type().as_ref()) {
+        let output_axes = (0..target.rank()).collect::<Vec<_>>();
+        contribution = contribution.broadcast(target.clone(), output_axes.as_slice())?;
+    }
+
+    // As a defensive final check, report a mismatch instead of returning a mistyped cotangent, because a wrong
+    // cotangent type would surface much later as a confusing accumulation or interpretation error.
+    if !target.is_interchangeable_with(contribution.r#type().as_ref()) {
+        return Err(TypeError::invalid(format!(
+            "unaligned cotangent type {} does not match required input cotangent type {}",
+            contribution.r#type().as_ref(),
+            target,
+        ))
+        .into());
+    }
+
+    Ok(contribution)
 }
 
 /// Reduces broadcast copies and restores surviving axes to input order. Stretched singleton axes remain omitted;
@@ -755,6 +769,25 @@ mod tests {
             primal_outputs,
             vec![ArrayIrValue::Array(Array::matrix(3, 2, vec![1.5, 1.75, 3.5, 3.75, 5.5, 5.75]).unwrap())],
         );
+    }
+
+    #[test]
+    fn test_array_elementwise_derivative_alignment_preserves_broadcast_bits() -> Result<(), ProgramError> {
+        let extent = DimensionVariable::new("n", DimensionBounds::new(0, Some(5))?);
+        let exemplar_type = ArrayType::new(DataType::Boolean, Shape::new(vec![extent.into()]));
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |(coefficient, exemplar): (_, _)| {
+                let target = exemplar.r#type().into_owned().with_data_type(DataType::F32);
+                Ok(coefficient.align_tangent(&target, &exemplar)?)
+            },
+            (ArrayType::scalar(DataType::F32), exemplar_type),
+        )?;
+
+        // The exemplar supplies only the runtime extent. Each copy retains the original bit pattern.
+        let result = program.interpret((Array::scalar(-0.0f32)?, Array::vector(vec![false, true])?))?;
+        let bits = result.elements::<f32>()?.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(bits, [(-0.0f32).to_bits(); 2]);
+        Ok(())
     }
 
     #[test]

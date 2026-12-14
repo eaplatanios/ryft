@@ -50,6 +50,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 
 use num_complex::Complex;
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::capability;
 
@@ -90,7 +91,7 @@ pub const CUMULATIVE_OPERATION_NAME: &str = "cumulative";
 
 /// Associative combining operator of a [`CumulativeOperation`]. Every kind accumulates in the input's own element data
 /// type, so each partial result is rounded to the input's element encoding (i.e., there is no widened accumulation).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CumulativeKind {
     /// Prefix sum. The identity is `0` and the combiner is addition. Real and complex numeric inputs are supported,
     /// as is the payload-free structural zero, every prefix sum of which is again zero. Integer inputs wrap in their
@@ -126,10 +127,10 @@ pub enum CumulativeKind {
     /// window positions. True negative infinity satisfies this contract (paired with a zero imaginary component for
     /// complex inputs), as do finite sentinels that round back to the other input after each pairwise combination. A
     /// binary fold rounds after every pair, so once combining two sentinel values returns the sentinel, an all-sentinel
-    /// subtree of any size does too, and such sentinels therefore remain neutral for any prefix length.
-    /// [`DataType::F8E8M0FNU`] and [`DataType::F6E2M3FN`] have no suitable identity and are rejected, as are all
-    /// integer and Boolean inputs. This criterion intentionally differs from that of the log-sum-exp reduction, which
-    /// requires a format that represents negative infinity because its maximum-shifted evaluation starts there.
+    /// subtree of any size does too, and such sentinels therefore remain neutral for any prefix length. The unsigned
+    /// floats [`DataType::F8E5M3FNU`] and [`DataType::F8E8M0FNU`], as well as [`DataType::F6E2M3FN`], have no suitable
+    /// identity. Integer and Boolean inputs are also rejected. The log-sum-exp reduction requires a format that
+    /// represents negative infinity because its maximum-shifted evaluation starts there.
     LogSumExp,
 
     /// Running maximum. The identity is the element data type's lowest value (i.e., negative infinity for the
@@ -175,7 +176,8 @@ impl Display for CumulativeKind {
 /// `reverse` belongs to the payload rather than being spelled by the caller as a pair of reversals precisely because it
 /// makes a cumulative sum closed under transposition: the adjoint of a forward prefix sum is a reverse prefix sum of
 /// the output cotangent and vice versa.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CumulativeOperation {
     /// Refer to the documentation of [`Self::axis`].
     axis: usize,
@@ -724,7 +726,9 @@ impl ArrayType {
             CumulativeKind::Max | CumulativeKind::Min if !data_type.is_numeric() => {
                 Some(Cow::Borrowed("numeric inputs"))
             }
-            CumulativeKind::LogSumExp if matches!(data_type, DataType::F8E8M0FNU | DataType::F6E2M3FN) => {
+            CumulativeKind::LogSumExp
+                if matches!(data_type, DataType::F8E5M3FNU | DataType::F8E8M0FNU | DataType::F6E2M3FN) =>
+            {
                 Some(Cow::Owned(format!(
                     "a floating-point format whose lowest value is a `{LOG_ADD_EXP_OPERATION_NAME}` identity",
                 )))
@@ -1273,6 +1277,22 @@ mod tests {
     }
 
     #[test]
+    fn test_cumulative_kind_serialization() {
+        for (kind, tag) in [
+            (CumulativeKind::Sum, "Sum"),
+            (CumulativeKind::Product, "Product"),
+            (CumulativeKind::LogSumExp, "LogSumExp"),
+            (CumulativeKind::Max, "Max"),
+            (CumulativeKind::Min, "Min"),
+        ] {
+            let encoded = serde_json::to_value(kind).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<CumulativeKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<CumulativeKind>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_cumulative() {
         let operation = CumulativeOperation::new(1, CumulativeKind::Sum);
         assert_eq!(operation.axis(), 1);
@@ -1299,6 +1319,33 @@ mod tests {
         assert!(operations.contains(&CumulativeOperation::new(1, CumulativeKind::Sum)));
         assert!(operations.contains(&reverse));
         assert!(!operations.contains(&CumulativeOperation::new(1, CumulativeKind::Max)));
+    }
+
+    #[test]
+    fn test_cumulative_operation_serialization() {
+        for (operation, expected) in [
+            (
+                CumulativeOperation::new(1, CumulativeKind::Sum),
+                serde_json::json!({ "axis": 1, "kind": "Sum", "reverse": false }),
+            ),
+            (
+                CumulativeOperation::new(0, CumulativeKind::LogSumExp).with_reverse(true),
+                serde_json::json!({ "axis": 0, "kind": "LogSumExp", "reverse": true }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<CumulativeOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_value::<CumulativeOperation>(serde_json::json!({
+                "axis": 0,
+                "kind": "Sum",
+                "reverse": false,
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2521,7 +2568,7 @@ mod tests {
         // more copy of itself. The finite sentinels of the finite-only formats accepted below, however, are identities
         // after every rounded pairwise combination, and the complex types pair negative infinity with a zero imaginary
         // component.
-        for data_type in [DataType::F8E8M0FNU, DataType::F6E2M3FN] {
+        for data_type in [DataType::F8E5M3FNU, DataType::F8E8M0FNU, DataType::F6E2M3FN] {
             assert_eq!(
                 ArrayType::new_static(data_type, [3, 2]).cumulative(1, CumulativeKind::LogSumExp),
                 Err(TypeError::invalid(format!(
@@ -2938,13 +2985,13 @@ mod tests {
             evaluation.program().to_string(),
             indoc! {"
                 lambda %0:f64[2], %1:f64[] .
-                let %2:f64[1] = slice [start_indices=[0], limits=[1]] %0
-                    %3:f64[2] = pad [edge_padding_low=[0], edge_padding_high=[1], interior_padding=[1]] %2 %1
-                    %4:f64[1] = slice [start_indices=[0], limits=[1], strides=[2]] %0
-                    %5:f64[1] = slice [start_indices=[1], limits=[2], strides=[2]] %0
-                    %6:f64[1] = add %4 %5
-                    %7:f64[2] = pad [edge_padding_low=[1], edge_padding_high=[0], interior_padding=[1]] %6 %1
-                    %8:f64[2] = add %3 %7
+                let %2:f64[1] = slice [start_indices=[0], limits=[1], strides=[2]] %0
+                    %3:f64[1] = slice [start_indices=[1], limits=[2], strides=[2]] %0
+                    %4:f64[1] = add %2 %3
+                    %5:f64[1] = slice [start_indices=[0], limits=[1]] %0
+                    %6:f64[2] = pad [edge_padding_low=[0], edge_padding_high=[1], interior_padding=[1]] %5 %1
+                    %7:f64[2] = pad [edge_padding_low=[1], edge_padding_high=[0], interior_padding=[1]] %4 %1
+                    %8:f64[2] = add %6 %7
                 in (%8)"
             },
         );

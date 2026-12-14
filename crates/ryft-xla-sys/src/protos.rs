@@ -230,6 +230,10 @@ pub enum BufferType {
     /// more than would be expected given the number of exponent bits (i.e., bias set to `16`).
     F8E5M2FNUZ = 24,
 
+    /// Unsigned 8-bit floating-point format with 5 exponent bits, 3 mantissa bits, and an exponent bias of 15.
+    /// An all-ones encoding represents NaN. All other encodings represent finite, nonnegative values.
+    F8E5M3FNU = 37,
+
     /// [`BufferType`] that represents 8-bit floating-point values that are represented using a
     /// [microscaling](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
     /// format with 8 exponent bits and no mantissa or sign bits. Only unsigned finite values are supported
@@ -670,6 +674,15 @@ pub struct OpMetadata {
     /// during module serialization.
     #[prost(message, optional, tag = "20")]
     pub metadata_payload: Option<Payload>,
+
+    /// Estimated instruction latency in microseconds used by the latency hiding scheduler when
+    /// [cost model statistics](DebugOptions::xla_gpu_collect_cost_model_stats) are enabled.
+    #[prost(float, tag = "21")]
+    pub scheduler_cost_us: f32,
+
+    /// Name of the estimator that supplied [the scheduler's latency estimate](Self::scheduler_cost_us).
+    #[prost(string, tag = "22")]
+    pub scheduler_cost_source: String,
 }
 
 /// Axis in a device [`Mesh`].
@@ -873,7 +886,8 @@ pub struct OpSharding {
     #[prost(int64, repeated, tag = "4")]
     pub tile_assignment_devices: Vec<i64>,
 
-    /// Flattened tuple element shardings for tuple-shaped values.
+    /// Flattened tuple element shardings for tuple-shaped values. Under named sharding, each element is a leaf with
+    /// only its [named sharding](Self::named_sharding) populated.
     #[prost(message, repeated, tag = "5")]
     pub tuple_shardings: Vec<OpSharding>,
 
@@ -1038,6 +1052,9 @@ pub enum AutoTuneBackend {
 
     /// TensorIR CUDA Tile fusion emitter.
     TensorIr = 19,
+
+    /// cuDNN fusion code generation based on fission into library operations.
+    CudnnFission = 20,
 }
 
 /// Controls the behavior of the auto-tuning results cache. Auto-tuning can be expensive and so XLA supports caching the
@@ -1518,6 +1535,26 @@ pub enum CommandBufferUpdateMode {
     SkipProfiled = 2,
 }
 
+/// Controls whether temporary GPU buffers may share output allocations. Isolating temporaries avoids command buffer
+/// updates when output addresses change between executions and can increase peak device memory use.
+///
+/// This type corresponds to `DebugOptions.TempBufferMode` in [XLA](https://github.com/openxla/xla).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
+#[repr(i32)]
+pub enum TempBufferMode {
+    /// Use the compiler's default buffer assignment policy.
+    Unspecified = 0,
+
+    /// Allow temporary buffers to share output allocations.
+    TempsMayShareOutputs = 1,
+
+    /// Keep temporary buffers out of all output allocations, including those aliased with input parameters.
+    IsolateTempsFromAllOutputs = 2,
+
+    /// Allow sharing only with donated output allocations. Declining donation at runtime can still change addresses.
+    IsolateTempsFromNonDonatedOutputs = 3,
+}
+
 /// Triton policy when deterministic GPU operations are requested.
 ///
 /// This type corresponds to `DebugOptions.DeterministicOpsTritonMode` in [XLA](https://github.com/openxla/xla).
@@ -1563,7 +1600,7 @@ pub enum EarlyExitPoint {
 /// This type corresponds to `DebugOptions` in [XLA](https://github.com/openxla/xla).
 #[derive(Clone, PartialEq, Message)]
 #[prost(
-    reserved = "5, 63, 80, 93, 94, 98, 117, 130, 133, 134, 139, 141, 143, 152, 156, 158, 160, 161, 162, 165, 167, 168, 169, 171, 172, 173, 176, 177, 178, 179, 180, 183, 184, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 204, 206, 207, 211, 214, 217, 218, 220, 221, 226, 227, 229, 230, 231, 233, 234, 235, 238, 239, 241, 242, 243, 249, 263, 264, 266, 270, 271, 275, 276, 278, 279, 281, 282, 286, 298, 299, 300, 302, 303, 309, 313, 314, 319, 320, 325, 326, 332, 346, 352, 354, 355, 358, 361, 367, 369, 371, 376, 385, 388, 389, 394, 396, 398, 402, 413, 420, 423, 430, 435, 443, 446, 450, 458, 464, 477, 480"
+    reserved = "5, 63, 80, 93, 94, 98, 117, 130, 133, 134, 139, 141, 143, 152, 156, 158, 160, 161, 162, 165, 167, 168, 169, 171, 172, 173, 176, 177, 178, 179, 180, 183, 184, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 204, 206, 207, 211, 214, 217, 218, 220, 221, 226, 227, 229, 230, 231, 233, 234, 235, 238, 239, 241, 242, 243, 249, 263, 264, 266, 270, 271, 275, 276, 278, 279, 281, 282, 286, 292, 295, 298, 299, 300, 302, 303, 309, 313, 314, 316, 319, 320, 325, 326, 332, 334, 346, 352, 354, 355, 358, 361, 367, 369, 371, 376, 385, 388, 389, 394, 396, 398, 402, 413, 420, 423, 430, 434, 435, 442, 443, 445, 446, 450, 456, 458, 464, 475, 477, 480"
 )]
 pub struct DebugOptions {
     /// If `true`, host-to-host copies will be allowed even when automatic host compute offloading is disabled.
@@ -1615,7 +1652,8 @@ pub struct DebugOptions {
     #[prost(int32, optional, tag = "438")]
     pub xla_cpu_collective_timeout_seconds: Option<i32>,
 
-    /// If `true`, then region analysis will be used in the copy insertion pass.
+    /// Legacy option for using region analysis during copy insertion. The compiler always uses region analysis.
+    #[deprecated = "Copy insertion always uses region analysis."]
     #[prost(bool, optional, tag = "337")]
     pub xla_cpu_copy_insertion_use_region_analysis: Option<bool>,
 
@@ -1777,10 +1815,6 @@ pub struct DebugOptions {
     #[prost(float, optional, tag = "225")]
     pub xla_gpu_auto_spmd_partitioning_memory_budget_ratio: Option<f32>,
 
-    /// Relative precision (tolerance) for comparing different GEMM solutions during auto-tuning.
-    #[prost(float, optional, tag = "316")]
-    pub xla_gpu_autotune_gemm_rtol: Option<f32>,
-
     /// Auto-tuning level:
     ///
     ///   - `0` disables auto-tuning,
@@ -1794,7 +1828,8 @@ pub struct DebugOptions {
     #[prost(int64, optional, tag = "288")]
     pub xla_gpu_autotune_max_solutions: Option<i64>,
 
-    /// If `true`, each fusion instruction will include a cost model runtime estimate in its backend configuration.
+    /// If `true`, record fusion cost estimates in the backend configuration and record each latency hiding scheduler
+    /// estimate and its source in the instruction's [`OpMetadata`].
     #[prost(bool, optional, tag = "240")]
     pub xla_gpu_collect_cost_model_stats: Option<bool>,
 
@@ -1827,7 +1862,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "411")]
     pub xla_gpu_command_buffer_unroll_loops: Option<bool>,
 
-    /// If `true`, region analysis will be used in the copy insertion pass.
+    /// Legacy option for using region analysis during copy insertion. The compiler always uses region analysis.
+    #[deprecated = "Copy insertion always uses region analysis."]
     #[prost(bool, optional, tag = "236")]
     pub xla_gpu_copy_insertion_use_region_analysis: Option<bool>,
 
@@ -1847,6 +1883,10 @@ pub struct DebugOptions {
     /// Ampere and later architectures.
     #[prost(int32, optional, tag = "285")]
     pub xla_gpu_cudnn_gemm_fusion_level: Option<i32>,
+
+    /// Controls cuDNN compilation of non-GEMM fusions. Level `0` disables it and level `1` enables pointwise fusions.
+    #[prost(int32, optional, tag = "510")]
+    pub xla_gpu_cudnn_non_gemm_fusion_level: Option<i32>,
 
     /// Maximum number of kernel configurations (plans) to consider during cuDNN GEMM auto-tuning.
     #[prost(int32, optional, tag = "318")]
@@ -1877,12 +1917,9 @@ pub struct DebugOptions {
     #[prost(int32, optional, tag = "331")]
     pub xla_gpu_dot_merger_threshold_mb: Option<i32>,
 
-    /// File path for writing autotune logs in text format.
-    #[prost(string, optional, tag = "292")]
-    pub xla_gpu_dump_autotune_logs_to: Option<String>,
-
     /// File path for writing autotune results. Binary format is used unless the filename
     /// ends with `.txt` or `.textproto`.
+    #[deprecated = "Use `xla_dump_autotune_cache_to` instead."]
     #[prost(string, optional, tag = "222")]
     pub xla_gpu_dump_autotune_results_to: Option<String>,
 
@@ -2064,11 +2101,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "219")]
     pub xla_gpu_exhaustive_tiling_search: Option<bool>,
 
-    /// List of auto-tuner backends to enable. If empty, all backends are enabled.
-    #[prost(enumeration = "AutoTuneBackend", repeated, tag = "442")]
-    pub xla_gpu_experimental_autotune_backends: Vec<i32>,
-
     /// Specifies the behavior of the per-kernel auto-tuning cache.
+    #[deprecated = "Use `xla_autotune_cache_mode` instead."]
     #[prost(enumeration = "AutoTuneCacheMode", optional, tag = "324")]
     pub xla_gpu_experimental_autotune_cache_mode: Option<i32>,
 
@@ -2131,10 +2165,6 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "409")]
     pub xla_gpu_experimental_enable_fusion_autotuner: Option<bool>,
 
-    /// If `true`, every already-constructed fusion will be redirected to the Triton emitter with automatic tiling.
-    #[prost(bool, optional, tag = "334")]
-    pub xla_gpu_experimental_enable_fusion_block_level_rewriter: Option<bool>,
-
     /// If `true`, heuristic-based collective combining will be enabled.
     #[prost(bool, optional, tag = "366")]
     pub xla_gpu_experimental_enable_heuristic_collective_combining: Option<bool>,
@@ -2158,10 +2188,6 @@ pub struct DebugOptions {
     /// Forces a specific split-K value. Zero means the heuristic is used.
     #[prost(int32, optional, tag = "472")]
     pub xla_gpu_experimental_force_split_k: Option<i32>,
-
-    /// If `true`, the GEMM fusion v2 pass will build Triton fusions.
-    #[prost(bool, optional, tag = "475")]
-    pub xla_gpu_experimental_gemm_fusion_v2: Option<bool>,
 
     /// Maximum unroll factor to allow on Blackwell architectures.
     #[prost(int32, optional, tag = "459")]
@@ -2240,10 +2266,6 @@ pub struct DebugOptions {
     #[prost(int32, optional, tag = "476")]
     pub xla_gpu_fusion_autotune_top_k_configs: Option<i32>,
 
-    /// Path to a `.textproto` file for overriding autotune results.
-    #[prost(string, optional, tag = "434")]
-    pub xla_gpu_gemm_autotuner_override_file: Option<String>,
-
     /// Minimum combined number of elements in matmul inputs/outputs for rewriting to cuBLAS or Triton.
     #[prost(int64, optional, tag = "283")]
     pub xla_gpu_gemm_rewrite_size_threshold: Option<i64>,
@@ -2278,6 +2300,7 @@ pub struct DebugOptions {
 
     /// File path for loading autotune results. Binary format is used unless the filename ends
     /// with `.txt` or `.textproto`.
+    #[deprecated = "Use `xla_load_autotune_cache_from` instead."]
     #[prost(string, optional, tag = "223")]
     pub xla_gpu_load_autotune_results_from: Option<String>,
 
@@ -2329,11 +2352,8 @@ pub struct DebugOptions {
     #[prost(int64, optional, tag = "339")]
     pub xla_gpu_operand_bytes_threshold_for_windowed_einsum: Option<i64>,
 
-    /// Override configuration for the GEMM auto-tuner.
-    #[prost(string, optional, tag = "295")]
-    pub xla_gpu_override_gemm_autotuner: Option<String>,
-
     /// Directory path for the per-fusion autotune cache.
+    #[deprecated = "Use `xla_autotune_cache_dir` instead."]
     #[prost(string, optional, tag = "310")]
     pub xla_gpu_per_fusion_autotune_cache_dir: Option<String>,
 
@@ -2369,6 +2389,7 @@ pub struct DebugOptions {
     pub xla_gpu_redzone_padding_bytes: Option<i64>,
 
     /// If `true`, compilation will fail if complete AOT auto-tuning results are not available.
+    #[deprecated = "Use `xla_fail_on_autotune_cache_miss` instead."]
     #[prost(bool, optional, tag = "284")]
     pub xla_gpu_require_complete_aot_autotune_results: Option<bool>,
 
@@ -2410,7 +2431,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "287")]
     pub xla_gpu_use_memcpy_local_p2p: Option<bool>,
 
-    /// If `true`, cuDNN runtime compiled fusion kernels will be used (requires Ampere or later architecture).
+    /// If `true`, enable runtime-compiled kernels in the legacy cuDNN convolution pipeline and tune cuDNN fusions
+    /// across all runtime-compiled plans. Otherwise cuDNN fusions use only the highest-ranked runtime-compiled plan.
     #[prost(bool, optional, tag = "181")]
     pub xla_gpu_use_runtime_fusion: Option<bool>,
 
@@ -2467,7 +2489,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "71")]
     pub xla_llvm_enable_noalias_metadata: Option<bool>,
 
-    /// If `true`, `!invariant.load` metadata will be emitted in the generated LLVM IR.
+    /// Deprecated GPU compilation flag for emitting invariant load metadata.
+    #[deprecated = "This flag has no effect. XLA no longer emits `!invariant.load` metadata."]
     #[prost(bool, optional, tag = "72")]
     pub xla_llvm_enable_invariant_load_metadata: Option<bool>,
 
@@ -2722,10 +2745,6 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "462")]
     pub xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl: Option<bool>,
 
-    /// If `true`, experimental tiling propagation will be enabled in GPU compiler passes.
-    #[prost(bool, optional, tag = "456")]
-    pub xla_gpu_experimental_enable_tiling_propagation: Option<bool>,
-
     /// Cost model options for experimental GEMM fusion tiling decisions.
     #[prost(map = "string, string", tag = "474")]
     pub xla_gpu_experimental_cost_model_gemm_tiling_options: HashMap<String, String>,
@@ -2936,10 +2955,6 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "444")]
     pub xla_gpu_experimental_all_fusions_with_triton: Option<bool>,
 
-    /// If `true`, dump instructions before and after auto-tuning.
-    #[prost(bool, optional, tag = "445")]
-    pub xla_gpu_dump_autotuned_instructions: Option<bool>,
-
     /// If `true`, include inline stack frames when dumping HLO.
     #[prost(bool, optional, tag = "447")]
     pub xla_hlo_print_inline_stack_frames: Option<bool>,
@@ -3055,8 +3070,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "557")]
     pub xla_gpu_experimental_enable_tensor_ir: Option<bool>,
 
-    /// If `true`, enumerate reduction dimension tile sizes when searching block-level Triton tilings. Currently
-    /// supported only for fusions with a single reduction over one dimension.
+    /// If `true`, enumerate reduction dimension tile sizes when searching block-level Triton tilings. Each tiled
+    /// reduction must reduce a single dimension.
     #[prost(bool, optional, tag = "558")]
     pub xla_gpu_experimental_enable_reduction_dimension_tiling: Option<bool>,
 
@@ -3074,7 +3089,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "561")]
     pub xla_gpu_experimental_nccl_window_symmetric: Option<bool>,
 
-    /// If `true`, lower eligible associative scans to Triton fusions.
+    /// Legacy option for lowering eligible associative scans to Triton fusions.
+    #[deprecated]
     #[prost(bool, optional, tag = "562")]
     pub xla_gpu_experimental_enable_triton_scan: Option<bool>,
 
@@ -3082,6 +3098,139 @@ pub struct DebugOptions {
     /// falling back to a heuristic algorithm index.
     #[prost(bool, optional, tag = "563")]
     pub xla_gpu_require_exact_blas_lt_algorithm: Option<bool>,
+
+    /// If `true`, annotates CUDA graph nodes so profiles can attribute command buffer work to HLO operations.
+    /// Requires CUDA 13.2 or newer.
+    #[prost(bool, optional, tag = "564")]
+    pub xla_gpu_enable_command_buffer_telemetry: Option<bool>,
+
+    /// If `true`, enables experimental thread-block specialized horizontal fusion of independent small GPU kernels.
+    #[prost(bool, optional, tag = "565")]
+    pub xla_gpu_experimental_enable_horizontal_fusion: Option<bool>,
+
+    /// If `true`, allows deterministic compilation to reuse auto-tuning cache entries from timing-based runs.
+    #[prost(bool, optional, tag = "566")]
+    pub xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops: Option<bool>,
+
+    /// If `true`, combines dependent small fusions into a single GPU kernel with multiple synchronized phases.
+    #[prost(bool, optional, tag = "567")]
+    pub xla_gpu_experimental_multi_phase_fusion: Option<bool>,
+
+    /// If `true`, allocates temporary buffers for modules that use every device in the topology in collective memory.
+    #[prost(bool, optional, tag = "568")]
+    pub xla_gpu_temp_buffer_use_collective_color: Option<bool>,
+
+    /// Weights remote copies in the work assignment model for ragged all-to-all GPU kernels. The default is `0.22`,
+    /// and values outside `(0, 1]` use the default.
+    #[prost(float, optional, tag = "569")]
+    pub xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight: Option<f32>,
+
+    /// If `true`, flushes the GPU L2 cache before each timed auto-tuning run. Defaults to `true`.
+    #[prost(bool, optional, tag = "570")]
+    pub xla_gpu_autotune_flush_l2_cache: Option<bool>,
+
+    /// Number of timed runs averaged to rank each GPU auto-tuning candidate. Defaults to `3`.
+    #[prost(int32, optional, tag = "571")]
+    pub xla_gpu_autotune_num_timed_runs: Option<i32>,
+
+    /// If `true`, keeps buffers for eligible collectives out of output allocations to avoid re-recording those
+    /// collectives on each command buffer execution. When unset, the compiler enables this behavior if collectives are
+    /// recorded in command buffers and the update mode is `SKIP_TEMP` or `SKIP_PROFILED`.
+    #[prost(bool, optional, tag = "572")]
+    pub xla_gpu_command_buffer_keep_collectives_out_of_outputs: Option<bool>,
+
+    /// Backends considered by configuration assignment and auto-tuning. An empty list enables every backend
+    /// available on the platform, subject to the other compilation options.
+    #[prost(enumeration = "AutoTuneBackend", repeated, tag = "573")]
+    pub xla_config_assigner_backends: Vec<i32>,
+
+    /// Relative tolerance used to compare auto-tuning candidates with the reference result.
+    #[prost(float, optional, tag = "574")]
+    pub xla_autotune_rtol: Option<f32>,
+
+    /// If `true`, dumps isolated HLO instructions before and after configuration assignment.
+    #[prost(bool, optional, tag = "575")]
+    pub xla_dump_isolated_hlos_pre_and_post_config_assignment: Option<bool>,
+
+    /// File to write auto-tuning logs to. The logs are binary unless the file ends in `.txt` or `.textproto`.
+    #[prost(string, optional, tag = "576")]
+    pub xla_dump_autotune_logs_to: Option<String>,
+
+    /// Overrides Triton auto-tuning with one configuration in `AutotuneResult.TritonGemmKey` textproto format.
+    #[prost(string, optional, tag = "577")]
+    pub xla_gpu_override_triton_config: Option<String>,
+
+    /// Path to a textproto file that overrides the Triton configurations considered by the auto-tuner.
+    #[prost(string, optional, tag = "578")]
+    pub xla_gpu_override_triton_configs_file: Option<String>,
+
+    /// File to write the auto-tuning cache to. The cache is binary unless the file ends in `.txt` or `.textproto`.
+    #[prost(string, optional, tag = "579")]
+    pub xla_dump_autotune_cache_to: Option<String>,
+
+    /// File to load an auto-tuning cache from. The cache is binary unless the file ends in `.txt` or `.textproto`.
+    #[prost(string, optional, tag = "580")]
+    pub xla_load_autotune_cache_from: Option<String>,
+
+    /// Directory where per-instruction auto-tuning cache entries are stored.
+    #[prost(string, optional, tag = "581")]
+    pub xla_autotune_cache_dir: Option<String>,
+
+    /// Controls how the auto-tuner reads and writes cached results.
+    #[prost(enumeration = "AutoTuneCacheMode", optional, tag = "582")]
+    pub xla_autotune_cache_mode: Option<i32>,
+
+    /// If `true`, fails compilation when a required ahead-of-time auto-tuning result is missing from the cache.
+    #[prost(bool, optional, tag = "583")]
+    pub xla_fail_on_autotune_cache_miss: Option<bool>,
+
+    /// Legacy option for RAFT radix selection in stable top-k operations with unsigned 64-bit packed inputs.
+    #[deprecated]
+    #[prost(bool, optional, tag = "584")]
+    pub xla_gpu_experimental_enable_raft_u64_radix: Option<bool>,
+
+    /// Time to wait before logging a warning for a GPU execution still running on the host. An empty duration or
+    /// `"inf"` disables the warning.
+    #[prost(string, optional, tag = "585")]
+    pub xla_gpu_execution_warn_stuck_timeout: Option<String>,
+
+    /// Time to wait after host dispatch before logging a warning for unfinished GPU device work. An empty duration or
+    /// `"inf"` disables the warning.
+    #[prost(string, optional, tag = "586")]
+    pub xla_gpu_device_execution_warn_stuck_timeout: Option<String>,
+
+    /// If `true`, lower supported ragged dots through Triton when cuDNN and hipBLASLt cannot handle them.
+    #[prost(bool, optional, tag = "587")]
+    pub xla_gpu_experimental_triton_ragged_dot: Option<bool>,
+
+    /// Path to the CompileIQ database with per-kernel `ptxas` control files.
+    #[prost(string, optional, tag = "588")]
+    pub xla_gpu_compileiq_db_path: Option<String>,
+
+    /// Indicates whether the user explicitly supplied the default BF16 dot algorithm through XLA flags.
+    #[prost(bool, optional, tag = "589")]
+    pub xla_gpu_unsupported_explicit_bf16_default: Option<bool>,
+
+    /// If `true`, register NCCL symmetric windows once per underlying device allocation on the GPU communicator.
+    #[prost(bool, optional, tag = "590")]
+    pub xla_gpu_experimental_cache_nccl_window_in_communicator: Option<bool>,
+
+    /// If `true`, enable non-temporal cache hints for MLIR kernels on gfx942 and gfx950.
+    #[prost(bool, optional, tag = "591")]
+    pub xla_gpu_enable_nontemporal_hints: Option<bool>,
+
+    /// If `true`, disable GPU layout normalization. This experimental setting can prevent compilation or degrade
+    /// generated code.
+    #[prost(bool, optional, tag = "592")]
+    pub xla_gpu_disable_layout_normalization: Option<bool>,
+
+    /// Controls whether temporary GPU buffers may share output allocations.
+    #[prost(enumeration = "TempBufferMode", optional, tag = "593")]
+    pub xla_gpu_experimental_temp_buffer_mode: Option<i32>,
+
+    /// If `true`, bundle CPU kernels compiled ahead of time into a single shared object.
+    #[prost(bool, optional, tag = "594")]
+    pub xla_cpu_aot_emit_shared_object: Option<bool>,
 }
 
 /// Represents the device IDs assigned to replicas for a single computation. In XLA's device assignment model, each
@@ -3207,11 +3356,9 @@ pub struct ExecutableCompilationOptions {
     /// increase compilation time by increasing the resulting HLO size. Setting `optimization_level` to
     /// [`EffortLevel::EffortO1`] or above will lead to the following behavior:
     ///
-    ///   - Collectives commonly used for data-parallel communication will be pipelined. This behavior can also be
-    ///     steered in a more granular way by using the following flags:
-    ///     - [`DebugOptions::xla_gpu_enable_pipelined_all_gather`]
-    ///     - [`DebugOptions::xla_gpu_enable_pipelined_all_reduce`]
-    ///     - [`DebugOptions::xla_gpu_enable_pipelined_reduce_scatter`]
+    ///   - Collectives commonly used for data-parallel communication are pipelined. To override this
+    ///     behavior, set the [`CollectivePipeliningMode`] for [`DebugOptions::xla_gpu_pipeline_all_gather`],
+    ///     [`DebugOptions::xla_gpu_pipeline_all_reduce`], or [`DebugOptions::xla_gpu_pipeline_reduce_scatter`].
     ///   - Unrolling while loops by a factor of two, breaking down the loop-barrier potentially leading to better
     ///     compute-communication overlap and fewer copies (also controllable via
     ///     [`DebugOptions::xla_gpu_enable_while_loop_double_buffering`]).
@@ -4777,9 +4924,29 @@ mod tests {
     }
 
     #[test]
+    fn test_shape_unsigned_fp8_element_type() {
+        let bytes = [0x10, 37];
+        let shape = Shape::decode(bytes.as_slice()).unwrap();
+        assert_eq!(shape.element_type(), BufferType::F8E5M3FNU);
+        assert_eq!(shape.encode_to_vec(), bytes);
+    }
+
+    #[test]
+    fn test_op_metadata_scheduler_cost() {
+        let bytes = [0xad, 0x01, 0x00, 0x00, 0x20, 0x40, 0xb2, 0x01, 0x04, b'P', b'G', b'L', b'E'];
+        let metadata = OpMetadata::decode(bytes.as_slice()).unwrap();
+        assert_eq!(metadata.scheduler_cost_us, 2.5);
+        assert_eq!(metadata.scheduler_cost_source, "PGLE");
+        assert_eq!(metadata.encode_to_vec(), bytes);
+    }
+
+    #[test]
     fn test_debug_options_optional_fields() {
         // Explicit false values and enum selections must survive wire decoding and re-encoding.
-        let bytes = [0x98, 0x22, 0x13, 0xa0, 0x22, 0x00, 0xa8, 0x22, 0x01, 0xe0, 0x22, 0x02];
+        let bytes = [
+            0x98, 0x22, 0x13, 0xa0, 0x22, 0x00, 0xa8, 0x22, 0x01, 0xe0, 0x22, 0x02, 0xea, 0x23, 0x01, 0x14, 0xb8, 0x24,
+            0x01, 0x88, 0x25, 0x03, 0x90, 0x25, 0x00,
+        ];
         let options = DebugOptions::decode(bytes.as_slice()).unwrap();
         assert_eq!(options.xla_autotuner_preferred_backend(), AutoTuneBackend::TensorIr);
         assert_eq!(options.xla_cpu_mock_custom_calls, Some(false));
@@ -4788,6 +4955,10 @@ mod tests {
             options.xla_gpu_experimental_deterministic_ops_triton(),
             DeterministicOperationsTritonMode::Unchecked,
         );
+        assert_eq!(options.xla_config_assigner_backends, vec![AutoTuneBackend::CudnnFission as i32]);
+        assert_eq!(options.xla_fail_on_autotune_cache_miss, Some(true));
+        assert_eq!(options.xla_gpu_experimental_temp_buffer_mode(), TempBufferMode::IsolateTempsFromNonDonatedOutputs);
+        assert_eq!(options.xla_cpu_aot_emit_shared_object, Some(false));
         assert_eq!(options.encode_to_vec(), bytes);
         assert_eq!(DebugOptions::default().encode_to_vec(), Vec::<u8>::new());
     }

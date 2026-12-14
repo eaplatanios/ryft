@@ -46,6 +46,8 @@ use std::any::TypeId;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -58,6 +60,7 @@ use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_elementwise_operation};
 use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     Operation, OperationFormatter, OperationPayloadProjection, ProgramError, RegionInterface, Type, TypeError, Value,
     ValueDomainDispatch, ValueProjection,
@@ -74,12 +77,15 @@ pub const TAG_OPERATION_NAME: &str = "tag";
 /// batched value, so that a batched program still carries the key. Differentiation passes the tangent through unchanged
 /// while re-tagging the primal value so that the tag is visible to instructions that define linearization residuals,
 /// which is exactly what consumers such as key-based rematerialization strategies need.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent, bound = "")]
 pub struct TagOperation<T: Type> {
     /// Refer to the documentation of [`key`](Self::key) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     key: String,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -252,6 +258,7 @@ mod tests {
     };
     use crate::operations::SinOperation;
     use crate::parameters::Placeholder;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_STRING_BYTES;
     use crate::programs::{EffectClasses, EmptyRegionDriver, ProgramBuilder};
     use crate::tracing::{DomainTracer, Trace, Tracer, TracingContext};
 
@@ -273,6 +280,24 @@ mod tests {
         assert_eq!(TagOperation::<ArrayIrType>::key_of(&ArrayIrOperation::<Array>::from(tag)), Some("residual"));
         let sin = ArrayOperation::<Array>::from(SinOperation::<ArrayType>::new());
         assert_eq!(TagOperation::<ArrayType>::key_of(&sin), None);
+    }
+
+    #[test]
+    fn test_tag_operation_serialization() {
+        for key in ["", "residual", &"k".repeat(MAXIMUM_SERIALIZED_STRING_BYTES)] {
+            let operation = TagOperation::<ArrayType>::new(key);
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, serde_json::json!(key));
+            assert_eq!(serde_json::from_value::<TagOperation<ArrayType>>(encoded).unwrap(), operation);
+        }
+
+        let oversized_key = "k".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1);
+        assert_eq!(
+            serde_json::from_value::<TagOperation<ArrayType>>(serde_json::json!(oversized_key))
+                .unwrap_err()
+                .to_string(),
+            format!("serialized string exceeds {MAXIMUM_SERIALIZED_STRING_BYTES} bytes"),
+        );
     }
 
     #[test]
