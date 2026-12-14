@@ -1008,9 +1008,10 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
         jvp: &FlatProgram<Session>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError> {
+        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect();
         self.bind(
             CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Explicit, false),
-            vec![kernel_program(definition, input_types(inputs))?, jvp.clone()],
+            vec![kernel_program(definition, input_types)?, jvp.clone()],
             inputs,
         )
     }
@@ -1031,9 +1032,10 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
         backward: &FlatProgram<Session>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError> {
+        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect();
         self.bind(
             CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Absent, true),
-            vec![kernel_program(definition, input_types(inputs))?, forward.clone(), backward.clone()],
+            vec![kernel_program(definition, input_types)?, forward.clone(), backward.clone()],
             inputs,
         )
     }
@@ -1060,7 +1062,8 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
         S: CustomRuleSource<Constant, Operation>,
         Operation: From<CompositeOperation<Constant, Operation, S>>,
     {
-        self.bind(CompositeOperation::new(rules), vec![kernel_program(definition, input_types(inputs))?], inputs)
+        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect();
+        self.bind(CompositeOperation::new(rules), vec![kernel_program(definition, input_types)?], inputs)
     }
 
     /// Uses a pure equivalent program for differentiation while ordinary execution retains the native kernel primal.
@@ -1104,7 +1107,7 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
 
         // Validate the actual call inputs, definition effects, and original fallback purity before restaging on placed
         // inputs so invalid definitions or unused reference atoms in `fallback` fail before interpretation.
-        let actual_types = input_types(inputs);
+        let actual_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
         let expected_outputs = definition.operation().output_types_for(&actual_types)?;
         let signature_error_message = "pure kernel fallback must preserve the complete signature";
         let matches_call = fallback.input_types().as_ref() == actual_types.as_slice();
@@ -2222,13 +2225,6 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns the types of `inputs`, which are the types that a kernel call on them is staged for.
-pub(super) fn input_types<V: Value<Type = Type>>(inputs: &[V]) -> Vec<Type> {
-    inputs.iter().map(|input| input.r#type().into_owned()).collect()
-}
-
 /// Restores the attached body for the core verifier. Fold the array constants that
 /// [`KernelCallOperationFamily::stage_kernel_call`] materialized back into literal atoms and keep explicit kernel
 /// constant instructions intact. Retained operation metadata is never a body proof.
@@ -2261,6 +2257,7 @@ fn definition_from_body(
                     })
                 })
                 .collect::<Result<Vec<_>, ProgramError>>()?;
+
             let mut instructions = Vec::new();
             for instruction in region.instructions() {
                 match instruction.operation() {
@@ -2290,15 +2287,18 @@ fn definition_from_body(
                     }
                 }
             }
+
             Ok(Region::new(atoms, region.input_ids().to_vec(), region.output_ids().to_vec(), instructions))
         })
         .collect::<Result<Vec<_>, ProgramError>>()?;
+
     let body = Program::new(
         vec![Placeholder; body.input_count()],
         vec![Placeholder; body.output_count()],
         regions,
         body.entry(),
     )?;
+
     KernelDefinition::new(operation.clone(), body)
 }
 
