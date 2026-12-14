@@ -4,9 +4,9 @@
 //! operations through the context of their values. Generated code, explicit builders, and ordinary program replay
 //! therefore use the same operation payloads and evaluation rules.
 //!
-//!   - [`KernelCallOperationFamily`], [`KernelCallContext`], and [`KernelCall`] invoke or stage a portable
-//!     [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend execution
-//!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
+//!   - [`KernelCall`] invokes portable kernels on arrays. [`KernelCallContext`] binds a [`KernelDefinition`] in an
+//!     explicit context for each extension family its operations support. [`KernelCallOperationFamily`] validates
+//!     the definition with [`KernelDefinition::validate_for_staging`] and stages the call and its body together.
 //!   - [`KernelCallOperation::from_windows`] constructs a call from a [`Grid`], one [`ParameterWindow`] per parameter,
 //!     and the types of its scalar prefetch values. A window is the whole array or a block whose starts are
 //!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor
@@ -76,7 +76,7 @@ use crate::memory::{
     AsyncCopyOperation, KernelMemoryError, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation,
     MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
 };
-use crate::operations::{KernelExtension, KernelOperation};
+use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
 pub mod control_flow;
@@ -84,9 +84,14 @@ pub mod references;
 
 pub use references::{KernelRead, KernelWrite};
 
-/// Operation family over [`ArrayIrType`] that can represent a portable [`KernelDefinition`] as a call operation and
-/// an attached body program with `Constant` literals.
-pub trait KernelCallOperationFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type = ArrayIrType> {
+/// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached
+/// body program with `Constant` literals. The default [`NoKernelExtension`] covers portable kernels. A backend can
+/// implement this trait for each additional extension family that it can represent in the attached body.
+pub trait KernelCallOperationFamily<Constant, Extension: KernelExtension = NoKernelExtension>:
+    Operation<Type = ArrayIrType>
+where
+    Constant: Value<Type = ArrayIrType>,
+{
     /// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts it into this operation
     /// family's kernel call operation and attached body program. The effects of a staged [`KernelCallOperation`]
     /// rely on this validation.
@@ -96,7 +101,7 @@ pub trait KernelCallOperationFamily<Constant: Value<Type = ArrayIrType>>: Operat
     /// Returns the [`KernelInitializationError`] from [`KernelDefinition::validate_for_staging`] as
     /// [`ProgramError::Custom`], or the [`ProgramError`] from converting the body into this operation family.
     fn stage_kernel_call(
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
 }
 
@@ -147,11 +152,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
-/// Array IR [`Context`] that can bind or execute portable [`KernelDefinition`] calls. Every [`Context`] over
-/// [`ArrayIrType`] whose operation family implements [`KernelCallOperationFamily`] for its constant family implements
-/// this trait automatically, covering eager kernel interpretation, kernel tracing, `ryft-core` program transforms
-/// (i.e., nested tracing, partial evaluation, batching, and differentiation), and backend domains.
-pub trait KernelCallContext: Context<Type = ArrayIrType> {
+/// Array IR [`Context`] that can bind or execute a [`KernelDefinition`]. Every context over [`ArrayIrType`] implements
+/// this trait for each `Extension` that its operation family supports through [`KernelCallOperationFamily`]. The
+/// default [`NoKernelExtension`] covers portable calls in eager interpretation, kernel tracing, program transforms
+/// and backend domains. For a kernel with adapter-specific operations, the definition determines the extension family.
+/// Both ordinary and projected calls use the same validation and binding path.
+pub trait KernelCallContext<Extension: KernelExtension = NoKernelExtension>: Context<Type = ArrayIrType> {
     /// Binds or executes `definition` on `inputs` in this context, staging it through
     /// [`KernelCallOperationFamily::stage_kernel_call`], which validates it first.
     ///
@@ -160,7 +166,7 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
     /// Returns the [`ProgramError`] of [`KernelCallOperationFamily::stage_kernel_call`] or [`Context::bind`].
     fn call_kernel(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError>;
 
@@ -174,7 +180,7 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
     /// wrong number of outputs, or [`ProgramError::Type`] when an output is not an array.
     fn call_projected_kernel(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
         inputs: &[ProjectedValue<ArrayType, Self::Value>],
     ) -> Result<Vec<ProjectedValue<ArrayType, Self::Value>>, ProgramError> {
         let inputs = inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>();
@@ -193,14 +199,14 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
     }
 }
 
-impl<C: Context<Type = ArrayIrType>> KernelCallContext for C
+impl<C: Context<Type = ArrayIrType>, Extension: KernelExtension> KernelCallContext<Extension> for C
 where
-    C::Operation: KernelCallOperationFamily<C::Constant>,
+    C::Operation: KernelCallOperationFamily<C::Constant, Extension>,
 {
     #[inline]
     fn call_kernel(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError> {
         let (operation, body) = C::Operation::stage_kernel_call(definition)?;
@@ -2346,7 +2352,6 @@ mod tests {
     use crate::grids::GridError;
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME};
     use crate::memory::WAIT_OPERATION_NAME;
-    use crate::operations::NoKernelExtension;
 
     use super::MappingExpression::{Constant, GridCoordinate, Prefetch};
     use super::*;

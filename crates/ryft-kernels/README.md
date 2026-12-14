@@ -138,6 +138,29 @@ Use [`KernelInputBatch`](src/inputs.rs) directly for inputs shared across severa
 concatenated bytes, so both ends must use the same ordered signature. Keep large resident arrays separate. Packing costs
 a host copy and unpacking can add device work. Measure both before adopting it for a workload.
 
+### Reusing Host Buffers
+
+With a caller-owned allocation, pass the exact destination slice first in
+`binder.pack_into(&mut bytes, &key, &value, &queries, &lengths)?`. Validation finishes before any write. For a transport
+that retains its source, allocate [`KernelInputBuffers`](src/inputs.rs) once per batch signature and pass an owned
+packet to the upload.
+
+```rust
+let mut buffers = KernelInputBuffers::new(binder.batch(), 2)?;
+let packet = binder.try_pack(&mut buffers, &key, &value, &queries, &lengths)?;
+```
+
+The result is an `Option<Arc<[u8]>>`. Give the transport a strong reference until it has finished reading. If the result
+is `None`, defer submission until a slot is available. Any remaining strong or weak reference prevents reuse. Keep only
+the pool between invocations. The pool neither waits nor grows when busy.
+
+To submit a dependent readback, call `submission.then(|outputs| enqueue_readback(outputs, destination))`. The callback
+runs immediately on pending output handles. The backend must order the copy after its producer and return a
+[`ryft_core::Execution`](../ryft-core/src/compilation/functions.rs) covering that copy. Include any replacement pages
+in the returned output. Check `is_ready()` for progress or use `r#await()` to drain the chain and receive the completed
+result. Discarding or dropping the chain drains all stages, even after a failure. See the
+[transfer comparison](../experimental/src/kernels/pages.rs) for an example with both directions.
+
 ### Publishing Independent Pages
 
 Use [`KernelPagePool`](src/pages.rs) to own state in independently replaceable groups of arrays. For example, one page
@@ -387,9 +410,12 @@ You can inspect or serialize the definition and call your own function with thos
 of output and `inout` values to `finish` in declaration order. It checks the count and placed types and returns the same
 result type as the ordinary call.
 
-To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. For kernels
-that generate only a definition, such as kernels with a custom operation family, use the methods of
-[`ryft_xla::KernelStagingContext`][xla-staging].
+Import `ryft::kernels::KernelCallContext` to call a definition directly. Use `context.call_kernel(&definition, &inputs)`
+for ordinary values and `context.call_projected_kernel(&definition, &inputs)` for projected arrays. The context must
+support the definition's extension family.
+
+To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. To attach
+derivative rules or a pure fallback to a definition directly, use [`ryft_xla::KernelStagingContext`][xla-staging].
 
 ### Choosing a Loop
 
@@ -444,7 +470,7 @@ each reference must still identify the same allocation.
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
 - To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. This form
   generates only `name::definition`. Verify the resulting `KernelDefinition<E>` and compile it with a compatible
-  adapter. For XLA, use [`context.stage_kernel` and `KernelCompilerBinding::new_with_extensions`][xla-staging].
+  adapter. For XLA, use `context.call_kernel` with [`KernelCompilerBinding::new_with_extensions`][xla-staging].
   The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
   nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
   of `tmem_matmul` only in the entry region on a supported architecture. Use `with_tmem_accumulator` to sum several

@@ -2,9 +2,12 @@
 //!
 //! A [`KernelInputBatch`] fixes the types and order of the inputs. Pack each new set of host values with the same batch
 //! and stage its inverse once before the kernel call. The kernel still receives its original typed inputs. The packed
-//! vector carries no lengths, type tags or other metadata.
+//! vector carries no lengths, type tags or other metadata. For repeated transfers, use [`KernelInputBatch::pack_into`]
+//! with a caller-owned buffer or [`KernelInputBatch::try_pack`] with a fixed set of [`KernelInputBuffers`] shared with
+//! the transport.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
@@ -128,36 +131,79 @@ impl KernelInputBatch {
     /// Returns a [`ProgramError`] for an incorrect input count or any input whose type or storage size differs from
     /// the corresponding entry of [`Self::input_types`]. All inputs are checked before allocating the result.
     pub fn pack(&self, inputs: &[&Array]) -> Result<Array, ProgramError> {
-        check_count!("input", inputs, self.input_types.len(), ProgramError);
-        for (index, (array, expected)) in inputs.iter().zip(&self.input_types).enumerate() {
-            let actual = array.r#type();
-            if actual.as_ref() != expected {
-                return Err(TypeError::invalid(format!(
-                    "kernel input batch expected input {index} of type `{expected}` but got `{actual}`",
-                ))
-                .into());
-            }
+        self.validate_inputs(inputs)?;
 
-            if array.storage_bytes().len() != self.ranges[index].len() {
-                return Err(TypeError::invalid(format!(
-                    "kernel input batch expected {} bytes for input {} but got {}",
-                    self.ranges[index].len(),
-                    index,
-                    array.storage_bytes().len(),
-                ))
-                .into());
-            }
-        }
-
-        // The ranges partition a dense U8 vector. Every bit pattern is valid, so assembling the packet directly avoids
-        // validating its contents again one byte at a time.
+        // Every `U8` bit pattern is valid, so assembling the packet directly avoids a second validation pass.
         let mut packet = Array::uninitialized(self.packed_type.clone())?;
-        let bytes = packet.storage_bytes_mut();
-        for (input, range) in inputs.iter().zip(&self.ranges) {
-            bytes[range.clone()].copy_from_slice(input.storage_bytes());
-        }
+        self.copy_inputs(packet.storage_bytes_mut(), inputs);
 
         Ok(packet)
+    }
+
+    /// Packs the same bytes as [`Self::pack`] into existing storage. All checks precede the first write.
+    ///
+    /// # Parameters
+    ///
+    ///   - `destination`: Storage for exactly one packed vector.
+    ///   - `inputs`: Borrowed host arrays matching [`Self::input_types`] in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] when the destination size, input count, type or storage size is incorrect.
+    /// On error the entire destination is unchanged.
+    pub fn pack_into(&self, destination: &mut [u8], inputs: &[&Array]) -> Result<(), ProgramError> {
+        let expected = self.byte_len();
+        if destination.len() != expected {
+            return Err(TypeError::invalid(format!(
+                "kernel input batch expected {} destination bytes but got {}",
+                expected,
+                destination.len(),
+            ))
+            .into());
+        }
+
+        self.validate_inputs(inputs)?;
+        self.copy_inputs(destination, inputs);
+
+        Ok(())
+    }
+
+    /// Packs into the next available slot in round-robin order without waiting or allocating another slot.
+    /// Returns `Ok(None)` if every slot is still shared. The transport must retain a strong [`Arc`] until it
+    /// finishes reading the bytes, including when the caller cancels the transfer or discards its result.
+    ///
+    /// # Parameters
+    ///
+    ///   - `buffers`: Slots created for this batch or another batch with exactly the same ordered types.
+    ///   - `inputs`: Borrowed host arrays matching [`Self::input_types`] in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for incompatible buffers or any input error of [`Self::pack`], even if all
+    /// slots are busy. Errors leave the bytes and the next slot unchanged.
+    pub fn try_pack(
+        &self,
+        buffers: &mut KernelInputBuffers,
+        inputs: &[&Array],
+    ) -> Result<Option<Arc<[u8]>>, ProgramError> {
+        if self.input_types != buffers.input_types {
+            return Err(TypeError::invalid("kernel input buffers belong to a different input batch").into());
+        }
+
+        self.validate_inputs(inputs)?;
+
+        let capacity = buffers.slots.len();
+        for offset in 0..capacity {
+            let index = (buffers.next + offset) % capacity;
+            let slot = &mut buffers.slots[index];
+            if let Some(destination) = Arc::get_mut(slot) {
+                self.copy_inputs(destination, inputs);
+                buffers.next = (index + 1) % capacity;
+                return Ok(Some(Arc::clone(slot)));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Recovers the typed inputs using ordinary array operations, eagerly or while staging a program.
@@ -200,10 +246,123 @@ impl KernelInputBatch {
             })
             .collect()
     }
+
+    /// The input ranges partition the complete packet even when individual inputs are empty.
+    fn byte_len(&self) -> usize {
+        self.ranges.last().map_or(0, |range| range.end)
+    }
+
+    /// Checks every field independently before touching a destination or advancing the reuse cursor.
+    fn validate_inputs(&self, inputs: &[&Array]) -> Result<(), ProgramError> {
+        check_count!("input", inputs, self.input_types.len(), ProgramError);
+        for (index, (array, expected)) in inputs.iter().zip(&self.input_types).enumerate() {
+            let actual = array.r#type();
+            if actual.as_ref() != expected {
+                return Err(TypeError::invalid(format!(
+                    "kernel input batch expected input {index} of type `{expected}` but got `{actual}`",
+                ))
+                .into());
+            }
+
+            if array.storage_bytes().len() != self.ranges[index].len() {
+                return Err(TypeError::invalid(format!(
+                    "kernel input batch expected {} bytes for input {} but got {}",
+                    self.ranges[index].len(),
+                    index,
+                    array.storage_bytes().len(),
+                ))
+                .into());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Copies validated dense input storage into a destination with the exact packed byte count.
+    fn copy_inputs(&self, destination: &mut [u8], inputs: &[&Array]) {
+        for (input, range) in inputs.iter().zip(&self.ranges) {
+            destination[range.clone()].copy_from_slice(input.storage_bytes());
+        }
+    }
+}
+
+/// A fixed set of host buffers for asynchronous transfers of a [`KernelInputBatch`].
+///
+/// [`KernelInputBatch::try_pack`] returns a shared handle to a complete packet. A slot becomes writable again only
+/// when [`Arc::get_mut`] succeeds, which requires every other strong and weak handle to be gone. The returned bytes
+/// can outlive the set of buffers. Dropping the set releases its own handles without waiting for transfers.
+///
+/// # Example
+///
+/// ```rust
+/// # use ryft_core::{Array, ArrayType, DataType, ProgramError};
+/// # use ryft_kernels::{KernelInputBatch, KernelInputBuffers};
+/// # fn example() -> Result<(), ProgramError> {
+/// let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U32)])?;
+/// let mut buffers = KernelInputBuffers::new(&batch, 1)?;
+/// let count = Array::scalar(5u32)?;
+/// let pending = batch.try_pack(&mut buffers, &[&count])?.unwrap();
+/// assert!(batch.try_pack(&mut buffers, &[&count])?.is_none());
+/// drop(pending);
+/// assert!(batch.try_pack(&mut buffers, &[&count])?.is_some());
+/// # Ok(())
+/// # }
+/// # example().unwrap();
+/// ```
+#[derive(Debug)]
+pub struct KernelInputBuffers {
+    /// The ordered types identify the batch even when other signatures occupy the same number of bytes.
+    input_types: Vec<ArrayType>,
+
+    /// Each slot has its own allocation. An outstanding reader keeps that allocation alive.
+    slots: Box<[Arc<[u8]>]>,
+
+    /// Index at which the next search for an exclusively owned slot starts.
+    next: usize,
+}
+
+impl KernelInputBuffers {
+    /// Preallocates one independently shareable byte vector per slot.
+    ///
+    /// # Parameters
+    ///
+    ///   - `batch`: Signature and size of the packets that will use these slots.
+    ///   - `capacity`: Positive number of packets that can be held simultaneously.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for zero capacity or if the combined packet and handle sizes, including alignment,
+    /// exceed the host allocation limit.
+    pub fn new(batch: &KernelInputBatch, capacity: usize) -> Result<Self, ProgramError> {
+        if capacity == 0 {
+            return Err(ProgramError::InvalidArgument {
+                message: "kernel input buffer capacity must be positive".to_string(),
+            });
+        }
+
+        let bytes = batch.byte_len();
+        if bytes
+            .checked_next_multiple_of(align_of::<Arc<[u8]>>())
+            .and_then(|size| size.checked_add(size_of::<Arc<[u8]>>()))
+            .and_then(|size| size.checked_mul(capacity))
+            .is_none_or(|size| size > isize::MAX as usize)
+        {
+            return Err(ProgramError::InvalidArgument {
+                message: "kernel input buffer capacity exceeds the host allocation limit".to_string(),
+            });
+        }
+
+        let slots = (0..capacity).map(|_| std::iter::repeat_n(0u8, bytes).collect::<Arc<[u8]>>()).collect();
+        Ok(Self { input_types: batch.input_types.clone(), slots, next: 0 })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
@@ -361,6 +520,154 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_input_batch_pack_into() {
+        let batch = KernelInputBatch::new(vec![
+            ArrayType::scalar(DataType::U8),
+            ArrayType::scalar(DataType::U32),
+            ArrayType::scalar(DataType::BF16),
+        ])
+        .unwrap();
+        let tag = Array::scalar(9u8).unwrap();
+        let index = Array::scalar(0x12345678u32).unwrap();
+        let mut destination = [255; 9];
+        for bits in [0x8000, 0x7fc1] {
+            let scalar = Array::scalar(bf16::from_bits(bits)).unwrap();
+            let inputs = [&tag, &index, &scalar];
+            assert_eq!(batch.pack_into(&mut destination[1..8], &inputs), Ok(()));
+            let [low, high] = bits.to_le_bytes();
+            assert_eq!(destination, [255, 9, 120, 86, 52, 18, low, high, 255]);
+            assert_eq!(&destination[1..8], batch.pack(&inputs).unwrap().storage_bytes());
+        }
+        assert_eq!(KernelInputBatch::new(vec![]).unwrap().pack_into(&mut [], &[]), Ok(()));
+    }
+
+    #[test]
+    fn test_kernel_input_batch_pack_into_mismatch() {
+        let scalar = ArrayType::scalar(DataType::U32);
+        let batch = KernelInputBatch::new(vec![scalar.clone(), scalar.clone()]).unwrap();
+        let value = Array::scalar(5u32).unwrap();
+        let mut destination = [255; 9];
+        for size in [7, 9] {
+            assert_eq!(
+                batch.pack_into(&mut destination[..size], &[&value, &value]),
+                Err(ProgramError::Type(TypeError::invalid(format!(
+                    "kernel input batch expected 8 destination bytes but got {size}",
+                )))),
+            );
+        }
+
+        // A failure in the last field must leave even the valid first field untouched.
+        let wrong = Array::scalar(3i32).unwrap();
+        let short = Array::new_unchecked(scalar, vec![0; 3].into());
+        assert_eq!(
+            batch.pack_into(&mut destination[..8], &[&value]),
+            Err(ProgramError::InvalidInputCount { expected: 2, actual: 1 }),
+        );
+        assert_eq!(
+            batch.pack_into(&mut destination[..8], &[&value, &wrong]),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel input batch expected input 1 of type `u32[]` but got `i32[]`",
+            ))),
+        );
+        assert_eq!(
+            batch.pack_into(&mut destination[..8], &[&value, &short]),
+            Err(ProgramError::Type(TypeError::invalid("kernel input batch expected 4 bytes for input 1 but got 3"))),
+        );
+        assert_eq!(destination, [255; 9]);
+    }
+
+    #[test]
+    fn test_kernel_input_batch_try_pack() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U32)]).unwrap();
+        let mut buffers = KernelInputBuffers::new(&batch, 2).unwrap();
+        let one = Array::scalar(1u32).unwrap();
+        let two = Array::scalar(2u32).unwrap();
+        let first = batch.try_pack(&mut buffers, &[&one]).unwrap().unwrap();
+        let second = batch.clone().try_pack(&mut buffers, &[&two]).unwrap().unwrap();
+        let addresses = [first.as_ptr(), second.as_ptr()];
+        assert_ne!(addresses[0], addresses[1]);
+        assert_eq!(&*second, &[2, 0, 0, 0]);
+        assert_eq!(batch.try_pack(&mut buffers, &[&one]), Ok(None));
+
+        // Skip the busy first slot, then rotate through both once they are free.
+        drop(second);
+        let reused = batch.try_pack(&mut buffers, &[&one]).unwrap().unwrap();
+        assert_eq!(reused.as_ptr(), addresses[1]);
+        assert_eq!(&*reused, &[1, 0, 0, 0]);
+        assert_eq!(&*first, &[1, 0, 0, 0]);
+        drop(first);
+        drop(reused);
+        for address in addresses {
+            let packet = batch.try_pack(&mut buffers, &[&two]).unwrap().unwrap();
+            assert_eq!(packet.as_ptr(), address);
+            assert_eq!(&*packet, &[2, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn test_kernel_input_batch_try_pack_delayed_release() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U8)]).unwrap();
+        let mut buffers = KernelInputBuffers::new(&batch, 1).unwrap();
+        let first = Array::scalar(7u8).unwrap();
+        let second = Array::scalar(9u8).unwrap();
+        let packet = batch.try_pack(&mut buffers, &[&first]).unwrap().unwrap();
+        let address = packet.as_ptr();
+        let (release, receiver) = mpsc::channel();
+        let retained = Arc::clone(&packet);
+        let reader = thread::spawn(move || {
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(&*retained, &[7]);
+        });
+        drop(packet);
+        assert_eq!(batch.try_pack(&mut buffers, &[&second]), Ok(None));
+        release.send(()).unwrap();
+        reader.join().unwrap();
+
+        let packet = batch.try_pack(&mut buffers, &[&second]).unwrap().unwrap();
+        assert_eq!(packet.as_ptr(), address);
+        drop(buffers);
+        assert_eq!(&*packet, &[9]);
+    }
+
+    #[test]
+    fn test_kernel_input_batch_try_pack_weak_handle() {
+        let batch = KernelInputBatch::new(vec![]).unwrap();
+        let mut buffers = KernelInputBuffers::new(&batch, 1).unwrap();
+        let packet = batch.try_pack(&mut buffers, &[]).unwrap().unwrap();
+        let weak = Arc::downgrade(&packet);
+        drop(packet);
+        assert_eq!(batch.try_pack(&mut buffers, &[]), Ok(None));
+        drop(weak);
+        assert_eq!(batch.try_pack(&mut buffers, &[]), Ok(Some(Arc::from([]))));
+    }
+
+    #[test]
+    fn test_kernel_input_batch_try_pack_mismatch() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U32)]).unwrap();
+        let other = KernelInputBatch::new(vec![ArrayType::scalar(DataType::I32)]).unwrap();
+        let mut buffers = KernelInputBuffers::new(&batch, 2).unwrap();
+        let value = Array::scalar(7u32).unwrap();
+        let wrong = Array::scalar(7i32).unwrap();
+        assert_eq!(
+            other.try_pack(&mut buffers, &[&wrong]),
+            Err(ProgramError::Type(TypeError::invalid("kernel input buffers belong to a different input batch"))),
+        );
+        assert_eq!(batch.try_pack(&mut buffers, &[]), Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }));
+        assert_eq!(buffers.next, 0);
+        assert_eq!(&*buffers.slots[0], &[0; 4]);
+
+        let first = batch.try_pack(&mut buffers, &[&value]).unwrap().unwrap();
+        let second = batch.try_pack(&mut buffers, &[&value]).unwrap().unwrap();
+        let short = Array::new_unchecked(ArrayType::scalar(DataType::U32), vec![0; 3].into());
+        assert_eq!(
+            batch.try_pack(&mut buffers, &[&short]),
+            Err(ProgramError::Type(TypeError::invalid("kernel input batch expected 4 bytes for input 0 but got 3"))),
+        );
+        assert_eq!(&*first, &[7, 0, 0, 0]);
+        assert_eq!(&*second, &[7, 0, 0, 0]);
+    }
+
+    #[test]
     fn test_kernel_input_batch_unpack() {
         let inputs = vec![
             Array::vector(vec![1u8, 3, 5]).unwrap(),
@@ -447,5 +754,36 @@ mod tests {
             let expected = arrays.into_iter().map(ArrayIrValue::Array).collect::<Vec<_>>();
             assert_eq!(program.interpret(vec![ArrayIrValue::Array(packed)]), Ok(expected));
         }
+    }
+
+    #[test]
+    fn test_kernel_input_buffers_new() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U32)]).unwrap();
+        let buffers = KernelInputBuffers::new(&batch, 3).unwrap();
+        assert_eq!(buffers.slots.len(), 3);
+        assert_eq!(buffers.next, 0);
+        for slot in &buffers.slots {
+            assert_eq!(&**slot, &[0; 4]);
+            assert_eq!(Arc::strong_count(slot), 1);
+        }
+    }
+
+    #[test]
+    fn test_kernel_input_buffers_new_capacity() {
+        let empty = KernelInputBatch::new(vec![]).unwrap();
+        assert_eq!(
+            KernelInputBuffers::new(&empty, 0).unwrap_err(),
+            ProgramError::InvalidArgument { message: "kernel input buffer capacity must be positive".to_string() },
+        );
+        let error = ProgramError::InvalidArgument {
+            message: "kernel input buffer capacity exceeds the host allocation limit".to_string(),
+        };
+        assert_eq!(KernelInputBuffers::new(&empty, usize::MAX).unwrap_err(), error);
+        let huge = ArrayType::new_static(DataType::U8, [isize::MAX as usize / 2 + 1]);
+        let batch = KernelInputBatch::new(vec![huge]).unwrap();
+        assert_eq!(KernelInputBuffers::new(&batch, 2).unwrap_err(), error);
+        let unaligned = isize::MAX as usize - size_of::<Arc<[u8]>>();
+        let batch = KernelInputBatch::new(vec![ArrayType::new_static(DataType::U8, [unaligned])]).unwrap();
+        assert_eq!(KernelInputBuffers::new(&batch, 1).unwrap_err(), error);
     }
 }
