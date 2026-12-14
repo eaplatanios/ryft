@@ -671,11 +671,9 @@ impl<P> KernelSelection<'_, P> {
         self.entry.profile.validate_inputs(&inputs)?;
         let program = self.entry.program.clone();
         let execution = submit(&program, inputs);
-        Ok(KernelSubmission { generation: self.generation, _program: program, execution: Some(execution) })
+        Ok(KernelSubmission { generation: self.generation, execution: Some(execution), _program: program })
     }
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// Submission that pins its warmed program through completion. Dropping it waits for completion and discards the
 /// result, including any error. Await or discard explicitly to observe failures.
@@ -684,15 +682,16 @@ pub struct KernelSubmission<P, T, E> {
     /// Generation used to execute this submission.
     generation: u64,
 
-    /// Keeps the program and its bound resources alive until the invocation has drained.
-    _program: Arc<P>,
-
     /// Taken once by the explicit or implicit wait.
     execution: Option<Execution<T, E>>,
+
+    /// Keeps the program and its bound resources alive until the invocation has drained.
+    _program: Arc<P>,
 }
 
 impl<P, T, E> KernelSubmission<P, T, E> {
     /// Returns the generation of this result even after a catalog replacement.
+    #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -702,6 +701,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     /// # Errors
     ///
     /// Returns the asynchronous failure of the invocation, if any.
+    #[inline]
     pub fn is_ready(&self) -> Result<bool, E> {
         self.execution.as_ref().unwrap().is_ready()
     }
@@ -711,6 +711,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     /// # Errors
     ///
     /// Returns the submission, reconstruction or completion failure.
+    #[inline]
     pub fn r#await(mut self) -> Result<T, E> {
         self.execution.take().unwrap().r#await()
     }
@@ -720,12 +721,14 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     /// # Errors
     ///
     /// Reports the same failures as [`Self::await`].
+    #[inline]
     pub fn discard(self) -> Result<(), E> {
         self.r#await().map(drop)
     }
 }
 
 impl<P, T, E> Drop for KernelSubmission<P, T, E> {
+    #[inline]
     fn drop(&mut self) {
         if let Some(execution) = self.execution.take() {
             // There is no caller to receive an asynchronous failure on implicit cancellation.
@@ -755,6 +758,7 @@ mod tests {
     use std::time::Duration;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayType, DataType, Device, DeviceMesh, DimensionBounds, DimensionVariable, Execution, Layout,
         LogicalMesh, MeshAxis, MeshAxisType, ReferenceCompletion, ReferenceCompletionBackend, Shape, Sharding,
