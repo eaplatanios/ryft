@@ -4,6 +4,10 @@
     alt="ryft-xla-sys" width="460">
 </h1>
 
+<p align="center">
+  Native Libraries and Rust Bindings for XLA, MLIR, and PJRT
+</p>
+
 `ryft-xla-sys` connects Rust to the native [XLA](https://openxla.org/xla) compiler and runtime. It provides the
 C API bindings, links a static library containing [MLIR](https://mlir.llvm.org/) and the CPU
 [PJRT](https://openxla.org/xla/pjrt) plugin, and locates any accelerator plugins your program needs at runtime.

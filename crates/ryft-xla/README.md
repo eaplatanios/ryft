@@ -4,6 +4,10 @@
     alt="ryft-xla" width="338">
 </h1>
 
+<p align="center">
+  Device Arrays and Just-In-Time Compilation with XLA
+</p>
+
 `ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla).
 A session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA
 a whole function to optimize and reuse.

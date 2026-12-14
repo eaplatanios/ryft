@@ -7,7 +7,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 ## Code Style
 
 - Prioritize correctness and clarity first. Optimize performance only when needed and explicit.
-- Prefer extending existing modules over creating new small files.
+- Prefer extending existing modules over creating new small files. When a module gains its first submodule in a
+  separate file, move the parent from `name.rs` to `name/mod.rs` and place its children in the same directory.
+  Keep crate roots such as `lib.rs` and `main.rs` in place.
 - Order inherent functions as constructors, `with_*` builder functions, field accessors, mutators, extraction or
   consuming functions, then private helpers. Place `with_*` functions immediately after constructors. Keep private
   constructors with constructors, merge adjacent inherent impl blocks with identical bounds, and order the corresponding
@@ -112,10 +114,10 @@ ownership, and synchronization. These shared rules also apply to test code; deta
     path segments. Both named and glob `pub use` re-exports in module `mod.rs` files count as intentional facades:
     prefer `crate::arrays::ArrayType` and `crate::programs::Typed` to their deeper defining paths, and fall back to
     the defining path only when no facade re-exports the item (e.g.,
-    `crate::programs::types::visit_type_signature_pairs`). The one exclusion is crate-root re-exports: in `ryft-core`,
-    never import through `crate::<Item>` (the `lib.rs` re-exports exist for downstream crates); in crates whose root
-    re-exports are the intentional named public API, such as `ryft-xla`, `use crate::{...}` root imports are the
-    shortest facade and are correct.
+    `crate::programs::types::visit_type_signature_pairs`). The one exclusion is crate-root re-exports: in `ryft-core`
+    and `ryft-kernels`, never import through `crate::<Item>` (their `lib.rs` re-exports exist for downstream crates);
+    in crates whose root re-exports are the intentional named public API, such as `ryft-xla`, `use crate::{...}` root
+    imports are the shortest facade and are correct.
   - Import items owned by the same top-level module through their full accessible defining submodule paths, even when
     an ancestor re-exports them through a shorter facade path. For example, `crate::arrays::addressing` must import
     `ArrayType` from `crate::arrays::types::arrays::ArrayType`, not from `crate::arrays::ArrayType`. Items defined
@@ -136,7 +138,7 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   - Facade `pub use` statements refer to their own child modules by relative path (e.g., `pub use types::{...}`
     inside `arrays/mod.rs`), matching the existing facade files; the rules above govern item *imports*, not the
     re-export statements that define the facades.
-  - Public API module facades (e.g., `ryft_core::compilation` and `ryft_xla::domains`) declare their owned API
+  - Public API module facades (e.g., `ryft_core::compilation` and `ryft_xla::sessions`) declare their owned API
     submodules with `pub mod` and re-export their public items with `pub use`. Keep internal helpers and fields at
     their narrowest visibility independently of the module's public visibility.
   - Test modules follow the same rules for their `crate::...` imports; `use super::*` remains the standard way to

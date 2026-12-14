@@ -4,6 +4,10 @@
     alt="ryft-mlir" width="364">
 </h1>
 
+<p align="center">
+  Rust APIs for Building and Transforming MLIR Programs
+</p>
+
 `ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/),
 a compiler intermediate representation. You can combine typed operations from several _dialects_ in one program.
 Each dialect supplies the vocabulary for a particular task, such as tensor arithmetic or GPU execution. They share

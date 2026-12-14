@@ -1,2 +1,16 @@
 too-many-arguments-threshold = 8
 type-complexity-threshold = 500
+
+# Types with interior mutability whose equality and hashing never read the mutable state, so that they are sound keys of
+# hash maps and sets (i.e., `clippy::mutable_key_type`). A `ryft_xla::RetainedArray` holds the completion fences of the
+# array that it retains, and it is compared and hashed by its storage identity, its declared type, and its commitment
+# alone. A `ryft_xla::HostConstant` shares a cache of its uploads behind a `Mutex`, and it is compared and hashed by the
+# digest of its value, its declared type, and its recorded sharding alone. A `ryft_xla::ExportedCallOperation` holds its
+# exported function, which collects the mesh axes of its module once on first use, and it is compared and hashed by the
+# digest of the record of that function and by its type bindings alone.
+ignore-interior-mutability = [
+    "..",
+    "ryft_xla::arrays::retained::RetainedArray",
+    "ryft_xla::arrays::retained::HostConstant",
+    "ryft_xla::operations::calls::ExportedCallOperation",
+]
