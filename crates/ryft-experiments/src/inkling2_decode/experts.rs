@@ -2,7 +2,10 @@
 //! weights stays in its original row-major layout. Each program produces a disjoint tile of one expert's
 //! output. It never writes the weights or allocates storage for a gathered matrix.
 
-use ryft_core::{ArrayType, DataType, Memory, ProgramError, Reshape, TypeError, Typed, ValueProjection};
+use ryft_core::{
+    ArrayElement, ArrayType, ConvertElementType, DataType, Memory, ProgramError, Reshape, TypeError, Typed,
+    ValueProjection, bf16,
+};
 use ryft_kernels::{KernelDefinition, KernelError};
 use ryft_macros::kernel;
 use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
@@ -11,8 +14,8 @@ use ryft_xla::{ArrayCompilationTracer, stage_kernel};
 /// Four rows let Mini gate and up issue four consecutive loads per lane with a small register footprint.
 const MINI_ROWS: usize = 4;
 
-/// Two rows keep Mini down's three independent warp reductions within the register budget.
-const DOWN_ROWS: usize = 2;
+/// A single Mini down row keeps the three unrolled reductions cheap to compile at each call site.
+const DOWN_ROWS: usize = 1;
 
 /// The original number of output rows per block for the other profiles.
 const DEFAULT_ROWS: usize = 8;
@@ -29,7 +32,8 @@ const MAX_ELEMENTS: usize = i32::MAX as usize;
 /// Directly contracts the selected gate and up projections during one-token decoding. Optionally also
 /// contracts the selected down projections, which receive a different activation vector for each slot.
 /// The caller supplies the model's sorted I32 routes and dense BF16 operands. Both projections accumulate
-/// in F32 and store BF16 results. The profiled down projections round each product to BF16 before summing.
+/// in F32 and return BF16 results. The profiled down kernels round each product to BF16 before summing
+/// and expose the F32 sum to XLA so it can simplify the final conversion as in the ordinary step.
 /// The reductions follow the one-token Spark profiles. Other shapes, devices or library algorithms may
 /// round products or combine partial sums differently.
 ///
@@ -170,7 +174,11 @@ fn stage(
     let outputs = stage_kernel(input.value().context(), &definition, &inputs)?;
     let [output] = <[_; 1]>::try_from(outputs)
         .map_err(|_| ProgramError::MalformedProgram("expected one projection output".to_owned()))?;
-    Ok(output.into_projected()?)
+    // The standalone down projection returns BF16. In the decoder the next operation widens it
+    // to F32 for the sum over experts. Keep both conversions visible to XLA so it can remove the
+    // round trip under the same precision policy as the ordinary dot.
+    let output: ArrayCompilationTracer = output.into_projected()?;
+    if output.r#type().data_type() == DataType::F32 { output.convert_element_type(DataType::BF16) } else { Ok(output) }
 }
 
 /// Match the XLA contraction for each measured Spark profile. Mini gate and up uses cuBLASLt.
@@ -183,13 +191,13 @@ fn definition(
     grouped: bool,
 ) -> Result<KernelDefinition, KernelError> {
     let define = match (grouped, indices.static_dimensions().as_deref(), weights.static_dimensions().as_deref()) {
-        (false, Some([2]), Some([_, 64, 32])) => project::definition::<DEFAULT_ROWS, 64, 1, 1>,
-        (false, Some([8]), Some([_, 128, 128])) => project::definition::<DEFAULT_ROWS, 128, 1, 1>,
-        (false, Some([8]), Some([_, 2304, 2304])) => project::definition::<MINI_ROWS, LANES, 4, 0>,
-        (true, Some([2]), Some([_, 32, 32])) => project::definition::<DEFAULT_ROWS, 32, 1, 1>,
-        (true, Some([8]), Some([_, 128, 64])) => project::definition::<DEFAULT_ROWS, 128, 1, 1>,
-        (true, Some([8]), Some([_, 2304, 1152])) => project::definition::<DOWN_ROWS, 128, 3, 3>,
-        _ => project::definition::<DEFAULT_ROWS, DEFAULT_DEPTH, 1, 0>,
+        (false, Some([2]), Some([_, 64, 32])) => project::definition::<bf16, DEFAULT_ROWS, 64, 1, 1>,
+        (false, Some([8]), Some([_, 128, 128])) => project::definition::<bf16, DEFAULT_ROWS, 128, 1, 1>,
+        (false, Some([8]), Some([_, 2304, 2304])) => project::definition::<bf16, MINI_ROWS, LANES, 4, 0>,
+        (true, Some([2]), Some([_, 32, 32])) => project::definition::<f32, DEFAULT_ROWS, 32, 1, 1>,
+        (true, Some([8]), Some([_, 128, 64])) => project::definition::<f32, DEFAULT_ROWS, 128, 1, 1>,
+        (true, Some([8]), Some([_, 2304, 1152])) => project::definition::<f32, DOWN_ROWS, 128, 3, 3>,
+        _ => project::definition::<bf16, DEFAULT_ROWS, DEFAULT_DEPTH, 1, 0>,
     };
     define(input, weights, indices)
 }
@@ -210,12 +218,12 @@ fn definition(
         && (WARPS == 0 || ((WARPS == 1 || WARPS == 3) && DEPTH % LANES == 0
             && weights.shape()[2] <= DEPTH * WARPS * UNROLL)),
 )]
-fn project<const ROWS: usize, const DEPTH: usize, const UNROLL: usize, const WARPS: usize>(
+fn project<T: ArrayElement, const ROWS: usize, const DEPTH: usize, const UNROLL: usize, const WARPS: usize>(
     #[input(data_type = BF16, rank = 2)] input: &Array,
     #[input(data_type = BF16, rank = 3)] weights: &Array,
     #[input(data_type = I32, rank = 1, block = [1], index = [slot])] indices: &Array,
     #[output(
-        data_type = BF16,
+        data_type = T,
         shape = [1, indices.shape()[0], weights.shape()[1]],
         block = [1, 1, ROWS],
         index = [0, slot, tile],
@@ -271,7 +279,7 @@ fn project<const ROWS: usize, const DEPTH: usize, const UNROLL: usize, const WAR
         }
         result
     };
-    output.store(sum.reshape([1, 1, ROWS]) as bf16);
+    output.store(sum.reshape([1, 1, ROWS]) as T);
 }
 
 /// Pair lanes at distances 16, 8, 4, 2 and 1. Each two-element reduction fixes one F32 addition.
@@ -404,6 +412,7 @@ mod tests {
         {
             // The product in column 3 rounds to 130/128 in BF16. Accumulating the exact product instead
             // would leave a residual of 1/16384. The next two rows distinguish adjacent additions.
+            // The last sum must stay in F32 until the model decides whether to round it to BF16.
             let mut vector = vec![bf16::ONE; depth];
             vector[3] = bf16::from_f32(129.0 / 128.0);
             let count = if grouped { selected } else { 1 };
@@ -414,6 +423,7 @@ mod tests {
             let large = bf16::from_f32(1_073_741_824.0);
             values[depth..depth + 3].copy_from_slice(&[large, -large, bf16::ONE]);
             values[2 * depth..2 * depth + 3].copy_from_slice(&[large, bf16::ONE, -large]);
+            values[3 * depth..3 * depth + 2].copy_from_slice(&[bf16::ONE, bf16::from_f32(1.0 / 256.0)]);
             let weights =
                 Array::from_elements(ArrayType::new_static(DataType::BF16, [selected, rows, depth]), &values).unwrap();
             let indices = Array::vector(vec![0i32; selected]).unwrap();
@@ -421,8 +431,14 @@ mod tests {
             let actual = kernel.interpret(vec![input, weights, indices], selected * rows / DEFAULT_ROWS).unwrap();
             // Tiny down adds columns 0 and 2 before 1. The other profiles add 0 and 1 first.
             let expected = if grouped && depth == 32 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-            for row in actual[0].elements::<bf16>().unwrap().chunks_exact(rows) {
-                assert_eq!(&row[..3], &expected.map(bf16::from_f32));
+            let values = if grouped {
+                actual[0].elements::<f32>().unwrap()
+            } else {
+                actual[0].elements::<bf16>().unwrap().into_iter().map(bf16::to_f32).collect()
+            };
+            for row in values.chunks_exact(rows) {
+                assert_eq!(&row[..3], &expected);
+                assert_eq!(row[3], if grouped { 1.0 + 1.0 / 256.0 } else { 1.0 });
             }
         }
     }
@@ -471,7 +487,7 @@ mod tests {
             Array::from_elements(ArrayType::new_static(DataType::BF16, [1, triples.len(), depth]), &values).unwrap();
         let indices = Array::vector(vec![0i32]).unwrap();
         let definition =
-            project::definition::<MINI_ROWS, LANES, 4, 0>(&input.r#type(), &weights.r#type(), &indices.r#type())
+            project::definition::<bf16, MINI_ROWS, LANES, 4, 0>(&input.r#type(), &weights.r#type(), &indices.r#type())
                 .unwrap();
         let actual = definition.interpret(vec![input, weights, indices], triples.len().div_ceil(MINI_ROWS)).unwrap();
         let values = actual[0].elements::<bf16>().unwrap().into_iter().map(bf16::to_f32).collect::<Vec<_>>();
@@ -508,9 +524,10 @@ mod tests {
             Array::from_elements(ArrayType::new_static(DataType::BF16, [2, triples.len(), depth]), &values).unwrap();
         let indices = Array::vector(vec![i32::MIN, -1]).unwrap();
         let kernel =
-            project::definition::<DOWN_ROWS, 128, 3, 3>(&input.r#type(), &weights.r#type(), &indices.r#type()).unwrap();
+            project::definition::<f32, DOWN_ROWS, 128, 3, 3>(&input.r#type(), &weights.r#type(), &indices.r#type())
+                .unwrap();
         let actual = kernel.interpret(vec![input, weights, indices], 2 * triples.len().div_ceil(DOWN_ROWS)).unwrap();
-        let values = actual[0].elements::<bf16>().unwrap().into_iter().map(bf16::to_f32).collect::<Vec<_>>();
+        let values = actual[0].elements::<f32>().unwrap();
         assert_eq!(&values[..triples.len()], &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
         assert_eq!(&values[triples.len()..], &[2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0]);
     }
@@ -531,7 +548,7 @@ mod tests {
         let weights = Array::from_elements(ArrayType::new_static(DataType::BF16, [1, 3, depth]), &values).unwrap();
         let indices = Array::vector(vec![0i32]).unwrap();
         let definition =
-            project::definition::<MINI_ROWS, LANES, 4, 0>(&input.r#type(), &weights.r#type(), &indices.r#type())
+            project::definition::<bf16, MINI_ROWS, LANES, 4, 0>(&input.r#type(), &weights.r#type(), &indices.r#type())
                 .unwrap();
         let actual = definition.interpret(vec![input, weights, indices], 1).unwrap();
         assert_eq!(

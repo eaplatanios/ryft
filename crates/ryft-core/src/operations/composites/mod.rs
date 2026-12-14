@@ -6,12 +6,14 @@
 //! discover). Every transform without a configured rule treats the primal as it treats any other function, except that
 //! a composite with only reverse mode rules rejects forward mode. This module has three layers:
 //!
-//!   - **Functions:** [`composite`] creates a [`Composite`] from its primal, and configuration functions attach its
-//!     rules, including support for a Jacobian-Vector Product (JVP) rule that governs both forward and reverse mode
-//!     differentiation (via [`Composite::with_jvp`]), forward and backward rules that govern reverse mode
-//!     differentiation (via [`Composite::with_vjp`]), or both, and a batching rule (via [`Composite::with_batching`])
-//!     or sequential batching (via [`Composite::with_sequential_batching`]). [`Composite::from_custom_call`] creates
-//!     a composite whose primal calls a foreign kernel.
+//!   - **Functions:** [`composite`] creates a [`Composite`] for full tracers or a [`ProjectedComposite`] for projected
+//!     tracers. Configuration functions attach rules, including support for a Jacobian-Vector Product (JVP) rule that
+//!     governs both forward and reverse mode differentiation (via [`Composite::with_jvp`]), forward and backward rules
+//!     that govern reverse mode differentiation (via [`Composite::with_vjp`]), or both, and a batching rule (via
+//!     [`Composite::with_batching`]) or sequential batching (via [`Composite::with_sequential_batching`]).
+//!     [`Composite::from_custom_call`] creates a composite whose primal calls a foreign kernel. The primal and rules
+//!     of a projected composite can use projected arrays while the enclosing operation family owns the call and its
+//!     regions.
 //!   - **Operations:** Each call of a composite stages a [`CompositeOperation`], which carries the primal program
 //!     as an attached region and retains the rules as callbacks that are traced on the first request of each
 //!     specialization. Callers whose rules are already programs (e.g., kernel staging with explicit rule programs)
@@ -52,9 +54,12 @@ use crate::programs::{Type, TypeIdentityRenaming};
 pub mod builders;
 pub mod configurations;
 pub mod operations;
+pub mod projections;
 pub mod rules;
 
-pub use builders::{BatchedComposite, Composite, CompositeCallContext, JvpComposite, VjpComposite, composite};
+pub use builders::{
+    BatchedComposite, Composite, CompositeCallContext, CompositeParameter, JvpComposite, VjpComposite, composite,
+};
 pub use configurations::{
     AccumulatingVjp, BroadcastInvariantBatching, BroadcastSensitiveBatching, CompositeBatching, CompositeJvp,
     CompositeVjp, DefaultBatching, DefaultJvp, DefaultVjp, ExplicitJvp, ExplicitVjp, JvpFromPrimal, SequentialBatching,
@@ -65,6 +70,7 @@ pub use operations::{
     CompositeConversion, CompositeJvpRule, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation,
     NamedCompositeOperation,
 };
+pub use projections::ProjectedComposite;
 pub use rules::{
     CompositeAttribute, CompositeBody, CompositeKey, CustomRuleDefinition, CustomRuleReference, CustomRuleRegistration,
     CustomRuleSource, CustomRuleTracer, CustomVjpOperation, LiftedCustomRules, NamedComposite, UnavailableCustomRules,

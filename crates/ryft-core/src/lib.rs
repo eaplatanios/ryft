@@ -125,7 +125,7 @@ pub use operations::{
     CollectiveOptions, Compare, CompareOperation, ComparisonDirection, ComparisonType, ComplexOperation,
     ComplexOperations, Composite, CompositeAttribute, CompositeBatching, CompositeBatchingKey,
     CompositeBatchingLevelKey, CompositeBody, CompositeCallContext, CompositeConversion, CompositeJvp,
-    CompositeJvpRule, CompositeKey, CompositeLeaf, CompositeOperation, CompositeOperationKey,
+    CompositeJvpRule, CompositeKey, CompositeOperation, CompositeOperationKey, CompositeParameter,
     CompositeTransposeOperation, CompositeVjp, Concatenate, ConcatenateOperation, Condition, ConditionOperation,
     ConditionType, Conjugate, ConjugateOperation, Constant, ConstantOperation, ConstantOperations, ConstrainSharding,
     ConstrainShardingDispatch, ConstrainShardingOperation, ControlFlowType, ConvertElementType,

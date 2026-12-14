@@ -1846,20 +1846,20 @@ pub type VjpComposite<V, O, Input, Output, Residual> =
 pub type BatchedComposite<V, O, Input, Output> =
     Composite<V, O, Input, Output, DefaultJvp, DefaultVjp, BroadcastInvariantBatching<V, O, Input, Output>>;
 
-/// A tracer that can serve as the leaf of a [`composite`] function's inputs and outputs. The leaf determines whether
-/// its primal and rules receive full tracers or projections onto one member of the operation family. This trait is
-/// sealed. User-defined input and output trees participate through [`Parameterized`].
+/// A tracer that can serve as a [`Parameter`] in the inputs and outputs of a [`composite`] function. The parameter type
+/// determines whether the primal and its rules receive full tracers or projections onto one member of the operation
+/// family. This trait is sealed. User-defined input and output trees participate through [`Parameterized`].
 ///
 /// Generic callers must use [`composite`] to construct the builder.
 ///
 /// ```compile_fail,E0061
-/// # use ryft_core::{Array, ArrayOperation, CompositeLeaf};
-/// fn identity<Leaf: 'static + CompositeLeaf<Array, ArrayOperation<Array>, Leaf, Leaf>>() -> Leaf::Builder {
-///     Leaf::build(Ok)
+/// # use ryft_core::{Array, ArrayOperation, CompositeParameter};
+/// fn identity<P: 'static + CompositeParameter<Array, ArrayOperation<Array>, P, P>>() -> P::Builder {
+///     P::build(Ok)
 /// }
 /// ```
-pub trait CompositeLeaf<V: Value, O: Operation<Type = V::Type>, Input, Output>: Parameter {
-    /// The [`Composite`] or [`ProjectedComposite`](super::ProjectedComposite) built for this leaf type.
+pub trait CompositeParameter<V: Value, O: Operation<Type = V::Type>, Input, Output>: Parameter {
+    /// The [`Composite`] or [`ProjectedComposite`](super::ProjectedComposite) built for this parameter type.
     type Builder;
 
     /// Wraps the primal before any custom rules have been configured.
@@ -1870,7 +1870,7 @@ pub trait CompositeLeaf<V: Value, O: Operation<Type = V::Type>, Input, Output>: 
     ) -> Self::Builder;
 }
 
-impl<V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeLeaf<V, O, Input, Output>
+impl<V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeParameter<V, O, Input, Output>
     for CustomRuleTracer<V, O>
 where
     TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
@@ -1900,7 +1900,7 @@ where
     }
 }
 
-/// Restricts implementations of [`CompositeLeaf`] to the `composites` module.
+/// Restricts implementations of [`CompositeParameter`] to the `composites` module.
 pub(super) mod sealed {
     /// [`composite`](super::composite) supplies this token to the selected builder.
     pub struct Token;
@@ -1992,9 +1992,9 @@ pub(super) mod sealed {
 /// [`ProjectedValue`](crate::ProjectedValue) uses a single member type throughout the tree and keeps the enclosing
 /// operation family available to the primal and rules.
 ///
-/// Annotate the primal input (e.g., `|x: DomainTracer<C>| ...`) so that Rust can infer the leaf, the operation
-/// family `(V, O)`, and the rule inputs. A builder type annotation alone may leave the leaf ambiguous. When
-/// specifying generic arguments explicitly, the fifth argument names the tracer leaf (e.g.,
+/// Annotate the primal input (e.g., `|x: DomainTracer<C>| ...`) so that Rust can infer the [`CompositeParameter`] type
+/// `P`, the operation family `(V, O)`, and the rule inputs. A builder type annotation alone may leave `P` ambiguous.
+/// When specifying generic arguments explicitly, the fifth argument names the tracer type (e.g.,
 /// `composite::<V, O, Input, Output, _>(primal)` infers it from `primal`).
 ///
 /// Capture static configuration in the closures. Keep dynamic values as explicit inputs, either as non-differentiated
@@ -2089,13 +2089,13 @@ pub(super) mod sealed {
 pub fn composite<
     V: Value,
     O: Operation<Type = V::Type>,
-    Input: Parameterized<Leaf>,
-    Output: Parameterized<Leaf>,
-    Leaf: CompositeLeaf<V, O, Input, Output>,
+    Input: Parameterized<P>,
+    Output: Parameterized<P>,
+    P: CompositeParameter<V, O, Input, Output>,
 >(
     primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
-) -> Leaf::Builder {
-    Leaf::build(sealed::Token, primal)
+) -> P::Builder {
+    P::build(sealed::Token, primal)
 }
 
 #[cfg(test)]
@@ -7193,7 +7193,7 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_explicit_leaf() {
+    fn test_composite_explicit_parameter() {
         let identity: fn(ArrayTracer) -> Result<ArrayTracer, ProgramError> = Ok;
         let inferred = composite::<Array, ArrayOperation<Array>, ArrayTracer, ArrayTracer, _>(identity);
         let explicit = composite::<Array, ArrayOperation<Array>, _, _, ArrayTracer>(|x: ArrayTracer| Ok(x));

@@ -15,7 +15,7 @@ use crate::contexts::StagingContext;
 use crate::differentiation::{CotangentAccumulator, DifferentiableType, TranspositionContext};
 use crate::macros::check_builders;
 use crate::operations::collectives::CollectiveOperation;
-use crate::operations::composites::builders::{Composite, CompositeCallContext, CompositeLeaf, composite, sealed};
+use crate::operations::composites::builders::{Composite, CompositeCallContext, CompositeParameter, composite, sealed};
 use crate::operations::composites::configurations::{
     AccumulatingVjp, BroadcastInvariantBatching, BroadcastSensitiveBatching, CompositeBatching, CompositeJvp,
     CompositeVjp, DefaultBatching, DefaultJvp, DefaultVjp, ExplicitJvp, ExplicitVjp, JvpFromPrimal, SequentialBatching,
@@ -563,7 +563,7 @@ where
 /// A tracer viewed as the member of type `T` in the enclosing operation family.
 type Member<T, V, O> = ProjectedValue<T, CustomRuleTracer<V, O>>;
 
-impl<T: Type, V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeLeaf<V, O, Input, Output>
+impl<T: Type, V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeParameter<V, O, Input, Output>
     for Member<T, V, O>
 where
     TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
@@ -819,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_projected_leaf() {
+    fn test_composite_projected_parameter() {
         type Full = Tracer<TestContext>;
         type Projected = ProjectedComposite<ArrayType, ArrayIrValue<Array>, ArrayIrOperation<Array>, Full, Full>;
 

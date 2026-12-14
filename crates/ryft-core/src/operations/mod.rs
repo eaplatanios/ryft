@@ -88,7 +88,7 @@ pub use composites::{
     AccumulatingVjp, BatchedComposite, BroadcastInvariantBatching, BroadcastSensitiveBatching,
     COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME, Composite, CompositeAttribute, CompositeBatching,
     CompositeBatchingKey, CompositeBatchingLevelKey, CompositeBody, CompositeCallContext, CompositeConversion,
-    CompositeJvp, CompositeJvpRule, CompositeKey, CompositeLeaf, CompositeOperation, CompositeOperationKey,
+    CompositeJvp, CompositeJvpRule, CompositeKey, CompositeOperation, CompositeOperationKey, CompositeParameter,
     CompositeTransposeOperation, CompositeVjp, CustomRuleDefinition, CustomRuleReference, CustomRuleRegistration,
     CustomRuleSource, CustomRuleTracer, CustomVjpOperation, DefaultBatching, DefaultJvp, DefaultVjp, ExplicitJvp,
     ExplicitVjp, JvpComposite, JvpFromPrimal, LiftedCustomRules, NamedComposite, NamedCompositeOperation,
