@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers-wordmark.svg"
     alt="ryft-optimizers" width="577">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Composable Gradient-Based Optimizers
 </p>
+
+---
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

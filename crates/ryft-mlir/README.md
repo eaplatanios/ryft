@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir-wordmark.svg"
     alt="ryft-mlir" width="364">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Rust APIs for Building and Transforming MLIR Programs
 </p>
+
+---
 
 `ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/),
 a compiler intermediate representation. You can combine typed operations from several _dialects_ in one program.

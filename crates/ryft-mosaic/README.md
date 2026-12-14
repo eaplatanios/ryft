@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic-wordmark.svg"
     alt="ryft-mosaic" width="467">
-</h1>
+</p>
+
+---
 
 <p align="center">
   An Experimental Mosaic GPU Backend for Ryft Kernels
 </p>
+
+---
 
 Experimental Mosaic GPU compilation of portable `ryft_kernels` definitions. The adapter owns typed GPU target
 contracts, lowering, compiler payloads and communication simulation. It emits binary Mosaic source for the existing

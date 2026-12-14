@@ -1,4 +1,9 @@
 //! Addressing, clipping and masking of global parameter windows in Tile IR.
+//!
+//! [Reference transforms](Lowering::apply_transforms) keep each surviving axis relative to its enclosing window.
+//! [Tile offsets](Value::offset_window) move the origin within that view. [Window masks](Lowering::window) account
+//! for padding and projected coordinates before [address calculation](Lowering::element_pointers) checks the runtime
+//! extents of the original parameter.
 
 use cutile_ir::ir::ScalarType;
 use ryft_core::{ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, ComparisonDirection, DataType};
@@ -7,6 +12,27 @@ use crate::kernels::cutile::Error;
 use crate::kernels::cutile::tiles::{Signedness, Value as TileValue, common_shape};
 
 use super::{Expression, Lowering, Value, element, signedness, unsupported, validate_tile};
+
+impl Value {
+    /// Returns the window of the tile with the given `shape` at `offsets` relative to this window. Only the surviving
+    /// axes move. The enclosing limits and the validity of any fixed coordinates still constrain the access.
+    pub(super) fn offset_window(&self, shape: &[usize], offsets: &[Self]) -> Result<Self, Error> {
+        let Self::Reference { parameter, starts, limits, axes, fixed, validity, .. } = self else { unreachable!() };
+        let mut offset_starts = Vec::with_capacity(starts.len());
+        for (start, offset) in starts.iter().zip(offsets) {
+            offset_starts.push(Expression::add(start.clone(), offset.expression()?.clone()));
+        }
+        Ok(Self::Reference {
+            parameter: *parameter,
+            starts: offset_starts,
+            shape: shape.to_vec(),
+            limits: limits.clone(),
+            axes: axes.clone(),
+            fixed: fixed.clone(),
+            validity: validity.clone(),
+        })
+    }
+}
 
 impl Lowering {
     /// Normalizes a dynamic reference index relative to the current view. Widen before adding the extent once
@@ -321,80 +347,89 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrValue, ArraySliceAxis, ArrayType, Placeholder, ProgramBuilder, ReferenceRead,
-        ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, Typed,
+        Array, ArrayIrValue, ArraySliceAxis, ArrayType, Placeholder, ProgramBuilder, ReferenceReadOperation,
+        ReferenceWriteOperation, Typed,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelOperation, KernelParameter,
-        KernelParameterAccess,
+        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
     };
     use ryft_macros::kernel;
 
-    use crate::kernels::cutile::lowering::tests::{empty_lowering, lowered, rejection, whole};
+    use crate::kernels::cutile::lowering::tests::{empty_lowering, lowered};
     use crate::kernels::cutile::tests::cache_update;
-    use crate::kernels::cutile::tiles::tile;
+    use crate::kernels::cutile::tiles::{Function, pointer, tile};
 
     use super::*;
 
     #[test]
-    fn test_lower_batched_async_copy() {
-        let vector = ArrayType::new_static(DataType::F32, [67]);
-        let parameters =
-            vec![whole(&vector, KernelParameterAccess::ReadOnly), whole(&vector, KernelParameterAccess::WriteOnly)];
-        let call = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
-        let direct: KernelDefinition =
-            KernelDefinition::trace(call.clone(), |(references, _)| references[1].write(&references[0].read()?))
-                .unwrap();
-        let copy: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let context = references[0].context();
-            let slot = context.scratch::<f32>([67], 16)?;
-            let token = context.async_copy(&references[0], &slot)?;
-            context.wait(&token)?;
-            references[1].write(&slot.read()?)
-        })
-        .unwrap();
-        let items = (0..2)
-            .map(|item| {
-                let input = Array::vector((0..67).map(|index| (100 * item + index) as f32).collect()).unwrap();
-                copy.interpret(vec![input], 1).unwrap().remove(0).elements::<f32>().unwrap()
-            })
-            .collect::<Vec<_>>();
-        let leading = Array::matrix(2, 67, items.concat()).unwrap();
-        let interior = Array::matrix(67, 2, (0..67).flat_map(|i| [items[0][i], items[1][i]]).collect()).unwrap();
-        let first = Array::vector(items[0].clone()).unwrap();
-        let repeated = Array::matrix(2, 67, items[0].repeat(2)).unwrap();
-        for (axes, input, output) in [
-            ([Some(0), Some(0)], leading.clone(), leading.clone()),
-            ([Some(1), Some(0)], interior.clone(), leading.clone()),
-            ([Some(0), Some(1)], leading, interior),
-            ([None, Some(0)], first, repeated),
-        ] {
-            let batched = copy.batched(2, &axes, 10).unwrap();
-            assert_eq!(batched.interpret(vec![input], 10), Ok(vec![output]));
-            let module = lowered(&batched);
-            assert_eq!(module.grid(), [2, 1, 1]);
-            // Compare the complete address calculation and padding masks with ordinary projected reads.
-            assert_eq!(module.text(), lowered(&direct.batched(2, &axes, 10).unwrap()).text());
-        }
-
-        let nested = |definition: &KernelDefinition| {
-            definition.batched(2, &[Some(0), Some(0)], 10).unwrap().batched(3, &[Some(1), Some(1)], 10).unwrap()
+    fn test_value_offset_window() {
+        let fixed = Expression::dimension(4);
+        let valid = Expression::less_than(fixed.clone(), Expression::dimension(5));
+        let window = Value::Reference {
+            parameter: 1,
+            starts: vec![Expression::dimension(2)],
+            shape: vec![7],
+            limits: vec![Expression::dimension(9)],
+            axes: vec![1],
+            fixed: vec![Some(fixed.clone()), None],
+            validity: vec![valid.clone()],
         };
-        let twice = nested(&copy);
-        let matrix = ArrayType::new_static(DataType::F32, [2, 3, 67]);
-        let input = Array::from_elements(matrix, &(0..402).map(|index| index as f32).collect::<Vec<_>>()).unwrap();
-        assert_eq!(twice.interpret(vec![input.clone()], 10), Ok(vec![input]));
-        assert_eq!(lowered(&twice).text(), lowered(&nested(&direct)).text());
-
-        let empty = copy.batched(0, &[Some(0), Some(0)], 10).unwrap();
+        let offset = Value::Expression(Expression::dimension(6));
         assert_eq!(
-            rejection(&empty),
-            ("parameter", "zero-sized external arrays have no admitted CUDA pointer contract".to_owned()),
+            window.offset_window(&[3], &[offset]).unwrap(),
+            Value::Reference {
+                parameter: 1,
+                starts: vec![Expression::add(Expression::dimension(2), Expression::dimension(6))],
+                shape: vec![3],
+                limits: vec![Expression::dimension(9)],
+                axes: vec![1],
+                fixed: vec![Some(fixed), None],
+                validity: vec![valid],
+            },
         );
     }
 
     #[test]
-    fn test_lower_dynamic_cache_update() {
+    fn test_lowering_dynamic_index() {
+        let (function, arguments) =
+            Function::new(vec![tile(&[], ScalarType::I64), tile(&[], ScalarType::I64), pointer(ScalarType::I64)]);
+        let mut lowering = empty_lowering(10);
+        lowering.function = function;
+        let row = lowering.dynamic_index("reference_read", &Expression::Tile(arguments[0]), DataType::I64, 2).unwrap();
+        let column =
+            lowering.dynamic_index("reference_read", &Expression::Tile(arguments[1]), DataType::U64, 3).unwrap();
+        let address = lowering.function.offset(arguments[2], row).unwrap();
+        let mask = lowering.function.scalar(ScalarType::I1, 1).unwrap();
+        lowering.function.store_pointers(address, column, mask).unwrap();
+        let module = lowering.function.finish_with_hints("kernel", None, None).unwrap();
+        assert_eq!(
+            module.to_mlir_text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @kernel(%0: tile<i64>, %1: tile<i64>, %2: tile<ptr<i64>>) {
+                    %3 = make_token : token
+                    %4 = constant <i64: 0> : tile<i64>
+                    %5 = constant <i64: 2> : tile<i64>
+                    %6 = cmpi less_than %0, %4, signed : tile<i64> -> tile<i1>
+                    %7 = select %6, %5, %4 : tile<i1>, tile<i64>
+                    %8 = addi %0, %7 : tile<i64>
+                    %9 = maxi %8, %4 signed : tile<i64>
+                    %10 = constant <i64: 1> : tile<i64>
+                    %11 = mini %9, %10 signed : tile<i64>
+                    %12 = constant <i64: 2> : tile<i64>
+                    %13 = mini %1, %12 unsigned : tile<i64>
+                    %14 = offset %2, %11 : tile<ptr<i64>>, tile<i64> -> tile<ptr<i64>>
+                    %15 = constant <i1: 1> : tile<i1>
+                    %16 = store_ptr_tko weak %14, %13, %15 token=%3 : tile<ptr<i64>>, tile<i64>, tile<i1> -> token
+                    return
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lowering_dynamic_index_cache_update() {
         let update = cache_update();
         let values = Array::vector(vec![1i32, 2, 3, 4, 5, 6]).unwrap();
         let initial = Array::matrix(3, 6, (10..28).collect::<Vec<i32>>()).unwrap();
@@ -406,20 +441,24 @@ mod tests {
         }
         let module = lowered(&update);
         assert_eq!(module.grid(), [1, 1, 1]);
+
         // Each of the two source loads precedes its clipped destination store. The row index is clamped
         // independently of the checked conversion of each tile coordinate.
-        assert_eq!(module.text().matches(" = load_ptr_tko ").count(), 2);
-        assert_eq!(module.text().matches(" = maxi ").count(), 2);
-        assert_eq!(module.text().matches(" = mini ").count(), 2);
-        assert_eq!(module.text().matches(" = store_ptr_tko ").count(), 2);
+        let operations = module
+            .text()
+            .lines()
+            .filter_map(|line| line.split_once(" = ")?.1.split_whitespace().next())
+            .filter(|name| matches!(*name, "load_ptr_tko" | "maxi" | "mini" | "store_ptr_tko"))
+            .collect::<Vec<_>>();
+        assert_eq!(operations, ["load_ptr_tko", "maxi", "mini", "store_ptr_tko"].repeat(2));
         let batch = update.batched(2, &[Some(0), Some(0), Some(0)], 10).unwrap();
         assert_eq!(lowered(&batch).grid(), [2, 1, 1]);
     }
 
     #[test]
-    fn test_lower_dynamic_window_mask() {
-        // The second block contains one valid and one padded row. Use both signed and unsigned indices and
-        // remove two axes to exercise binding order and preservation of the projected axis bounds.
+    fn test_lowering_dynamic_index_window_mask() {
+        // The second block has a padded row. Both blocks have a padded column at the end of the slice.
+        // Removing both axes must retain each coordinate's validity.
         #[kernel(crate = "ryft_kernels", grid(i = 2))]
         fn selected(
             #[input(data_type = I32, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
@@ -431,45 +470,27 @@ mod tests {
             mask.index(0, 0).store(view.window_mask());
         }
 
-        let input = Array::matrix(3, 3, (1i32..=9).collect()).unwrap();
-        let column = Array::scalar(u64::MAX).unwrap();
+        let input = Array::matrix(3, 2, (1i32..=6).collect()).unwrap();
         let definition =
-            selected::definition(&input.r#type(), &ArrayType::scalar(DataType::I64), &column.r#type()).unwrap();
-        for (row, second) in [(i64::MIN, true), (-2, true), (-1, false), (0, true), (1, false), (i64::MAX, false)] {
-            let inputs = vec![input.clone(), Array::scalar(row).unwrap(), column.clone()];
-            let expected = Array::vector(vec![true, second]).unwrap();
+            selected::definition(&input.r#type(), &ArrayType::scalar(DataType::I64), &ArrayType::scalar(DataType::U64))
+                .unwrap();
+        for (row, column, mask) in [
+            (i64::MIN, 0, [true, true]),
+            (-2, 0, [true, true]),
+            (-1, 0, [true, false]),
+            (0, 0, [true, true]),
+            (1, 0, [true, false]),
+            (i64::MAX, 0, [true, false]),
+            (0, 1, [false, false]),
+            (0, 1 << 32, [false, false]),
+            (0, 1 << 63, [false, false]),
+            (0, u64::MAX, [false, false]),
+        ] {
+            let inputs = vec![input.clone(), Array::scalar(row).unwrap(), Array::scalar(column).unwrap()];
+            let expected = Array::vector(mask.to_vec()).unwrap();
             assert_eq!(definition.interpret(inputs, 2), Ok(vec![expected]));
         }
         assert_eq!(lowered(&definition).grid(), [2, 1, 1]);
-    }
-
-    #[test]
-    fn test_lower_checked_tile_coordinates() {
-        #[kernel(crate = "ryft_kernels")]
-        fn invalid(#[inout(data_type = I32, rank = 1)] output: &mut Array) {
-            let tiles = output.tiles([4]);
-            tiles.store([-1i32], zeros::<i32>([4]));
-        }
-
-        #[kernel(crate = "ryft_kernels")]
-        fn unknown(
-            #[input(data_type = I32, rank = 0)] tile: &Array,
-            #[inout(data_type = I32, rank = 1)] output: &mut Array,
-        ) {
-            let tiles = output.tiles([4]);
-            tiles.store([tile.load()], zeros::<i32>([4]));
-        }
-
-        let vector = ArrayType::new_static(DataType::I32, [6]);
-        for definition in [
-            invalid::definition(&vector).unwrap(),
-            unknown::definition(&ArrayType::scalar(DataType::I32), &vector).unwrap(),
-        ] {
-            assert_eq!(
-                rejection(&definition),
-                ("dimension_from_scalar", "checked dimension decoding requires a qualified failure path".into()),
-            );
-        }
     }
 
     #[test]

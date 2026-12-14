@@ -18,15 +18,21 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 #[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, NoKernelExtension, VerifiedKernel};
+use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, Typed};
+use ryft_kernels::{
+    KernelAdapterReport, KernelCompilationError, KernelCompiler, KernelOperation, KernelSchedule, KernelSetting,
+    NoKernelExtension, VerifiedKernel,
+};
 use sha2::{Digest, Sha256};
 
 use crate::kernels::cutile::{
@@ -36,8 +42,18 @@ use crate::kernels::cutile::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Compiler installation, optional recorded configuration, and caller-owned cancellation signal. None of these own any
-/// CUDA runtime resource.
+/// Compiles verified kernels with a local `tileiras` installation or checks compatibility with a recorded configuration.
+/// The compiler owns no CUDA runtime resources.
+///
+/// Keep the installation stable for the lifetime of this compiler and its clones. The first probe resolves the
+/// executable path and hashes `tileiras`, `ptxas`, and `libnvvm`. Later probes compare file metadata, including the
+/// selected library, and compilation checks it again before returning the artifact. These checks detect ordinary
+/// installation updates but cannot make a concurrent update atomic. Construct a new compiler after an update.
+///
+/// The deadlines in [`Options::with_timeouts`] are cooperative. The compiler checks the time between steps and
+/// supervises each child up to its deadline. A blocking system call, lowering, or process cleanup can delay the
+/// return of an error. [`KernelCompiler::report`] describes the optimization hints sent to the assembler, which may
+/// choose a different physical allocation as described by [`Options::with_worker_warps`].
 #[derive(Clone, Debug)]
 pub struct Compiler {
     /// Selected `tileiras` executable path, or empty when restored via [`Self::from_configuration`].
@@ -70,9 +86,10 @@ impl Compiler {
     ///
     /// Discovery checks, in order, `RYFT_CUTILE_TILEIRAS`, `CUTILE_TILEIRAS_PATH`, active Python environments in
     /// `VIRTUAL_ENV` and `CONDA_PREFIX` (i.e., `lib/python*/site-packages/nvidia/cu13/bin/tileiras` and
-    /// `bin/tileiras`), `CUDA_TOOLKIT_PATH`, `CUDA_HOME`, `/usr/local/cuda/bin/tileiras`, and `PATH`. When no
-    /// candidate exists on disk, the returned compiler retains `/usr/local/cuda/bin/tileiras` so subsequent admission
-    /// or compilation reports [`KernelCompilationError::Unavailable`] after lowering.
+    /// `bin/tileiras`), `CUDA_TOOLKIT_PATH`, `CUDA_HOME`, `/usr/local/cuda/bin/tileiras`, and `PATH`. The first two
+    /// variables override discovery even if the specified path is missing. Otherwise, discovery falls back to
+    /// `/usr/local/cuda/bin/tileiras` when no candidate exists on disk. Subsequent admission or compilation reports
+    /// [`KernelCompilationError::Unavailable`] for a missing executable after lowering.
     pub fn from_env() -> Self {
         Self::new(discover_tileiras(|name| std::env::var_os(name), Path::new("/usr/local/cuda/bin/tileiras")))
     }
@@ -82,8 +99,9 @@ impl Compiler {
     ///
     /// A restored compiler can produce and verify [`KernelCompiler::configuration_key`] values matching its recorded
     /// target, code generation options, and schedule, while [`KernelCompiler::admit`] and [`KernelCompiler::compile`]
-    /// fail with [`Error::Invalid`]. Configuration records describe compatibility rather than authenticating native
-    /// code or its producer, and must match the current [`lowering_sha256`](crate::kernels::cutile::lowering_sha256).
+    /// fail with [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`]. Configuration records describe
+    /// compatibility and must match the current [`lowering_sha256`](crate::kernels::cutile::lowering_sha256).
+    /// They cannot authenticate native code or its producer.
     ///
     /// # Errors
     ///
@@ -128,12 +146,9 @@ impl Compiler {
             }
             return Ok(serde_json::to_vec(recorded)?);
         }
-        self.validate_path()?;
-        let deadline = Instant::now()
-            .checked_add(options.process_timeout())
-            .ok_or_else(|| Error::Invalid { message: "process timeout overflows host clock".into() })?;
-        let toolchain = self.toolchain(deadline)?;
-        Ok(serde_json::to_vec(&Configuration::new(toolchain, target, options, schedule))?)
+        let deadline = self.validate_invocation(options)?;
+        let pinned = self.installation(deadline)?;
+        Ok(serde_json::to_vec(&Configuration::new(pinned.toolchain.clone(), target, options, schedule))?)
     }
 
     /// Rejects an empty `tileiras` executable path before lowering or installation inspection.
@@ -151,58 +166,45 @@ impl Compiler {
                 message: "recorded compiler configuration cannot admit or compile kernels".into(),
             });
         }
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
         self.validate_path()?;
-        Instant::now()
+        let deadline = Instant::now()
             .checked_add(options.process_timeout())
-            .ok_or_else(|| Error::Invalid { message: "process timeout overflows host clock".into() })
+            .ok_or_else(|| Error::Invalid { message: "process timeout overflows host clock".into() })?;
+        self.validate_progress(deadline)?;
+        Ok(deadline)
+    }
+
+    /// Checks cancellation and the remaining wall-clock budget before starting work or launching a tool.
+    fn validate_progress(&self, deadline: Instant) -> Result<(), Error> {
+        let reason = if self.cancellation.load(Ordering::Acquire) {
+            "cancelled before launch"
+        } else if Instant::now() >= deadline {
+            "timed out"
+        } else {
+            return Ok(());
+        };
+        Err(Error::Tool { reason: reason.into(), stdout: String::new(), stderr: String::new() })
     }
 
     /// Digests `path` in bounded chunks without starting any process, honoring caller cancellation and `deadline`
     /// before every read.
-    fn digest_regular_file(
-        &self,
-        path: &Path,
-        missing_is_unavailable: bool,
-        deadline: Instant,
-    ) -> Result<Option<String>, Error> {
-        let mut file = match File::open(path) {
-            Ok(file) => file,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                return if missing_is_unavailable {
-                    Err(Error::Unavailable { path: path.to_path_buf(), source })
-                } else {
-                    Ok(None)
-                };
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !file.metadata()?.is_file() {
-            return if missing_is_unavailable {
-                Err(Error::Invalid { message: format!("`{}` is not a regular file", path.display()) })
-            } else {
-                Ok(None)
-            };
+    fn digest_regular_file(&self, path: &Path, deadline: Instant) -> Result<(String, FileIdentity), Error> {
+        self.validate_progress(deadline)?;
+        // A FIFO must not block the probe waiting for a writer before we can inspect the open descriptor.
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let mut file = options.open(path).map_err(|source| Error::Unavailable { path: path.to_owned(), source })?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(Error::Invalid { message: format!("`{}` is not a regular file", path.display()) });
         }
+        let identity = FileIdentity::from_metadata(&metadata)?;
         let mut digest = Sha256::new();
         let mut buffer = vec![0; 1 << 20];
         loop {
-            if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Tool {
-                    reason: "cancelled before launch".into(),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                });
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Tool { reason: "timed out".into(), stdout: String::new(), stderr: String::new() });
-            }
+            self.validate_progress(deadline)?;
             match file.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => digest.update(&buffer[..count]),
@@ -210,93 +212,33 @@ impl Compiler {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(Some(hex::encode(digest.finalize())))
+        Ok((hex::encode(digest.finalize()), identity))
     }
 
     /// Resolves and digests the installed `tileiras`, `ptxas`, and `libnvvm` files without starting any subprocess.
     fn probe_installation(&self, deadline: Instant) -> Result<PinnedInstallation, Error> {
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Tool { reason: "timed out".into(), stdout: String::new(), stderr: String::new() });
-        }
         // `tileiras` locates its companions from its own canonicalized location, and so does this probe.
         let tileiras = fs::canonicalize(&self.tileiras)
             .map_err(|source| Error::Unavailable { path: self.tileiras.clone(), source })?;
         let ptxas = tileiras.with_file_name("ptxas");
         let installation = tileiras.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
-        // These are the locations that `tileiras` searches, in its order.
-        let candidates = [installation.join("nvvm/lib64/libnvvm.so"), installation.join("lib/libnvvm.so.4")];
-        let tileiras_sha256 = self.digest_regular_file(&tileiras, true, deadline)?.unwrap();
-        let mut nvvm_match = None;
-        for candidate in &candidates {
-            if let Some(digest) = self.digest_regular_file(candidate, false, deadline)? {
-                nvvm_match = Some(digest);
-                break;
-            }
-        }
-        let Some(nvvm_sha256) = nvvm_match else {
-            return Err(Error::MissingDependency {
-                message: format!(
-                    "`tileiras` requires `libnvvm` at `{}` or `{}`",
-                    candidates[0].display(),
-                    candidates[1].display(),
-                ),
-            });
-        };
-        let ptxas_sha256 = self.digest_regular_file(&ptxas, true, deadline)?.unwrap();
+        let libraries = [installation.join("nvvm/lib64/libnvvm.so"), installation.join("lib/libnvvm.so.4")];
+        let (tileiras_sha256, assembler) = self.digest_regular_file(&tileiras, deadline)?;
+        let (nvvm_sha256, library) = self.digest_regular_file(nvvm_library(&libraries)?.0, deadline)?;
+        let (ptxas_sha256, companion) = self.digest_regular_file(&ptxas, deadline)?;
         Ok(PinnedInstallation {
             tileiras,
             ptxas,
+            libraries,
+            identities: [assembler, companion, library],
             toolchain: Toolchain { tileiras_sha256, ptxas_sha256, nvvm_sha256 },
             versions: OnceLock::new(),
         })
     }
 
-    /// Returns the captured [`Toolchain`] digests for configuration-key construction without starting subprocesses.
-    fn toolchain(&self, deadline: Instant) -> Result<Toolchain, Error> {
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Tool { reason: "timed out".into(), stdout: String::new(), stderr: String::new() });
-        }
-        if let Some(pinned) = self.installation.get() {
-            return Ok(pinned.toolchain.clone());
-        }
-        let probed = self.probe_installation(deadline)?;
-        let observed = probed.toolchain.clone();
-        let pinned = self.installation.get_or_init(|| probed);
-        if pinned.toolchain != observed {
-            return Err(Error::Incompatible {
-                message: "cuTile compiler installation changed on disk after initial probe".into(),
-            });
-        }
-        Ok(pinned.toolchain.clone())
-    }
-
-    /// Returns the installed toolchain versions and the [`PinnedInstallation`] of the first probe after checking
-    /// compatibility with [`MINIMUM_CUDA_TOOLKIT_VERSION`].
-    fn versions(&self, options: &Options, deadline: Instant) -> Result<(Versions, &PinnedInstallation), Error> {
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Tool { reason: "timed out".into(), stdout: String::new(), stderr: String::new() });
-        }
+    /// Shares the initial digests across clones, checking for subsequent changes without rereading the binaries.
+    fn installation(&self, deadline: Instant) -> Result<&PinnedInstallation, Error> {
+        self.validate_progress(deadline)?;
         let pinned = if let Some(pinned) = self.installation.get() {
             pinned
         } else {
@@ -304,19 +246,25 @@ impl Compiler {
             let observed = probed.toolchain.clone();
             let pinned = self.installation.get_or_init(|| probed);
             if pinned.toolchain != observed {
-                return Err(Error::Incompatible {
-                    message: "cuTile compiler installation changed on disk after initial probe".into(),
-                });
+                return Err(PinnedInstallation::changed());
             }
             pinned
         };
+        pinned.validate_files()?;
+        self.validate_progress(deadline)?;
+        Ok(pinned)
+    }
+
+    /// Returns the installed toolchain versions and the [`PinnedInstallation`] of the first probe after checking
+    /// compatibility with [`MINIMUM_CUDA_TOOLKIT_VERSION`].
+    fn versions(&self, options: &Options, deadline: Instant) -> Result<(Versions, &PinnedInstallation), Error> {
+        let pinned = self.installation(deadline)?;
         if let Some(cached) = pinned.versions.get() {
             return Ok((cached.clone(), pinned));
         }
         let directory = tempfile::tempdir()?;
         let version = |tool: &Path| -> Result<String, Error> {
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            let (stdout, stderr) = self.run(tool, directory.path(), &["--version"], timeout, options)?;
+            let (stdout, stderr) = self.run(tool, directory.path(), &["--version"], deadline, options)?;
             let version = stdout.split_whitespace().find_map(|word| {
                 let version = word.strip_prefix('V')?;
                 let mut components = version.split('.');
@@ -346,6 +294,9 @@ impl Compiler {
                 ),
             });
         }
+        drop(directory);
+        pinned.validate_files()?;
+        self.validate_progress(deadline)?;
         Ok((pinned.versions.get_or_init(|| versions).clone(), pinned))
     }
 
@@ -356,19 +307,10 @@ impl Compiler {
         tool: &Path,
         directory: &Path,
         arguments: &[&str],
-        timeout: Duration,
+        deadline: Instant,
         options: &Options,
     ) -> Result<(String, String), Error> {
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
-        if timeout.is_zero() {
-            return Err(Error::Tool { reason: "timed out".into(), stdout: String::new(), stderr: String::new() });
-        }
+        self.validate_progress(deadline)?;
         let stdout_path = directory.join("stdout.log");
         let stderr_path = directory.join("stderr.log");
         let stdout_writer = File::create(&stdout_path)?;
@@ -386,6 +328,7 @@ impl Compiler {
             .stdout(stdout_writer)
             .stderr(stderr_writer)
             .process_group(0);
+        self.validate_progress(deadline)?;
         let child = command.spawn().map_err(|source| Error::Unavailable { path: tool.to_owned(), source })?;
         let outcome = supervise(
             child,
@@ -397,7 +340,7 @@ impl Compiler {
                 Ok((size > options.maximum_diagnostic_bytes() as u64)
                     .then_some("exceeded the diagnostic capture limit"))
             },
-            timeout,
+            deadline,
             terminate_group,
         );
         let mut reasons = Vec::new();
@@ -437,10 +380,10 @@ impl Compiler {
         tool: &Path,
         directory: &Path,
         arguments: &[&str],
-        timeout: Duration,
+        deadline: Instant,
         options: &Options,
     ) -> Result<(String, String), Error> {
-        let _ = (tool, directory, arguments, timeout, options);
+        let _ = (tool, directory, arguments, deadline, options);
         Err(Error::Incompatible { message: "compiler process isolation requires a Unix host".into() })
     }
 }
@@ -450,6 +393,65 @@ impl KernelCompiler for Compiler {
     type Options = Options;
     type Output = CompiledKernel;
     type Error = Error;
+
+    fn report(
+        &self,
+        kernel: &VerifiedKernel<'_>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> KernelAdapterReport {
+        let _ = target;
+        let mut report = KernelAdapterReport::new(*schedule, KernelSchedule::new())
+            .with_setting("optimization_level", KernelSetting::Applied(options.optimization_level().to_string()))
+            .with_setting("line_info", KernelSetting::Applied(options.line_info().to_string()))
+            .with_dense_body(kernel, |id, operation| match operation {
+                KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
+                    requested: "async copy".into(),
+                    effective: "private snapshot published at wait".into(),
+                }),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
+                    let body = kernel.definition().body();
+                    let instruction = body.instruction(id).unwrap();
+                    let region = body.region(id.region()).unwrap();
+                    let element = |atom: AtomId| {
+                        <&ArrayType>::try_from(region.atoms()[atom.index()].r#type().as_ref()).unwrap().data_type()
+                    };
+                    let inputs = [element(instruction.inputs()[0]), element(instruction.inputs()[1])];
+                    let output = element(instruction.outputs()[0]);
+                    Some(match lowering::dot_precision(dot, inputs, output) {
+                        Ok((_, operand, accumulator, _)) => KernelSetting::Applied(format!(
+                            "Tile IR MMA, {operand:?} operands, {accumulator:?} accumulation",
+                        )),
+                        Err(error) => {
+                            KernelSetting::Rejected { requested: "Tile IR MMA".into(), reason: error.to_string() }
+                        }
+                    })
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ScaledDot(_))) => {
+                    Some(KernelSetting::Rejected {
+                        requested: "scaled dot".into(),
+                        reason: "packed cuTile MMA does not preserve portable scaled-dot rounding".into(),
+                    })
+                }
+                _ => None,
+            });
+        for (name, value) in [("worker_warps", options.worker_warps()), ("occupancy", options.occupancy())] {
+            if let Some(value) = value {
+                report = report.with_setting(name, KernelSetting::Applied(value.to_string()));
+            }
+        }
+        if let Some(bytes) = schedule.maximum_scratch_bytes() {
+            report = report.with_setting(
+                "maximum_scratch_bytes",
+                KernelSetting::Rejected {
+                    requested: bytes.to_string(),
+                    reason: "cuTile does not expose a validated compiler scratch-memory bound".into(),
+                },
+            );
+        }
+        report
+    }
 
     fn configuration_key(
         &self,
@@ -485,8 +487,9 @@ impl KernelCompiler for Compiler {
         let semantic_key = kernel.definition().semantic_key().map_err(Error::from)?;
         let execute = || -> Result<CompiledKernel, Error> {
             let (versions, pinned) = self.versions(options, deadline)?;
-            let configuration_key =
-                serde_json::to_vec(&Configuration::new(pinned.toolchain.clone(), *target, options, schedule))?;
+            let configuration = Configuration::new(pinned.toolchain.clone(), *target, options, schedule);
+            configuration.validate()?;
+            let configuration_key = serde_json::to_vec(&configuration)?;
             let directory = tempfile::tempdir()?;
             fs::write(directory.path().join("kernel.tilebc"), lowered.bytecode())?;
             let architecture = target.architecture();
@@ -496,8 +499,9 @@ impl KernelCompiler for Compiler {
                 arguments.push("--lineinfo");
             }
             arguments.extend(["-o", "kernel.cubin", "kernel.tilebc"]);
-            let timeout = options.compiler_timeout().min(deadline.saturating_duration_since(Instant::now()));
-            let (stdout, stderr) = self.run(&pinned.tileiras, directory.path(), &arguments, timeout, options)?;
+            let compiler_deadline = deadline.min(Instant::now() + options.compiler_timeout());
+            let (stdout, stderr) =
+                self.run(&pinned.tileiras, directory.path(), &arguments, compiler_deadline, options)?;
             let read_output = || -> Result<CompiledKernel, Error> {
                 let cubin = read_output_file(directory.path(), "kernel.cubin", options.maximum_artifact_bytes())?;
                 let manifest = Manifest {
@@ -508,21 +512,32 @@ impl KernelCompiler for Compiler {
                     target: architecture,
                     symbol: "ryft_cutile_kernel".into(),
                     calling_convention: "cutile_python_v2".into(),
-                    parameters: lowered.parameters().to_vec(),
+                    source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
                     grid: lowered.grid(),
+                    parameters: lowered.into_parameters(),
                     block: [1, 1, 1],
                     shared_memory_bytes: 0,
                     size_bytes: cubin.len(),
                     sha256: hex::encode(Sha256::digest(&cubin)),
-                    source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
                 };
-                CompiledKernel::validate(kernel, &serde_json::to_vec(&manifest)?, cubin, Some((lowered, semantic_key)))
+                CompiledKernel::from_compilation(kernel, manifest, cubin, semantic_key)
             };
-            read_output().map_err(|error| Error::Tool {
-                reason: format!("returned invalid output: {error}"),
-                stdout,
-                stderr,
-            })
+            let output = match read_output() {
+                Ok(output) => output,
+                Err(error) => {
+                    return Err(Error::Tool { reason: format!("returned invalid output: {error}"), stdout, stderr });
+                }
+            };
+            drop(directory);
+            // The tools can change between the probe and assembly. Never publish the new image under an old key.
+            pinned.validate_files()?;
+            if self.cancellation.load(Ordering::Acquire) {
+                return Err(Error::Tool { reason: "cancelled".into(), stdout, stderr });
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Tool { reason: "timed out".into(), stdout, stderr });
+            }
+            Ok(output)
         };
         execute().map_err(KernelCompilationError::from)
     }
@@ -555,6 +570,39 @@ impl From<Error> for KernelCompilationError<Error> {
     }
 }
 
+/// Host metadata sampled from the descriptor that supplied a tool's digest. Only the digest belongs to the
+/// relocatable configuration key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    /// Device and inode distinguish a replacement that retained the same size and modification time.
+    #[cfg(unix)]
+    file: (u64, u64),
+
+    /// Status change time in seconds and nanoseconds, including in-place updates.
+    #[cfg(unix)]
+    changed: (i64, i64),
+
+    /// Last modification time of the file contents.
+    modified: SystemTime,
+
+    /// Size of the file in bytes.
+    bytes: u64,
+}
+
+impl FileIdentity {
+    /// Records identity independently of access time, which changes during normal use.
+    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            file: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            modified: metadata.modified()?,
+            bytes: metadata.len(),
+        })
+    }
+}
+
 /// Pinned canonical installation paths, initial file digests, and lazily probed tool versions.
 #[derive(Debug)]
 struct PinnedInstallation {
@@ -564,11 +612,57 @@ struct PinnedInstallation {
     /// Companion `ptxas` executable path beside `tileiras`.
     ptxas: PathBuf,
 
+    /// Candidate `libnvvm` paths in the search order of `tileiras`.
+    libraries: [PathBuf; 2],
+
+    /// File identities in `tileiras`, `ptxas`, and `libnvvm` order.
+    identities: [FileIdentity; 3],
+
     /// SHA-256 digests of the three files observed when this installation was first pinned.
     toolchain: Toolchain,
 
     /// Compatible `tileiras` and `ptxas` version strings observed on the first process probe.
     versions: OnceLock<Versions>,
+}
+
+impl PinnedInstallation {
+    /// Reports replacement of any component after pinning, including a concurrent initial probe.
+    fn changed() -> Error {
+        Error::Incompatible { message: "cuTile compiler installation changed on disk after initial probe".into() }
+    }
+
+    /// Resolves the library again because a new higher-priority library can change the toolchain even if the
+    /// previously selected file has not changed.
+    fn validate_files(&self) -> Result<(), Error> {
+        let tool =
+            |path: &Path| fs::metadata(path).map_err(|source| Error::Unavailable { path: path.to_owned(), source });
+        let files = [tool(&self.tileiras)?, tool(&self.ptxas)?, nvvm_library(&self.libraries)?.1];
+        for (metadata, expected) in files.into_iter().zip(self.identities) {
+            if !metadata.is_file() || FileIdentity::from_metadata(&metadata)? != expected {
+                return Err(Self::changed());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the first regular `libnvvm` file and its metadata in the search order of the selected `tileiras`.
+fn nvvm_library(candidates: &[PathBuf; 2]) -> Result<(&Path, fs::Metadata), Error> {
+    for candidate in candidates {
+        match fs::metadata(candidate) {
+            Ok(metadata) if metadata.is_file() => return Ok((candidate, metadata)),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Error::MissingDependency {
+        message: format!(
+            "`tileiras` requires `libnvvm` at `{}` or `{}`",
+            candidates[0].display(),
+            candidates[1].display(),
+        ),
+    })
 }
 
 /// Resolves a candidate `tileiras` executable from environment variables, active Python/Conda environments, standard
@@ -594,6 +688,7 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
                     })
                     .collect::<Vec<_>>();
                 python_directories.sort_by(|left, right| {
+                    /// Sorts Python directories by numeric major and minor version before breaking ties by name.
                     fn python_version_key(path: &Path) -> (Option<(u32, u32)>, &str, &Path) {
                         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
                         let version = name.strip_prefix("python").and_then(|version| {
@@ -697,28 +792,32 @@ fn has_exited(pid: u32) -> io::Result<bool> {
 fn supervise(
     mut child: Child,
     mut stop: impl FnMut() -> io::Result<Option<&'static str>>,
-    timeout: Duration,
+    deadline: Instant,
     terminate: impl FnOnce(u32) -> io::Result<()>,
 ) -> Result<ExitStatus, String> {
-    let start = Instant::now();
     let reason = loop {
-        match has_exited(child.id()) {
-            Ok(true) => break None,
-            Ok(false) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+        let exited = match has_exited(child.id()) {
+            Ok(exited) => exited,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
             // Another process-wide reaper may have taken ownership, so never signal an unreserved numeric identifier.
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
                 return Err(format!("lost child ownership: {error}"));
             }
             Err(error) => break Some(format!("failed while observing child: {error}")),
-        }
-        if start.elapsed() >= timeout {
+        };
+        // Check ownership before acting on a timeout. An exit first observed after the deadline is still late.
+        if Instant::now() >= deadline {
             break Some("timed out".to_owned());
+        }
+        if exited {
+            break None;
         }
         match stop() {
             Ok(Some(reason)) => break Some(reason.to_owned()),
             Err(error) => break Some(format!("failed while observing diagnostics: {error}")),
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())))
+            }
         }
     };
     let mut reasons: Vec<_> = reason.into_iter().collect();
@@ -730,13 +829,16 @@ fn supervise(
         match child.try_wait() {
             Ok(Some(status)) if reasons.is_empty() => return Ok(status),
             Ok(Some(_)) => return Err(reasons.join(", ")),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => {
                 reasons.push(format!("failed while reaping child: {error}"));
                 return Err(reasons.join(", "));
             }
-            Ok(None) if Instant::now() < reap_deadline => std::thread::sleep(Duration::from_millis(5)),
-            Ok(None) => {
+            Ok(None) | Err(_) if Instant::now() < reap_deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(5).min(reap_deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Ok(None) | Err(_) => {
                 std::thread::spawn(move || {
                     // The tool can outlive the grace window if the process group cannot be terminated.
                     while let Err(error) = child.wait() {
@@ -762,8 +864,15 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
     if !entry.is_file() {
         return Err(Error::Artifact { message: format!("`{name}` is not a regular file") });
     }
-    let file = File::open(path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::Artifact { message: format!("`{name}` is not a regular file") });
+    }
     if metadata.len() > limit as u64 {
         return Err(Error::Artifact { message: format!("`{name}` exceeds its {limit} byte limit") });
     }
@@ -780,19 +889,22 @@ mod tests {
     use std::collections::HashMap;
     #[cfg(unix)]
     use std::ffi::CString;
-    #[cfg(unix)]
     use std::num::NonZeroUsize;
     #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::sync::mpsc;
 
     use pretty_assertions::assert_eq;
+    use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
 
     #[cfg(unix)]
     use crate::CudaKernelParameterBinding;
     #[cfg(unix)]
     use crate::kernels::cutile::lowering_sha256;
     #[cfg(unix)]
-    use crate::kernels::cutile::tests::{cubin, definition};
+    use crate::kernels::cutile::tests::cubin;
+    use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
 
     use super::*;
 
@@ -813,11 +925,14 @@ mod tests {
     fn script(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match Command::new(path).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status() {
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::yield_now(),
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
                 status => {
-                    status.unwrap();
+                    assert!(status.unwrap().success(), "failed to run fixture `{}`", path.display());
                     break;
                 }
             }
@@ -867,7 +982,8 @@ mod tests {
     /// Runs `script` with the system shell in `directory` under the process deadline of `options`.
     #[cfg(unix)]
     fn run(compiler: &Compiler, directory: &Path, script: &str, options: &Options) -> Result<(String, String), Error> {
-        compiler.run(Path::new("/bin/sh"), directory, &["-c", script], options.process_timeout(), options)
+        let deadline = Instant::now() + options.process_timeout();
+        compiler.run(Path::new("/bin/sh"), directory, &["-c", script], deadline, options)
     }
 
     #[test]
@@ -1098,6 +1214,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_compiler_digest_regular_file_rejects_fifo() {
+        let (_guard, path) = directory();
+        let fifo = path.join("tileiras");
+        let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: The NUL-terminated path names a new entry inside our temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let compiler = Compiler::new(&fifo);
+        let (sender, receiver) = mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            sender.send(compiler.digest_regular_file(compiler.tileiras(), deadline)).unwrap();
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            // Release a reader blocked in a regressed open before joining it.
+            let _writer = File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+        }
+        probe.join().unwrap();
+        assert!(matches!(
+            result.unwrap(),
+            Err(Error::Invalid { message }) if message == format!("`{}` is not a regular file", fifo.display()),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_compiler_versions() {
         let (_guard, directory) = directory();
         let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
@@ -1123,6 +1265,11 @@ mod tests {
 
         fs::create_dir_all(directory.join("nvvm/lib64")).unwrap();
         fs::write(directory.join("nvvm/lib64/libnvvm.so"), "toolkit").unwrap();
+        assert!(matches!(
+            compiler.versions(&options, deadline()),
+            Err(Error::Incompatible { message })
+                if message == "cuTile compiler installation changed on disk after initial probe",
+        ));
         let link = directory.join("link");
         std::os::unix::fs::symlink(&tileiras, &link).unwrap();
         let toolkit = Versions { nvvm_sha256: hex::encode(Sha256::digest("toolkit")), ..versions() };
@@ -1155,10 +1302,8 @@ mod tests {
                 if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("cancelled before launch", "", ""),
         ));
 
-        // A retained compiler keeps the identity of its first probe after its installation is replaced, while a fresh
-        // compiler reports the outdated toolkit diagnostic.
+        // A fresh compiler reports the outdated toolkit diagnostic.
         toolchain(&directory, "13.2.99", "exit 9");
-        assert_eq!(compiler.versions(&options, deadline()).unwrap().0, versions());
         assert!(matches!(
             Compiler::new(&tileiras).versions(&options, deadline()),
             Err(Error::Incompatible { message })
@@ -1288,14 +1433,15 @@ mod tests {
         let (_guard, directory) = directory();
         let options = Options::default();
         let missing = directory.join("missing");
+        let deadline = Instant::now() + options.process_timeout();
         assert!(matches!(
-            compiler.run(&missing, &directory, &[], options.process_timeout(), &options),
+            compiler.run(&missing, &directory, &[], deadline, &options),
             Err(Error::Unavailable { path, source }) if path == missing && source.kind() == io::ErrorKind::NotFound,
         ));
         // A bare tool name has an empty parent path, so `PATH` falls back to `/` instead of searching `directory`.
         script(&directory.join("bare-tool"), "exit 0");
         assert!(matches!(
-            compiler.run(Path::new("bare-tool"), &directory, &[], options.process_timeout(), &options),
+            compiler.run(Path::new("bare-tool"), &directory, &[], deadline, &options),
             Err(Error::Unavailable { path, source })
                 if path == Path::new("bare-tool") && source.kind() == io::ErrorKind::NotFound,
         ));
@@ -1311,7 +1457,7 @@ mod tests {
         // A zero remaining timeout fails immediately before spawning the child process.
         let marker = directory.join("spawned");
         let zero_error = compiler
-            .run(Path::new("/bin/sh"), &directory, &["-c", ": > spawned"], Duration::ZERO, &options)
+            .run(Path::new("/bin/sh"), &directory, &["-c", ": > spawned"], Instant::now(), &options)
             .unwrap_err();
         assert!(matches!(
             zero_error,
@@ -1398,6 +1544,97 @@ mod tests {
             }
         }
         assert!(!directory.join("survived").exists());
+    }
+
+    #[test]
+    fn test_compiler_report() {
+        let compiler = Compiler::new("tileiras");
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::new()
+            .with_optimization_level(2)
+            .unwrap()
+            .with_line_info(true)
+            .with_worker_warps(Some(4))
+            .unwrap()
+            .with_occupancy(Some(2))
+            .unwrap();
+        let schedule = KernelSchedule::new()
+            .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(3).unwrap())
+            .with_maximum_scratch_bytes(0);
+        let report = compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.requested(), schedule);
+        assert_eq!(report.effective(), KernelSchedule::new());
+        assert_eq!(report.settings()["optimization_level"], KernelSetting::Applied("2".into()));
+        assert_eq!(report.settings()["line_info"], KernelSetting::Applied("true".into()));
+        assert_eq!(report.settings()["worker_warps"], KernelSetting::Applied("4".into()));
+        assert_eq!(report.settings()["occupancy"], KernelSetting::Applied("2".into()));
+        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Ignored("2".into()));
+        assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("3".into()));
+        assert_eq!(
+            report.settings()["maximum_scratch_bytes"],
+            KernelSetting::Rejected {
+                requested: "0".into(),
+                reason: "cuTile does not expose a validated compiler scratch-memory bound".into(),
+            },
+        );
+        assert!(matches!(
+            report.require_applied("pipeline_stages"),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "kernel requires `pipeline_stages` but the adapter ignored it",
+        ));
+        assert_eq!(report.require_applied("layout[0]"), Ok(()));
+    }
+
+    #[test]
+    fn test_compiler_report_dot_precision() {
+        let compiler = Compiler::new("tileiras");
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::new();
+        let schedule = KernelSchedule::new();
+        let definition = dot_definition(DotOperation::matmul());
+        let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+        assert_eq!(
+            report.settings()["instruction[2]"],
+            KernelSetting::Applied("Tile IR MMA, F32 operands, F32 accumulation".into()),
+        );
+        assert_eq!(
+            report.settings()["precision[2]"],
+            KernelSetting::Applied("(lhs=default, rhs=default), accumulator default".into()),
+        );
+
+        let definition = dot_definition(DotOperation::matmul().with_precision(DotInputPrecision::Highest));
+        let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+        let reason = "cuTile cannot lower `dot`: precision `(lhs=highest, rhs=highest)` has no qualified cuTile MMA \
+                      conversion";
+        assert_eq!(
+            report.settings()["instruction[2]"],
+            KernelSetting::Rejected { requested: "Tile IR MMA".into(), reason: reason.into() },
+        );
+        assert_eq!(
+            report.settings()["precision[2]"],
+            KernelSetting::Rejected {
+                requested: "(lhs=highest, rhs=highest), accumulator default".into(),
+                reason: reason.into(),
+            },
+        );
+    }
+
+    #[test]
+    fn test_compiler_report_private_copy() {
+        let compiler = Compiler::new("tileiras");
+        let definition = private_copy();
+        let target = Target::new(12, 1).unwrap();
+        let report = compiler.report(&definition.verify().unwrap(), &target, &Options::new(), &KernelSchedule::new());
+        assert_eq!(
+            report.settings()["instruction[1]"],
+            KernelSetting::Emulated {
+                requested: "async copy".into(),
+                effective: "private snapshot published at wait".into(),
+            },
+        );
     }
 
     #[cfg(unix)]
@@ -1508,6 +1745,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_compiler_configuration_key_changed_companions() {
+        let (_guard, directory) = directory();
+        let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::new();
+        let schedule = KernelSchedule::new();
+        for path in ["bin/ptxas", "lib/libnvvm.so.4"] {
+            let compiler = Compiler::new(&tileiras);
+            let key = compiler.configuration_key(&target, &options, &schedule).unwrap();
+            fs::write(directory.join(path), b"replacement").unwrap();
+            assert!(matches!(
+                compiler.configuration_key(&target, &options, &schedule),
+                Err(KernelCompilationError::Incompatible { message })
+                    if message == "cuTile compiler installation changed on disk after initial probe",
+            ));
+            assert_ne!(Compiler::new(&tileiras).configuration_key(&target, &options, &schedule).unwrap(), key);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_compiler_admit() {
         let (_guard, directory) = directory();
         let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
@@ -1528,7 +1786,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_compiler_admission_errors() {
+    fn test_compiler_admit_errors() {
         let (_guard, directory) = directory();
         let definition = definition(false);
         let kernel = definition.verify().unwrap();
@@ -1623,6 +1881,40 @@ printf 'compiled fixture'"#,
         assert_eq!((manifest.size_bytes, manifest.sha256), (cubin.len(), hex::encode(Sha256::digest(&cubin))));
         let restored = CompiledKernel::from_manifest(&kernel, output.manifest(), cubin).unwrap();
         assert_eq!(restored, output);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_compile_changed_installation() {
+        let (_guard, directory) = directory();
+        let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
+        fs::write(directory.join("fixture.cubin"), cubin()).unwrap();
+        let body = format!("/bin/cp '{fixture}/fixture.cubin' kernel.cubin");
+        let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, &body);
+        let compiler = Compiler::new(&tileiras);
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::new();
+        compiler.admit(&kernel, &target, &options, &schedule).unwrap();
+
+        // A warm compiler must not label a cubin from a replacement assembler with the original toolchain key.
+        script(&tileiras, &format!("if [ \"$1\" = --version ]; then echo V13.2.99; exit; fi\n{body}"));
+        assert!(matches!(
+            compiler.compile(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Incompatible { message })
+                if message == "cuTile compiler installation changed on disk after initial probe",
+        ));
+
+        // Even a valid cubin must be discarded if a companion changed while assembly was running.
+        let body = format!("{body}\nprintf updated > '{fixture}/lib/libnvvm.so.4'");
+        let compiler = Compiler::new(toolchain(&directory, TEST_TILEIRAS_VERSION, &body));
+        assert!(matches!(
+            compiler.compile(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Incompatible { message })
+                if message == "cuTile compiler installation changed on disk after initial probe",
+        ));
     }
 
     #[cfg(unix)]
@@ -1747,6 +2039,20 @@ printf 'compiled fixture'"#,
 
     #[cfg(unix)]
     #[test]
+    fn test_supervise_exit_observed_after_deadline() {
+        let child = Command::new("/bin/sh").args(["-c", "exit 0"]).process_group(0).spawn().unwrap();
+        let deadline = Instant::now();
+        // Wait without reaping so the first observation in the supervisor sees both exit and timeout.
+        while !has_exited(child.id()).unwrap() {
+            assert!(deadline.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let result = supervise(child, || Ok(None), deadline, terminate_group);
+        assert_eq!(result.unwrap_err(), "timed out");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_supervise_reaps_after_failed_termination() {
         let child = Command::new("/bin/sleep").arg("0.6").process_group(0).spawn().unwrap();
         let pid = child.id();
@@ -1754,7 +2060,7 @@ printf 'compiled fixture'"#,
         let result = supervise(
             child,
             || Ok(None),
-            Duration::from_millis(20),
+            start + Duration::from_millis(20),
             |child_pid| {
                 assert_eq!(child_pid, pid);
                 assert!(!has_exited(pid).unwrap());

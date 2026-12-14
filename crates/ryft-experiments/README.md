@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-experiments-wordmark.svg"
     alt="ryft-experiments" width="643">
-</h1>
+</p>
+
+---
 
 <p align="center">
-  Work-in-progress end-to-end experiments
+  End-to-End Training and Evaluation with Ryft
 </p>
+
+---
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

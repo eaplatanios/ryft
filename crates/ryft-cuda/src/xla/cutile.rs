@@ -3,21 +3,25 @@
 //! The cuTile compiler adapter in [`crate::kernels::cutile`] owns compilation, its manifest, and physical argument
 //! expansion. [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the
 //! [`VerifiedKernel`] boundary and delegates custom call construction and payload persistence to
-//! [`CudaKernelCustomCallAdapter`], while [`Target`] implements [`KernelTarget`] to validate [`KernelExecutionFacts`]
-//! before native launch through [`CudaKernelLauncher`](crate::CudaKernelLauncher) and the session runtime of
-//! [`runtime_provider`](crate::xla::runtime_provider). Direct manifest restoration via
-//! [`CompiledKernel::from_manifest`] validates the recorded compiler configuration, including
-//! [`lowering_sha256`](crate::kernels::cutile::lowering_sha256), and lowers the [`VerifiedKernel`] again to verify that
-//! the emitted Tile IR bytecode matches the recorded source digest. Before loading the native executable,
+//! [`CudaKernelCustomCallAdapter`]. A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the
+//! [`Target`] against live [`KernelExecutionFacts`], requiring an exact compute capability match on every device.
+//! When embedding an artifact directly, use [`KernelTarget::admit_execution`] to check those facts before execution.
+//! The [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider)
+//! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
+//!
+//! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration,
+//! including [`lowering_sha256`](crate::kernels::cutile::lowering_sha256), and lowers the [`VerifiedKernel`] again to
+//! verify that the emitted Tile IR bytecode matches the recorded source digest. Before loading the native executable,
 //! [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler and adapter configuration against the
 //! [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
+
+use std::borrow::Cow;
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
 use ryft_kernels::VerifiedKernel;
 use ryft_pjrt::{VERSION, Value};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
-use crate::CudaVersion;
 use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 use crate::xla::pjrt::parse_cuda_version;
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
@@ -47,13 +51,8 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
         output: &CompiledKernel,
     ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
-        if !logical.prefetch_types().is_empty() {
-            return Err(KernelCallError::Invalid {
-                message: "cuTile requires scalar prefetch specialization before custom call construction".to_owned(),
-            });
-        }
-        let types = logical.parameters().iter().map(|parameter| parameter.r#type().into_owned()).collect::<Vec<_>>();
-        if output.parameter_types() != types {
+        let types = logical.parameters().iter().map(|parameter| parameter.r#type());
+        if types.ne(output.parameter_types().iter().map(Cow::Borrowed)) {
             return Err(KernelCallError::Invalid {
                 message: "cuTile parameter types differ from the logical kernel boundary".to_owned(),
             });
@@ -76,9 +75,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
 
 impl KernelTarget for Target {
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
-        if !facts.platform_name().eq_ignore_ascii_case("cuda")
-            || !parse_cuda_version(facts.platform_name(), facts.platform_version())
-                .is_ok_and(|version| version >= CudaVersion::CUDA_12_0)
+        if !facts.platform_name().eq_ignore_ascii_case("cuda") || parse_cuda_version(facts.platform_version()).is_err()
         {
             return Err(KernelCallError::Invalid {
                 message: "cuTile requires a CUDA 12.0 or newer PJRT platform".to_owned(),
@@ -98,11 +95,11 @@ impl KernelTarget for Target {
             });
         }
         let (major, minor) = self.compute_capability();
-        let capability = format!("{major}.{minor}");
+        let capability = Value::String(format!("{major}.{minor}"));
         for device in facts.devices() {
-            if device.attributes().get("compute_capability") != Some(&Value::String(capability.clone())) {
+            if device.attributes().get("compute_capability") != Some(&capability) {
                 return Err(KernelCallError::Invalid {
-                    message: format!("cuTile requires exact device compute capability `{capability}`"),
+                    message: format!("cuTile requires exact device compute capability `{major}.{minor}`"),
                 });
             }
         }
@@ -120,10 +117,7 @@ mod tests {
         DimensionFromScalarOperation, DimensionToScalarOperation, DimensionVariable, EffectClass, ReferenceRead,
         ReferenceWrite,
     };
-    use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameter, KernelParameterAccess,
-        ParameterWindow,
-    };
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_pjrt::Version;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
 
@@ -280,25 +274,6 @@ mod tests {
         let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
         assert_eq!(raw.effect_class(), Some(EffectClass::OrderedAssertion));
         assert!(CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap().0.assertions());
-
-        // Unspecialized scalar prefetch is rejected during kernel verification before custom call adaptation.
-        let unspecialized_call = KernelCallOperation::from_windows(
-            Grid::new(vec![]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, [2, 3]),
-                KernelParameterAccess::ReadWrite,
-                ParameterWindow::WholeArray,
-            )],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let unspecialized: KernelDefinition =
-            KernelDefinition::trace(unspecialized_call, |(references, _)| references[0].write(&references[0].read()?))
-                .unwrap();
-        assert_eq!(
-            unspecialized.verify().unwrap_err(),
-            KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
-        );
     }
 
     #[test]

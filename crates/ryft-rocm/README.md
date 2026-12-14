@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm-wordmark.svg"
     alt="ryft-rocm" width="407">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Loading and Launching Kernels on AMD GPUs with HIP
 </p>
+
+---
 
 `ryft-rocm` owns concrete HSACO artifacts and the HIP launcher used by Ryft's direct Triton adapter. It does not
 compile kernels, allocate outer program buffers, or create streams. The embedding runtime supplies a primary-context

@@ -19,3 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   implemented with private snapshots.
 - Added `CudaKernelGraph` for direct single-stream replay with private modules, fixed bindings, stream completion
   and explicit teardown. The ordinary launcher and XLA provider continue to reject capturing streams.
+
+### Fixed
+
+- Encode uniform cuTile constants with one element, including Boolean tiles. Preserve negative zero at the start
+  of a floating-point sum scan.
+- Reject changed toolkit files and expired compilation results before publishing a cubin.
+- Retain the CUDA launcher through XLA execution and require exact agreement on ordered assertion effects.
+- Recognize legacy PTX targets in the 11.x family and exclude the optional PTX terminator from the cache budget.

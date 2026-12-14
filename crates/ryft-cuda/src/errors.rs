@@ -94,6 +94,7 @@ impl Error {
 
     /// Preserves a single failure's category and returns multiple independent failures in operation order.
     pub(crate) fn combine(errors: Vec<Self>) -> Option<Self> {
+        /// Flattens nested failure lists in order while preserving wrappers such as [`Error::Submission`].
         fn collect(error: Error, causes: &mut Vec<Error>) {
             match error {
                 Error::Multiple { errors } => {
@@ -182,7 +183,7 @@ mod tests {
         let error = Error::driver("cuInit", 999, "CUDA_ERROR_UNKNOWN", "test diagnostic");
         assert_eq!(
             error.to_string(),
-            "CUDA driver function `cuInit` failed with `CUDA_ERROR_UNKNOWN` (999): test diagnostic"
+            "CUDA driver function `cuInit` failed with `CUDA_ERROR_UNKNOWN` (999): test diagnostic",
         );
         assert!(matches!(
             error,

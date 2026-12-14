@@ -1,6 +1,10 @@
-# Ryft Experimental
+**Ryft Experimental**
+
+---
 
 _Integration Tests and Benchmarks for GPU Kernels_
+
+---
 
 This unpublished crate contains test-only integration seam probes. It does not expose supported runtime APIs.
 
@@ -78,6 +82,24 @@ Repeat with `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` and `RYFT_PJRT_RUN_CUTILE_KERNE
 logs for actual launches and numerical comparisons. A passing test that returned before launching because its
 device flag was absent provides no device evidence.
 
+For the original 18 definitions, set `RYFT_KERNEL_MATRIX=1` and enable all three adapter switches.
+Run the following command to count lowering separately from execution of reloaded programs. Each matrix row
+must reproduce the interpreter's complete results twice and preserve its inputs. A second group of eight
+sources uses independent scalar oracles.
+
+```sh
+RYFT_KERNEL_MATRIX=1 RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test --locked --release \
+  -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu --lib -- --nocapture --test-threads=1 \
+  kernels::adapters::test_adapter_admission kernels::qualification:: kernels::precision::test_f16_on_cuda \
+  kernels::precision::test_f16_compiler kernels::gpu::test_native_products_on_cuda
+```
+
+The [precision fixtures](src/kernels/precision.rs) compile masked F16 products and reductions for CUDA and
+gfx942. Only a real launch counts as device qualification. On an AMD host, enable `RYFT_PJRT_RUN_ROCM_KERNELS=1`
+and run `kernels::precision::test_f16_on_rocm` with features `triton,rocm-10`. The Mosaic native product test
+uses the live device capability. It requires WGMMA on Hopper and tensor memory on a supported datacenter
+target. On GB10 it checks both rejections before submitting either operation.
+
 The [runner](src/kernels/execution.rs) stages the kernel and its merge, if present, into one program. It reloads
 the serialized executable in a fresh session before comparing results. The first three sources reuse one program
 when their semantic keys and compiler configurations match. Each input in the eight cases runs twice with fresh
@@ -145,6 +167,7 @@ RYFT_KERNEL_COMPARISON=run timeout 600 "$test_binary" --exact kernels::compariso
   --nocapture --test-threads=1 > ryft.log 2>&1
 timeout 600 "$jax_python" "$compare" inputs.json --run pallas > pallas.log
 timeout 600 "$torch_python" "$compare" inputs.json --run triton > triton.log
+timeout 600 "$torch_python" "$compare" inputs.json --run autotune
 for name in ryft pallas triton; do
   python3 "$compare" inputs.json --log "$name.log" > "$name.csv"
 done
@@ -167,10 +190,11 @@ previously allocated pools. It cannot be attributed exclusively to one kernel.
   variants. The remaining ten report median and tail latency. Each sample also measures a separate call from
   fresh host input copies to fully materialized host output. First-result time includes setup and validation
   after fixture construction and framework initialization. Compilation measures preparation of one specialization.
-  Repeated Python signatures report reuse time separately. Triton reports cubin and shared memory bytes. XLA and
+  Repeated signatures report preparation time separately. Triton reports cubin and shared memory bytes. XLA and
   Pallas report serialized executable and temporary bytes. Missing metrics are left blank.
-- [Triton autotuning](https://triton-lang.org/main/python-api/generated/triton.autotune.html) can select launch
-  configurations with a decorator and a key. Here the driver explicitly enumerates the two configurations so
+- The separate [Triton autotuning](https://triton-lang.org/main/python-api/generated/triton.autotune.html)
+  run keys the two launch configurations by product dimensions. It checks both shapes twice. The timed
+  comparison explicitly enumerates both configurations so
   each has identical checks and a held-out series. Ryft's selection API also compares different definitions
   and multi-launch regions and validates their output and state contracts.
 
@@ -602,8 +626,10 @@ Use the [same profiling command](#dispatching-short-kernels-concurrently) with
 --export reduced.sqlite` to the analyzer for that log. Retain unprofiled latency and throughput separately.
 Controls keep the inputs on device and vary unpacking and result assembly. The host records allocation
 and upload together, then submission, dependent copy, completion, wakeup and publication. Simultaneous
-worker intervals contribute only once to wall time. When the clocks and submitting thread cannot identify
-a unique request, the analyzer keeps that device work in the total and reports it as unattributed.
+worker intervals contribute only once to wall time. The analyzer links a device event to a unique submitting
+thread and callback when possible. PJRT can issue copies on a different thread. Within each four-request
+tick, the analyzer uses clock bounds, dependencies and copy counts to enumerate possible owners. It counts
+a copy as inferred only when every feasible assignment agrees. Unattributed work stays in the window total.
 
 ### Checking graph replay
 

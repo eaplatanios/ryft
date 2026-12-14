@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels-wordmark.svg"
     alt="ryft-kernels" width="472">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Writing and Verifying Portable Compute Kernels in Rust
 </p>
+
+---
 
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
 that the kernel writes every output element and that parallel blocks can run without data races. You can run the same

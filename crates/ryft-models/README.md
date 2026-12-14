@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models-wordmark.svg"
     alt="ryft-models" width="469">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Neural Networks, Tokenizers, and Checkpoint Importers
 </p>
+
+---
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.

@@ -103,7 +103,7 @@ impl ClientExtension for Client<'_> {
         let platform_version = self.platform_version().map_err(|error| {
             Error::integration(format!("failed to query the PJRT client platform version: {error}"))
         })?;
-        parse_cuda_version(&platform_name, &platform_version)
+        parse_cuda_version(&platform_version)
     }
 
     #[inline]
@@ -160,9 +160,10 @@ pub trait FfiBufferExtension<'o> {
     ///
     /// # Safety
     ///
-    /// The buffer must belong to a CUDA XLA FFI invocation. Its device allocation must remain live for `'o` and through
-    /// completion of every enqueued kernel that accesses it. The caller must satisfy the memory access, aliasing, ABI,
-    /// and ordering requirements of [`CudaKernelLauncher::launch`].
+    /// A valid non-empty buffer with a non-null address must belong to a CUDA XLA FFI invocation. Its device allocation
+    /// must remain live for `'o` and through completion of every enqueued kernel that accesses it. The caller must
+    /// satisfy the memory access, aliasing, ABI, and ordering requirements of [`CudaKernelLauncher::launch`]. A mock
+    /// runtime may supply an opaque address only if it stays confined to the mock and never reaches CUDA.
     ///
     /// This function exposes XLA's raw device address as a [`CudaKernelArgument`] for interoperability with
     /// [`CudaKernelLauncher`]. It is unsafe because the FFI buffer does not encode the CUDA allocation's ownership or
@@ -183,8 +184,8 @@ impl<'o> FfiBufferExtension<'o> for FfiBuffer<'o> {
         if count == 0 {
             return Err(Error::invalid_argument("CUDA kernel pointer arguments require non-empty FFI buffers"));
         }
-        // SAFETY: The caller guarantees that the address belongs to a live CUDA allocation for `'o`, so we wrap the
-        // pointer without copying or retaining the allocation owned by the runtime.
+        // SAFETY: The constructor rejects null. The caller keeps the allocation live for `'o` and through device
+        // completion or confines a synthetic address to a mock.
         let pointer = unsafe { CudaDevicePointer::from_c_api(self.data()) }?;
         Ok(CudaKernelArgument::DevicePointer(pointer))
     }
@@ -209,10 +210,11 @@ pub trait FfiExecutionContextExtension<'o> {
     ///
     /// # Safety
     ///
-    /// This context must belong to a CUDA XLA FFI invocation. Its stream, owning CUDA context, and referenced
-    /// allocations must remain live for `'o` and through completion of the enqueued work. The owning CUDA context
+    /// A non-null, non-default stream must belong to a CUDA XLA FFI invocation. Its owning CUDA context, the stream,
+    /// and referenced allocations must remain live for `'o` and through completion of the enqueued work. The context
     /// must be current when required by [`CudaKernelLauncher::launch`], and the caller must satisfy that function's
-    /// access, ordering, and graph capture requirements.
+    /// access, ordering, and graph capture requirements. A mock runtime may supply an opaque stream identity only if
+    /// it stays confined to the mock and never reaches CUDA.
     ///
     /// This function exposes the raw stream owned by the runtime inside a [`CudaKernelLaunch`] for interoperability
     /// with [`CudaKernelLauncher`]. It is unsafe because the FFI handle neither proves that it is a CUDA stream nor
@@ -234,20 +236,15 @@ impl<'o> FfiExecutionContextExtension<'o> for FfiExecutionContext<'o> {
             .stream()
             .map_err(|error| Error::integration(format!("failed to get the XLA FFI CUDA stream: {error}")))?;
 
-        // SAFETY: The caller guarantees that this context belongs to a CUDA invocation whose stream outlives `'o`.
-        // Null and default handles are rejected without taking ownership of the stream or its CUDA context.
+        // SAFETY: The constructor rejects null and default handles. The caller keeps the stream live for `'o` or
+        // confines a synthetic handle to a mock.
         let stream = unsafe { CudaStream::from_c_api(stream) }?;
         Ok(CudaKernelLaunch::new(stream, arguments))
     }
 }
 
-/// Parses and validates a PJRT `platform_name` and `platform_version` pair as a [`CudaVersion`].
-pub(super) fn parse_cuda_version(platform_name: &str, platform_version: &str) -> Result<CudaVersion, Error> {
-    if !platform_name.eq_ignore_ascii_case("cuda") {
-        return Err(Error::invalid_argument(format!(
-            "CUDA version queries require a CUDA PJRT client, but the provided client uses platform `{platform_name}`",
-        )));
-    }
+/// Parses the `platform_version` of a CUDA PJRT client and checks the driver's supported version encoding.
+pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, Error> {
     let trimmed = platform_version.trim();
     let digits = trimmed
         .get(..5)
@@ -288,14 +285,16 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_pjrt::extensions::ffi::{
-        FfiCallFrame, XLA_FFI_Api, XLA_FFI_Buffer, XLA_FFI_CallFrame, XLA_FFI_DataType_INVALID, XLA_FFI_DataType_S32,
+        FfiCallFrame, XLA_FFI_Api, XLA_FFI_CallFrame, XLA_FFI_DataType_INVALID, XLA_FFI_DataType_S32,
         XLA_FFI_DataType_TOKEN, XLA_FFI_Error, XLA_FFI_Stream_Get_Args,
     };
     use ryft_xla::Platform;
 
+    use crate::CudaScalarValue;
+    use crate::launches::tests::{test_device_pointer, test_stream};
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use crate::xla::tests::cuda_client;
-    use crate::{CudaKernelParameterType, CudaScalarValue};
+    use crate::xla::tests::scalar_buffer;
 
     use super::*;
 
@@ -399,26 +398,14 @@ mod tests {
 
     #[test]
     fn test_ffi_buffer_extension_cuda_kernel_argument() {
-        // This descriptor exercises address adaptation only, without dereferencing or submitting the pointer to CUDA.
-        let mut raw_buffer = XLA_FFI_Buffer {
-            struct_size: size_of::<XLA_FFI_Buffer>(),
-            extension_start: ptr::null_mut(),
-            data_type: XLA_FFI_DataType_S32,
-            data: ptr::without_provenance_mut(0x1234),
-            rank: 0,
-            dimensions: ptr::null(),
-        };
+        let mut raw_buffer = scalar_buffer(XLA_FFI_DataType_S32, 0x1234);
         // SAFETY: `raw_buffer` is a valid stack descriptor whose `dimensions` pointer is null only while `rank == 0`.
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
         // SAFETY: The sentinel address is only inspected as a handle value and never dereferenced on host or device.
-        assert_eq!(
-            unsafe { buffer.cuda_kernel_argument() },
-            Ok(CudaKernelArgument::DevicePointer(unsafe { CudaDevicePointer::from_c_api(raw_buffer.data).unwrap() })),
-        );
-        // SAFETY: As above, the sentinel address is never dereferenced.
-        assert_eq!(unsafe { buffer.cuda_kernel_argument() }.unwrap().r#type(), CudaKernelParameterType::DevicePointer);
+        let argument = unsafe { buffer.cuda_kernel_argument() };
+        assert_eq!(argument, Ok(CudaKernelArgument::DevicePointer(test_device_pointer(0x1234))));
 
-        // An FFI descriptor can carry a null address, whereas the launch ABI requires non-null pointer arguments.
+        // Reject null addresses before constructing the launch ABI arguments.
         raw_buffer.data = ptr::null_mut();
         // SAFETY: `raw_buffer` remains a valid rank-0 descriptor.
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
@@ -487,8 +474,7 @@ mod tests {
         assert_eq!(context.stream(), Ok(raw_stream));
         // SAFETY: The sentinel stream handle is only wrapped and compared, never submitted to a CUDA driver.
         let launch = unsafe { context.cuda_kernel_launch(arguments) }.unwrap();
-        // SAFETY: As above, `raw_stream` is a non-null, non-default sentinel handle inspected only on the host.
-        assert_eq!(launch.stream(), unsafe { CudaStream::from_c_api(raw_stream) }.unwrap());
+        assert_eq!(launch.stream(), test_stream(0x40));
         assert_eq!(launch.arguments(), &arguments);
         // SAFETY: As above, `raw_stream` is never submitted to a CUDA driver.
         assert_eq!(unsafe { context.cuda_kernel_launch([]) }.unwrap().arguments(), &[]);
@@ -529,26 +515,15 @@ mod tests {
 
     #[test]
     fn test_parse_cuda_version() {
-        assert_eq!(parse_cuda_version("cuda", "cuda 12000"), Ok(CudaVersion::CUDA_12_0));
-        assert_eq!(parse_cuda_version("CUDA", "CUDA 12090"), Ok(CudaVersion::new(12, 9).unwrap()));
-        assert_eq!(parse_cuda_version("Cuda", "  cUdA 13040\n"), Ok(CudaVersion::new(13, 4).unwrap()));
-
-        for platform in ["cpu", "rocm", "tpu", ""] {
-            assert!(matches!(
-                parse_cuda_version(platform, "cuda 13040"),
-                Err(Error::InvalidArgument { message, .. })
-                    if message == format!(
-                        "CUDA version queries require a CUDA PJRT client, but the provided client uses platform \
-                         `{platform}`",
-                    ),
-            ));
-        }
+        assert_eq!(parse_cuda_version("cuda 12000"), Ok(CudaVersion::CUDA_12_0));
+        assert_eq!(parse_cuda_version("CUDA 12090"), Ok(CudaVersion::new(12, 9).unwrap()));
+        assert_eq!(parse_cuda_version("  cUdA 13040\n"), Ok(CudaVersion::new(13, 4).unwrap()));
 
         for malformed in
             ["", "12090", "cuda", "cuda ", "cuda  12090", "cuda +12090", "cuda 012000", "cuda 13.4", "rocm 12090"]
         {
             assert!(matches!(
-                parse_cuda_version("cuda", malformed),
+                parse_cuda_version(malformed),
                 Err(Error::Integration { message, .. })
                     if message == format!(
                         "invalid CUDA PJRT platform version `{malformed}`, expected `cuda <encoded-version>`",
@@ -563,7 +538,7 @@ mod tests {
             ("cuda 9999999999", "the encoded CUDA version cannot be represented by the CUDA Driver API"),
         ] {
             assert!(matches!(
-                parse_cuda_version("cuda", unsupported),
+                parse_cuda_version(unsupported),
                 Err(Error::InvalidArgument { message, .. }) if message == expected,
             ));
         }

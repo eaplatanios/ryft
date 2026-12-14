@@ -43,8 +43,9 @@
 //! accelerated `a` targets require the exact SM revision, family `f` targets require the same major revision and at
 //! least the recorded minor revision, ordinary PTX targets require at least the recorded compute capability and support
 //! forward Just-In-Time (JIT) compilation, and fatbins follow the target architecture contract declared on their
-//! [`CudaKernelArtifact`]. Header and parameter metadata checks do not establish the safety of executable code or
-//! verify its actual kernel signature.
+//! [`CudaKernelArtifact`]. For compatibility checks, the legacy PTX targets `sm_101`, `sm_101a`, and `sm_101f` belong to
+//! the `sm_110` family. The artifact retains the producer's target string. Header and parameter metadata checks do not
+//! establish the safety of executable code or verify its actual kernel signature.
 //! [`CudaKernelArtifact::with_launch_dimensions`] changes launch resources without copying or rehashing the image, so
 //! grid and thread block changes reuse the same cached function while a different dynamic shared memory size selects
 //! its own configured function.
@@ -52,8 +53,8 @@
 //! Launches accept explicitly owned non-default streams, non-null device pointers, and the listed scalar types. Null
 //! and default stream handles, optional null pointer arguments, by-value aggregates, cooperative launches, and runtime
 //! cluster configuration are outside this API. The launcher rejects a capturing stream before cache mutation. Callers
-//! must exclude graph references to launcher-managed modules and exclude stream capture across any context that
-//! requires synchronization during explicit or destructor cleanup.
+//! must exclude graph references to launcher-managed modules and prevent stream capture throughout a context while
+//! loading or unloading modules, including during explicit cleanup and destruction.
 //!
 //! For direct CUDA graph replay, use [`CudaKernelGraph::capture`] with a non-capturing stream. It validates
 //! and prepares every launch before it begins its own capture. [`CudaKernelGraph::launch`] submits the sequence

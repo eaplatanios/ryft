@@ -1,4 +1,8 @@
-//! Single-stream CUDA graph capture with a private set of preloaded modules and fixed launch bindings.
+//! Single-stream CUDA graph capture and replay.
+//!
+//! [`CudaKernelGraph::capture`] records a sequence of [`CudaKernelLaunch`] frames with fixed bindings and private
+//! modules. [`CudaKernelGraph::launch`] replays that sequence asynchronously. The caller keeps the stream, context
+//! and device allocations alive through [`CudaKernelGraph::shutdown`].
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -9,21 +13,6 @@ use crate::drivers::{CudaContext, CudaDriver, CudaDriverApi, CudaKernelLoadError
 use crate::{
     CudaDevicePointer, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error, ffi,
 };
-
-/// Whether the graph can accept more work or only finish releasing its resources.
-enum State {
-    /// The next submission can follow all prior submissions on the same stream.
-    Ready,
-
-    /// An attempted submission or wait failed. Only synchronization and teardown remain available.
-    Failed,
-
-    /// Every resource has been released.
-    Closed,
-
-    /// A destroy operation failed. The context owner must reclaim any remaining driver resources.
-    Uncertain(Error),
-}
 
 /// A fixed sequence of CUDA kernel launches captured on one externally owned stream.
 ///
@@ -112,21 +101,6 @@ impl<'o> CudaKernelGraph<'o> {
         unsafe { Self::capture_with_driver(driver, stream, launches) }
     }
 
-    /// Validates all frame metadata before loading a driver or touching any stream.
-    fn validate_launches(launches: &[(&CudaKernelArtifact, &CudaKernelLaunch<'o>)]) -> Result<CudaStream<'o>, Error> {
-        let Some((_, first)) = launches.first() else {
-            return Err(Error::invalid_argument("a CUDA kernel graph requires at least one launch"));
-        };
-        let stream = first.stream();
-        for (artifact, launch) in launches {
-            if launch.stream() != stream {
-                return Err(Error::invalid_argument("all CUDA graph launches must use the same stream"));
-            }
-            launch.validate(artifact)?;
-        }
-        Ok(stream)
-    }
-
     /// Prepares a graph on a validated driver, including rollback of partially initialized resources.
     ///
     /// # Safety
@@ -176,10 +150,107 @@ impl<'o> CudaKernelGraph<'o> {
         if let Err(error) = unsafe { graph.record(launches) } {
             return Err(match graph.shutdown() {
                 Ok(()) => error,
-                Err(cleanup) => Error::Multiple { errors: vec![error, cleanup] },
+                Err(cleanup) => Error::combine(vec![error, cleanup]).unwrap(),
             });
         }
         Ok(graph)
+    }
+
+    /// Returns the number of captured kernel commands, counting repeated uses of the same module separately.
+    pub fn kernel_count(&self) -> usize {
+        self.kernel_count
+    }
+
+    /// Enqueues one replay on the captured stream. Repeated launches are ordered on that stream, including
+    /// when they update the same state. No module cache, completion event or workspace is allocated on replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before submission for a closed or failed graph, a capturing or mismatched stream, or
+    /// changed allocation identities. [`Error::Submission`] means the graph may have executed. Retrying could
+    /// duplicate writes, so subsequent launches of that graph are rejected. A driver error during preflight
+    /// with earlier work outstanding likewise disables replay, since it may report an asynchronous failure.
+    ///
+    /// # Safety
+    ///
+    /// The caller controls the external stream and allocations. All [`Self::capture`] obligations still apply.
+    /// Ensure that the current contents of all device buffers, including indirect indices and lengths, satisfy
+    /// the kernels' access requirements, and order conflicting accesses against this submission.
+    pub unsafe fn launch(&mut self) -> Result<(), Error> {
+        match self.state {
+            State::Ready => {}
+            State::Failed => return Err(Error::unavailable("a failed CUDA kernel graph cannot be replayed")),
+            State::Closed | State::Uncertain(_) => {
+                return Err(Error::unavailable("CUDA kernel graph has been shut down"));
+            }
+        }
+        let stream = self.preflight(true)?;
+        let executable = self.executable.unwrap();
+        self.pending = true;
+        // SAFETY: The executable, modules and bindings are retained until completion and the stream is current.
+        let result = unsafe { (self.api.graph_launch())(executable.as_ptr(), stream) };
+        if let Err(error) = self.driver.api().validate_status(result, "cuGraphLaunch") {
+            self.state = State::Failed;
+            return Err(Error::submission(error));
+        }
+        Ok(())
+    }
+
+    /// Waits for outstanding submissions on this graph's stream without synchronizing the entire context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream is unavailable or the wait fails. A failed wait leaves the submission
+    /// outstanding. Retry synchronization or shutdown to establish completion before releasing the bindings.
+    pub fn synchronize(&mut self) -> Result<(), Error> {
+        if self.pending {
+            let stream = self.preflight(false)?;
+            self.drain(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Stops replay, waits for submitted work, destroys the executable and source graph, then releases the
+    /// modules. Repeated calls after successful shutdown are harmless.
+    ///
+    /// # Errors
+    ///
+    /// A failure before destruction leaves all resources available for a later shutdown attempt. A failed
+    /// destroy or unload is terminal. No uncertain handle is used again, and the external context owner must
+    /// reclaim the remaining native resources. Calling shutdown again returns the same terminal error.
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        match &self.state {
+            State::Closed => return Ok(()),
+            State::Uncertain(error) => return Err(error.clone()),
+            State::Ready | State::Failed => {}
+        }
+        if self.executable.is_some() || self.graph.is_some() || !self.kernels.is_empty() {
+            let stream = self.preflight(false)?;
+            if self.pending {
+                self.drain(stream)?;
+            }
+            if let Err(error) = self.destroy() {
+                self.state = State::Uncertain(error.clone());
+                return Err(error);
+            }
+        }
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    /// Validates all frame metadata before loading a driver or touching any stream.
+    fn validate_launches(launches: &[(&CudaKernelArtifact, &CudaKernelLaunch<'o>)]) -> Result<CudaStream<'o>, Error> {
+        let Some((_, first)) = launches.first() else {
+            return Err(Error::invalid_argument("a CUDA kernel graph requires at least one launch"));
+        };
+        let stream = first.stream();
+        for (artifact, launch) in launches {
+            if launch.stream() != stream {
+                return Err(Error::invalid_argument("all CUDA graph launches must use the same stream"));
+            }
+            launch.validate(artifact)?;
+        }
+        Ok(stream)
     }
 
     /// Returns the permanent allocation ID after verifying that the address belongs to this graph's device
@@ -207,7 +278,7 @@ impl<'o> CudaKernelGraph<'o> {
         // SAFETY: The caller retains the address and context. Each attribute has an output slot with the
         // matching CUDA type and both arrays outlive the driver call.
         let result = unsafe {
-            (self.api.pointer_get_attributes)(
+            (self.api.pointer_get_attributes())(
                 attributes.len() as u32,
                 attributes.as_mut_ptr(),
                 outputs.as_mut_ptr(),
@@ -255,7 +326,7 @@ impl<'o> CudaKernelGraph<'o> {
         let mut captured = ptr::null_mut();
         let mut result = ffi::SUCCESS;
         // SAFETY: The caller exclusively controls this validated, non-capturing stream on the current thread.
-        let begin = unsafe { (self.api.stream_begin_capture)(stream, ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+        let begin = unsafe { (self.api.stream_begin_capture())(stream, ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL) };
         self.driver.api().validate_status(begin, "cuStreamBeginCapture")?;
         // Always end capture, including after the first failed submission. Defer diagnostics, allocation and
         // resource release until the stream has left capture mode.
@@ -269,7 +340,7 @@ impl<'o> CudaKernelGraph<'o> {
             }
         }
         // SAFETY: This thread began the capture and supplies a valid output slot, including on invalidation.
-        let end = unsafe { (self.api.stream_end_capture)(stream, &mut captured) };
+        let end = unsafe { (self.api.stream_end_capture())(stream, &mut captured) };
         if end == ffi::SUCCESS {
             self.graph = NonNull::new(captured);
         }
@@ -281,7 +352,7 @@ impl<'o> CudaKernelGraph<'o> {
         let graph = self.graph.ok_or_else(|| Error::internal("CUDA driver returned a null captured graph"))?;
         let mut count = 0;
         // SAFETY: Capture produced a live graph. A null node array requests just the node count.
-        let status = unsafe { (self.api.graph_get_nodes)(graph.as_ptr(), ptr::null_mut(), &mut count) };
+        let status = unsafe { (self.api.graph_get_nodes())(graph.as_ptr(), ptr::null_mut(), &mut count) };
         api.validate_status(status, "cuGraphGetNodes")?;
         if count != self.kernel_count {
             return Err(Error::internal(format!(
@@ -292,14 +363,14 @@ impl<'o> CudaKernelGraph<'o> {
 
         let mut executable = ptr::null_mut();
         // SAFETY: The graph and output slot are live. Zero flags request ordinary host-initiated replay.
-        let status = unsafe { (self.api.graph_instantiate)(&mut executable, graph.as_ptr(), 0) };
+        let status = unsafe { (self.api.graph_instantiate())(&mut executable, graph.as_ptr(), 0) };
         api.validate_status(status, "cuGraphInstantiateWithFlags")?;
         let executable =
             NonNull::new(executable).ok_or_else(|| Error::internal("CUDA driver returned a null executable graph"))?;
         self.executable = Some(executable);
         self.pending = true;
         // SAFETY: The executable belongs to this context, and the stream has finished capture.
-        let status = unsafe { (self.api.graph_upload)(executable.as_ptr(), stream) };
+        let status = unsafe { (self.api.graph_upload())(executable.as_ptr(), stream) };
         api.validate_status(status, "cuGraphUpload")?;
         self.drain(stream)
     }
@@ -337,64 +408,10 @@ impl<'o> CudaKernelGraph<'o> {
         result
     }
 
-    /// Returns the number of captured kernel commands, counting repeated uses of the same module separately.
-    pub fn kernel_count(&self) -> usize {
-        self.kernel_count
-    }
-
-    /// Enqueues one replay on the captured stream. Repeated launches are ordered on that stream, including
-    /// when they update the same state. No module cache, completion event or workspace is allocated on replay.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error before submission for a closed or failed graph, a capturing or mismatched stream, or
-    /// changed allocation identities. [`Error::Submission`] means the graph may have executed. Retrying could
-    /// duplicate writes, so subsequent launches of that graph are rejected. A driver error during preflight
-    /// with earlier work outstanding likewise disables replay, since it may report an asynchronous failure.
-    ///
-    /// # Safety
-    ///
-    /// The caller controls the external stream and allocations. All [`Self::capture`] obligations still apply.
-    /// Ensure that the current contents of all device buffers, including indirect indices and lengths, satisfy
-    /// the kernels' access requirements, and order conflicting accesses against this submission.
-    pub unsafe fn launch(&mut self) -> Result<(), Error> {
-        match self.state {
-            State::Ready => {}
-            State::Failed => return Err(Error::unavailable("a failed CUDA kernel graph cannot be replayed")),
-            State::Closed | State::Uncertain(_) => {
-                return Err(Error::unavailable("CUDA kernel graph has been shut down"));
-            }
-        }
-        let stream = self.preflight(true)?;
-        let executable = self.executable.expect("a ready CUDA graph must have a live executable");
-        self.pending = true;
-        // SAFETY: The executable, modules and bindings are retained until completion and the stream is current.
-        let result = unsafe { (self.api.graph_launch)(executable.as_ptr(), stream) };
-        if let Err(error) = self.driver.api().validate_status(result, "cuGraphLaunch") {
-            self.state = State::Failed;
-            return Err(Error::submission(error));
-        }
-        Ok(())
-    }
-
-    /// Waits for outstanding submissions on this graph's stream without synchronizing the entire context.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the stream is unavailable or the wait fails. A failed wait leaves the submission
-    /// outstanding. Retry synchronization or shutdown to establish completion before releasing the bindings.
-    pub fn synchronize(&mut self) -> Result<(), Error> {
-        if self.pending {
-            let stream = self.preflight(false)?;
-            self.drain(stream)?;
-        }
-        Ok(())
-    }
-
     /// Waits for this stream, preserving the completion obligation on failure.
     fn drain(&mut self, stream: *mut ffi::CUstream_st) -> Result<(), Error> {
         // SAFETY: Only a previously checked stream can reach this method. Capture has ended.
-        let status = unsafe { (self.api.stream_synchronize)(stream) };
+        let status = unsafe { (self.api.stream_synchronize())(stream) };
         if let Err(error) = self.driver.api().validate_status(status, "cuStreamSynchronize") {
             self.state = State::Failed;
             return Err(error);
@@ -403,44 +420,16 @@ impl<'o> CudaKernelGraph<'o> {
         Ok(())
     }
 
-    /// Stops replay, waits for submitted work, destroys the executable and source graph, then releases the
-    /// modules. Repeated calls after successful shutdown are harmless.
-    ///
-    /// # Errors
-    ///
-    /// A failure before destruction leaves all resources available for a later shutdown attempt. A failed
-    /// destroy or unload is terminal. No uncertain handle is used again, and the external context owner must
-    /// reclaim the remaining native resources. Calling shutdown again returns the same terminal error.
-    pub fn shutdown(&mut self) -> Result<(), Error> {
-        match &self.state {
-            State::Closed => return Ok(()),
-            State::Uncertain(error) => return Err(error.clone()),
-            State::Ready | State::Failed => {}
-        }
-        if self.executable.is_some() || self.graph.is_some() || !self.kernels.is_empty() {
-            let stream = self.preflight(false)?;
-            if self.pending {
-                self.drain(stream)?;
-            }
-            if let Err(error) = self.destroy() {
-                self.state = State::Uncertain(error.clone());
-                return Err(error);
-            }
-        }
-        self.state = State::Closed;
-        Ok(())
-    }
-
     /// Retires each handle once. An uncertain graph may still reference every module, so stop before unloading.
     fn destroy(&mut self) -> Result<(), Error> {
         if let Some(executable) = self.executable.take() {
             // SAFETY: Upload and all submissions are complete. Only this graph owns the executable.
-            let result = unsafe { (self.api.graph_exec_destroy)(executable.as_ptr()) };
+            let result = unsafe { (self.api.graph_exec_destroy())(executable.as_ptr()) };
             self.driver.api().validate_status(result, "cuGraphExecDestroy")?;
         }
         if let Some(graph) = self.graph.take() {
             // SAFETY: No executable depends on the graph and the handle has never been passed to destroy.
-            let result = unsafe { (self.api.graph_destroy)(graph.as_ptr()) };
+            let result = unsafe { (self.api.graph_destroy())(graph.as_ptr()) };
             self.driver.api().validate_status(result, "cuGraphDestroy")?;
         }
         let mut errors = Vec::new();
@@ -466,14 +455,48 @@ impl Drop for CudaKernelGraph<'_> {
     }
 }
 
+/// Whether the graph can accept more work or only finish releasing its resources.
+enum State {
+    /// The next submission can follow all prior submissions on the same stream.
+    Ready,
+
+    /// An attempted submission or wait failed. Only synchronization and teardown remain available.
+    Failed,
+
+    /// Every resource has been released.
+    Closed,
+
+    /// A destroy operation failed. The context owner must reclaim any remaining driver resources.
+    Uncertain(Error),
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
+    #[cfg(feature = "cutile-compiler")]
+    use std::time::Instant;
 
     use pretty_assertions::assert_eq;
+    #[cfg(feature = "cutile")]
+    use ryft_core::{Array, ArrayType, DataType};
+    #[cfg(feature = "cutile")]
+    use ryft_kernels::KernelDefinition;
+    #[cfg(feature = "cutile-compiler")]
+    use ryft_kernels::KernelSchedule;
+    #[cfg(feature = "cutile")]
+    use ryft_macros::kernel;
 
-    use crate::drivers::tests::{calls, fail, graph_driver, record, set_stream};
+    use crate::drivers::tests::{calls, captured_scalars, fail, graph_driver, record, set_stream};
+    #[cfg(feature = "cutile")]
+    use crate::kernels::cutile::tests::fixture_output_for;
+    #[cfg(feature = "cutile-compiler")]
+    use crate::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
+    #[cfg(feature = "cutile-compiler")]
+    use crate::launchers::tests::TestContext;
+    use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact};
+    #[cfg(feature = "cutile-compiler")]
+    use crate::{CudaKernelLauncher, CudaKernelParameterBinding};
     use crate::{CudaKernelParameterType, CudaScalarType};
 
     use super::*;
@@ -513,20 +536,26 @@ pub(super) mod tests {
     /// Extends the regular driver fixture with the exact CUDA graph symbols used by the optional resolver.
     pub(crate) fn resolve(name: &[u8]) -> Option<*mut c_void> {
         Some(match name {
-            b"cuPointerGetAttributes" => pointer_get_attributes as *mut c_void,
-            b"cuStreamBeginCapture" => stream_begin_capture as *mut c_void,
-            b"cuStreamEndCapture" => stream_end_capture as *mut c_void,
-            b"cuGraphGetNodes" => graph_get_nodes as *mut c_void,
-            b"cuGraphInstantiateWithFlags" => graph_instantiate as *mut c_void,
-            b"cuGraphUpload" => graph_upload as *mut c_void,
-            b"cuGraphLaunch" => graph_launch as *mut c_void,
-            b"cuStreamSynchronize" => stream_synchronize as *mut c_void,
-            b"cuGraphExecDestroy" => graph_exec_destroy as *mut c_void,
-            b"cuGraphDestroy" => graph_destroy as *mut c_void,
+            b"cuPointerGetAttributes" => pointer_get_attributes as ffi::CuPointerGetAttributes as *mut c_void,
+            b"cuStreamBeginCapture" => stream_begin_capture as ffi::CuStreamBeginCapture as *mut c_void,
+            b"cuStreamEndCapture" => stream_end_capture as ffi::CuStreamEndCapture as *mut c_void,
+            b"cuGraphGetNodes" => graph_get_nodes as ffi::CuGraphGetNodes as *mut c_void,
+            b"cuGraphInstantiateWithFlags" => graph_instantiate as ffi::CuGraphInstantiateWithFlags as *mut c_void,
+            b"cuGraphUpload" => graph_upload as ffi::CuGraphUpload as *mut c_void,
+            b"cuGraphLaunch" => graph_launch as ffi::CuGraphLaunch as *mut c_void,
+            b"cuStreamSynchronize" => stream_synchronize as ffi::CuStreamSynchronize as *mut c_void,
+            b"cuGraphExecDestroy" => graph_exec_destroy as ffi::CuGraphExecDestroy as *mut c_void,
+            b"cuGraphDestroy" => graph_destroy as ffi::CuGraphDestroy as *mut c_void,
             _ => return None,
         })
     }
 
+    /// Returns a synthetic allocation's attributes in the order requested by [`CudaKernelGraph::allocation_id`].
+    ///
+    /// # Safety
+    ///
+    /// `attributes` and `outputs` must each contain `count` entries. Each output must point to writable storage
+    /// of the type selected by its corresponding CUDA attribute.
     unsafe extern "C" fn pointer_get_attributes(
         count: u32,
         attributes: *mut i32,
@@ -537,11 +566,12 @@ pub(super) mod tests {
             return 1;
         }
         RESPONSES.with_borrow(|responses| {
-            // SAFETY: The checked attribute sequence fixes the output types supplied by allocation_id.
+            // SAFETY: The caller supplies an array with exactly the five entries checked above.
+            if unsafe { std::slice::from_raw_parts(attributes, 5) } != [1, 2, 9, 7, 8] {
+                return 1;
+            }
+            // SAFETY: The checked attribute order fixes the types of the five output slots.
             unsafe {
-                if std::slice::from_raw_parts(attributes, 5) != [1, 2, 9, 7, 8] {
-                    return 1;
-                }
                 *(*outputs).cast::<*mut ffi::CUctx_st>() = responses.context as *mut _;
                 *(*outputs.add(1)).cast::<u32>() = responses.memory;
                 *(*outputs.add(2)).cast::<i32>() = responses.device;
@@ -552,6 +582,7 @@ pub(super) mod tests {
         })
     }
 
+    /// Starts capture on the simulated stream in thread-local mode.
     unsafe extern "C" fn stream_begin_capture(stream: *mut ffi::CUstream_st, mode: i32) -> i32 {
         if stream.addr() != 42 || mode != 1 {
             return 1;
@@ -563,6 +594,11 @@ pub(super) mod tests {
         result
     }
 
+    /// Ends capture, including on failure, and supplies the source graph on success.
+    ///
+    /// # Safety
+    ///
+    /// `graph` must point to a writable source graph handle.
     unsafe extern "C" fn stream_end_capture(stream: *mut ffi::CUstream_st, graph: *mut *mut ffi::CUgraph_st) -> i32 {
         if stream.addr() != 42 {
             return 1;
@@ -576,6 +612,11 @@ pub(super) mod tests {
         status
     }
 
+    /// Checks that only the node count was requested and returns the simulated count.
+    ///
+    /// # Safety
+    ///
+    /// `count` must point to a writable node count.
     unsafe extern "C" fn graph_get_nodes(
         graph: *mut ffi::CUgraph_st,
         nodes: *mut *mut ffi::CUgraphNode_st,
@@ -589,6 +630,11 @@ pub(super) mod tests {
         record("cuGraphGetNodes")
     }
 
+    /// Returns the simulated executable for the captured source graph.
+    ///
+    /// # Safety
+    ///
+    /// `executable` must point to a writable executable graph handle.
     unsafe extern "C" fn graph_instantiate(
         executable: *mut *mut ffi::CUgraphExec_st,
         graph: *mut ffi::CUgraph_st,
@@ -602,6 +648,7 @@ pub(super) mod tests {
         record("cuGraphInstantiateWithFlags")
     }
 
+    /// Records an upload on the simulated stream.
     unsafe extern "C" fn graph_upload(executable: *mut ffi::CUgraphExec_st, stream: *mut ffi::CUstream_st) -> i32 {
         if executable.addr() != 82 || stream.addr() != 42 {
             return 1;
@@ -609,6 +656,7 @@ pub(super) mod tests {
         record("cuGraphUpload")
     }
 
+    /// Records a replay on the simulated stream.
     unsafe extern "C" fn graph_launch(executable: *mut ffi::CUgraphExec_st, stream: *mut ffi::CUstream_st) -> i32 {
         if executable.addr() != 82 || stream.addr() != 42 {
             return 1;
@@ -616,6 +664,7 @@ pub(super) mod tests {
         record("cuGraphLaunch")
     }
 
+    /// Records a wait on the simulated stream.
     unsafe extern "C" fn stream_synchronize(stream: *mut ffi::CUstream_st) -> i32 {
         if stream.addr() != 42 {
             return 1;
@@ -623,6 +672,7 @@ pub(super) mod tests {
         record("cuStreamSynchronize")
     }
 
+    /// Records destruction of the simulated executable.
     unsafe extern "C" fn graph_exec_destroy(executable: *mut ffi::CUgraphExec_st) -> i32 {
         if executable.addr() != 82 {
             return 1;
@@ -630,6 +680,7 @@ pub(super) mod tests {
         record("cuGraphExecDestroy")
     }
 
+    /// Records destruction of the simulated source graph.
     unsafe extern "C" fn graph_destroy(graph: *mut ffi::CUgraph_st) -> i32 {
         if graph.addr() != 81 {
             return 1;
@@ -643,20 +694,119 @@ pub(super) mod tests {
             CudaKernelParameterType::DevicePointer,
             CudaKernelParameterType::Scalar(CudaScalarType::U32),
         ]);
-        let driver = graph_driver(artifact.bytes().len());
+        let driver = graph_driver(artifact.image().len());
         RESPONSES.with_borrow_mut(|responses| {
             *responses = Responses::default();
             inject(responses);
         });
-        // SAFETY: Only the thread-local driver stubs observe these synthetic handles.
-        let stream = unsafe { CudaStream::from_c_api(42 as *mut c_void) }.unwrap();
-        let pointer = unsafe { CudaDevicePointer::from_c_api(100 as *mut c_void) }.unwrap();
+        let stream = test_stream(42);
+        let pointer = test_device_pointer(100);
         let first = CudaKernelLaunch::new(stream, [pointer.into(), 3u32.into()]);
         let second = CudaKernelLaunch::new(stream, [pointer.into(), 4u32.into()]);
         let launches = [(&artifact, &first), (&artifact, &second)];
         let stream = CudaKernelGraph::validate_launches(&launches)?;
         // SAFETY: No kernel executes. Both validated launch frames remain live throughout recording.
         unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) }
+    }
+
+    /// Four rows of 128 integers in each of the weight, intermediate and state buffers.
+    #[cfg(feature = "cutile")]
+    const WORDS: usize = 4 * 128;
+
+    #[cfg(feature = "cutile-compiler")]
+    impl TestContext {
+        /// Returns device-wide free bytes. Changes also include module loads and unrelated device activity.
+        fn free_bytes(&self) -> usize {
+            let (mut free, mut total) = (0, 0);
+            // SAFETY: Both output slots hold a native size and the fixture's context is current.
+            unsafe {
+                let info = self.load::<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>(c"cuMemGetInfo_v2");
+                assert_eq!(info(&mut free, &mut total), 0);
+            }
+            free
+        }
+
+        /// Uses the compiler's physical argument order, including any scalar descriptors.
+        fn frame<'o>(&'o self, kernel: &CompiledKernel, arrays: &[CudaDevicePointer<'o>]) -> CudaKernelLaunch<'o> {
+            assert_eq!(kernel.parameter_types().len(), arrays.len());
+            let arguments = kernel.arguments().iter().map(|binding| match *binding {
+                CudaKernelParameterBinding::Array(index) => CudaKernelArgument::from(arrays[index]),
+                CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::from(value),
+            });
+            CudaKernelLaunch::new(self.stream(), arguments.collect::<Vec<_>>())
+        }
+
+        /// External capture must prevent both replay and destruction without invalidating the graph.
+        fn check_capture_rejection(&self, graph: &mut CudaKernelGraph<'_>) {
+            // SAFETY: This test has exclusive use of the live stream and ends capture on the initiating thread.
+            unsafe {
+                let begin = self.load::<unsafe extern "C" fn(*mut c_void, i32) -> i32>(c"cuStreamBeginCapture_v2");
+                let end =
+                    self.load::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(c"cuStreamEndCapture");
+                let destroy = self.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuGraphDestroy");
+                let mut external = std::ptr::null_mut();
+                assert_eq!(begin(self.stream().to_c_api(), 0), 0);
+                let launch = graph.launch();
+                let shutdown = graph.shutdown();
+                // End capture before asserting or dropping any CUDA resources.
+                assert_eq!(end(self.stream().to_c_api(), &mut external), 0);
+                assert_eq!(destroy(external), 0);
+                for result in [launch, shutdown] {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Unavailable { message, .. })
+                            if message == "CUDA kernel launches on capturing streams are unsupported",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Returns a gather controlled by resident row indices and an in-place update of the running state.
+    #[cfg(feature = "cutile")]
+    fn definitions() -> [KernelDefinition; 2] {
+        #[kernel(crate = "ryft_kernels", grid(i = 4))]
+        fn gather(
+            #[input(data_type = I32, rank = 1, block = [1], index = [i])] rows: &Array,
+            #[input(data_type = I32, rank = 2)] weights: &Array,
+            #[output(data_type = I32, shape = [4, 128], block = [1, 128], index = [i, 0])] output: &mut Array,
+        ) {
+            let row = rows.index(0, 0).load();
+            output.index(0, 0).store(weights.dynamic_index(0, row).load());
+        }
+
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update(
+            #[input(data_type = I32, rank = 2, block = [2, 128], index = [i, 0])] values: &Array,
+            #[inout(data_type = I32, rank = 2, block = [2, 128], index = [i, 0])] state: &mut Array,
+        ) {
+            state.store(state.load() + values.load());
+        }
+
+        let rows = ArrayType::new_static(DataType::I32, [4]);
+        let matrix = ArrayType::new_static(DataType::I32, [4, 128]);
+        [gather::definition(&rows, &matrix).unwrap(), update::definition(&matrix, &matrix).unwrap()]
+    }
+
+    /// Changes row indices and includes two readers of the same row.
+    #[cfg(feature = "cutile")]
+    fn routes(step: usize) -> [i32; 4] {
+        let row = (step % 4) as i32;
+        [row, 3 - row, row, (row + 1) % 4]
+    }
+
+    /// Distinguishes every row, column and weight generation using exactly representable values.
+    #[cfg(feature = "cutile")]
+    fn weights(generation: i32) -> [i32; WORDS] {
+        std::array::from_fn(|index| generation * 1000 + index as i32)
+    }
+
+    /// Computes the reference without using the kernel bodies or a device readback.
+    #[cfg(feature = "cutile")]
+    fn advance(state: &mut [i32; WORDS], weights: &[i32; WORDS], rows: [i32; 4]) {
+        for (index, value) in state.iter_mut().enumerate() {
+            *value += weights[rows[index / 128] as usize * 128 + index % 128];
+        }
     }
 
     #[test]
@@ -680,6 +830,7 @@ pub(super) mod tests {
         for name in ["cuPointerGetAttributes", "cuModuleLoadDataEx", "cuModuleGetFunction"] {
             assert_eq!(trace.iter().filter(|&&call| call == name).count(), 1);
         }
+        assert_eq!(captured_scalars(), [3, 4]);
         assert!(!trace.contains(&"cuEventCreate"));
         assert!(!trace.contains(&"cuCtxSynchronize"));
         assert_eq!(graph.shutdown(), Ok(()));
@@ -688,27 +839,26 @@ pub(super) mod tests {
     #[test]
     fn test_cuda_kernel_graph_capture_invalid_frames() {
         let artifact = test_artifact(vec![]);
+        let first = CudaKernelLaunch::new(test_stream(42), []);
+        let second = CudaKernelLaunch::new(test_stream(43), []);
+        let wrong = CudaKernelLaunch::new(first.stream(), [7u32.into()]);
+        let version = CudaVersion::CUDA_12_0;
         // SAFETY: Every case fails frame validation before any driver handles are accessed.
         unsafe {
-            let stream = CudaStream::from_c_api(42 as *mut c_void).unwrap();
-            let other = CudaStream::from_c_api(43 as *mut c_void).unwrap();
-            let first = CudaKernelLaunch::new(stream, []);
-            let second = CudaKernelLaunch::new(other, []);
-            let wrong = CudaKernelLaunch::new(stream, [7u32.into()]);
-            let version = CudaVersion::CUDA_12_0;
             assert!(matches!(
                 CudaKernelGraph::capture(version, &[]),
                 Err(Error::InvalidArgument { message, .. })
-                    if message == "a CUDA kernel graph requires at least one launch"
+                    if message == "a CUDA kernel graph requires at least one launch",
             ));
             assert!(matches!(
                 CudaKernelGraph::capture(version, &[(&artifact, &first), (&artifact, &second)]),
                 Err(Error::InvalidArgument { message, .. })
-                    if message == "all CUDA graph launches must use the same stream"
+                    if message == "all CUDA graph launches must use the same stream",
             ));
             assert!(matches!(
                 CudaKernelGraph::capture(version, &[(&artifact, &wrong)]),
-                Err(Error::InvalidArgument { message, .. }) if message.contains("test_kernel")
+                Err(Error::InvalidArgument { message, .. })
+                    if message == "invalid argument count for CUDA kernel `test_kernel`: expected 0, got 1",
             ));
         }
     }
@@ -727,7 +877,7 @@ pub(super) mod tests {
             assert!(matches!(
                 graph,
                 Err(Error::InvalidArgument { message, .. })
-                    if message == "CUDA graph pointer must address device memory in the current context"
+                    if message == "CUDA graph pointer must address device memory in the current context",
             ));
             assert!(!calls().contains(&"cuModuleLoadDataEx"));
         }
@@ -735,7 +885,7 @@ pub(super) mod tests {
         assert!(matches!(
             graph,
             Err(Error::Unavailable { message, .. })
-                if message == "CUDA kernel launches on capturing streams are unsupported"
+                if message == "CUDA kernel launches on capturing streams are unsupported",
         ));
         assert!(!calls().contains(&"cuModuleLoadDataEx"));
     }
@@ -802,13 +952,14 @@ pub(super) mod tests {
         let graph = capture(|_| {
             fail("cuLaunchKernel", [0, 701]);
             fail("cuStreamEndCapture", [901]);
+            fail("cuModuleUnload", [709]);
         });
         assert!(matches!(
             graph,
             Err(Error::Multiple { errors }) if matches!(
                 errors.as_slice(),
-                [Error::Driver { code: 701, .. }, Error::Driver { code: 901, .. }]
-            )
+                [Error::Driver { code: 701, .. }, Error::Driver { code: 901, .. }, Error::Driver { code: 709, .. }],
+            ),
         ));
         assert_eq!(calls().last(), Some(&"cuModuleUnload"));
     }
@@ -845,13 +996,21 @@ pub(super) mod tests {
         let mut graph = capture(|_| {}).unwrap();
         set_stream(1, 0);
         // SAFETY: These simulated identity changes affect only the stub driver. No device access occurs.
-        assert!(matches!(unsafe { graph.launch() }, Err(Error::Unavailable { .. })));
-        assert!(matches!(graph.shutdown(), Err(Error::Unavailable { .. })));
+        assert!(matches!(
+            unsafe { graph.launch() },
+            Err(Error::Unavailable { message, .. })
+                if message == "CUDA kernel launches on capturing streams are unsupported",
+        ));
+        assert!(matches!(
+            graph.shutdown(),
+            Err(Error::Unavailable { message, .. })
+                if message == "CUDA kernel launches on capturing streams are unsupported",
+        ));
         set_stream(0, 1);
         assert!(matches!(
             unsafe { graph.launch() },
             Err(Error::InvalidArgument { message, .. })
-                if message == "the CUDA graph context or stream identity has changed"
+                if message == "the CUDA graph context or stream identity has changed",
         ));
         set_stream(0, 0);
         let context = graph.context;
@@ -859,14 +1018,14 @@ pub(super) mod tests {
         assert!(matches!(
             unsafe { graph.launch() },
             Err(Error::InvalidArgument { message, .. })
-                if message == "the CUDA graph context or stream identity has changed"
+                if message == "the CUDA graph context or stream identity has changed",
         ));
         graph.context = context;
         RESPONSES.with_borrow_mut(|responses| responses.allocation += 1);
         assert!(matches!(
             unsafe { graph.launch() },
             Err(Error::InvalidArgument { message, .. })
-                if message == "a captured CUDA graph allocation has been replaced"
+                if message == "a captured CUDA graph allocation has been replaced",
         ));
         assert!(!calls().contains(&"cuGraphLaunch"));
         assert_eq!(graph.shutdown(), Ok(()));
@@ -879,11 +1038,11 @@ pub(super) mod tests {
         // SAFETY: The stub simulates an uncertain submission without launching any device code.
         assert!(matches!(
             unsafe { graph.launch() },
-            Err(Error::Submission { cause }) if matches!(*cause, Error::Driver { code: 712, .. })
+            Err(Error::Submission { cause }) if matches!(*cause, Error::Driver { code: 712, .. }),
         ));
         assert!(matches!(
             unsafe { graph.launch() },
-            Err(Error::Unavailable { message, .. }) if message == "a failed CUDA kernel graph cannot be replayed"
+            Err(Error::Unavailable { message, .. }) if message == "a failed CUDA kernel graph cannot be replayed",
         ));
         assert_eq!(graph.shutdown(), Ok(()));
         let trace = calls();
@@ -898,7 +1057,11 @@ pub(super) mod tests {
         // SAFETY: These simulated failures happen before this graph has submitted any work.
         assert!(matches!(unsafe { graph.launch() }, Err(Error::Driver { code: 701, .. })));
         set_stream(1, 0);
-        assert!(matches!(unsafe { graph.launch() }, Err(Error::Unavailable { .. })));
+        assert!(matches!(
+            unsafe { graph.launch() },
+            Err(Error::Unavailable { message, .. })
+                if message == "CUDA kernel launches on capturing streams are unsupported",
+        ));
         set_stream(0, 0);
         assert_eq!(unsafe { graph.launch() }, Ok(()));
         assert_eq!(graph.shutdown(), Ok(()));
@@ -926,7 +1089,7 @@ pub(super) mod tests {
             assert!(matches!(result, Err(Error::Driver { operation: ref name, code: 701, .. }) if name == operation));
             assert!(matches!(
                 unsafe { graph.launch() },
-                Err(Error::Unavailable { message, .. }) if message == "a failed CUDA kernel graph cannot be replayed"
+                Err(Error::Unavailable { message, .. }) if message == "a failed CUDA kernel graph cannot be replayed",
             ));
             assert_eq!(graph.shutdown(), Ok(()));
             let trace = calls();
@@ -938,6 +1101,242 @@ pub(super) mod tests {
                 "cuModuleUnload",
             ]));
         }
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_kernel_graph_launch_workload() {
+        let [gather, update] = definitions();
+        let first = fixture_output_for(&gather.verify().unwrap());
+        let second = fixture_output_for(&update.verify().unwrap());
+        assert_eq!(first.artifact().launch_dimensions().grid(), [4, 1, 1]);
+        assert_eq!(second.artifact().launch_dimensions().grid(), [2, 1, 1]);
+        let weights = weights(1);
+        let matrix = Array::matrix(4, 128, weights.to_vec()).unwrap();
+        let mut state = Array::matrix(4, 128, vec![0i32; WORDS]).unwrap();
+        let mut expected = [0; WORDS];
+        for step in 0..4 {
+            let rows = routes(step);
+            let inputs = vec![Array::vector(rows.to_vec()).unwrap(), matrix.clone()];
+            let values = gather.interpret(inputs, 4).unwrap().remove(0);
+            state = update.interpret(vec![values, state], 2).unwrap().remove(0);
+            advance(&mut expected, &weights, rows);
+            assert_eq!(state.elements::<i32>().unwrap(), expected.to_vec());
+        }
+    }
+
+    // Compare a captured gather followed by an ordinary update to a graph of both kernels and to the uncaptured
+    // pair. The grids distinguish the kernels in device traces even though their entry point names are identical.
+    #[cfg(feature = "cutile-compiler")]
+    #[test]
+    #[ignore = "requires a CUDA device and tileiras"]
+    fn test_cuda_kernel_graph_launch_gpu() {
+        /// Device storage of one fixed-size integer array, owned until every graph that borrows it has retired.
+        struct Buffer<'o, const N: usize> {
+            /// Isolated CUDA context that owns this allocation.
+            context: &'o TestContext,
+
+            /// Device address returned by `cuMemAlloc_v2`.
+            address: u64,
+        }
+
+        impl<'o, const N: usize> Buffer<'o, N> {
+            /// Allocates one array in the fixture's current context.
+            fn new(context: &'o TestContext) -> Self {
+                let mut address = 0;
+                // SAFETY: The context is current and the output slot holds a CUDA device address.
+                unsafe {
+                    let allocate = context.load::<unsafe extern "C" fn(*mut u64, usize) -> i32>(c"cuMemAlloc_v2");
+                    assert_eq!(allocate(&mut address, size_of::<[i32; N]>()), 0);
+                }
+                Self { context, address }
+            }
+
+            /// Borrows this allocation for an explicit launch or capture.
+            fn pointer(&self) -> CudaDevicePointer<'_> {
+                // SAFETY: The fixture owns this allocation through every use of the borrowed pointer.
+                unsafe { CudaDevicePointer::from_c_api(self.address as usize as *mut c_void) }.unwrap()
+            }
+
+            /// Writes between completed steps. Wait for any staged copy on the default stream before submitting
+            /// work on the fixture's independent nonblocking stream.
+            fn write(&self, values: &[i32; N]) {
+                // SAFETY: Both arrays have exactly N elements and remain live through synchronization.
+                unsafe {
+                    let copy =
+                        self.context.load::<unsafe extern "C" fn(u64, *const c_void, usize) -> i32>(c"cuMemcpyHtoD_v2");
+                    assert_eq!(copy(self.address, values.as_ptr().cast(), size_of_val(values)), 0);
+                    let wait = self.context.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuStreamSynchronize");
+                    assert_eq!(wait(std::ptr::null_mut()), 0);
+                }
+            }
+
+            /// Reads a prefix only after the stream has completed. Distinct short copies bracket trace intervals.
+            fn read(&self, words: usize) -> Vec<i32> {
+                assert!(words <= N);
+                let mut values = vec![0i32; words];
+                // SAFETY: The length check bounds the copy and the stream query confirms device completion.
+                unsafe {
+                    let query = self.context.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuStreamQuery");
+                    assert_eq!(query(self.context.stream().to_c_api()), 0);
+                    let copy =
+                        self.context.load::<unsafe extern "C" fn(*mut c_void, u64, usize) -> i32>(c"cuMemcpyDtoH_v2");
+                    assert_eq!(copy(values.as_mut_ptr().cast(), self.address, size_of_val(values.as_slice())), 0);
+                }
+                values
+            }
+        }
+
+        impl<const N: usize> Drop for Buffer<'_, N> {
+            fn drop(&mut self) {
+                // The fixture destroys the context and its allocations on panic, including on a sticky CUDA error.
+                if !std::thread::panicking() {
+                    // SAFETY: The fixture completed all launches and released every graph using this allocation.
+                    unsafe {
+                        let free = self.context.load::<unsafe extern "C" fn(u64) -> i32>(c"cuMemFree_v2");
+                        assert_eq!(free(self.address), 0);
+                    }
+                }
+            }
+        }
+
+        let _guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+        drop(Error::take_cleanup_errors());
+        let context = TestContext::new().expect("CUDA device required for the graph execution test");
+        let target = Target::new(context.capability() / 10, context.capability() % 10).unwrap();
+        let compiler = Compiler::from_env();
+        let [gather, update] = definitions().map(|definition| {
+            definition
+                .verify()
+                .unwrap()
+                .compile(&compiler, &target, &Options::default(), &KernelSchedule::default())
+                .unwrap()
+        });
+        let version = CudaVersion::CUDA_12_0;
+        let mut launcher = CudaKernelLauncher::new(version).unwrap();
+        // SAFETY: The signature matches the CUDA stream wait and the context outlives all timed submissions.
+        let wait = unsafe { context.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuStreamSynchronize") };
+        // Keep both generations live so the allocator cannot recycle any of the original addresses.
+        let rows = [0, 1].map(|_| Buffer::<4>::new(&context));
+        let matrices = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
+        let values = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
+        let states = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
+        let mut previous: Option<CudaKernelGraph<'_>> = None;
+        let mut retired_state = [0; WORDS];
+        println!("replay_mode native replay");
+        for (phase, marker, captured, generation) in
+            [("uncaptured", 257, 0, 0), ("segmented", 258, 1, 0), ("whole", 259, 2, 0), ("replacement", 260, 2, 1)]
+        {
+            let rows = &rows[generation];
+            let matrix = &matrices[generation];
+            let values = &values[generation];
+            let state = &states[generation];
+            let weights = weights(generation as i32 + 1);
+            let mut expected = [0; WORDS];
+            rows.write(&routes(0));
+            matrix.write(&weights);
+            state.write(&expected);
+            let first = context.frame(&gather, &[rows.pointer(), matrix.pointer(), values.pointer()]);
+            let second = context.frame(&update, &[values.pointer(), state.pointer()]);
+            let commands = [(gather.artifact(), &first), (update.artifact(), &second)];
+
+            // The original launcher and the graph must own separate module lifetimes. Warm the ordinary
+            // cache before measuring capture, then clear it between two whole-region replays.
+            for (artifact, _) in commands {
+                assert_eq!(unsafe { launcher.preload(artifact, context.stream()) }, Ok(()));
+            }
+            println!("replay_begin native {phase} {} 20", marker * size_of::<i32>());
+            assert_eq!(state.read(marker), expected[..marker]);
+            let before = context.free_bytes();
+            let start = Instant::now();
+            // SAFETY: Both frames follow the verified definitions and physical compiler bindings. The
+            // context, stream and four distinct arrays per generation outlive all replays and graph cleanup.
+            let mut graph =
+                (captured > 0).then(|| unsafe { CudaKernelGraph::capture(version, &commands[..captured]).unwrap() });
+            let capture_ns = if captured > 0 { start.elapsed().as_nanos() } else { 0 };
+            let after = context.free_bytes();
+            if let Some(graph) = &graph {
+                assert_eq!(graph.kernel_count(), captured);
+            }
+            if let Some(mut previous) = previous.take() {
+                assert_eq!(previous.shutdown(), Ok(()));
+                assert_eq!(previous.shutdown(), Ok(()));
+                assert!(matches!(
+                    unsafe { previous.launch() },
+                    Err(Error::Unavailable { message, .. }) if message == "CUDA kernel graph has been shut down",
+                ));
+            }
+
+            // Warm up once, time 16 completed steps with changing metadata, then queue three more steps
+            // without waiting or changing bindings. Exclude host copies and reference work from the timings.
+            let mut samples = Vec::with_capacity(16);
+            for step in 0..20 {
+                let routes = routes(step.min(16));
+                if step <= 16 {
+                    rows.write(&routes);
+                }
+                let start = Instant::now();
+                if let Some(graph) = &mut graph {
+                    assert_eq!(unsafe { graph.launch() }, Ok(()));
+                }
+                for (artifact, frame) in &commands[captured..] {
+                    assert_eq!(unsafe { launcher.launch(artifact, frame) }, Ok(()));
+                }
+                if step <= 16 {
+                    if captured == 2 {
+                        assert_eq!(graph.as_mut().unwrap().synchronize(), Ok(()));
+                    } else {
+                        assert_eq!(unsafe { wait(context.stream().to_c_api()) }, 0);
+                    }
+                    if step != 0 {
+                        samples.push(start.elapsed().as_nanos());
+                    }
+                }
+                advance(&mut expected, &weights, routes);
+                if step <= 16 {
+                    assert_eq!(state.read(WORDS), expected.to_vec());
+                }
+                if step == 0 && captured == 2 {
+                    assert_eq!(unsafe { launcher.clear() }, Ok(()));
+                }
+            }
+
+            match phase {
+                "uncaptured" => assert_eq!(unsafe { wait(context.stream().to_c_api()) }, 0),
+                "segmented" => {
+                    assert_eq!(graph.as_mut().unwrap().shutdown(), Ok(()));
+                    assert_eq!(unsafe { wait(context.stream().to_c_api()) }, 0);
+                }
+                "whole" => {
+                    assert_eq!(graph.as_mut().unwrap().synchronize(), Ok(()));
+                    retired_state = expected;
+                    previous = graph.take();
+                }
+                // Destructor cleanup must drain the outstanding graph launches. The following read checks
+                // readiness with a stream query before issuing any transfer or synchronization.
+                "replacement" => {
+                    drop(graph);
+                    assert!(Error::take_cleanup_errors().is_empty());
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(state.read(WORDS), expected.to_vec());
+            assert_eq!(state.read(marker), expected[..marker]);
+            println!("replay_end native {phase}");
+            println!("replay_ns native {phase} {samples:?}");
+            println!(
+                "native_graph phase={phase} generation={generation} capture_ns={capture_ns} free_before={before} \
+                 free_after={after} binding_bytes={} artifact_bytes={}",
+                (3 * WORDS + 4) * size_of::<i32>(),
+                gather.artifact().bytes().len() + update.artifact().bytes().len(),
+            );
+            if let Some(graph) = &mut previous {
+                context.check_capture_rejection(graph);
+            }
+        }
+        assert!(previous.is_none());
+        assert_eq!(states[0].read(WORDS), retired_state.to_vec());
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
     }
 
     #[test]
@@ -956,7 +1355,10 @@ pub(super) mod tests {
             assert!(!trace.contains(&operation));
         }
         assert_eq!(graph.synchronize(), Ok(()));
-        assert!(matches!(unsafe { graph.launch() }, Err(Error::Unavailable { .. })));
+        assert!(matches!(
+            unsafe { graph.launch() },
+            Err(Error::Unavailable { message, .. }) if message == "a failed CUDA kernel graph cannot be replayed",
+        ));
         assert_eq!(graph.shutdown(), Ok(()));
     }
 
@@ -970,7 +1372,7 @@ pub(super) mod tests {
         // SAFETY: A closed graph must reject the call without using any driver handles.
         assert!(matches!(
             unsafe { graph.launch() },
-            Err(Error::Unavailable { message, .. }) if message == "CUDA kernel graph has been shut down"
+            Err(Error::Unavailable { message, .. }) if message == "CUDA kernel graph has been shut down",
         ));
         drop(graph);
         assert_eq!(calls(), trace);

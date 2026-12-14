@@ -1,4 +1,8 @@
 //! Immutable CUDA images, parameter ABIs, and launch resource metadata.
+//!
+//! A [`CudaKernelArtifact`] shares the producer's bytes, symbol, target and [`CudaKernelAbi`] across variants with
+//! different [`CudaKernelLaunchDimensions`]. The launcher caches loaded functions by image, symbol and dynamic shared
+//! memory size. It checks the target and argument types separately on each launch.
 
 // TODO(eaplatanios): Review this.
 
@@ -475,12 +479,12 @@ impl CudaKernelAbi {
 
 /// Immutable CUDA artifact and its backend-neutral launch metadata.
 ///
-/// Equality and hashing compare [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and
-/// unterminated PTX text identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`],
-/// and [`Self::abi`].
+/// Equality compares [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and unterminated PTX text
+/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], and [`Self::abi`].
+/// Hashing uses a precomputed digest of the format, canonical image and symbol alongside the other metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelArtifact {
-    /// Shared immutable artifact payload, including its loaded resource content address.
+    /// Shared immutable artifact payload, including the digest used to identify a loaded function.
     payload: Arc<CudaKernelArtifactPayload>,
 
     /// Per-variant execution defaults, independent of the shared compiled image.
@@ -491,10 +495,15 @@ impl CudaKernelArtifact {
     /// Creates an immutable CUDA kernel artifact.
     ///
     /// A cubin must have a little-endian ELF64 executable header for NVIDIA CUDA, with program and section tables and
-    /// their file data inside the image, a real target architecture rather than `compute_<N>`, and an ELF SM number
-    /// that agrees with any `sm_<N>` target as described on [`Self::cubin_architecture`]. A fatbin must begin with a
-    /// valid 16-byte CUDA fatbin header whose declared payload fits within `bytes`. Callers are responsible for the
-    /// executable code and ABI requirements of [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch).
+    /// their file data inside the image. A target beginning with `compute_` is invalid for cubins. The SM number of
+    /// a recognized `sm_<N>` target must agree with [`Self::cubin_architecture`]. For an unrecognized target spelling
+    /// (e.g., `hopper`), the launcher checks a cubin against its ELF SM number and defers PTX and fatbin compatibility
+    /// to CUDA. Unrecognized lowercase feature suffixes defer compatibility to CUDA for all formats.
+    ///
+    /// A fatbin must begin with a valid CUDA fatbin header whose declared payload fits within `bytes`. For PTX, the
+    /// launcher ignores an optional trailing NUL byte for cache identity and byte accounting. [`Self::bytes`] preserves
+    /// the exact input. Callers are responsible for the executable code and ABI requirements of
+    /// [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch).
     ///
     /// # Parameters
     ///
@@ -507,8 +516,9 @@ impl CudaKernelArtifact {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] for empty image bytes or target metadata, an empty, whitespace-only, or
-    /// NUL-containing symbol, an interior NUL in PTX, or a cubin or fatbin whose static header validation fails.
+    /// Returns [`Error::InvalidArgument`] for an empty image, an empty symbol or target, leading or trailing whitespace
+    /// in either, a NUL in the symbol or inside PTX, an invalid cubin target, or a cubin or fatbin whose static header
+    /// validation fails.
     pub fn new<B: Into<Box<[u8]>>, S: Into<String>, T: Into<String>>(
         format: CudaArtifactFormat,
         bytes: B,
@@ -575,12 +585,11 @@ impl CudaKernelArtifact {
                 None
             }
         };
-        let content_address =
-            CudaKernelContentAddress::new(format, image, &symbol, launch_dimensions.dynamic_shared_memory_bytes());
         Ok(Self {
             launch_dimensions,
             payload: Arc::new(CudaKernelArtifactPayload {
-                content_address,
+                image_digest: image_digest(format, image, &symbol),
+                image_length: image.len(),
                 format,
                 bytes,
                 symbol,
@@ -611,12 +620,21 @@ impl CudaKernelArtifact {
         self.payload.bytes.as_ref()
     }
 
+    /// Returns the canonical image used for cache identity and byte accounting, excluding an optional PTX terminator.
+    pub(crate) fn image(&self) -> &[u8] {
+        self.payload.image()
+    }
+
     /// Returns the exported CUDA kernel symbol.
     pub fn symbol(&self) -> &str {
         self.payload.symbol.as_str()
     }
 
-    /// Returns the producer-recorded target architecture.
+    /// Returns the producer-recorded target architecture. For compatibility checks alone, the launcher treats
+    /// legacy PTX targets `sm_101`, `sm_101a` and `sm_101f` as `sm_110`, `sm_110a` and `sm_110f` respectively. The
+    /// same applies to their `compute_` spellings. See NVIDIA's documentation of the PTX
+    /// [`.target`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#ptx-module-directives-target)
+    /// directive for details.
     pub fn target_architecture(&self) -> &str {
         self.payload.target_architecture.as_str()
     }
@@ -649,39 +667,37 @@ impl CudaKernelArtifact {
     /// Ordinary cubins require the same major architecture and an equal or newer minor revision. Ordinary PTX and
     /// fatbin targets require at least the recorded capability. Architecture accelerated `a` targets require the exact
     /// major and minor revision, family specific `f` targets require the same major architecture and an equal or newer
-    /// minor revision, and other suffixes or unrecognized target strings defer their requirements to CUDA. This
-    /// pre-launch check does not inspect instructions or accelerator flags and does not replace the driver's
-    /// authoritative image compatibility checks.
+    /// minor revision. Unrecognized target spellings follow the rules in [`Self::new`]. This check does not inspect
+    /// instructions or accelerator flags. CUDA makes the final compatibility decision when loading the image.
     pub(super) fn validate_device_compatibility(
         &self,
         device: i32,
         capability: CudaComputeCapability,
     ) -> Result<(), Error> {
         let parsed = CudaTargetArchitecture::parse(self.target_architecture());
-        let compatible = match (self.payload.cubin_architecture, parsed) {
-            (_, Some(target)) if target.restriction() == CudaTargetRestriction::Accelerated => {
-                capability.number() == u64::from(target.number())
+        let Some(number) = parsed.map(CudaTargetArchitecture::number).or(self.cubin_architecture()) else {
+            return Ok(());
+        };
+        // PTX ISA 9.0 renamed Thor from 10.1 to 11.0. Either the producer or the driver can use the older number.
+        // Keep both original values for diagnostics and leave cubin and fatbin comparisons unchanged.
+        let revision = |value| if self.format() == CudaArtifactFormat::Ptx && value == 101 { 110 } else { value };
+        let target = revision(u64::from(number));
+        let actual = revision(capability.number());
+        let compatible = match parsed.map_or(CudaTargetRestriction::None, CudaTargetArchitecture::restriction) {
+            CudaTargetRestriction::None if self.format() != CudaArtifactFormat::Cubin => actual >= target,
+            CudaTargetRestriction::Accelerated => actual == target,
+            CudaTargetRestriction::None | CudaTargetRestriction::Family => {
+                actual / 10 == target / 10 && actual >= target
             }
-            (_, Some(target)) if target.restriction() == CudaTargetRestriction::Family => {
-                capability.major() == target.number() / 10 && capability.minor() >= target.number() % 10
-            }
-            (_, Some(target)) if target.restriction() == CudaTargetRestriction::Other => true,
-            (Some(architecture), _) => {
-                capability.major() == architecture / 10 && capability.minor() >= architecture % 10
-            }
-            (None, Some(target)) => capability.number() >= u64::from(target.number()),
-            (None, None) => true,
+            CudaTargetRestriction::Other => true,
         };
         if compatible {
             return Ok(());
         }
         let description = match self.format() {
             CudaArtifactFormat::Cubin => {
-                let target = if parsed.is_some() {
-                    self.target_architecture().to_string()
-                } else {
-                    format!("sm_{}", self.payload.cubin_architecture.unwrap())
-                };
+                let target =
+                    if parsed.is_some() { self.target_architecture().to_string() } else { format!("sm_{number}") };
                 format!("CUDA cubin targets `{target}`")
             }
             CudaArtifactFormat::Ptx => format!("CUDA PTX targets `{}`", self.target_architecture()),
@@ -694,9 +710,10 @@ impl CudaKernelArtifact {
 
     /// Returns the content address used to identify the loaded CUDA resource.
     pub(super) fn content_address(&self) -> CudaKernelContentAddress {
-        self.payload
-            .content_address
-            .with_dynamic_shared_memory_bytes(self.launch_dimensions.dynamic_shared_memory_bytes())
+        CudaKernelContentAddress {
+            image_digest: self.payload.image_digest,
+            dynamic_shared_memory_bytes: self.launch_dimensions.dynamic_shared_memory_bytes(),
+        }
     }
 }
 
@@ -708,35 +725,6 @@ pub(super) struct CudaKernelContentAddress {
 
     /// Dynamic shared memory configured for each thread block.
     dynamic_shared_memory_bytes: u32,
-}
-
-impl CudaKernelContentAddress {
-    /// Hashes the unambiguously delimited fields that identify one loaded function and records its dynamic shared
-    /// memory requirement.
-    fn new(format: CudaArtifactFormat, bytes: &[u8], symbol: &str, dynamic_shared_memory_bytes: u32) -> Self {
-        let canonical_bytes = match format {
-            CudaArtifactFormat::Cubin => bytes,
-            CudaArtifactFormat::Ptx => bytes.strip_suffix(&[0]).unwrap_or(bytes),
-            CudaArtifactFormat::Fatbin => bytes,
-        };
-        let mut digest = Sha256::new();
-        digest.update(b"ryft.cuda.kernel.v1\0");
-        digest.update([match format {
-            CudaArtifactFormat::Cubin => 0,
-            CudaArtifactFormat::Ptx => 1,
-            CudaArtifactFormat::Fatbin => 2,
-        }]);
-        digest.update(u64::try_from(canonical_bytes.len()).unwrap().to_le_bytes());
-        digest.update(canonical_bytes);
-        digest.update(u64::try_from(symbol.len()).unwrap().to_le_bytes());
-        digest.update(symbol.as_bytes());
-        Self { image_digest: digest.finalize().into(), dynamic_shared_memory_bytes }
-    }
-
-    /// Returns a content address sharing the same image digest with an updated dynamic shared memory size.
-    fn with_dynamic_shared_memory_bytes(self, dynamic_shared_memory_bytes: u32) -> Self {
-        Self { image_digest: self.image_digest, dynamic_shared_memory_bytes }
-    }
 }
 
 /// Compatibility restriction encoded by a trailing suffix on a CUDA target architecture.
@@ -807,8 +795,11 @@ impl CudaTargetArchitecture {
 /// Shared producer image and metadata that identify and describe one compiled function.
 #[derive(Debug)]
 struct CudaKernelArtifactPayload {
-    /// Loaded resource identity computed once from the canonical image, format, and symbol.
-    content_address: CudaKernelContentAddress,
+    /// Digest of the canonical image, format and symbol, shared across launch variants.
+    image_digest: [u8; 32],
+
+    /// Length of the canonical image within `bytes`, excluding an optional PTX terminator.
+    image_length: usize,
 
     /// Representation of the compiled image.
     format: CudaArtifactFormat,
@@ -830,13 +821,9 @@ struct CudaKernelArtifactPayload {
 }
 
 impl CudaKernelArtifactPayload {
-    /// Returns the image bytes after stripping any optional trailing NUL byte from PTX text.
-    fn canonical_bytes(&self) -> &[u8] {
-        match self.format {
-            CudaArtifactFormat::Cubin => &self.bytes,
-            CudaArtifactFormat::Ptx => self.bytes.strip_suffix(&[0]).unwrap_or(&self.bytes),
-            CudaArtifactFormat::Fatbin => &self.bytes,
-        }
+    /// Returns the same slice that was hashed at construction.
+    fn image(&self) -> &[u8] {
+        &self.bytes[..self.image_length]
     }
 }
 
@@ -844,10 +831,10 @@ impl PartialEq for CudaKernelArtifactPayload {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.format == other.format
-                && self.canonical_bytes() == other.canonical_bytes()
                 && self.symbol == other.symbol
                 && self.target_architecture == other.target_architecture
-                && self.abi == other.abi)
+                && self.abi == other.abi
+                && self.image() == other.image())
     }
 }
 
@@ -855,12 +842,26 @@ impl Eq for CudaKernelArtifactPayload {}
 
 impl Hash for CudaKernelArtifactPayload {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.format.hash(state);
-        self.canonical_bytes().hash(state);
-        self.symbol.hash(state);
+        self.image_digest.hash(state);
         self.target_architecture.hash(state);
         self.abi.hash(state);
     }
+}
+
+/// Hashes the format, canonical image and symbol with explicit lengths so their boundaries are unambiguous.
+fn image_digest(format: CudaArtifactFormat, image: &[u8], symbol: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ryft.cuda.kernel.v1\0");
+    digest.update([match format {
+        CudaArtifactFormat::Cubin => 0,
+        CudaArtifactFormat::Ptx => 1,
+        CudaArtifactFormat::Fatbin => 2,
+    }]);
+    digest.update(u64::try_from(image.len()).unwrap().to_le_bytes());
+    digest.update(image);
+    digest.update(u64::try_from(symbol.len()).unwrap().to_le_bytes());
+    digest.update(symbol.as_bytes());
+    digest.finalize().into()
 }
 
 /// Checks the ELF64 header, both header tables, and every file-backed segment and section. Returns the SM number
@@ -1266,20 +1267,24 @@ mod tests {
 
     #[cfg(any(feature = "cutile", feature = "xla"))]
     #[test]
-    fn test_cuda_kernel_parameter_binding_from_equality_hash_and_serde() {
+    fn test_cuda_kernel_parameter_binding_from() {
         assert_eq!(
             CudaKernelParameterBinding::from(-7i32),
-            CudaKernelParameterBinding::Scalar(CudaScalarValue::I32(-7))
+            CudaKernelParameterBinding::Scalar(CudaScalarValue::I32(-7)),
         );
         assert_eq!(
             CudaKernelParameterBinding::from(true),
-            CudaKernelParameterBinding::Scalar(CudaScalarValue::Bool(true))
+            CudaKernelParameterBinding::Scalar(CudaScalarValue::Bool(true)),
         );
         assert_eq!(
             CudaKernelParameterBinding::from(2.5f64),
-            CudaKernelParameterBinding::Scalar(CudaScalarValue::F64(2.5))
+            CudaKernelParameterBinding::Scalar(CudaScalarValue::F64(2.5)),
         );
+    }
 
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_kernel_parameter_binding_equality_and_hash() {
         let binding = CudaKernelParameterBinding::Array(0);
         let nan_binding = CudaKernelParameterBinding::from(f32::from_bits(0x7fc0_1234));
         let bindings = HashMap::from([(binding, "array"), (nan_binding, "nan")]);
@@ -1289,8 +1294,14 @@ mod tests {
         assert_eq!(nan_binding, nan_binding);
         assert_eq!(bindings.get(&CudaKernelParameterBinding::Array(0)), Some(&"array"));
         assert_eq!(bindings.get(&nan_binding), Some(&"nan"));
+    }
 
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_kernel_parameter_binding_serde() {
+        let nan_binding = CudaKernelParameterBinding::from(f32::from_bits(0x7fc0_1234));
         let encoded = serde_json::to_string(&nan_binding).unwrap();
+        assert_eq!(encoded, r#"{"Scalar":{"F32":2143294004}}"#);
         assert_eq!(serde_json::from_str::<CudaKernelParameterBinding>(&encoded).unwrap(), nan_binding);
         assert!(
             serde_json::from_str::<CudaKernelParameterBinding>("{\"Scalar\":{\"F4E2M1FN\":16}}")
@@ -1557,6 +1568,8 @@ mod tests {
         let terminated = test_image(CudaArtifactFormat::Ptx, b"ret;\0".to_vec(), "compute_80").unwrap();
         assert_eq!(plain.bytes(), b"ret;");
         assert_eq!(terminated.bytes(), b"ret;\0");
+        assert_eq!(plain.image(), b"ret;");
+        assert_eq!(terminated.image(), b"ret;");
         assert_eq!(plain.content_address(), terminated.content_address());
         assert_eq!(plain, terminated);
         assert_eq!(HashMap::from([(plain, 7)]).get(&terminated), Some(&7));
@@ -1651,6 +1664,14 @@ mod tests {
     #[test]
     fn test_cuda_kernel_artifact_bytes() {
         assert_eq!(test_artifact(Vec::new()).bytes(), test_cubin(100, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn test_cuda_kernel_artifact_image() {
+        let cubin = test_cubin(100, &[0]);
+        assert_eq!(test_image(CudaArtifactFormat::Cubin, cubin.clone(), "sm_100").unwrap().image(), cubin);
+        let fatbin = test_fatbin(&[0; 8]);
+        assert_eq!(test_image(CudaArtifactFormat::Fatbin, fatbin.clone(), "sm_100").unwrap().image(), fatbin);
     }
 
     #[test]
@@ -1813,6 +1834,36 @@ mod tests {
     }
 
     #[test]
+    fn test_cuda_kernel_artifact_validate_device_compatibility_legacy_ptx_targets() {
+        let older_device = CudaComputeCapability::new(10, 3).unwrap();
+        let legacy_device = CudaComputeCapability::new(10, 1).unwrap();
+        let target_device = CudaComputeCapability::new(11, 0).unwrap();
+        for target in ["sm_101", "compute_101", "sm_101a", "compute_101a", "sm_101f", "compute_101f", "sm_110f"] {
+            let artifact = test_ptx_artifact(target);
+            assert_eq!(artifact.target_architecture(), target);
+            assert_eq!(artifact.validate_device_compatibility(0, legacy_device), Ok(()));
+            assert_eq!(artifact.validate_device_compatibility(0, target_device), Ok(()));
+            assert!(matches!(
+                artifact.validate_device_compatibility(0, older_device),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!("CUDA PTX targets `{target}`, but CUDA device 0 has compute capability 10.3"),
+            ));
+        }
+        assert!(matches!(
+            test_ptx_artifact("sm_100f").validate_device_compatibility(0, legacy_device),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA PTX targets `sm_100f`, but CUDA device 0 has compute capability 10.1",
+        ));
+
+        // The PTX aliases do not change the SM number recorded in a cubin or a fatbin's declared target.
+        let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(101, &[]), "sm_101").unwrap();
+        assert_eq!(cubin.cubin_architecture(), Some(101));
+        assert_eq!(cubin.validate_device_compatibility(0, older_device), Ok(()));
+        let fatbin = test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_101f").unwrap();
+        assert_eq!(fatbin.validate_device_compatibility(0, older_device), Ok(()));
+    }
+
+    #[test]
     fn test_cuda_kernel_artifact_content_address() {
         let artifact = test_artifact(Vec::new());
         assert_eq!(
@@ -1851,23 +1902,21 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_kernel_content_address_new() {
-        let address = CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "kernel", 0);
-        assert_eq!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "kernel", 0));
-        assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Ptx, b"abc", "kernel", 0));
-        assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Fatbin, b"abc", "kernel", 0));
-        assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abd", "kernel", 0));
-        assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "other", 0));
-        assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "kernel", 128));
-        assert_eq!(
-            CudaKernelContentAddress::new(CudaArtifactFormat::Ptx, b"ret;", "kernel", 0),
-            CudaKernelContentAddress::new(CudaArtifactFormat::Ptx, b"ret;\0", "kernel", 0),
-        );
-        assert_ne!(
-            CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"ab", "c", 0),
-            CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"a", "bc", 0),
-        );
-        assert_eq!(HashMap::from([(address, 7)]).get(&address), Some(&7));
+    fn test_cuda_kernel_artifact_equality_and_hash_shared_memory_variant() {
+        let artifact = test_artifact(Vec::new());
+        let dimensions = artifact.launch_dimensions().with_dynamic_shared_memory_bytes(4096);
+        let variant = artifact.with_launch_dimensions(dimensions);
+        let reconstructed = CudaKernelArtifact::new(
+            artifact.format(),
+            artifact.bytes(),
+            artifact.symbol(),
+            artifact.target_architecture(),
+            dimensions,
+            artifact.abi().clone(),
+        )
+        .unwrap();
+        assert_eq!(variant, reconstructed);
+        assert_eq!(HashMap::from([(variant, 7)]).get(&reconstructed), Some(&7));
     }
 
     #[test]
@@ -1922,6 +1971,19 @@ mod tests {
         assert_eq!(
             CudaTargetArchitecture::Real { number: 100, restriction: CudaTargetRestriction::Family }.restriction(),
             CudaTargetRestriction::Family,
+        );
+    }
+
+    #[test]
+    fn test_image_digest() {
+        let digest = image_digest(CudaArtifactFormat::Cubin, b"abc", "kernel");
+        assert_ne!(digest, image_digest(CudaArtifactFormat::Ptx, b"abc", "kernel"));
+        assert_ne!(digest, image_digest(CudaArtifactFormat::Fatbin, b"abc", "kernel"));
+        assert_ne!(digest, image_digest(CudaArtifactFormat::Cubin, b"abd", "kernel"));
+        assert_ne!(digest, image_digest(CudaArtifactFormat::Cubin, b"abc", "other"));
+        assert_ne!(
+            image_digest(CudaArtifactFormat::Cubin, b"ab", "c"),
+            image_digest(CudaArtifactFormat::Cubin, b"a", "bc"),
         );
     }
 

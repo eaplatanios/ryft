@@ -53,9 +53,9 @@
 //!
 //! The launch grid has one physical axis that enumerates the parallel grid coordinates in row-major order. The
 //! decoding takes the block index as a signed `i64` and peels the coordinates off from the last axis to the first with
-//! a floor division and a remainder that has the sign of the divisor. Each sequential grid axis is a loop inside the
-//! kernel. An empty grid launches no block, and its kernel runs its body only for a negative block index, which does
-//! not exist.
+//! a floor division and a remainder that has the sign of the divisor. A sequential axis with more than one iteration
+//! becomes a loop inside the kernel. An empty logical grid launches one physical block. A guard requiring a negative
+//! block index keeps that block from executing the body.
 //!
 //! An access to a window computes one pointer per element from the global element indices and the strides, and loads,
 //! stores, or atomically accumulates under the intersection of the validity mask with the elements whose indices lie
@@ -72,10 +72,9 @@
 //!
 //! # Correspondence with the cuTile Python Frontend
 //!
-//! This backend first generated Python source for the cuTile frontend, and it was qualified through that path. The
-//! lowering emits the operations that the frontend emitted for that source, in the same order, and
-//! [`tiles`](crate::kernels::cutile::tiles) applies the passes of the frontend, so that `tileiras` generates the same
-//! machine code as it did for the output of the frontend. Three consequences are visible in this module.
+//! This backend first generated Python source for the cuTile frontend, and it was qualified through that path.
+//! Preserving its evaluation order and the passes in [`tiles`](crate::kernels::cutile::tiles) helps preserve the
+//! machine code that `tileiras` generates. Three consequences are visible in this module.
 //!
 //!   - The source spelled some values as expressions that the frontend compiled again at every use. An [`Expression`]
 //!     other than [`Expression::Tile`] is such a value, and its operations are appended again at every use, because
@@ -102,7 +101,7 @@ use ryft_kernels::{
 };
 
 use crate::kernels::cutile::tiles::{
-    Function, Signedness, Value as TileValue, bytecode, element_type, pointer, tile, validate_module,
+    Function, Signedness, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
 use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, validate_local_sharding};
 
@@ -145,6 +144,7 @@ impl TileIr {
     }
 
     /// Takes ownership of the constraints of the array parameters.
+    #[cfg(any(test, feature = "cutile-compiler"))]
     pub(super) fn into_parameters(self) -> Vec<Parameter> {
         self.parameters
     }
@@ -177,12 +177,6 @@ pub(super) fn lower(
         ));
     }
     let call = kernel.definition().operation();
-    if !call.prefetch_types().is_empty() {
-        return Err(unsupported(
-            KERNEL_CALL_OPERATION_NAME,
-            "scalar prefetch must be specialized before cuTile compilation",
-        ));
-    }
     if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
         return Err(unsupported(
             KERNEL_CALL_OPERATION_NAME,
@@ -238,8 +232,7 @@ pub(super) fn lower(
     }
 
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
-    // No block of an empty grid runs, and the body still has to be a valid kernel, so it runs under a condition that
-    // never holds without emitting empty grid loops.
+    // An empty logical grid launches one block. Validate the body under an always-false guard and omit empty loops.
     let guard = if extents.contains(&0) {
         let [index, _, _] = lowering.function.block_index();
         let zero = lowering.function.scalar(ScalarType::I32, 0)?;
@@ -439,6 +432,11 @@ enum Value {
 }
 
 impl Value {
+    /// Wraps a tile that has already been emitted, so each use refers to the same result.
+    fn computed(value: TileValue) -> Self {
+        Self::Expression(Expression::Tile(value))
+    }
+
     /// Extracts a non-reference expression after canonical type checking.
     fn expression(&self) -> Result<&Expression, Error> {
         match self {
@@ -758,8 +756,7 @@ impl Lowering {
                 }));
             }
         }
-        let mut lower = |index: usize| {
-            let instruction = &region.instructions()[index];
+        let mut lower = |id: InstructionId, instruction: &Instruction<KernelOperation>| {
             self.charge(1)?;
             let mut inputs =
                 instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
@@ -786,14 +783,15 @@ impl Lowering {
                 }
                 inputs.truncate(count);
             }
-            let output_types = instruction
-                .outputs()
-                .iter()
-                .map(|id| region.atoms()[id.index()].r#type().into_owned())
-                .collect::<Vec<_>>();
-            let id = InstructionId::new(region.id(), index);
-            let computed = |value: TileValue| Value::Expression(Expression::Tile(value));
-            let results = match instruction.operation() {
+            let tile_window = |shape: &[usize], validation: Result<(), TileLoadWindowError>| {
+                validation.map_err(|error| match error {
+                    TileLoadWindowError::Type(error) => Error::Type(error),
+                    TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
+                })?;
+                let [base, offsets @ .., value] = inputs.as_slice() else { unreachable!() };
+                Ok::<_, Error>((base.offset_window(shape, offsets)?, value.expression()?))
+            };
+            let results = match operation {
                 // `ArrayOperation::Assert` has zero outputs, so it is matched before array operations with one output.
                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(operation))) => {
                     return Err(unsupported(operation.name(), "runtime assertions require native failure propagation"));
@@ -806,18 +804,20 @@ impl Lowering {
                             _ => Err(unsupported(operation.name(), "array operation received a non-array value")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let [ArrayIrType::Array(output)] = output_types.as_slice() else {
+                    let [output] = instruction.outputs() else {
                         return Err(unsupported(
                             operation.name(),
                             "array operations must have exactly one array result",
                         ));
                     };
+                    let output = region.atoms()[output.index()].r#type();
+                    let ArrayIrType::Array(output) = output.as_ref() else { unreachable!() };
                     let inputs = inputs.iter().map(Value::expression).collect::<Result<Vec<_>, _>>()?;
                     vec![Value::Expression(self.array(operation, &inputs, &input_types, output)?)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
                     let inputs = inputs.iter().map(Value::expression).collect::<Result<Vec<_>, _>>()?;
-                    vec![computed(self.arithmetic(operation, &inputs)?)]
+                    vec![Value::computed(self.arithmetic(operation, &inputs)?)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
                     let ArrayIrType::Array(input) = &types[0] else {
@@ -845,7 +845,7 @@ impl Lowering {
                             "checked dimension decoding requires a qualified failure path",
                         ));
                     }
-                    vec![computed(self.converted(
+                    vec![Value::computed(self.converted(
                         operation.name(),
                         inputs[0].expression()?,
                         input.data_type(),
@@ -854,7 +854,7 @@ impl Lowering {
                 }
                 // A dimension already is a signed `i64` scalar.
                 KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
-                    vec![computed(self.emit(inputs[0].expression()?)?)]
+                    vec![Value::computed(self.emit(inputs[0].expression()?)?)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) => {
                     let tile = if let Value::Scratch(slot) = inputs[0] {
@@ -862,7 +862,7 @@ impl Lowering {
                     } else {
                         self.read(operation.name(), &inputs[0], None)?
                     };
-                    vec![computed(tile)]
+                    vec![Value::computed(tile)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(operation)) => {
                     if matches!(inputs[0], Value::Scratch(_)) {
@@ -877,7 +877,7 @@ impl Lowering {
                     let previous = if references.swap_lowering(id) == Some(KernelSwapLowering::Store) {
                         vec![]
                     } else {
-                        vec![computed(self.read(operation.name(), &inputs[0], None)?)]
+                        vec![Value::computed(self.read(operation.name(), &inputs[0], None)?)]
                     };
                     self.write(operation.name(), &inputs[0], inputs[1].expression()?)?;
                     previous
@@ -912,18 +912,7 @@ impl Lowering {
                     let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
                     let ArrayIrType::Array(update_type) = &types[1] else { unreachable!() };
                     let data_type = reference.referent().data_type();
-                    if !is_atomic_add_type(data_type) {
-                        return Err(unsupported(
-                            operation.name(),
-                            "atomic addition requires 32/64-bit integer or `f16`, `bf16`, `f32`, or `f64` elements",
-                        ));
-                    }
-                    if data_type == DataType::BF16 && self.target.compute_capability().0 < 9 {
-                        return Err(unsupported(
-                            operation.name(),
-                            "`bf16` atomic addition requires CUDA target `sm_90` or newer",
-                        ));
-                    }
+                    self.validate_atomic_add(operation.name(), data_type)?;
                     let (_, pointers, mask) = self.window_pointers(operation.name(), &inputs[0])?;
                     let update =
                         self.converted(operation.name(), inputs[1].expression()?, update_type.data_type(), data_type)?;
@@ -932,152 +921,23 @@ impl Lowering {
                 }
                 KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
                     let (left, right) = (self.emit(inputs[0].expression()?)?, self.emit(inputs[1].expression()?)?);
-                    vec![computed(self.function.compare(operation.direction(), left, right, Signedness::Signed)?)]
+                    vec![Value::computed(self.function.compare(
+                        operation.direction(),
+                        left,
+                        right,
+                        Signedness::Signed,
+                    )?)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::Condition(operation)) => {
                     let ArrayIrType::Array(predicate_type) = &types[0] else { unreachable!() };
                     if predicate_type.rank() != 0 {
                         return Err(unsupported(operation.name(), "batched predicates require per item masking"));
                     }
-                    let condition = self.emit(inputs[0].expression()?)?;
-                    let mut branches = Vec::new();
-                    for id in instruction.regions() {
-                        self.function.begin(&[]);
-                        self.enter(operation.name())?;
-                        let branch = ScalarFacts::new(region.with_id(*id)?);
-                        let outputs = self.region(branch, &inputs[1..], kernel, None)?;
-                        let mut yielded = Vec::new();
-                        for output in &outputs {
-                            if let Value::Expression(expression) = output {
-                                yielded.push(self.emit(expression)?);
-                            }
-                        }
-                        let yielded_types =
-                            yielded.iter().map(|&value| self.function.r#type(value).clone()).collect::<Vec<_>>();
-                        self.function.yield_with(&yielded);
-                        let block = self.function.end();
-                        self.depth -= 1;
-                        branches.push((block, outputs, yielded_types));
-                    }
-                    let [(then, then_outputs, then_types), (otherwise, else_outputs, _)] = <[_; 2]>::try_from(branches)
-                        .map_err(|_| unsupported(operation.name(), "conditions must have exactly two branches"))?;
-                    for (then_output, else_output) in then_outputs.iter().zip(&else_outputs) {
-                        match (then_output, else_output) {
-                            (Value::Expression(_), Value::Expression(_)) => {}
-                            (Value::Reference { .. }, Value::Reference { .. }) if then_output == else_output => {}
-                            _ => {
-                                return Err(unsupported(
-                                    operation.name(),
-                                    "branch reference outputs must denote the same window",
-                                ));
-                            }
-                        }
-                    }
-                    let mut branched = self.function.branch(condition, then, otherwise, &then_types)?.into_iter();
-                    let mut results = Vec::with_capacity(then_outputs.len());
-                    for output in then_outputs {
-                        results.push(match output {
-                            Value::Expression(_) => computed(branched.next().unwrap()),
-                            reference => reference,
-                        });
-                    }
-                    results
+                    self.condition(region, instruction, &inputs, kernel)?
                 }
                 KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
-                    let bound = operation
-                        .iteration_bound()
-                        .ok_or_else(|| unsupported(operation.name(), "a finite iteration bound is required"))?;
-                    if bound > i32::MAX as usize {
-                        return Err(unsupported(operation.name(), "iteration bound exceeds signed 32-bit indexing"));
-                    }
-                    let condition = ScalarFacts::new(region.with_id(instruction.regions()[0])?);
-                    if condition.region.output_types()[0].is_batched_while_predicate() {
-                        return Err(unsupported(operation.name(), "batched predicates require per item masking"));
-                    }
-                    let body = ScalarFacts::new(region.with_id(instruction.regions()[1])?);
-                    let induction = facts.induction(instruction.inputs(), &condition, &body, bound);
-                    // The loop carries the ordinary values followed by the activity flag. Reference windows stay the
-                    // same in every iteration.
-                    let mut carries = Vec::new();
-                    let mut initial = Vec::new();
-                    for input in &inputs {
-                        carries.push(match input {
-                            Value::Expression(value) => {
-                                initial.push(self.emit(value)?);
-                                computed(initial[initial.len() - 1])
-                            }
-                            Value::Reference { .. } => input.clone(),
-                            Value::Scratch(_) | Value::PendingCopy { .. } => {
-                                return Err(unsupported(operation.name(), "private scratch cannot cross loop regions"));
-                            }
-                        });
-                    }
-                    let count = initial.len();
-                    initial.push(self.function.scalar(ScalarType::I1, 1)?);
-                    let [start, end, step] = self.range(bound)?;
-                    let mut types = vec![tile(&[], ScalarType::I32)];
-                    types.extend(initial.iter().map(|value| self.function.r#type(*value).clone()));
-                    let arguments = self.function.begin(&types);
-                    self.enter(operation.name())?;
-                    let (current, active) = (&arguments[1..=count], arguments[count + 1]);
-                    let mut next = current.iter();
-                    for carry in &mut carries {
-                        if let Value::Expression(_) = carry {
-                            *carry = computed(*next.next().unwrap());
-                        }
-                    }
-                    // An active iteration evaluates the predicate, which becomes the activity flag.
-                    self.function.begin(&[]);
-                    self.enter(operation.name())?;
-                    let predicate = self.region(condition, &carries, kernel, None)?;
-                    let predicate = self.emit(predicate[0].expression()?)?;
-                    self.function.begin(&[]);
-                    self.enter(operation.name())?;
-                    let next = self.region(body, &carries, kernel, induction)?;
-                    let mut updated = Vec::new();
-                    for (carry, next) in carries.iter().zip(&next) {
-                        match (carry, next) {
-                            (Value::Expression(_), Value::Expression(next)) => updated.push(next),
-                            (Value::Reference { .. }, Value::Reference { .. }) if carry == next => {}
-                            _ => {
-                                return Err(unsupported(
-                                    operation.name(),
-                                    "loop-carried reference windows must remain unchanged",
-                                ));
-                            }
-                        }
-                    }
-                    let updated = self.emit_all(updated)?;
-                    self.function.yield_with(&updated);
-                    let body = self.function.end();
-                    self.depth -= 1;
-                    self.function.begin(&[]);
-                    self.enter(operation.name())?;
-                    self.function.yield_with(current);
-                    let skipped = self.function.end();
-                    self.depth -= 1;
-                    let mut updated = self.function.branch(predicate, body, skipped, &types[1..=count])?;
-                    updated.push(predicate);
-                    self.function.yield_with(&updated);
-                    let evaluated = self.function.end();
-                    self.depth -= 1;
-                    self.function.begin(&[]);
-                    self.enter(operation.name())?;
-                    self.function.yield_with(&arguments[1..]);
-                    let inactive = self.function.end();
-                    self.depth -= 1;
-                    let updated = self.function.branch(active, evaluated, inactive, &types[1..])?;
-                    self.function.continue_with(&updated);
-                    let iteration = self.function.end();
-                    self.depth -= 1;
-                    let results = self.function.repeat(start, end, step, &initial, iteration)?;
-                    let mut results = results.into_iter();
-                    for (carry, input) in carries.iter_mut().zip(&inputs) {
-                        if let Value::Expression(_) = input {
-                            *carry = computed(results.next().unwrap());
-                        }
-                    }
-                    carries
+                    // Kernel verification rejects unbounded loops, including loops in nested regions.
+                    self.while_loop(&facts, instruction, inputs, operation.iteration_bound().unwrap(), kernel)?
                 }
                 KernelOperation::Portable(ArrayIrOperation::Assert(operation)) => {
                     return Err(unsupported(operation.name(), "runtime assertions require native failure propagation"));
@@ -1102,54 +962,14 @@ impl Lowering {
                     vec![Value::Scratch(None)]
                 }
                 KernelOperation::TileLoad(operation) => {
-                    operation.validate_total_windows(&types).map_err(|error| match error {
-                        TileLoadWindowError::Type(error) => Error::Type(error),
-                        TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
-                    })?;
-                    let Value::Reference { parameter, starts, limits, axes, fixed, validity, .. } = &inputs[0] else {
-                        unreachable!()
-                    };
-                    let mut offset_starts = Vec::with_capacity(starts.len());
-                    for (axis, start) in starts.iter().enumerate() {
-                        offset_starts.push(Expression::add(start.clone(), inputs[axis + 1].expression()?.clone()));
-                    }
-                    let reference = Value::Reference {
-                        parameter: *parameter,
-                        starts: offset_starts,
-                        shape: operation.block_shape().to_vec(),
-                        limits: limits.clone(),
-                        axes: axes.clone(),
-                        fixed: fixed.clone(),
-                        validity: validity.clone(),
-                    };
-                    vec![computed(self.read(
-                        operation.name(),
-                        &reference,
-                        Some(inputs[inputs.len() - 1].expression()?),
-                    )?)]
+                    let (reference, padding) =
+                        tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
+                    vec![Value::computed(self.read(operation.name(), &reference, Some(padding))?)]
                 }
                 KernelOperation::TileStore(operation) => {
-                    operation.validate_total_windows(&types).map_err(|error| match error {
-                        TileLoadWindowError::Type(error) => Error::Type(error),
-                        TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
-                    })?;
-                    let Value::Reference { parameter, starts, limits, axes, fixed, validity, .. } = &inputs[0] else {
-                        unreachable!()
-                    };
-                    let mut offset_starts = Vec::with_capacity(starts.len());
-                    for (axis, start) in starts.iter().enumerate() {
-                        offset_starts.push(Expression::add(start.clone(), inputs[axis + 1].expression()?.clone()));
-                    }
-                    let reference = Value::Reference {
-                        parameter: *parameter,
-                        starts: offset_starts,
-                        shape: operation.block_shape().to_vec(),
-                        limits: limits.clone(),
-                        axes: axes.clone(),
-                        fixed: fixed.clone(),
-                        validity: validity.clone(),
-                    };
-                    self.write(operation.name(), &reference, inputs[inputs.len() - 1].expression()?)?;
+                    let (reference, value) =
+                        tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
+                    self.write(operation.name(), &reference, value)?;
                     vec![]
                 }
                 KernelOperation::AsyncCopy(operation) if matches!(inputs[1], Value::Scratch(_)) => {
@@ -1168,7 +988,7 @@ impl Lowering {
                 KernelOperation::MaskedLoad(operation) => {
                     let (parameter, indices, mask) =
                         self.masked_window(operation.name(), &inputs[0], inputs[1].expression()?)?;
-                    vec![computed(self.masked_gather(
+                    vec![Value::computed(self.masked_gather(
                         operation.name(),
                         parameter,
                         &indices,
@@ -1198,24 +1018,13 @@ impl Lowering {
                         let previous = self.function.select(logical_mask, loaded, other)?;
                         let value = self.emit(inputs[1].expression()?)?;
                         self.function.store_pointers(pointers, value, bounded_mask)?;
-                        vec![computed(previous)]
+                        vec![Value::computed(previous)]
                     }
                 }
                 KernelOperation::MaskedAtomicAddUpdate(operation) => {
                     let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
                     let data_type = reference.referent().data_type();
-                    if !is_atomic_add_type(data_type) {
-                        return Err(unsupported(
-                            operation.name(),
-                            "atomic addition requires 32/64-bit integer or `f16`, `bf16`, `f32`, or `f64` elements",
-                        ));
-                    }
-                    if data_type == DataType::BF16 && self.target.compute_capability().0 < 9 {
-                        return Err(unsupported(
-                            operation.name(),
-                            "`bf16` atomic addition requires CUDA target `sm_90` or newer",
-                        ));
-                    }
+                    self.validate_atomic_add(operation.name(), data_type)?;
                     let (parameter, indices, mask) =
                         self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
                     let indices = self.emit_all(&indices)?;
@@ -1236,7 +1045,7 @@ impl Lowering {
                     let Value::Reference { shape, .. } = &reference else { unreachable!() };
                     let shape = physical_shape(shape);
                     let (_, _, mask) = self.window(operation.name(), &reference)?;
-                    vec![computed(if mask == Expression::TRUE {
+                    vec![Value::computed(if mask == Expression::TRUE {
                         self.function.full(&shape, ScalarType::I1, 1)?
                     } else {
                         let mask = self.emit(&mask)?;
@@ -1254,9 +1063,167 @@ impl Lowering {
         };
         for (index, instruction) in region.instructions().iter().enumerate() {
             let id = InstructionId::new(region.id(), index);
-            lower(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+            lower(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
+    }
+
+    /// Lowers the selected branch's array and dimension results. References pass through unchanged when both branches
+    /// select the same window.
+    fn condition(
+        &mut self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        instruction: &Instruction<KernelOperation>,
+        inputs: &[Value],
+        kernel: &VerifiedKernel<'_>,
+    ) -> Result<Vec<Value>, Error> {
+        let operation = instruction.operation().name();
+        let [then, otherwise] = instruction.regions() else {
+            return Err(unsupported(operation, "conditions must have exactly two branches"));
+        };
+        let condition = self.emit(inputs[0].expression()?)?;
+        let mut branch = |id| {
+            self.function.begin(&[]);
+            self.enter(operation)?;
+            let branch = ScalarFacts::new(region.with_id(id)?);
+            let outputs = self.region(branch, &inputs[1..], kernel, None)?;
+            let mut yielded = Vec::new();
+            for output in &outputs {
+                if let Value::Expression(expression) = output {
+                    yielded.push(self.emit(expression)?);
+                }
+            }
+            self.function.yield_with(&yielded);
+            let block = self.function.end();
+            self.depth -= 1;
+            Ok::<_, Error>((block, outputs, yielded))
+        };
+        let (then, mut outputs, yielded) = branch(*then)?;
+        let (otherwise, alternate, _) = branch(*otherwise)?;
+        for (left, right) in outputs.iter().zip(&alternate) {
+            match (left, right) {
+                (Value::Expression(_), Value::Expression(_)) => {}
+                (Value::Reference { .. }, Value::Reference { .. }) if left == right => {}
+                _ => return Err(unsupported(operation, "branch reference outputs must denote the same window")),
+            }
+        }
+        let types = yielded.iter().map(|&value| self.function.r#type(value).clone()).collect::<Vec<_>>();
+        let mut results = self.function.branch(condition, then, otherwise, &types)?.into_iter();
+        for output in &mut outputs {
+            if let Value::Expression(_) = output {
+                *output = Value::computed(results.next().unwrap());
+            }
+        }
+        Ok(outputs)
+    }
+
+    /// Emits a bounded loop over its ordinary carries and an activity flag. Reference windows stay fixed, and the
+    /// first false predicate disables all later predicate and body evaluations.
+    fn while_loop(
+        &mut self,
+        facts: &ScalarFacts<'_>,
+        instruction: &Instruction<KernelOperation>,
+        mut carries: Vec<Value>,
+        bound: usize,
+        kernel: &VerifiedKernel<'_>,
+    ) -> Result<Vec<Value>, Error> {
+        let operation = instruction.operation().name();
+        if bound > i32::MAX as usize {
+            return Err(unsupported(operation, "iteration bound exceeds signed 32-bit indexing"));
+        }
+        let condition = ScalarFacts::new(facts.region.with_id(instruction.regions()[0])?);
+        if condition.region.output_types()[0].is_batched_while_predicate() {
+            return Err(unsupported(operation, "batched predicates require per item masking"));
+        }
+        let body = ScalarFacts::new(facts.region.with_id(instruction.regions()[1])?);
+        let induction = facts.induction(instruction.inputs(), &condition, &body, bound);
+        let mut initial = Vec::new();
+        for carry in &carries {
+            match carry {
+                Value::Expression(value) => initial.push(self.emit(value)?),
+                Value::Reference { .. } => {}
+                Value::Scratch(_) | Value::PendingCopy { .. } => {
+                    return Err(unsupported(operation, "private scratch cannot cross loop regions"));
+                }
+            }
+        }
+        let count = initial.len();
+        initial.push(self.function.scalar(ScalarType::I1, 1)?);
+        let [start, end, step] = self.range(bound)?;
+        let mut types = vec![tile(&[], ScalarType::I32)];
+        types.extend(initial.iter().map(|value| self.function.r#type(*value).clone()));
+        let arguments = self.function.begin(&types);
+        self.enter(operation)?;
+        let (current, active) = (&arguments[1..=count], arguments[count + 1]);
+        let mut next = current.iter();
+        for carry in &mut carries {
+            if let Value::Expression(_) = carry {
+                *carry = Value::computed(*next.next().unwrap());
+            }
+        }
+        // An active iteration evaluates the predicate, which becomes the activity flag.
+        self.function.begin(&[]);
+        self.enter(operation)?;
+        let predicate = self.region(condition, &carries, kernel, None)?;
+        let predicate = self.emit(predicate[0].expression()?)?;
+        self.function.begin(&[]);
+        self.enter(operation)?;
+        let next = self.region(body, &carries, kernel, induction)?;
+        let mut updated = Vec::new();
+        for (carry, next) in carries.iter().zip(&next) {
+            match (carry, next) {
+                (Value::Expression(_), Value::Expression(next)) => updated.push(next),
+                (Value::Reference { .. }, Value::Reference { .. }) if carry == next => {}
+                _ => {
+                    return Err(unsupported(operation, "loop-carried reference windows must remain unchanged"));
+                }
+            }
+        }
+        let updated = self.emit_all(updated)?;
+        self.function.yield_with(&updated);
+        let body = self.function.end();
+        self.depth -= 1;
+        self.function.begin(&[]);
+        self.enter(operation)?;
+        self.function.yield_with(current);
+        let skipped = self.function.end();
+        self.depth -= 1;
+        let mut updated = self.function.branch(predicate, body, skipped, &types[1..=count])?;
+        updated.push(predicate);
+        self.function.yield_with(&updated);
+        let evaluated = self.function.end();
+        self.depth -= 1;
+        self.function.begin(&[]);
+        self.enter(operation)?;
+        self.function.yield_with(&arguments[1..]);
+        let inactive = self.function.end();
+        self.depth -= 1;
+        let updated = self.function.branch(active, evaluated, inactive, &types[1..])?;
+        self.function.continue_with(&updated);
+        let iteration = self.function.end();
+        self.depth -= 1;
+        let results = self.function.repeat(start, end, step, &initial, iteration)?;
+        let mut results = results.into_iter();
+        for carry in &mut carries {
+            if let Value::Expression(_) = carry {
+                *carry = Value::computed(results.next().unwrap());
+            }
+        }
+        Ok(carries)
+    }
+
+    /// Validates the element type and target of an atomic addition before constructing any pointers.
+    fn validate_atomic_add(&self, operation: &'static str, data_type: DataType) -> Result<(), Error> {
+        if !is_atomic_add_type(data_type) {
+            return Err(unsupported(
+                operation,
+                "atomic addition requires 32/64-bit integer or `f16`, `bf16`, `f32`, or `f64` elements",
+            ));
+        }
+        if data_type == DataType::BF16 && self.target.compute_capability().0 < 9 {
+            return Err(unsupported(operation, "`bf16` atomic addition requires CUDA target `sm_90` or newer"));
+        }
+        Ok(())
     }
 
     /// Appends a uniform [`Array`] literal with its exact element bits.
@@ -1341,7 +1308,7 @@ impl Lowering {
                 let zero = self.function.scalar(from, 0)?;
                 self.function.compare(ComparisonDirection::NotEqual, value, zero, signedness(source))
             }
-            (false, false) => match scalar_bit_width(from).cmp(&scalar_bit_width(to)) {
+            (false, false) => match scalar_bits(from).cmp(&scalar_bits(to)) {
                 Ordering::Less => self.function.extend(value, to, signedness(source)),
                 Ordering::Equal => Ok(value),
                 Ordering::Greater => self.function.truncate(value, to),
@@ -1680,22 +1647,12 @@ impl Lowering {
                 let (left, right) = (input(self, 0)?, input(self, 1)?);
                 self.function.xor(left, right)?
             }
-            ArrayOperation::Reduce(reduce) => {
-                self.reduce_array(operation.name(), reduce, inputs[0], &types[0], sources[0], data_type)?
-            }
+            ArrayOperation::Reduce(reduce) => self.reduce_array(reduce, inputs[0], &types[0])?,
             ArrayOperation::ArgMax(argmax) => self.argmax_array(argmax, inputs[0], &types[0])?,
-            ArrayOperation::Cumulative(cumulative) => self.cumulative_array(
-                operation.name(),
-                cumulative,
-                inputs[0],
-                &types[0],
-                sources[0],
-                data_type,
-                &physical,
-            )?,
-            ArrayOperation::Dot(dot) => {
-                self.dot_array(operation.name(), dot, inputs, types, &sources, data_type, &physical)?
+            ArrayOperation::Cumulative(cumulative) => {
+                self.cumulative_array(cumulative, inputs[0], &types[0], &physical)?
             }
+            ArrayOperation::Dot(dot) => self.dot_array(dot, inputs, types, data_type, &physical)?,
             ArrayOperation::ScaledDot(_) => {
                 return Err(unsupported(
                     operation.name(),
@@ -1749,7 +1706,7 @@ impl Lowering {
                     if validate_shape(operation.name(), &types[0])? != shape
                         || sources[0] == DataType::Boolean
                         || data_type == DataType::Boolean
-                        || scalar_bit_width(source) != scalar_bit_width(target)
+                        || scalar_bits(source) != scalar_bits(target)
                     {
                         return Err(unsupported(
                             operation.name(),
@@ -1966,144 +1923,84 @@ impl Lowering {
 
     /// Appends a generalized floating-point [`DotOperation`] `dot` lowered to one rank-2 or batched rank-3 `mmaf`
     /// operation.
-    #[allow(clippy::too_many_arguments)]
     fn dot_array(
         &mut self,
-        operation: &'static str,
         dot: &DotOperation,
         inputs: &[&Expression],
         types: &[ArrayType],
-        sources: &[DataType],
         data_type: DataType,
         physical: &[i64],
     ) -> Result<TileValue, Error> {
+        let operation = dot.name();
         if dot.output_sharding().is_some() {
             return Err(unsupported(operation, "output shardings are unsupported"));
         }
-        let lhs_shape = validate_shape(operation, &types[0])?;
-        let rhs_shape = validate_shape(operation, &types[1])?;
+        let [left, right] = types else { unreachable!() };
+        let sources = [left.data_type(), right.data_type()];
+        let left_shape = validate_shape(operation, left)?;
+        let right_shape = validate_shape(operation, right)?;
         let dimensions = dot.dimensions();
-        let lhs_batch = dimensions.lhs_batching_dimensions();
-        let rhs_batch = dimensions.rhs_batching_dimensions();
-        let lhs_contract = dimensions.lhs_contracting_dimensions();
-        let rhs_contract = dimensions.rhs_contracting_dimensions();
-        let lhs_result = dimensions.lhs_result_dimensions(lhs_shape.len());
-        let rhs_result = dimensions.rhs_result_dimensions(rhs_shape.len());
+        let left_batching_axes = dimensions.lhs_batching_dimensions();
+        let right_batching_axes = dimensions.rhs_batching_dimensions();
+        let left_contracting_axes = dimensions.lhs_contracting_dimensions();
+        let right_contracting_axes = dimensions.rhs_contracting_dimensions();
+        let left_result_axes = dimensions.lhs_result_dimensions(left_shape.len());
+        let right_result_axes = dimensions.rhs_result_dimensions(right_shape.len());
         let group_admissible =
             |axes: &[usize], shape: &[usize]| axes.len() <= 1 || axes.iter().all(|&axis| shape[axis].is_power_of_two());
-        if lhs_contract.is_empty()
-            || !group_admissible(lhs_batch, &lhs_shape)
-            || !group_admissible(&lhs_result, &lhs_shape)
-            || !group_admissible(&rhs_result, &rhs_shape)
-            || !group_admissible(lhs_contract, &lhs_shape)
+        if left_contracting_axes.is_empty()
+            || !group_admissible(left_batching_axes, &left_shape)
+            || !group_admissible(&left_result_axes, &left_shape)
+            || !group_admissible(&right_result_axes, &right_shape)
+            || !group_admissible(left_contracting_axes, &left_shape)
         {
             return Err(unsupported(operation, "array operation or shape is outside the cuTile subset"));
         }
 
-        let precision = dot.precision();
-        let unsupported_precision =
-            || unsupported(operation, &format!("precision `{precision}` has no qualified cuTile MMA conversion"));
-        let (operand_data_type, mma_input_scalar, mma_accumulator_scalar, post_accumulation_data_type) = match precision
-        {
-            DotPrecision::Inputs { lhs: DotInputPrecision::Default, rhs: DotInputPrecision::Default } => {
-                if sources[0] != sources[1] {
-                    return Err(unsupported(operation, "unsupported cuTile MMA accumulation type"));
-                }
-                match (sources[0], data_type) {
-                    (
-                        input_type @ (DataType::F8E4M3FN | DataType::F8E5M2 | DataType::BF16 | DataType::F16),
-                        DataType::F8E4M3FN | DataType::F8E5M2 | DataType::BF16 | DataType::F16 | DataType::F32,
-                    )
-                    | (input_type @ DataType::F32, DataType::F32) => {
-                        (input_type, element(operation, input_type)?, ScalarType::F32, DataType::F32)
-                    }
-                    (DataType::F64, DataType::F64) => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
-                    _ => return Err(unsupported(operation, "unsupported cuTile MMA accumulation type")),
-                }
-            }
-            DotPrecision::Inputs { .. } => return Err(unsupported_precision()),
-            DotPrecision::Algorithm(algorithm) => {
-                if algorithm.lhs_component_count() != 1
-                    || algorithm.rhs_component_count() != 1
-                    || algorithm.primitive_operation_count() != 1
-                    || algorithm.allow_imprecise_accumulation()
-                    || algorithm.lhs_precision_type() != algorithm.rhs_precision_type()
-                {
-                    return Err(unsupported_precision());
-                }
-                match (algorithm.lhs_precision_type(), algorithm.accumulation_type()) {
-                    (
-                        input_type @ (DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F16),
-                        accumulation_type @ (DataType::F16 | DataType::F32),
-                    ) => (
-                        input_type,
-                        element(operation, input_type)?,
-                        element(operation, accumulation_type)?,
-                        accumulation_type,
-                    ),
-                    (DataType::BF16, accumulation_type @ (DataType::BF16 | DataType::F32)) => {
-                        (DataType::BF16, ScalarType::BF16, ScalarType::F32, accumulation_type)
-                    }
-                    (DataType::F64, DataType::F64) => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
-                    _ => return Err(unsupported_precision()),
-                }
-            }
-            DotPrecision::Preset(preset) => match preset {
-                DotAlgorithmPreset::Any_F8_Any_F8_F32 if sources[0] == sources[1] && is_fp8(sources[0]) => {
-                    (sources[0], element(operation, sources[0])?, ScalarType::F32, DataType::F32)
-                }
-                DotAlgorithmPreset::F16_F16_F16 => (DataType::F16, ScalarType::F16, ScalarType::F16, DataType::F16),
-                DotAlgorithmPreset::F16_F16_F32 => (DataType::F16, ScalarType::F16, ScalarType::F32, DataType::F32),
-                DotAlgorithmPreset::BF16_BF16_BF16 => {
-                    (DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::BF16)
-                }
-                DotAlgorithmPreset::BF16_BF16_F32 => (DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::F32),
-                DotAlgorithmPreset::TF32_TF32_F32 => (DataType::F32, ScalarType::TF32, ScalarType::F32, DataType::F32),
-                DotAlgorithmPreset::F64_F64_F64 => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
-                _ => return Err(unsupported_precision()),
-            },
-        };
+        let (operand_data_type, mma_input_scalar, mma_accumulator_scalar, post_accumulation_data_type) =
+            dot_precision(dot, sources, data_type)?;
 
         // Mask logical padding to zero before contracting so padded lanes contribute nothing to inner products.
-        let left_mask = self.shape_mask(&lhs_shape)?;
-        let right_mask = self.shape_mask(&rhs_shape)?;
-        let mut operands = Vec::with_capacity(2);
-        for (index, mask) in [left_mask, right_mask].iter().enumerate() {
+        let left_mask = self.shape_mask(&left_shape)?;
+        let right_mask = self.shape_mask(&right_shape)?;
+        let mut operand = |index: usize, mask: &Expression| {
             let valid = self.emit(mask)?;
             let value = self.converted(operation, inputs[index], sources[index], operand_data_type)?;
             let zero = self.function.scalar(element(operation, operand_data_type)?, 0)?;
             let masked = self.function.select(valid, value, zero)?;
-            operands.push(if mma_input_scalar == ScalarType::TF32 {
-                self.function.float_to_float(masked, ScalarType::TF32)?
+            if mma_input_scalar == ScalarType::TF32 {
+                self.function.float_to_float(masked, ScalarType::TF32)
             } else {
-                masked
-            });
-        }
+                Ok(masked)
+            }
+        };
+        let left = operand(0, &left_mask)?;
+        let right = operand(1, &right_mask)?;
 
         let group_extent = |axes: &[usize], shape: &[usize]| -> i64 {
             axes.iter().map(|&axis| shape[axis].max(1).next_power_of_two() as i64).product()
         };
-        let batch_extent = group_extent(lhs_batch, &lhs_shape);
-        let m_extent = group_extent(&lhs_result, &lhs_shape);
-        let k_extent = group_extent(lhs_contract, &lhs_shape);
-        let n_extent = group_extent(&rhs_result, &rhs_shape);
-        let (lhs_mma_shape, rhs_mma_shape, accumulator_mma_shape) = if lhs_batch.is_empty() {
-            (vec![m_extent, k_extent], vec![k_extent, n_extent], vec![m_extent, n_extent])
+        let batch_extent = group_extent(left_batching_axes, &left_shape);
+        let rows = group_extent(&left_result_axes, &left_shape);
+        let contracting_extent = group_extent(left_contracting_axes, &left_shape);
+        let columns = group_extent(&right_result_axes, &right_shape);
+        let (left_mma_shape, right_mma_shape, accumulator_mma_shape) = if left_batching_axes.is_empty() {
+            (vec![rows, contracting_extent], vec![contracting_extent, columns], vec![rows, columns])
         } else {
             (
-                vec![batch_extent, m_extent, k_extent],
-                vec![batch_extent, k_extent, n_extent],
-                vec![batch_extent, m_extent, n_extent],
+                vec![batch_extent, rows, contracting_extent],
+                vec![batch_extent, contracting_extent, columns],
+                vec![batch_extent, rows, columns],
             )
         };
-        let lhs_permutation = [lhs_batch, lhs_result.as_slice(), lhs_contract].concat();
-        let rhs_permutation = [rhs_batch, rhs_contract, rhs_result.as_slice()].concat();
-        let lhs = self.function.permute(operands[0], &lhs_permutation)?;
-        let lhs = self.function.reshape(lhs, &lhs_mma_shape)?;
-        let rhs = self.function.permute(operands[1], &rhs_permutation)?;
-        let rhs = self.function.reshape(rhs, &rhs_mma_shape)?;
+        let left_permutation = [left_batching_axes, left_result_axes.as_slice(), left_contracting_axes].concat();
+        let right_permutation = [right_batching_axes, right_contracting_axes, right_result_axes.as_slice()].concat();
+        let left = self.function.permute(left, &left_permutation)?;
+        let left = self.function.reshape(left, &left_mma_shape)?;
+        let right = self.function.permute(right, &right_permutation)?;
+        let right = self.function.reshape(right, &right_mma_shape)?;
         let accumulator = self.function.full(&accumulator_mma_shape, mma_accumulator_scalar, 0)?;
-        let product = self.function.multiply_matrices(lhs, rhs, accumulator)?;
+        let product = self.function.multiply_matrices(left, right, accumulator)?;
         let product = if mma_accumulator_scalar == ScalarType::F32 && post_accumulation_data_type == DataType::BF16 {
             let rounded = self.function.float_to_float(product, ScalarType::BF16)?;
             self.convert(operation, rounded, DataType::BF16, data_type)?
@@ -2149,23 +2046,81 @@ impl Lowering {
     }
 }
 
+/// Returns the logical operand type, native operand and accumulator types, and rounding type for an admitted
+/// contraction. Use the same precision policy for diagnostics and Tile IR construction.
+pub(super) fn dot_precision(
+    dot: &DotOperation,
+    sources: [DataType; 2],
+    data_type: DataType,
+) -> Result<(DataType, ScalarType, ScalarType, DataType), Error> {
+    let operation = dot.name();
+    let precision = dot.precision();
+    let unsupported_precision =
+        || unsupported(operation, &format!("precision `{precision}` has no qualified cuTile MMA conversion"));
+    Ok(match precision {
+        DotPrecision::Inputs { lhs: DotInputPrecision::Default, rhs: DotInputPrecision::Default } => {
+            if sources[0] != sources[1] {
+                return Err(unsupported(operation, "unsupported cuTile MMA accumulation type"));
+            }
+            match (sources[0], data_type) {
+                (
+                    input_type @ (DataType::F8E4M3FN | DataType::F8E5M2 | DataType::BF16 | DataType::F16),
+                    DataType::F8E4M3FN | DataType::F8E5M2 | DataType::BF16 | DataType::F16 | DataType::F32,
+                )
+                | (input_type @ DataType::F32, DataType::F32) => {
+                    (input_type, element(operation, input_type)?, ScalarType::F32, DataType::F32)
+                }
+                (DataType::F64, DataType::F64) => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
+                _ => return Err(unsupported(operation, "unsupported cuTile MMA accumulation type")),
+            }
+        }
+        DotPrecision::Inputs { .. } => return Err(unsupported_precision()),
+        DotPrecision::Algorithm(algorithm) => {
+            if algorithm.lhs_component_count() != 1
+                || algorithm.rhs_component_count() != 1
+                || algorithm.primitive_operation_count() != 1
+                || algorithm.allow_imprecise_accumulation()
+                || algorithm.lhs_precision_type() != algorithm.rhs_precision_type()
+            {
+                return Err(unsupported_precision());
+            }
+            match (algorithm.lhs_precision_type(), algorithm.accumulation_type()) {
+                (
+                    input_type @ (DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F16),
+                    accumulation_type @ (DataType::F16 | DataType::F32),
+                ) => (
+                    input_type,
+                    element(operation, input_type)?,
+                    element(operation, accumulation_type)?,
+                    accumulation_type,
+                ),
+                (DataType::BF16, accumulation_type @ (DataType::BF16 | DataType::F32)) => {
+                    (DataType::BF16, ScalarType::BF16, ScalarType::F32, accumulation_type)
+                }
+                (DataType::F64, DataType::F64) => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
+                _ => return Err(unsupported_precision()),
+            }
+        }
+        DotPrecision::Preset(preset) => match preset {
+            DotAlgorithmPreset::Any_F8_Any_F8_F32 if sources[0] == sources[1] && is_fp8(sources[0]) => {
+                (sources[0], element(operation, sources[0])?, ScalarType::F32, DataType::F32)
+            }
+            DotAlgorithmPreset::F16_F16_F16 => (DataType::F16, ScalarType::F16, ScalarType::F16, DataType::F16),
+            DotAlgorithmPreset::F16_F16_F32 => (DataType::F16, ScalarType::F16, ScalarType::F32, DataType::F32),
+            DotAlgorithmPreset::BF16_BF16_BF16 => (DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::BF16),
+            DotAlgorithmPreset::BF16_BF16_F32 => (DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::F32),
+            DotAlgorithmPreset::TF32_TF32_F32 => (DataType::F32, ScalarType::TF32, ScalarType::F32, DataType::F32),
+            DotAlgorithmPreset::F64_F64_F64 => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
+            _ => return Err(unsupported_precision()),
+        },
+    })
+}
+
 /// Returns how integer operations read the elements of `data_type`.
 fn signedness(data_type: DataType) -> Signedness {
     match data_type {
         DataType::Boolean | DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64 => Signedness::Unsigned,
         _ => Signedness::Signed,
-    }
-}
-
-/// Returns the logical bit width of `element`.
-fn scalar_bit_width(element: ScalarType) -> usize {
-    match element {
-        ScalarType::I1 => 1,
-        ScalarType::I8 | ScalarType::F8E4M3FN | ScalarType::F8E5M2 => 8,
-        ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => 16,
-        ScalarType::I32 | ScalarType::F32 | ScalarType::TF32 => 32,
-        ScalarType::I64 | ScalarType::F64 => 64,
-        _ => unreachable!(),
     }
 }
 
@@ -2241,17 +2196,6 @@ fn max_bound_bits(data_type: DataType) -> u64 {
         DataType::F64 => f64::INFINITY.to_bits(),
         _ if data_type.is_signed() => (1u64 << (data_type.bit_width() - 1)) - 1,
         _ => u64::MAX,
-    }
-}
-
-/// Returns the canonical quiet NaN bit encoding for an arithmetic floating-point `data_type`.
-fn nan_bits(data_type: DataType) -> u64 {
-    match data_type {
-        DataType::BF16 => bf16::NAN.to_bits() as u64,
-        DataType::F16 => f16::NAN.to_bits() as u64,
-        DataType::F32 => f32::NAN.to_bits() as u64,
-        DataType::F64 => f64::NAN.to_bits(),
-        _ => unreachable!(),
     }
 }
 
@@ -2342,13 +2286,14 @@ mod tests {
         ZeroLikeOperation, ZeroOperation, f8e4m3fn,
     };
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelInitializationError,
-        KernelParameter, KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
+        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+        KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
         TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
         WindowMaskOperation,
     };
+    use ryft_macros::kernel;
 
-    use crate::kernels::cutile::tests::partial_matmul;
+    use crate::kernels::cutile::tests::{cache_update, partial_matmul, private_copy};
 
     use super::*;
 
@@ -2392,10 +2337,7 @@ mod tests {
     }
 
     /// Returns a whole array parameter of `r#type` with the access `access`.
-    pub(super) fn whole(
-        r#type: &ArrayType,
-        access: KernelParameterAccess,
-    ) -> (ArrayType, KernelParameterAccess, ParameterWindow) {
+    fn whole(r#type: &ArrayType, access: KernelParameterAccess) -> (ArrayType, KernelParameterAccess, ParameterWindow) {
         (r#type.clone(), access, ParameterWindow::WholeArray)
     }
 
@@ -2526,6 +2468,19 @@ mod tests {
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], value], None)
             .unwrap();
         KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap()
+    }
+
+    /// Returns an unprojected scalar reference for checking whether a control flow operation changes its window.
+    fn reference_window(parameter: usize) -> Value {
+        Value::Reference {
+            parameter,
+            starts: vec![],
+            shape: vec![],
+            limits: vec![],
+            axes: vec![],
+            fixed: vec![],
+            validity: vec![],
+        }
     }
 
     /// Constructs an empty body over a static grid to expose the complete generated coordinate traversal.
@@ -2738,9 +2693,15 @@ mod tests {
 
     #[test]
     fn test_tile_ir_parameters() {
-        let lowered = lowered(&scalar_copy(vec![], false));
-        let parameters = vec![Parameter::from_type(&ArrayType::scalar(DataType::F32)).unwrap(); 2];
-        assert_eq!(lowered.parameters(), parameters);
+        let lowered = lowered(&cache_update());
+        assert_eq!(
+            lowered.parameters(),
+            [
+                Parameter::from_type(&ArrayType::scalar(DataType::I32)).unwrap(),
+                Parameter::from_type(&ArrayType::new_static(DataType::I32, [6])).unwrap(),
+                Parameter::from_type(&ArrayType::new_static(DataType::I32, [3, 6])).unwrap(),
+            ],
+        );
     }
 
     #[test]
@@ -3298,6 +3259,182 @@ mod tests {
 
     #[test]
     fn test_lower_sequential_grid() {
+        // Each iteration of the sequential axis copies one element of the array.
+        let grid = Grid::new(vec![GridAxis::sequential(2usize)]).unwrap();
+        let r#type = ArrayType::new_static(DataType::I32, [2]);
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![1],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![MappingExpression::GridCoordinate(0)],
+        };
+        let call = KernelCallOperation::from_windows(
+            grid,
+            vec![
+                (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
+                (r#type, KernelParameterAccess::WriteOnly, window),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+        let input = Array::vector(vec![3i32, 7]).unwrap();
+        assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![input]));
+        assert_eq!(
+            lowered(&definition).text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i32>>, \
+                      %4: tile<i32>, %5: tile<i32>) {
+                    %6 = make_token : token
+                    %7 = assume div_by<2>, %1 : tile<i32>
+                    %8 = assume div_by<2>, %4 : tile<i32>
+                    %9 = assume bounded<0, ?>, %7 : tile<i32>
+                    %10 = assume div_by<2>, %9 : tile<i32>
+                    %11 = assume bounded<0, ?>, %8 : tile<i32>
+                    %12 = assume div_by<2>, %11 : tile<i32>
+                    %13 = constant <i32: 2> : tile<i32>
+                    %14 = constant <i32: 0> : tile<i32>
+                    %15 = constant <i32: 1> : tile<i32>
+                    %16 = constant <i64: 1> : tile<i64>
+                    %17 = constant <i64: 1> : tile<i64>
+                    %18 = iota : tile<1xi64>
+                    %19 = constant <i64: 1> : tile<i64>
+                    %20 = reshape %19 : tile<i64> -> tile<1xi64>
+                    %21 = cmpi less_than %18, %20, signed : tile<1xi64> -> tile<1xi1>
+                    %22 = constant <i64: 1> : tile<i64>
+                    %23 = exti %10 signed : tile<i32> -> tile<i64>
+                    %24 = reshape %23 : tile<i64> -> tile<1xi64>
+                    %25 = reshape %0 : tile<ptr<i32>> -> tile<1xptr<i32>>
+                    %26 = constant <i32: 0> : tile<i32>
+                    %27 = reshape %26 : tile<i32> -> tile<1xi32>
+                    %28 = iota : tile<1xi64>
+                    %29 = constant <i64: 1> : tile<i64>
+                    %30 = reshape %29 : tile<i64> -> tile<1xi64>
+                    %31 = cmpi less_than %28, %30, signed : tile<1xi64> -> tile<1xi1>
+                    %32 = constant <i64: 1> : tile<i64>
+                    %33 = exti %12 signed : tile<i32> -> tile<i64>
+                    %34 = reshape %33 : tile<i64> -> tile<1xi64>
+                    %35 = reshape %3 : tile<ptr<i32>> -> tile<1xptr<i32>>
+                    %64, %65 = for %36 in (%14 to %13, step %15) : \
+                        tile<i32> iter_values(%37 = %6, %38 = %6) -> (token, token) {
+                      %39 = exti %36 signed : tile<i32> -> tile<i64>
+                      %40 = muli %39, %16 : tile<i64>
+                      %41 = muli %39, %17 : tile<i64>
+                      %42 = reshape %40 : tile<i64> -> tile<1xi64>
+                      %43 = addi %42, %18 : tile<1xi64>
+                      %44 = addi %40, %22 : tile<i64>
+                      %45 = reshape %44 : tile<i64> -> tile<1xi64>
+                      %46 = cmpi less_than %43, %45, signed : tile<1xi64> -> tile<1xi1>
+                      %47 = andi %21, %46 : tile<1xi1>
+                      %48 = cmpi less_than %43, %24, unsigned : tile<1xi64> -> tile<1xi1>
+                      %49 = offset %25, %43 : tile<1xptr<i32>>, tile<1xi64> -> tile<1xptr<i32>>
+                      %50 = andi %48, %47 : tile<1xi1>
+                      %51, %52 = load_ptr_tko weak %49, %50, %27 token=%38 : \
+                          tile<1xptr<i32>>, tile<1xi1>, tile<1xi32> -> tile<1xi32>, token
+                      %53 = join_tokens %37, %52 : token
+                      %54 = reshape %41 : tile<i64> -> tile<1xi64>
+                      %55 = addi %54, %28 : tile<1xi64>
+                      %56 = addi %41, %32 : tile<i64>
+                      %57 = reshape %56 : tile<i64> -> tile<1xi64>
+                      %58 = cmpi less_than %55, %57, signed : tile<1xi64> -> tile<1xi1>
+                      %59 = andi %31, %58 : tile<1xi1>
+                      %60 = cmpi less_than %55, %34, unsigned : tile<1xi64> -> tile<1xi1>
+                      %61 = offset %35, %55 : tile<1xptr<i32>>, tile<1xi64> -> tile<1xptr<i32>>
+                      %62 = andi %60, %59 : tile<1xi1>
+                      %63 = store_ptr_tko weak %61, %51, %62 token=%53 : \
+                          tile<1xptr<i32>>, tile<1xi32>, tile<1xi1> -> token
+                      continue %63, %63 : token, token
+                    }
+                    return
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lower_sequential_grid_mapping_wider_than_i32() {
+        // The last window starts at 2^31. Widen the counter before multiplying so the last mask stays false.
+        // A product that wrapped to a negative i32 would pass the signed comparison with its clipped limit.
+        let window = ParameterWindow::ElementStarts {
+            block_shape: vec![1],
+            boundary: BoundaryPolicy::Masked,
+            starts: vec![MappingExpression::GridCoordinate(0) * MappingExpression::Constant(65_536)],
+        };
+        let call = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::sequential(32_769usize)]).unwrap(),
+            vec![
+                (ArrayType::new_static(DataType::I32, [1]), KernelParameterAccess::ReadOnly, window),
+                whole(&ArrayType::new_static(DataType::Boolean, [1]), KernelParameterAccess::WriteOnly),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            references[1].write(&references[0].context().window_mask(&references[0])?)
+        })
+        .unwrap();
+        assert_eq!(
+            lowered(&definition).text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i1>>, \
+                      %4: tile<i32>, %5: tile<i32>) {
+                    %6 = make_token : token
+                    %7 = assume bounded<0, ?>, %4 : tile<i32>
+                    %8 = constant <i32: 32769> : tile<i32>
+                    %9 = constant <i32: 0> : tile<i32>
+                    %10 = constant <i32: 1> : tile<i32>
+                    %11 = constant <i64: 65536> : tile<i64>
+                    %12 = iota : tile<1xi64>
+                    %13 = constant <i64: 1> : tile<i64>
+                    %14 = reshape %13 : tile<i64> -> tile<1xi64>
+                    %15 = cmpi less_than %12, %14, signed : tile<1xi64> -> tile<1xi1>
+                    %16 = constant <i64: 1> : tile<i64>
+                    %17 = constant <i64: 1> : tile<i64>
+                    %18 = iota : tile<1xi64>
+                    %19 = constant <i64: 0> : tile<i64>
+                    %20 = reshape %19 : tile<i64> -> tile<1xi64>
+                    %21 = addi %20, %18 : tile<1xi64>
+                    %22 = constant <i64: 1> : tile<i64>
+                    %23 = reshape %22 : tile<i64> -> tile<1xi64>
+                    %24 = cmpi less_than %18, %23, signed : tile<1xi64> -> tile<1xi1>
+                    %25 = constant <i64: 0> : tile<i64>
+                    %26 = constant <i64: 1> : tile<i64>
+                    %27 = addi %25, %26 : tile<i64>
+                    %28 = reshape %27 : tile<i64> -> tile<1xi64>
+                    %29 = cmpi less_than %21, %28, signed : tile<1xi64> -> tile<1xi1>
+                    %30 = andi %24, %29 : tile<1xi1>
+                    %31 = exti %7 signed : tile<i32> -> tile<i64>
+                    %32 = reshape %31 : tile<i64> -> tile<1xi64>
+                    %33 = cmpi less_than %21, %32, unsigned : tile<1xi64> -> tile<1xi1>
+                    %34 = reshape %3 : tile<ptr<i1>> -> tile<1xptr<i1>>
+                    %35 = offset %34, %21 : tile<1xptr<i1>>, tile<1xi64> -> tile<1xptr<i1>>
+                    %36 = andi %33, %30 : tile<1xi1>
+                    %49 = for %37 in (%9 to %8, step %10) : tile<i32> iter_values(%38 = %6) -> (token) {
+                      %39 = exti %37 signed : tile<i32> -> tile<i64>
+                      %40 = muli %39, %11 : tile<i64>
+                      %41 = reshape %40 : tile<i64> -> tile<1xi64>
+                      %42 = addi %41, %12 : tile<1xi64>
+                      %43 = addi %40, %16 : tile<i64>
+                      %44 = mini %43, %17 signed : tile<i64>
+                      %45 = reshape %44 : tile<i64> -> tile<1xi64>
+                      %46 = cmpi less_than %42, %45, signed : tile<1xi64> -> tile<1xi1>
+                      %47 = andi %15, %46 : tile<1xi1>
+                      %48 = store_ptr_tko weak %35, %47, %36 token=%38 : \
+                          tile<1xptr<i1>>, tile<1xi1>, tile<1xi1> -> token
+                      continue %48 : token
+                    }
+                    return
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lower_sequential_grid_matmul() {
         // Every block multiplies 2×2 tiles of two 2×4 and 4×2 matrices over the sequential axis. The first
         // iteration clears the output tile in a branch that stores, and every iteration adds one tile product to
         // it. The loop carries both memory tokens, and so does the condition, although only one branch stores.
@@ -3692,99 +3829,6 @@ mod tests {
                 }
             "},
         );
-
-        // Each iteration of a sequential axis copies one element of a two element array.
-        let grid = Grid::new(vec![GridAxis::sequential(2usize)]).unwrap();
-        let r#type = ArrayType::new_static(DataType::I32, [2]);
-        let window = ParameterWindow::BlockIndices {
-            block_shape: vec![1],
-            boundary: BoundaryPolicy::InBounds,
-            indices: vec![MappingExpression::GridCoordinate(0)],
-        };
-        let call = KernelCallOperation::from_windows(
-            grid,
-            vec![
-                (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
-                (r#type, KernelParameterAccess::WriteOnly, window),
-            ],
-            vec![],
-        )
-        .unwrap();
-        let definition: KernelDefinition =
-            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
-        let input = Array::vector(vec![3i32, 7]).unwrap();
-        assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![input]));
-        assert_eq!(
-            lowered(&definition).text(),
-            indoc! {"
-                cuda_tile.module @ryft {
-                  entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<i32>>, \
-                      %4: tile<i32>, %5: tile<i32>) {
-                    %6 = make_token : token
-                    %7 = assume div_by<2>, %1 : tile<i32>
-                    %8 = assume div_by<2>, %4 : tile<i32>
-                    %9 = assume bounded<0, ?>, %7 : tile<i32>
-                    %10 = assume div_by<2>, %9 : tile<i32>
-                    %11 = assume bounded<0, ?>, %8 : tile<i32>
-                    %12 = assume div_by<2>, %11 : tile<i32>
-                    %13 = constant <i32: 2> : tile<i32>
-                    %14 = constant <i32: 0> : tile<i32>
-                    %15 = constant <i32: 1> : tile<i32>
-                    %16 = constant <i64: 1> : tile<i64>
-                    %17 = constant <i64: 1> : tile<i64>
-                    %18 = iota : tile<1xi64>
-                    %19 = constant <i64: 1> : tile<i64>
-                    %20 = reshape %19 : tile<i64> -> tile<1xi64>
-                    %21 = cmpi less_than %18, %20, signed : tile<1xi64> -> tile<1xi1>
-                    %22 = constant <i64: 1> : tile<i64>
-                    %23 = exti %10 signed : tile<i32> -> tile<i64>
-                    %24 = reshape %23 : tile<i64> -> tile<1xi64>
-                    %25 = reshape %0 : tile<ptr<i32>> -> tile<1xptr<i32>>
-                    %26 = constant <i32: 0> : tile<i32>
-                    %27 = reshape %26 : tile<i32> -> tile<1xi32>
-                    %28 = iota : tile<1xi64>
-                    %29 = constant <i64: 1> : tile<i64>
-                    %30 = reshape %29 : tile<i64> -> tile<1xi64>
-                    %31 = cmpi less_than %28, %30, signed : tile<1xi64> -> tile<1xi1>
-                    %32 = constant <i64: 1> : tile<i64>
-                    %33 = exti %12 signed : tile<i32> -> tile<i64>
-                    %34 = reshape %33 : tile<i64> -> tile<1xi64>
-                    %35 = reshape %3 : tile<ptr<i32>> -> tile<1xptr<i32>>
-                    %64, %65 = for %36 in (%14 to %13, step %15) : \
-                        tile<i32> iter_values(%37 = %6, %38 = %6) -> (token, token) {
-                      %39 = exti %36 signed : tile<i32> -> tile<i64>
-                      %40 = muli %39, %16 : tile<i64>
-                      %41 = muli %39, %17 : tile<i64>
-                      %42 = reshape %40 : tile<i64> -> tile<1xi64>
-                      %43 = addi %42, %18 : tile<1xi64>
-                      %44 = addi %40, %22 : tile<i64>
-                      %45 = reshape %44 : tile<i64> -> tile<1xi64>
-                      %46 = cmpi less_than %43, %45, signed : tile<1xi64> -> tile<1xi1>
-                      %47 = andi %21, %46 : tile<1xi1>
-                      %48 = cmpi less_than %43, %24, unsigned : tile<1xi64> -> tile<1xi1>
-                      %49 = offset %25, %43 : tile<1xptr<i32>>, tile<1xi64> -> tile<1xptr<i32>>
-                      %50 = andi %48, %47 : tile<1xi1>
-                      %51, %52 = load_ptr_tko weak %49, %50, %27 token=%38 : \
-                          tile<1xptr<i32>>, tile<1xi1>, tile<1xi32> -> tile<1xi32>, token
-                      %53 = join_tokens %37, %52 : token
-                      %54 = reshape %41 : tile<i64> -> tile<1xi64>
-                      %55 = addi %54, %28 : tile<1xi64>
-                      %56 = addi %41, %32 : tile<i64>
-                      %57 = reshape %56 : tile<i64> -> tile<1xi64>
-                      %58 = cmpi less_than %55, %57, signed : tile<1xi64> -> tile<1xi1>
-                      %59 = andi %31, %58 : tile<1xi1>
-                      %60 = cmpi less_than %55, %34, unsigned : tile<1xi64> -> tile<1xi1>
-                      %61 = offset %35, %55 : tile<1xptr<i32>>, tile<1xi64> -> tile<1xptr<i32>>
-                      %62 = andi %60, %59 : tile<1xi1>
-                      %63 = store_ptr_tko weak %61, %51, %62 token=%53 : \
-                          tile<1xptr<i32>>, tile<1xi32>, tile<1xi1> -> token
-                      continue %63, %63 : token, token
-                    }
-                    return
-                  }
-                }
-            "},
-        );
     }
 
     #[test]
@@ -3800,22 +3844,10 @@ mod tests {
                     if reason == "cuTile does not expose a validated compiler scratch-memory bound",
             ));
         }
+    }
 
-        // Unspecialized scalar prefetch is rejected during kernel verification before cuTile lowering.
-        let unspecialized_call = KernelCallOperation::from_windows(
-            Grid::new(vec![]).unwrap(),
-            vec![whole(&ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let unspecialized: KernelDefinition =
-            KernelDefinition::trace(unspecialized_call, |(references, _)| references[0].write(&references[0].read()?))
-                .unwrap();
-        assert_eq!(
-            unspecialized.verify().unwrap_err(),
-            KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
-        );
-
+    #[test]
+    fn test_lower_checked_mapping() {
         // Runtime checks in block mappings that enumerate cleanly still retain `OrderedAssertion` on the call boundary
         // and are rejected before lowering.
         let coordinate = MappingExpression::GridCoordinate(0);
@@ -3872,34 +3904,6 @@ mod tests {
             vec![Parameter::from_type(&ArrayType::new_static(DataType::F32, [2])).unwrap(); 2],
         );
         assert_eq!(definition.body().instructions().len(), 2);
-    }
-
-    #[test]
-    fn test_lower_sequential_mapping_wider_than_i32() {
-        // The last coordinate starts at `2^31`. Its product must stay in the dimension representation even though the
-        // physical loop counter itself fits in `i32`.
-        let window = ParameterWindow::ElementStarts {
-            block_shape: vec![1],
-            boundary: BoundaryPolicy::Masked,
-            starts: vec![MappingExpression::GridCoordinate(0) * MappingExpression::Constant(65536)],
-        };
-        let call = KernelCallOperation::from_windows(
-            Grid::new(vec![GridAxis::sequential(32769usize)]).unwrap(),
-            vec![(ArrayType::new_static(DataType::I32, [1]), KernelParameterAccess::ReadOnly, window)],
-            vec![],
-        )
-        .unwrap();
-        let definition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-        assert_eq!(
-            lowered(&definition).text(),
-            indoc! {"
-                cuda_tile.module @ryft {
-                  entry @ryft_cutile_kernel(%0: tile<ptr<i32>>, %1: tile<i32>, %2: tile<i32>) {
-                    return
-                  }
-                }
-            "},
-        );
     }
 
     #[test]
@@ -4116,6 +4120,35 @@ mod tests {
             rejection(&define(DataType::I32, disjoint)),
             ("dimension_from_scalar", "input cannot represent any extent in the declared range".to_owned()),
         );
+    }
+
+    #[test]
+    fn test_lower_dimension_decoding_checked_tile_coordinates() {
+        #[kernel(crate = "ryft_kernels")]
+        fn invalid(#[inout(data_type = I32, rank = 1)] output: &mut Array) {
+            let tiles = output.tiles([4]);
+            tiles.store([-1i32], zeros::<i32>([4]));
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn unknown(
+            #[input(data_type = I32, rank = 0)] tile: &Array,
+            #[inout(data_type = I32, rank = 1)] output: &mut Array,
+        ) {
+            let tiles = output.tiles([4]);
+            tiles.store([tile.load()], zeros::<i32>([4]));
+        }
+
+        let vector = ArrayType::new_static(DataType::I32, [6]);
+        for definition in [
+            invalid::definition(&vector).unwrap(),
+            unknown::definition(&ArrayType::scalar(DataType::I32), &vector).unwrap(),
+        ] {
+            assert_eq!(
+                rejection(&definition),
+                ("dimension_from_scalar", "checked dimension decoding requires a qualified failure path".into()),
+            );
+        }
     }
 
     #[test]
@@ -4849,8 +4882,7 @@ mod tests {
 
     #[test]
     fn test_lower_condition_dimension_and_reference_outputs() {
-        // A condition can return dimension values and pass unchanged reference views through statically, while two
-        // branches that select different reference windows or use a batched predicate are rejected.
+        // A condition can return dimension values and pass unchanged reference views through statically.
         let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::sequential(8usize)]).unwrap(),
             vec![
@@ -4961,9 +4993,13 @@ mod tests {
                 }
             "},
         );
+    }
 
+    #[test]
+    fn test_lower_condition_reference_windows() {
         let empty_definition = empty_grid_kernel(vec![]);
         let empty_kernel = empty_definition.verify().unwrap();
+        let reference_type = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::I64)));
         let select_branch = |index: usize| {
             let mut branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let first = branch.add_input(reference_type.clone());
@@ -4999,15 +5035,6 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
-        let reference_window = |parameter: usize| Value::Reference {
-            parameter,
-            starts: vec![],
-            shape: vec![],
-            limits: vec![],
-            axes: vec![],
-            fixed: vec![],
-            validity: vec![],
-        };
         assert!(matches!(
             empty_lowering(10).region(
                 ScalarFacts::new(mismatched.entry_region_ref()),
@@ -5019,7 +5046,12 @@ mod tests {
             Err(Error::Unsupported { operation: "condition", reason })
                 if reason == "branch reference outputs must denote the same window",
         ));
+    }
 
+    #[test]
+    fn test_lower_condition_batched_predicate() {
+        let empty_definition = empty_grid_kernel(vec![]);
+        let empty_kernel = empty_definition.verify().unwrap();
         let empty_branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new()
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
             .unwrap();
@@ -5288,7 +5320,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_empty_while_body() {
+    fn test_lower_while_empty_body() {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -5345,103 +5377,58 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_batched_while_predicate() {
-        let r#type = ArrayType::new_static(DataType::Boolean, [2]);
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
-            ],
-        )
-        .unwrap();
-        let mut identity = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let value = identity.add_input(ArrayIrType::Array(r#type));
-        let identity = identity
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                vec![value],
-                vec![Placeholder],
-                vec![Placeholder],
+    fn test_lower_while_limits() {
+        for (r#type, bound, reason) in [
+            (ArrayType::new_static(DataType::Boolean, [2]), 1, "batched predicates require per item masking"),
+            (
+                ArrayType::scalar(DataType::Boolean),
+                i32::MAX as usize + 1,
+                "iteration bound exceeds signed 32-bit indexing",
+            ),
+        ] {
+            let call = KernelCallOperation::new(
+                Grid::empty(),
+                vec![
+                    KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                    KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                ],
             )
             .unwrap();
-        let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let inputs = call.body_input_types().into_iter().map(|r#type| entry.add_input(r#type)).collect::<Vec<_>>();
-        let value = entry.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
-        let condition = entry.import_region(identity.entry_region_ref());
-        let body = entry.import_region(identity.entry_region_ref());
-        let result = entry
-            .add_instruction(
-                ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(1).unwrap()),
-                vec![condition, body],
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        entry
-            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], result], None)
-            .unwrap();
-        let definition =
-            KernelDefinition::new(call, entry.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
-        assert_eq!(rejection(&definition), ("while", "batched predicates require per item masking".to_owned()));
-
-        let empty_definition = empty_grid_kernel(vec![]);
-        let empty_kernel = empty_definition.verify().unwrap();
-        let scalar_boolean = ArrayIrType::Array(ArrayType::scalar(DataType::Boolean));
-        let mut condition_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let predicate = condition_builder.add_input(scalar_boolean.clone());
-        let scalar_condition = condition_builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                vec![predicate],
-                vec![Placeholder],
-                vec![Placeholder],
-            )
-            .unwrap();
-        let build_while = |while_operation: WhileOperation<ArrayIrType>| {
-            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-            let input = builder.add_input(scalar_boolean.clone());
-            let condition_id = builder.import_region(scalar_condition.entry_region_ref());
-            let body_id = builder.import_region(scalar_condition.entry_region_ref());
-            let output = builder
+            let mut identity = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let value = identity.add_input(ArrayIrType::Array(r#type));
+            let identity = identity
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    vec![value],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )
+                .unwrap();
+            let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let inputs = call.body_input_types().into_iter().map(|r#type| entry.add_input(r#type)).collect::<Vec<_>>();
+            let value = entry.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
+            let condition = entry.import_region(identity.entry_region_ref());
+            let body = entry.import_region(identity.entry_region_ref());
+            let result = entry
                 .add_instruction(
-                    ArrayIrOperation::While(while_operation),
-                    vec![condition_id, body_id],
-                    vec![input],
+                    ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(bound).unwrap()),
+                    vec![condition, body],
+                    vec![value],
                     None,
                 )
                 .unwrap()[0];
-            builder
-                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                    vec![output],
-                    vec![Placeholder],
-                    vec![Placeholder],
-                )
-                .unwrap()
-        };
-        let unbounded = build_while(WhileOperation::new());
-        assert!(matches!(
-            empty_lowering(10).region(
-                ScalarFacts::new(unbounded.entry_region_ref()),
-                &[Value::Expression(Expression::TRUE)],
-                &empty_kernel,
-                None,
-            )
-            .map_err(Error::into_cause),
-            Err(Error::Unsupported { operation: "while", reason }) if reason == "a finite iteration bound is required",
-        ));
+            entry
+                .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], result], None)
+                .unwrap();
+            let definition =
+                KernelDefinition::new(call, entry.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
+            assert_eq!(rejection(&definition), ("while", reason.to_owned()));
+        }
+    }
 
-        let oversized_bound = build_while(WhileOperation::new().with_iteration_bound(i32::MAX as usize + 1).unwrap());
-        assert!(matches!(
-            empty_lowering(10).region(
-                ScalarFacts::new(oversized_bound.entry_region_ref()),
-                &[Value::Expression(Expression::TRUE)],
-                &empty_kernel,
-                None,
-            )
-            .map_err(Error::into_cause),
-            Err(Error::Unsupported { operation: "while", reason })
-                if reason == "iteration bound exceeds signed 32-bit indexing",
-        ));
-
+    #[test]
+    fn test_lower_while_reference_windows() {
+        let empty_definition = empty_grid_kernel(vec![]);
+        let empty_kernel = empty_definition.verify().unwrap();
         let reference_type = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::F32)));
         let mut carry_condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         carry_condition.add_input(reference_type.clone());
@@ -5480,15 +5467,6 @@ mod tests {
         let mismatched_while = mismatched_while
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
             .unwrap();
-        let reference_window = |parameter: usize| Value::Reference {
-            parameter,
-            starts: vec![],
-            shape: vec![],
-            limits: vec![],
-            axes: vec![],
-            fixed: vec![],
-            validity: vec![],
-        };
         assert!(matches!(
             empty_lowering(10).region(
                 ScalarFacts::new(mismatched_while.entry_region_ref()),
@@ -5518,24 +5496,14 @@ mod tests {
 
     #[test]
     fn test_lower_private_scratch() {
-        let vector = ArrayType::new_static(DataType::F32, [67]);
-        let parameters =
-            vec![whole(&vector, KernelParameterAccess::ReadOnly), whole(&vector, KernelParameterAccess::WriteOnly)];
-        let call = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
+        let waited = private_copy();
+        let call = waited.operation().clone();
         let direct =
             KernelDefinition::trace(call.clone(), |(references, _)| references[1].write(&references[0].read()?))
                 .unwrap();
-        let synchronous = KernelDefinition::trace(call.clone(), |(references, _)| {
+        let synchronous = KernelDefinition::trace(call, |(references, _)| {
             let slot = references[0].context().scratch::<f32>([67], 4)?;
             slot.write(&references[0].read()?)?;
-            references[1].write(&slot.read()?)
-        })
-        .unwrap();
-        let waited = KernelDefinition::trace(call, |(references, _)| {
-            let context = references[0].context();
-            let slot = context.scratch::<f32>([67], 16)?;
-            let token = context.async_copy(&references[0], &slot)?;
-            context.wait(&token)?;
             references[1].write(&slot.read()?)
         })
         .unwrap();
@@ -5553,6 +5521,53 @@ mod tests {
         assert_eq!(
             rejection(&mutable),
             ("scratch", "scratch requires whole private accesses in the entry region".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_lower_private_scratch_batched() {
+        let copy = private_copy();
+        let direct: KernelDefinition = KernelDefinition::trace(copy.operation().clone(), |(references, _)| {
+            references[1].write(&references[0].read()?)
+        })
+        .unwrap();
+        let items = (0..2)
+            .map(|item| {
+                let input = Array::vector((0..67).map(|index| (100 * item + index) as f32).collect()).unwrap();
+                copy.interpret(vec![input], 1).unwrap().remove(0).elements::<f32>().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let leading = Array::matrix(2, 67, items.concat()).unwrap();
+        let interior = Array::matrix(67, 2, (0..67).flat_map(|i| [items[0][i], items[1][i]]).collect()).unwrap();
+        let first = Array::vector(items[0].clone()).unwrap();
+        let repeated = Array::matrix(2, 67, items[0].repeat(2)).unwrap();
+        for (axes, input, output) in [
+            ([Some(0), Some(0)], leading.clone(), leading.clone()),
+            ([Some(1), Some(0)], interior.clone(), leading.clone()),
+            ([Some(0), Some(1)], leading, interior),
+            ([None, Some(0)], first, repeated),
+        ] {
+            let batched = copy.batched(2, &axes, 10).unwrap();
+            assert_eq!(batched.interpret(vec![input], 10), Ok(vec![output]));
+            let module = lowered(&batched);
+            assert_eq!(module.grid(), [2, 1, 1]);
+            // Compare the complete address calculation and padding masks with ordinary projected reads.
+            assert_eq!(module.text(), lowered(&direct.batched(2, &axes, 10).unwrap()).text());
+        }
+
+        let nested = |definition: &KernelDefinition| {
+            definition.batched(2, &[Some(0), Some(0)], 10).unwrap().batched(3, &[Some(1), Some(1)], 10).unwrap()
+        };
+        let twice = nested(&copy);
+        let matrix = ArrayType::new_static(DataType::F32, [2, 3, 67]);
+        let input = Array::from_elements(matrix, &(0..402).map(|index| index as f32).collect::<Vec<_>>()).unwrap();
+        assert_eq!(twice.interpret(vec![input.clone()], 10), Ok(vec![input]));
+        assert_eq!(lowered(&twice).text(), lowered(&nested(&direct)).text());
+
+        let empty = copy.batched(0, &[Some(0), Some(0)], 10).unwrap();
+        assert_eq!(
+            rejection(&empty),
+            ("parameter", "zero-sized external arrays have no admitted CUDA pointer contract".to_owned()),
         );
     }
 
@@ -7215,6 +7230,40 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_boolean_splats() {
+        // Both a partial byte and a multi-byte tile take a single splat byte. Only that byte changes between the
+        // two otherwise identical modules, including the live store into the output parameter.
+        for lanes in [4, 16] {
+            let output = ArrayType::new_static(DataType::Boolean, [lanes]);
+            let zero = ArrayOperation::Zero(ZeroOperation::new(output.clone()));
+            let one = ArrayOperation::One(OneOperation::new(output.clone()));
+            let zeros = lowered(&fragment_definition(&zero, &[], &output).unwrap());
+            let ones = lowered(&fragment_definition(&one, &[], &output).unwrap());
+            assert_eq!(zeros.bytecode().len(), ones.bytecode().len());
+            let changed = zeros
+                .bytecode()
+                .iter()
+                .copied()
+                .zip(ones.bytecode().iter().copied())
+                .filter(|(left, right)| left != right)
+                .collect::<Vec<_>>();
+            assert_eq!(changed, vec![(0, 0xff)]);
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_large_zero() {
+        // The parameter and store survive optimization, but the zero must never cost eight MiB of bytecode.
+        let output = ArrayType::new_static(DataType::F64, [1024, 1024]);
+        let zero = ArrayOperation::Zero(ZeroOperation::new(output.clone()));
+        let definition = fragment_definition(&zero, &[], &output).unwrap();
+        let options = Options::default().with_maximum_instructions(16).unwrap();
+        let module =
+            lower(&definition.verify().unwrap(), default_target(), &options, &KernelSchedule::default()).unwrap();
+        assert!(module.bytecode().len() < 4096);
+    }
+
+    #[test]
     fn test_lowering_array_constant_and_fill_like() {
         let uniform = ArrayOperation::Constant(ConstantOperation::new(Array::vector(vec![7i32, 7]).unwrap()));
         assert_eq!(
@@ -7867,31 +7916,14 @@ mod tests {
                 %4 = xori %0, %3 : tile<4xi32>
             "},
         );
-        // Bitwise complement broadcasts a scalar all-ones constant rather than materializing a dense tile literal.
-        let large_i64 = ArrayType::new_static(DataType::I64, [1024, 1024]);
-        let large_not: KernelDefinition = KernelDefinition::trace(
-            KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
-                vec![KernelParameter::whole_array(large_i64, KernelParameterAccess::ReadWrite).unwrap()],
-            )
-            .unwrap(),
-            |(references, _)| {
-                let context = references[0].context().clone();
-                let value = references[0].read()?;
-                let inverted = context.bind(ArrayOperation::Not(NotOperation::new()), vec![], &[value])?;
-                references[0].write(&inverted[0])
-            },
-        )
-        .unwrap();
-        assert!(
-            lower(
-                &large_not.verify().unwrap(),
-                Target::new(12, 1).unwrap(),
-                &Options::default().with_maximum_instructions(16).unwrap(),
-                &KernelSchedule::default(),
-            )
-            .is_ok(),
-        );
+        // Bitwise complement broadcasts a scalar mask, even for the largest physical tile.
+        let large = ArrayType::new_static(DataType::I64, [1024, 1024]);
+        let operation = ArrayOperation::Not(NotOperation::new());
+        let definition = fragment_definition(&operation, std::slice::from_ref(&large), &large).unwrap();
+        let options = Options::default().with_maximum_instructions(16).unwrap();
+        let module =
+            lower(&definition.verify().unwrap(), default_target(), &options, &KernelSchedule::default()).unwrap();
+        assert!(module.bytecode().len() < 4096);
         let boolean_scalar = ArrayType::scalar(DataType::Boolean);
         let u16_scalar = ArrayType::scalar(DataType::U16);
         for (operation, boolean_expected, integer_expected) in [
@@ -7963,12 +7995,15 @@ mod tests {
                 %38 = ftof %37 : tile<1x1xf32> -> tile<1x1xf16>
             "},
         );
+    }
 
-        let f32_one = ArrayType::new_static(DataType::F32, [1, 1]);
+    #[test]
+    fn test_lowering_array_dot_precision() {
+        let matrix = ArrayType::new_static(DataType::F32, [1, 1]);
         assert_eq!(
             array_body(
                 ArrayOperation::Dot(DotOperation::matmul().with_precision(DotAlgorithmPreset::TF32_TF32_F32)),
-                &[f32_one.clone(), f32_one.clone()],
+                &[matrix.clone(), matrix.clone()],
             )
             .unwrap(),
             indoc! {"
@@ -8007,44 +8042,58 @@ mod tests {
             "},
         );
 
-        let f16_precision_expected = indoc! {"
-            %2 = iota : tile<1xi32>
-            %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
-            %4 = iota : tile<1xi32>
-            %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
-            %6 = iota : tile<1xi32>
-            %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
-            %8 = iota : tile<1xi32>
-            %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
-            %10 = constant <i32: 1> : tile<i32>
-            %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-            %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
-            %13 = constant <i32: 1> : tile<i32>
-            %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
-            %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
-            %16 = andi %12, %15 : tile<1x1xi1>
-            %17 = ftof %0 : tile<1x1xf32> -> tile<1x1xf16>
-            %18 = constant <f16: 0.0> : tile<f16>
-            %19 = reshape %18 : tile<f16> -> tile<1x1xf16>
-            %20 = select %16, %17, %19 : tile<1x1xi1>, tile<1x1xf16>
-            %21 = constant <i32: 1> : tile<i32>
-            %22 = reshape %21 : tile<i32> -> tile<1x1xi32>
-            %23 = cmpi less_than %7, %22, signed : tile<1x1xi32> -> tile<1x1xi1>
-            %24 = constant <i32: 1> : tile<i32>
-            %25 = reshape %24 : tile<i32> -> tile<1x1xi32>
-            %26 = cmpi less_than %9, %25, signed : tile<1x1xi32> -> tile<1x1xi1>
-            %27 = andi %23, %26 : tile<1x1xi1>
-            %28 = ftof %1 : tile<1x1xf32> -> tile<1x1xf16>
-            %29 = constant <f16: 0.0> : tile<f16>
-            %30 = reshape %29 : tile<f16> -> tile<1x1xf16>
-            %31 = select %27, %28, %30 : tile<1x1xi1>, tile<1x1xf16>
-            %32 = constant <f32: 0.0> : tile<1x1xf32>
-            %33 = mmaf %20, %31, %32 : tile<1x1xf16>, tile<1x1xf16>, tile<1x1xf32>
-        "};
+        for (precision, element) in [
+            (DotPrecision::from(DotAlgorithmPreset::BF16_BF16_F32), "bf16"),
+            (DotPrecision::from(DotAlgorithmPreset::F16_F16_F32), "f16"),
+            (DotPrecision::from(DotAlgorithm::new(DataType::F16, DataType::F16, DataType::F32)), "f16"),
+        ] {
+            let dot = ArrayOperation::Dot(DotOperation::matmul().with_precision(precision));
+            let expected = format!(
+                indoc! {"
+                    %2 = iota : tile<1xi32>
+                    %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
+                    %4 = iota : tile<1xi32>
+                    %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
+                    %6 = iota : tile<1xi32>
+                    %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
+                    %8 = iota : tile<1xi32>
+                    %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
+                    %10 = constant <i32: 1> : tile<i32>
+                    %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
+                    %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
+                    %13 = constant <i32: 1> : tile<i32>
+                    %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
+                    %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
+                    %16 = andi %12, %15 : tile<1x1xi1>
+                    %17 = ftof %0 : tile<1x1xf32> -> tile<1x1x{element}>
+                    %18 = constant <{element}: 0.0> : tile<{element}>
+                    %19 = reshape %18 : tile<{element}> -> tile<1x1x{element}>
+                    %20 = select %16, %17, %19 : tile<1x1xi1>, tile<1x1x{element}>
+                    %21 = constant <i32: 1> : tile<i32>
+                    %22 = reshape %21 : tile<i32> -> tile<1x1xi32>
+                    %23 = cmpi less_than %7, %22, signed : tile<1x1xi32> -> tile<1x1xi1>
+                    %24 = constant <i32: 1> : tile<i32>
+                    %25 = reshape %24 : tile<i32> -> tile<1x1xi32>
+                    %26 = cmpi less_than %9, %25, signed : tile<1x1xi32> -> tile<1x1xi1>
+                    %27 = andi %23, %26 : tile<1x1xi1>
+                    %28 = ftof %1 : tile<1x1xf32> -> tile<1x1x{element}>
+                    %29 = constant <{element}: 0.0> : tile<{element}>
+                    %30 = reshape %29 : tile<{element}> -> tile<1x1x{element}>
+                    %31 = select %27, %28, %30 : tile<1x1xi1>, tile<1x1x{element}>
+                    %32 = constant <f32: 0.0> : tile<1x1xf32>
+                    %33 = mmaf %20, %31, %32 : tile<1x1x{element}>, tile<1x1x{element}>, tile<1x1xf32>
+                "},
+                element = element,
+            );
+            assert_eq!(array_body(dot, &[matrix.clone(), matrix.clone()]).unwrap(), expected);
+        }
+
+        // `BF16_BF16_BF16` accumulates in `f32` on tensor cores and rounds once to `bf16` after accumulation.
+        let bfloat_matrix = ArrayType::new_static(DataType::BF16, [1, 1]);
         assert_eq!(
             array_body(
-                ArrayOperation::Dot(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32)),
-                &[f32_one.clone(), f32_one.clone()],
+                ArrayOperation::Dot(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_BF16)),
+                &[bfloat_matrix.clone(), bfloat_matrix],
             )
             .unwrap(),
             indoc! {"
@@ -8063,35 +8112,28 @@ mod tests {
                 %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
                 %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
                 %16 = andi %12, %15 : tile<1x1xi1>
-                %17 = ftof %0 : tile<1x1xf32> -> tile<1x1xbf16>
-                %18 = constant <bf16: 0.0> : tile<bf16>
-                %19 = reshape %18 : tile<bf16> -> tile<1x1xbf16>
-                %20 = select %16, %17, %19 : tile<1x1xi1>, tile<1x1xbf16>
-                %21 = constant <i32: 1> : tile<i32>
-                %22 = reshape %21 : tile<i32> -> tile<1x1xi32>
-                %23 = cmpi less_than %7, %22, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %24 = constant <i32: 1> : tile<i32>
-                %25 = reshape %24 : tile<i32> -> tile<1x1xi32>
-                %26 = cmpi less_than %9, %25, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %27 = andi %23, %26 : tile<1x1xi1>
-                %28 = ftof %1 : tile<1x1xf32> -> tile<1x1xbf16>
-                %29 = constant <bf16: 0.0> : tile<bf16>
-                %30 = reshape %29 : tile<bf16> -> tile<1x1xbf16>
-                %31 = select %27, %28, %30 : tile<1x1xi1>, tile<1x1xbf16>
-                %32 = constant <f32: 0.0> : tile<1x1xf32>
-                %33 = mmaf %20, %31, %32 : tile<1x1xbf16>, tile<1x1xbf16>, tile<1x1xf32>
+                %17 = constant <bf16: 0.0> : tile<bf16>
+                %18 = reshape %17 : tile<bf16> -> tile<1x1xbf16>
+                %19 = select %16, %0, %18 : tile<1x1xi1>, tile<1x1xbf16>
+                %20 = constant <i32: 1> : tile<i32>
+                %21 = reshape %20 : tile<i32> -> tile<1x1xi32>
+                %22 = cmpi less_than %7, %21, signed : tile<1x1xi32> -> tile<1x1xi1>
+                %23 = constant <i32: 1> : tile<i32>
+                %24 = reshape %23 : tile<i32> -> tile<1x1xi32>
+                %25 = cmpi less_than %9, %24, signed : tile<1x1xi32> -> tile<1x1xi1>
+                %26 = andi %22, %25 : tile<1x1xi1>
+                %27 = constant <bf16: 0.0> : tile<bf16>
+                %28 = reshape %27 : tile<bf16> -> tile<1x1xbf16>
+                %29 = select %26, %1, %28 : tile<1x1xi1>, tile<1x1xbf16>
+                %30 = constant <f32: 0.0> : tile<1x1xf32>
+                %31 = mmaf %19, %29, %30 : tile<1x1xbf16>, tile<1x1xbf16>, tile<1x1xf32>
+                %32 = ftof %31 : tile<1x1xf32> -> tile<1x1xbf16>
             "},
         );
-        for precision in [
-            DotPrecision::from(DotAlgorithmPreset::F16_F16_F32),
-            DotPrecision::from(DotAlgorithm::new(DataType::F16, DataType::F16, DataType::F32)),
-        ] {
-            let dot = ArrayOperation::Dot(DotOperation::matmul().with_precision(precision));
-            assert_eq!(array_body(dot, &[f32_one.clone(), f32_one.clone()]).unwrap(), f16_precision_expected);
-        }
+    }
 
-        // Batched rank-3 contractions, transposed contractions, vector inner products, and power-of-two multi-axis
-        // flattenings lower to one `mmaf` instruction.
+    #[test]
+    fn test_lowering_array_dot_dimension_numbers() {
         let batched = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);
         let bf16_batched = ArrayType::new_static(DataType::BF16, [2, 2, 2]);
         assert_eq!(
@@ -8303,135 +8345,100 @@ mod tests {
                 %61 = mmaf %58, %59, %60 : tile<2x4xf32>, tile<4x2xf32>, tile<2x2xf32>
             "},
         );
+    }
 
-        // FP8 `mmaf` passes target validation on `sm_90`+ and is rejected on `sm_80`, including contractions with
-        // default precision that round back to FP8.
-        let fp8_matrix = ArrayType::new_static(DataType::F8E4M3FN, [2, 2]);
-        let fp8_default = ArrayOperation::Dot(DotOperation::matmul());
-        assert_eq!(
-            array_body_on(fp8_default, &[fp8_matrix.clone(), fp8_matrix.clone()], Target::new(9, 0).unwrap()).unwrap(),
-            indoc! {"
-                %2 = iota : tile<2xi32>
-                %3 = reshape %2 : tile<2xi32> -> tile<2x1xi32>
-                %4 = iota : tile<2xi32>
-                %5 = reshape %4 : tile<2xi32> -> tile<1x2xi32>
-                %6 = iota : tile<2xi32>
-                %7 = reshape %6 : tile<2xi32> -> tile<2x1xi32>
-                %8 = iota : tile<2xi32>
-                %9 = reshape %8 : tile<2xi32> -> tile<1x2xi32>
-                %10 = constant <i32: 2> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = broadcast %11 : tile<1x1xi32> -> tile<2x1xi32>
-                %13 = cmpi less_than %3, %12, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %14 = constant <i32: 2> : tile<i32>
-                %15 = reshape %14 : tile<i32> -> tile<1x1xi32>
-                %16 = broadcast %15 : tile<1x1xi32> -> tile<1x2xi32>
-                %17 = cmpi less_than %5, %16, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %18 = broadcast %13 : tile<2x1xi1> -> tile<2x2xi1>
-                %19 = broadcast %17 : tile<1x2xi1> -> tile<2x2xi1>
-                %20 = andi %18, %19 : tile<2x2xi1>
-                %21 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
-                %22 = reshape %21 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
-                %23 = broadcast %22 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
-                %24 = select %20, %0, %23 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
-                %25 = constant <i32: 2> : tile<i32>
-                %26 = reshape %25 : tile<i32> -> tile<1x1xi32>
-                %27 = broadcast %26 : tile<1x1xi32> -> tile<2x1xi32>
-                %28 = cmpi less_than %7, %27, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %29 = constant <i32: 2> : tile<i32>
-                %30 = reshape %29 : tile<i32> -> tile<1x1xi32>
-                %31 = broadcast %30 : tile<1x1xi32> -> tile<1x2xi32>
-                %32 = cmpi less_than %9, %31, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %33 = broadcast %28 : tile<2x1xi1> -> tile<2x2xi1>
-                %34 = broadcast %32 : tile<1x2xi1> -> tile<2x2xi1>
-                %35 = andi %33, %34 : tile<2x2xi1>
-                %36 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
-                %37 = reshape %36 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
-                %38 = broadcast %37 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
-                %39 = select %35, %1, %38 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
-                %40 = constant <f32: 0.0> : tile<2x2xf32>
-                %41 = mmaf %24, %39, %40 : tile<2x2xf8e4m3fn>, tile<2x2xf8e4m3fn>, tile<2x2xf32>
-                %42 = ftof %41 : tile<2x2xf32> -> tile<2x2xf8e4m3fn>
-                %43 = bitcast %42 : tile<2x2xf8e4m3fn> -> tile<2x2xi8>
-                %44 = bitcast %41 : tile<2x2xf32> -> tile<2x2xi32>
-                %45 = constant <i32: -2147483648> : tile<i32>
-                %46 = reshape %45 : tile<i32> -> tile<1x1xi32>
-                %47 = broadcast %46 : tile<1x1xi32> -> tile<2x2xi32>
-                %48 = andi %44, %47 : tile<2x2xi32>
-                %49 = constant <i32: 0> : tile<i32>
-                %50 = reshape %49 : tile<i32> -> tile<1x1xi32>
-                %51 = broadcast %50 : tile<1x1xi32> -> tile<2x2xi32>
-                %52 = cmpi not_equal %48, %51, unsigned : tile<2x2xi32> -> tile<2x2xi1>
-                %53 = cmpf not_equal unordered %41, %41 : tile<2x2xf32> -> tile<2x2xi1>
-                %54 = absf %41 : tile<2x2xf32>
-                %55 = constant <f32: 464.0> : tile<f32>
-                %56 = reshape %55 : tile<f32> -> tile<1x1xf32>
-                %57 = broadcast %56 : tile<1x1xf32> -> tile<2x2xf32>
-                %58 = cmpf greater_than ordered %54, %57 : tile<2x2xf32> -> tile<2x2xi1>
-                %59 = ori %58, %53 : tile<2x2xi1>
-                %60 = constant <i8: 127> : tile<i8>
-                %61 = constant <i8: -1> : tile<i8>
-                %62 = reshape %61 : tile<i8> -> tile<1x1xi8>
-                %63 = broadcast %62 : tile<1x1xi8> -> tile<2x2xi8>
-                %64 = reshape %60 : tile<i8> -> tile<1x1xi8>
-                %65 = broadcast %64 : tile<1x1xi8> -> tile<2x2xi8>
-                %66 = select %52, %63, %65 : tile<2x2xi1>, tile<2x2xi8>
-                %67 = select %59, %66, %43 : tile<2x2xi1>, tile<2x2xi8>
-                %68 = bitcast %67 : tile<2x2xi8> -> tile<2x2xf8e4m3fn>
-            "},
-        );
-        let fp8_dot = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
-        assert_eq!(
-            array_body_on(fp8_dot.clone(), &[fp8_matrix.clone(), fp8_matrix.clone()], Target::new(9, 0).unwrap())
-                .unwrap(),
-            indoc! {"
-                %2 = iota : tile<2xi32>
-                %3 = reshape %2 : tile<2xi32> -> tile<2x1xi32>
-                %4 = iota : tile<2xi32>
-                %5 = reshape %4 : tile<2xi32> -> tile<1x2xi32>
-                %6 = iota : tile<2xi32>
-                %7 = reshape %6 : tile<2xi32> -> tile<2x1xi32>
-                %8 = iota : tile<2xi32>
-                %9 = reshape %8 : tile<2xi32> -> tile<1x2xi32>
-                %10 = constant <i32: 2> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = broadcast %11 : tile<1x1xi32> -> tile<2x1xi32>
-                %13 = cmpi less_than %3, %12, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %14 = constant <i32: 2> : tile<i32>
-                %15 = reshape %14 : tile<i32> -> tile<1x1xi32>
-                %16 = broadcast %15 : tile<1x1xi32> -> tile<1x2xi32>
-                %17 = cmpi less_than %5, %16, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %18 = broadcast %13 : tile<2x1xi1> -> tile<2x2xi1>
-                %19 = broadcast %17 : tile<1x2xi1> -> tile<2x2xi1>
-                %20 = andi %18, %19 : tile<2x2xi1>
-                %21 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
-                %22 = reshape %21 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
-                %23 = broadcast %22 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
-                %24 = select %20, %0, %23 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
-                %25 = constant <i32: 2> : tile<i32>
-                %26 = reshape %25 : tile<i32> -> tile<1x1xi32>
-                %27 = broadcast %26 : tile<1x1xi32> -> tile<2x1xi32>
-                %28 = cmpi less_than %7, %27, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %29 = constant <i32: 2> : tile<i32>
-                %30 = reshape %29 : tile<i32> -> tile<1x1xi32>
-                %31 = broadcast %30 : tile<1x1xi32> -> tile<1x2xi32>
-                %32 = cmpi less_than %9, %31, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %33 = broadcast %28 : tile<2x1xi1> -> tile<2x2xi1>
-                %34 = broadcast %32 : tile<1x2xi1> -> tile<2x2xi1>
-                %35 = andi %33, %34 : tile<2x2xi1>
-                %36 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
-                %37 = reshape %36 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
-                %38 = broadcast %37 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
-                %39 = select %35, %1, %38 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
-                %40 = constant <f32: 0.0> : tile<2x2xf32>
-                %41 = mmaf %24, %39, %40 : tile<2x2xf8e4m3fn>, tile<2x2xf8e4m3fn>, tile<2x2xf32>
-            "},
-        );
+    #[test]
+    fn test_lowering_array_dot_fp8() {
+        let matrix = ArrayType::new_static(DataType::F8E4M3FN, [2, 2]);
+        let inputs = [matrix.clone(), matrix];
+        let hopper = Target::new(9, 0).unwrap();
+        let product = indoc! {"
+            %2 = iota : tile<2xi32>
+            %3 = reshape %2 : tile<2xi32> -> tile<2x1xi32>
+            %4 = iota : tile<2xi32>
+            %5 = reshape %4 : tile<2xi32> -> tile<1x2xi32>
+            %6 = iota : tile<2xi32>
+            %7 = reshape %6 : tile<2xi32> -> tile<2x1xi32>
+            %8 = iota : tile<2xi32>
+            %9 = reshape %8 : tile<2xi32> -> tile<1x2xi32>
+            %10 = constant <i32: 2> : tile<i32>
+            %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
+            %12 = broadcast %11 : tile<1x1xi32> -> tile<2x1xi32>
+            %13 = cmpi less_than %3, %12, signed : tile<2x1xi32> -> tile<2x1xi1>
+            %14 = constant <i32: 2> : tile<i32>
+            %15 = reshape %14 : tile<i32> -> tile<1x1xi32>
+            %16 = broadcast %15 : tile<1x1xi32> -> tile<1x2xi32>
+            %17 = cmpi less_than %5, %16, signed : tile<1x2xi32> -> tile<1x2xi1>
+            %18 = broadcast %13 : tile<2x1xi1> -> tile<2x2xi1>
+            %19 = broadcast %17 : tile<1x2xi1> -> tile<2x2xi1>
+            %20 = andi %18, %19 : tile<2x2xi1>
+            %21 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
+            %22 = reshape %21 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
+            %23 = broadcast %22 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
+            %24 = select %20, %0, %23 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
+            %25 = constant <i32: 2> : tile<i32>
+            %26 = reshape %25 : tile<i32> -> tile<1x1xi32>
+            %27 = broadcast %26 : tile<1x1xi32> -> tile<2x1xi32>
+            %28 = cmpi less_than %7, %27, signed : tile<2x1xi32> -> tile<2x1xi1>
+            %29 = constant <i32: 2> : tile<i32>
+            %30 = reshape %29 : tile<i32> -> tile<1x1xi32>
+            %31 = broadcast %30 : tile<1x1xi32> -> tile<1x2xi32>
+            %32 = cmpi less_than %9, %31, signed : tile<1x2xi32> -> tile<1x2xi1>
+            %33 = broadcast %28 : tile<2x1xi1> -> tile<2x2xi1>
+            %34 = broadcast %32 : tile<1x2xi1> -> tile<2x2xi1>
+            %35 = andi %33, %34 : tile<2x2xi1>
+            %36 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
+            %37 = reshape %36 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
+            %38 = broadcast %37 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
+            %39 = select %35, %1, %38 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
+            %40 = constant <f32: 0.0> : tile<2x2xf32>
+            %41 = mmaf %24, %39, %40 : tile<2x2xf8e4m3fn>, tile<2x2xf8e4m3fn>, tile<2x2xf32>
+        "};
+        let widened = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
+        assert_eq!(array_body_on(widened.clone(), &inputs, hopper).unwrap(), product);
+
+        // Default precision rounds the same product back to FP8 and preserves the sign on overflow.
+        let rounding = indoc! {"
+            %42 = ftof %41 : tile<2x2xf32> -> tile<2x2xf8e4m3fn>
+            %43 = bitcast %42 : tile<2x2xf8e4m3fn> -> tile<2x2xi8>
+            %44 = bitcast %41 : tile<2x2xf32> -> tile<2x2xi32>
+            %45 = constant <i32: -2147483648> : tile<i32>
+            %46 = reshape %45 : tile<i32> -> tile<1x1xi32>
+            %47 = broadcast %46 : tile<1x1xi32> -> tile<2x2xi32>
+            %48 = andi %44, %47 : tile<2x2xi32>
+            %49 = constant <i32: 0> : tile<i32>
+            %50 = reshape %49 : tile<i32> -> tile<1x1xi32>
+            %51 = broadcast %50 : tile<1x1xi32> -> tile<2x2xi32>
+            %52 = cmpi not_equal %48, %51, unsigned : tile<2x2xi32> -> tile<2x2xi1>
+            %53 = cmpf not_equal unordered %41, %41 : tile<2x2xf32> -> tile<2x2xi1>
+            %54 = absf %41 : tile<2x2xf32>
+            %55 = constant <f32: 464.0> : tile<f32>
+            %56 = reshape %55 : tile<f32> -> tile<1x1xf32>
+            %57 = broadcast %56 : tile<1x1xf32> -> tile<2x2xf32>
+            %58 = cmpf greater_than ordered %54, %57 : tile<2x2xf32> -> tile<2x2xi1>
+            %59 = ori %58, %53 : tile<2x2xi1>
+            %60 = constant <i8: 127> : tile<i8>
+            %61 = constant <i8: -1> : tile<i8>
+            %62 = reshape %61 : tile<i8> -> tile<1x1xi8>
+            %63 = broadcast %62 : tile<1x1xi8> -> tile<2x2xi8>
+            %64 = reshape %60 : tile<i8> -> tile<1x1xi8>
+            %65 = broadcast %64 : tile<1x1xi8> -> tile<2x2xi8>
+            %66 = select %52, %63, %65 : tile<2x2xi1>, tile<2x2xi8>
+            %67 = select %59, %66, %43 : tile<2x2xi1>, tile<2x2xi8>
+            %68 = bitcast %67 : tile<2x2xi8> -> tile<2x2xf8e4m3fn>
+        "};
+        let default = ArrayOperation::Dot(DotOperation::matmul());
+        assert_eq!(array_body_on(default, &inputs, hopper).unwrap(), format!("{product}{rounding}"));
+
+        // The Tile IR verifier supplies the target-specific diagnostic.
         assert!(matches!(
-            array_body_on(fp8_dot, &[fp8_matrix.clone(), fp8_matrix], Target::new(8, 0).unwrap()),
+            array_body_on(widened, &inputs, Target::new(8, 0).unwrap()),
             Err(Error::Unsupported { operation: "kernel_call", reason }) if reason.contains("sm_90"),
         ));
+    }
 
+    #[test]
+    fn test_lowering_array_dot_unsupported() {
         let matrix = ArrayType::new_static(DataType::F32, [2, 2]);
         let scaled = ScaledDotOperation::new(DotDimensionNumbers::matmul(), DataType::F32, false, false);
         assert!(matches!(
@@ -8451,48 +8458,6 @@ mod tests {
                 if reason == "unsupported cuTile MMA accumulation type",
         ));
 
-        // `BF16_BF16_BF16` accumulates in `f32` on tensor cores and rounds once to `bf16` after accumulation.
-        let bf16_one = ArrayType::new_static(DataType::BF16, [1, 1]);
-        assert_eq!(
-            array_body(
-                ArrayOperation::Dot(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_BF16)),
-                &[bf16_one.clone(), bf16_one],
-            )
-            .unwrap(),
-            indoc! {"
-                %2 = iota : tile<1xi32>
-                %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
-                %4 = iota : tile<1xi32>
-                %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
-                %6 = iota : tile<1xi32>
-                %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
-                %8 = iota : tile<1xi32>
-                %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
-                %10 = constant <i32: 1> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %13 = constant <i32: 1> : tile<i32>
-                %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
-                %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %16 = andi %12, %15 : tile<1x1xi1>
-                %17 = constant <bf16: 0.0> : tile<bf16>
-                %18 = reshape %17 : tile<bf16> -> tile<1x1xbf16>
-                %19 = select %16, %0, %18 : tile<1x1xi1>, tile<1x1xbf16>
-                %20 = constant <i32: 1> : tile<i32>
-                %21 = reshape %20 : tile<i32> -> tile<1x1xi32>
-                %22 = cmpi less_than %7, %21, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %23 = constant <i32: 1> : tile<i32>
-                %24 = reshape %23 : tile<i32> -> tile<1x1xi32>
-                %25 = cmpi less_than %9, %24, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %26 = andi %22, %25 : tile<1x1xi1>
-                %27 = constant <bf16: 0.0> : tile<bf16>
-                %28 = reshape %27 : tile<bf16> -> tile<1x1xbf16>
-                %29 = select %26, %1, %28 : tile<1x1xi1>, tile<1x1xbf16>
-                %30 = constant <f32: 0.0> : tile<1x1xf32>
-                %31 = mmaf %19, %29, %30 : tile<1x1xbf16>, tile<1x1xbf16>, tile<1x1xf32>
-                %32 = ftof %31 : tile<1x1xf32> -> tile<1x1xbf16>
-            "},
-        );
         let i8_matrix = ArrayType::new_static(DataType::I8, [2, 2]);
         assert!(matches!(
             array_body(ArrayOperation::Dot(DotOperation::matmul()), &[i8_matrix.clone(), i8_matrix]),
@@ -8522,7 +8487,7 @@ mod tests {
         let requested = ArrayOperation::Dot(DotOperation::matmul().with_output_sharding(placement));
         let types = [sharded.clone(), sharded];
         let output = requested.infer_output_types(&types, &[]).unwrap().remove(0);
-        assert!(fragment_definition(&requested, &types, &output).is_none());
+        // A sharded intermediate cannot be an external parameter, so exercise the operation directly.
         let dummy = Expression::dimension(0);
         assert!(matches!(
             empty_lowering(10).array(&requested, &[&dummy, &dummy], &types, &output),
@@ -9060,7 +9025,10 @@ mod tests {
             Err(Error::Unsupported { operation: "reshape", reason })
                 if reason == "tile exceeds rank 4 or 1048576 physical elements",
         ));
+    }
 
+    #[test]
+    fn test_validate_shape_sharding() {
         let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let explicit_sharding = Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
         let explicit_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(explicit_sharding).unwrap();

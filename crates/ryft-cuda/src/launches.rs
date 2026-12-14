@@ -1,4 +1,8 @@
 //! Borrowed CUDA resources, typed execution arguments, and native argument packing.
+//!
+//! A [`CudaKernelLaunch`] owns its host argument storage through enqueue. The integration supplies the [`CudaStream`]
+//! and [`CudaDevicePointer`] values and keeps the underlying resources live through asynchronous execution. Each
+//! [`CudaKernelArgument`] exposes its native storage directly for the driver to copy during submission.
 
 // TODO(eaplatanios): Review this.
 
@@ -268,11 +272,12 @@ impl<'o> CudaDevicePointer<'o> {
     ///
     /// # Safety
     ///
-    /// `pointer` must be a valid CUDA device address for `'o` and for every launch that receives the returned value.
-    /// The allocation must remain valid through asynchronous execution, beyond the lifetime of the host launch frame.
-    /// Access bounds, permissions, aliasing, and stream ordering must satisfy the safety contract of
-    /// [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch). This function is exposed because CUDA
-    /// framework integrations represent device memory using raw addresses.
+    /// Null pointers are always safe to pass and return an error. A non-null `pointer` must identify a valid CUDA
+    /// allocation for `'o` and through completion of every asynchronous launch using it. Access bounds, permissions,
+    /// aliasing and stream ordering must satisfy the contract of
+    /// [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch). A mock runtime may supply an opaque identity
+    /// if it stays within the mock and never reaches CUDA. This function allows integrations to borrow raw addresses
+    /// from the runtime that owns the memory.
     pub unsafe fn from_c_api(pointer: *mut c_void) -> Result<Self, Error> {
         let pointer = NonNull::new(pointer)
             .ok_or_else(|| Error::invalid_argument("CUDA kernel device pointer is a null pointer"))?;
@@ -283,8 +288,8 @@ impl<'o> CudaDevicePointer<'o> {
     ///
     /// # Safety
     ///
-    /// The caller must keep the external allocation live and respect access bounds, permissions, aliasing, and stream
-    /// ordering whenever it uses the returned address.
+    /// Keep the external allocation live and respect access bounds, permissions, aliasing and stream ordering whenever
+    /// using the returned address. Mock identities must stay within the mock runtime.
     pub unsafe fn to_c_api(&self) -> *mut c_void {
         self.pointer.as_ptr()
     }
@@ -460,9 +465,10 @@ impl<'o> CudaStream<'o> {
     ///
     /// # Safety
     ///
-    /// `handle` must identify a live CUDA stream for `'o`. Its owning CUDA context must remain live and current while
-    /// the stream is used. This function is exposed because CUDA framework integrations represent streams as raw
-    /// handles.
+    /// Null and default stream handles are always safe to pass and return an error. Any other `handle` must identify
+    /// a live CUDA stream for `'o`. Its owning CUDA context must remain live and current while the stream is used.
+    /// A mock runtime may supply an opaque identity if it stays within the mock and never reaches CUDA. This function
+    /// allows integrations to borrow raw handles from the runtime that owns the stream.
     pub unsafe fn from_c_api(handle: *mut c_void) -> Result<Self, Error> {
         if matches!(handle.addr(), 1 | 2) {
             return Err(Error::invalid_argument("CUDA default stream handles are unsupported"));
@@ -477,7 +483,7 @@ impl<'o> CudaStream<'o> {
     /// # Safety
     ///
     /// The caller must keep the stream and its owning context live and use the handle with the correct current
-    /// context. The returned pointer carries no ownership.
+    /// context. The returned pointer carries no ownership. Mock identities must stay within the mock runtime.
     pub unsafe fn to_c_api(&self) -> *mut c_void {
         self.handle.as_ptr().cast()
     }
@@ -518,7 +524,7 @@ impl<'o> CudaKernelLaunch<'o> {
         let expected = artifact.abi().parameters();
         if expected.len() != self.arguments.len() {
             return Err(Error::invalid_argument(format!(
-                "CUDA kernel `{}` expects {} parameters but the launch frame contains {}",
+                "invalid argument count for CUDA kernel `{}`: expected {}, got {}",
                 artifact.symbol(),
                 expected.len(),
                 self.arguments.len(),
@@ -638,7 +644,9 @@ mod f64_bits {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    //! Host-side launch fixtures and tests. Mock addresses must never reach a CUDA driver.
+
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
@@ -647,9 +655,17 @@ mod tests {
 
     use super::*;
 
-    /// Supplies a non-default stream identity for metadata-only tests without invoking CUDA.
-    fn test_stream() -> CudaStream<'static> {
-        CudaStream { handle: NonNull::<u64>::dangling().cast(), owner: PhantomData }
+    /// Supplies an opaque device address for metadata comparisons and mock driver calls.
+    pub(crate) fn test_device_pointer(address: usize) -> CudaDevicePointer<'static> {
+        let pointer = NonNull::new(ptr::without_provenance_mut(address)).unwrap();
+        CudaDevicePointer { pointer, owner: PhantomData }
+    }
+
+    /// Supplies an opaque, non-default stream identity for metadata comparisons and mock driver calls.
+    pub(crate) fn test_stream(address: usize) -> CudaStream<'static> {
+        assert!(address > 2);
+        let handle = NonNull::new(ptr::without_provenance_mut(address)).unwrap();
+        CudaStream { handle, owner: PhantomData }
     }
 
     #[test]
@@ -708,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_scalar_value_from_equality_and_hash() {
+    fn test_cuda_scalar_value_from() {
         assert_eq!(CudaScalarValue::from(true), CudaScalarValue::Bool(true));
         assert_eq!(CudaScalarValue::from(-5i8), CudaScalarValue::I8(-5));
         assert_eq!(CudaScalarValue::from(-5i16), CudaScalarValue::I16(-5));
@@ -737,7 +753,10 @@ mod tests {
             assert_eq!(CudaScalarValue::from(bf16::from_bits(0x3f80)), CudaScalarValue::BF16(0x3f80));
             assert_eq!(CudaScalarValue::from(f16::from_bits(0x3c00)), CudaScalarValue::F16(0x3c00));
         }
+    }
 
+    #[test]
+    fn test_cuda_scalar_value_equality_and_hash() {
         // Bit-exact comparison makes NaN values reflexive and distinguishes `-0.0` from `+0.0`.
         let nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0001));
         let other_nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0002));
@@ -759,6 +778,7 @@ mod tests {
     #[cfg(any(feature = "cutile", feature = "xla"))]
     #[test]
     fn test_cuda_scalar_value_serde() {
+        assert_eq!(serde_json::to_string(&CudaScalarValue::F32(-0.0)).unwrap(), r#"{"F32":2147483648}"#);
         for value in [
             CudaScalarValue::Bool(true),
             CudaScalarValue::I8(-8),
@@ -815,20 +835,19 @@ mod tests {
             ("{\"F6E3M2FN\":128}", "CUDA `f6e3m2fn` scalar storage byte `0x80` has non-zero upper padding bits"),
         ] {
             assert!(serde_json::from_str::<CudaScalarValue>(json).unwrap_err().to_string().contains(expected));
-            let mut deserializer = serde_json::Deserializer::from_str(json);
-            assert!(CudaScalarValue::deserialize(&mut deserializer).unwrap_err().to_string().contains(expected));
         }
     }
 
     #[test]
     fn test_cuda_device_pointer_from_c_api() {
-        let mut allocation = 0u64;
-        let address = (&mut allocation as *mut u64).cast();
-        // Construction only wraps the address and this test inspects it on the host.
-        let pointer = unsafe { CudaDevicePointer::from_c_api(address) }.unwrap();
-        assert_eq!(unsafe { pointer.to_c_api() }, address);
+        // SAFETY: The mock allocation identity is only compared on the host.
+        assert_eq!(
+            unsafe { CudaDevicePointer::from_c_api(ptr::without_provenance_mut(32)) },
+            Ok(test_device_pointer(32)),
+        );
+        // SAFETY: Null addresses are rejected before constructing a pointer.
         assert!(matches!(
-            unsafe { CudaDevicePointer::from_c_api(std::ptr::null_mut()) },
+            unsafe { CudaDevicePointer::from_c_api(ptr::null_mut()) },
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel device pointer is a null pointer",
         ));
@@ -836,29 +855,26 @@ mod tests {
 
     #[test]
     fn test_cuda_device_pointer_to_c_api() {
-        let address = NonNull::<u64>::dangling().cast();
-        let pointer = CudaDevicePointer { pointer: address, owner: PhantomData };
-        assert_eq!(unsafe { pointer.to_c_api() }, address.as_ptr());
+        // SAFETY: The mock address is only compared on the host.
+        assert_eq!(unsafe { test_device_pointer(32).to_c_api() }, ptr::without_provenance_mut(32));
     }
 
     #[test]
     fn test_cuda_device_pointer_equality_hash_and_debug() {
-        let pointer = CudaDevicePointer { pointer: NonNull::<u64>::dangling().cast(), owner: PhantomData };
-        let other = CudaDevicePointer { pointer: NonNull::<u128>::dangling().cast(), owner: PhantomData };
+        let pointer = test_device_pointer(32);
+        let other = test_device_pointer(64);
         assert_eq!(pointer, pointer);
         assert_ne!(pointer, other);
         assert_eq!(HashMap::from([(pointer, 7)]).get(&pointer), Some(&7));
         assert_eq!(
             format!("{pointer:?}"),
-            format!("CudaDevicePointer {{ pointer: {:?}, owner: PhantomData<&core::ffi::c_void> }}", unsafe {
-                pointer.to_c_api()
-            }),
+            "CudaDevicePointer { pointer: 0x20, owner: PhantomData<&core::ffi::c_void> }",
         );
     }
 
     #[test]
     fn test_cuda_kernel_argument_type() {
-        let pointer = CudaDevicePointer { pointer: NonNull::dangling(), owner: PhantomData };
+        let pointer = test_device_pointer(32);
         assert_eq!(CudaKernelArgument::DevicePointer(pointer).r#type(), CudaKernelParameterType::DevicePointer);
         assert_eq!(
             CudaKernelArgument::Scalar(CudaScalarValue::I32(-1)).r#type(),
@@ -868,21 +884,22 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_argument_parameter_pointer() {
-        // Read the exact bytes copied by the driver and verify alignment and membership within the launch frame.
+        /// Checks the exact bytes copied by the driver and their alignment and location within the launch frame.
         fn check_argument<T: Copy + std::fmt::Debug + PartialEq>(argument: CudaKernelArgument, expected: T) {
-            let launch = CudaKernelLaunch::new(test_stream(), [argument]);
+            let launch = CudaKernelLaunch::new(test_stream(16), [argument]);
             let argument = &launch.arguments()[0];
             let value = argument.parameter_pointer().cast::<T>();
             let start = ptr::from_ref(argument).addr();
             assert!(value.is_aligned());
             assert!(value.addr() >= start && value.addr() + size_of::<T>() <= start + size_of_val(argument));
+            // SAFETY: Each case supplies the native storage type or an integer of the same width for its bits.
+            // The launch frame owns the aligned, initialized argument storage through this read.
             assert_eq!(unsafe { value.read() }, expected);
         }
 
-        let address = NonNull::<u64>::dangling().cast();
         check_argument(
-            CudaKernelArgument::DevicePointer(CudaDevicePointer { pointer: address, owner: PhantomData }),
-            address.as_ptr(),
+            CudaKernelArgument::DevicePointer(test_device_pointer(32)),
+            ptr::without_provenance_mut::<c_void>(32),
         );
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::Bool(false)), 0u8);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::Bool(true)), 1u8);
@@ -924,7 +941,7 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_argument_from() {
-        let pointer = CudaDevicePointer { pointer: NonNull::<u64>::dangling().cast(), owner: PhantomData };
+        let pointer = test_device_pointer(32);
         assert_eq!(CudaKernelArgument::from(pointer), CudaKernelArgument::DevicePointer(pointer));
         assert_eq!(
             CudaKernelArgument::from(CudaScalarValue::U8(9)),
@@ -973,15 +990,17 @@ mod tests {
 
     #[test]
     fn test_cuda_stream_from_c_api() {
-        assert_eq!(unsafe { CudaStream::from_c_api(test_stream().to_c_api()) }, Ok(test_stream()));
+        // SAFETY: The mock stream identity is only compared on the host.
+        assert_eq!(unsafe { CudaStream::from_c_api(ptr::without_provenance_mut(16)) }, Ok(test_stream(16)));
+        // SAFETY: Null and default stream handles are rejected before constructing a stream.
         assert!(matches!(
-            unsafe { CudaStream::from_c_api(std::ptr::null_mut()) },
+            unsafe { CudaStream::from_c_api(ptr::null_mut()) },
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA stream handle is a null pointer",
         ));
         for address in [1, 2] {
             assert!(matches!(
-                unsafe { CudaStream::from_c_api(std::ptr::without_provenance_mut(address)) },
+                unsafe { CudaStream::from_c_api(ptr::without_provenance_mut(address)) },
                 Err(Error::InvalidArgument { message, .. })
                     if message == "CUDA default stream handles are unsupported",
             ));
@@ -990,68 +1009,63 @@ mod tests {
 
     #[test]
     fn test_cuda_stream_to_c_api() {
-        let stream = test_stream();
-        assert_eq!(unsafe { stream.to_c_api() }, stream.handle.as_ptr().cast());
+        // SAFETY: The mock handle is only compared on the host.
+        assert_eq!(unsafe { test_stream(16).to_c_api() }, ptr::without_provenance_mut(16));
     }
 
     #[test]
     fn test_cuda_stream_equality_hash_and_debug() {
-        let stream = test_stream();
-        let other = CudaStream { handle: NonNull::<u128>::dangling().cast(), owner: PhantomData };
+        let stream = test_stream(16);
+        let other = test_stream(32);
         assert_eq!(stream, stream);
         assert_ne!(stream, other);
         assert_eq!(HashMap::from([(stream, 7)]).get(&stream), Some(&7));
-        assert_eq!(
-            format!("{stream:?}"),
-            format!("CudaStream {{ handle: {:?}, owner: PhantomData<&core::ffi::c_void> }}", unsafe {
-                stream.to_c_api()
-            }),
-        );
+        assert_eq!(format!("{stream:?}"), "CudaStream { handle: 0x10, owner: PhantomData<&core::ffi::c_void> }");
     }
 
     #[test]
     fn test_cuda_kernel_launch_new() {
         let arguments = vec![CudaKernelArgument::from(-7i32)];
-        let launch = CudaKernelLaunch::new(test_stream(), arguments.clone());
-        assert_eq!(launch.stream(), test_stream());
+        let launch = CudaKernelLaunch::new(test_stream(16), arguments.clone());
+        assert_eq!(launch.stream(), test_stream(16));
         assert_eq!(launch.arguments.as_ref(), arguments);
     }
 
     #[test]
     fn test_cuda_kernel_launch_stream() {
-        let launch = CudaKernelLaunch::new(test_stream(), Vec::new());
-        assert_eq!(launch.stream(), test_stream());
+        let launch = CudaKernelLaunch::new(test_stream(16), Vec::new());
+        assert_eq!(launch.stream(), test_stream(16));
     }
 
     #[test]
     fn test_cuda_kernel_launch_arguments() {
         let arguments = vec![CudaKernelArgument::from(7u32), CudaKernelArgument::from(1.5f64)];
-        assert_eq!(CudaKernelLaunch::new(test_stream(), arguments.clone()).arguments(), arguments);
-        assert_eq!(CudaKernelLaunch::new(test_stream(), Vec::new()).arguments(), &[]);
+        assert_eq!(CudaKernelLaunch::new(test_stream(16), arguments.clone()).arguments(), arguments);
+        assert_eq!(CudaKernelLaunch::new(test_stream(16), Vec::new()).arguments(), &[]);
     }
 
     #[test]
     fn test_cuda_kernel_launch_validate() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
-        let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::from(-1i32)]);
+        let launch = CudaKernelLaunch::new(test_stream(16), vec![CudaKernelArgument::from(-1i32)]);
         assert_eq!(launch.validate(&artifact), Ok(()));
-        assert_eq!(CudaKernelLaunch::new(test_stream(), Vec::new()).validate(&test_artifact(Vec::new())), Ok(()));
+        assert_eq!(CudaKernelLaunch::new(test_stream(16), Vec::new()).validate(&test_artifact(Vec::new())), Ok(()));
     }
 
     #[test]
     fn test_cuda_kernel_launch_validate_parameter_count() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
         assert!(matches!(
-            CudaKernelLaunch::new(test_stream(), Vec::new()).validate(&artifact),
+            CudaKernelLaunch::new(test_stream(16), Vec::new()).validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA kernel `test_kernel` expects 1 parameters but the launch frame contains 0",
+                if message == "invalid argument count for CUDA kernel `test_kernel`: expected 1, got 0",
         ));
     }
 
     #[test]
     fn test_cuda_kernel_launch_validate_parameter_type() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
-        let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::from(1u32)]);
+        let launch = CudaKernelLaunch::new(test_stream(16), vec![CudaKernelArgument::from(1u32)]);
         assert!(matches!(
             launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
@@ -1059,7 +1073,7 @@ mod tests {
         ));
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::F16)]);
         let launch =
-            CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x3f80))]);
+            CudaKernelLaunch::new(test_stream(16), vec![CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x3f80))]);
         assert!(matches!(
             launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
@@ -1071,7 +1085,7 @@ mod tests {
     fn test_cuda_kernel_launch_validate_scalar_bits() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::F4E2M1FN)]);
         let launch =
-            CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x10))]);
+            CudaKernelLaunch::new(test_stream(16), vec![CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x10))]);
         assert!(matches!(
             launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
@@ -1081,15 +1095,15 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_launch_clone_equality_hash_and_debug() {
-        let launch = CudaKernelLaunch::new(test_stream(), [CudaKernelArgument::from(f32::NAN)]);
+        let launch = CudaKernelLaunch::new(test_stream(16), [CudaKernelArgument::from(f32::NAN)]);
         let cloned = launch.clone();
-        let other = CudaKernelLaunch::new(test_stream(), [CudaKernelArgument::from(1.0f32)]);
+        let other = CudaKernelLaunch::new(test_stream(16), [CudaKernelArgument::from(1.0f32)]);
         assert_eq!(launch, cloned);
         assert_ne!(launch, other);
         assert_eq!(HashMap::from([(launch.clone(), 9)]).get(&cloned), Some(&9));
         assert_eq!(
             format!("{other:?}"),
-            format!("CudaKernelLaunch {{ stream: {:?}, arguments: [Scalar(F32(1.0))] }}", test_stream()),
+            format!("CudaKernelLaunch {{ stream: {:?}, arguments: [Scalar(F32(1.0))] }}", test_stream(16)),
         );
     }
 }

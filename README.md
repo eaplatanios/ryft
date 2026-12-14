@@ -1,8 +1,10 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft.svg"
     alt="Ryft" width="288">
-</h1>
+</p>
+
+---
 
 <p align="center">
   A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation

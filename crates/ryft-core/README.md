@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core-wordmark.svg"
     alt="ryft-core" width="388">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Arrays, Tracing, and Composable Program Transformations
 </p>
+
+---
 
 `ryft-core` lets you write a numerical function in Rust and change how it runs. You can evaluate it on arrays, record
 its operations as a reusable program, compute its derivatives, or apply it to a batch of inputs. The same function works

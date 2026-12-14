@@ -1,6 +1,10 @@
-# `ryft` Python Utilities
+**`ryft` Python Utilities**
+
+---
 
 _Inspecting JAX Programs and Comparing Their Behavior with Ryft_
+
+---
 
 This directory hosts the Python utilities that support extracting information from JAX programs that helps us ensure
 that `ryft` has feature parity with JAX along certain dimensions.

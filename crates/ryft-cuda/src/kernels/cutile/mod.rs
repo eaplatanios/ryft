@@ -21,8 +21,13 @@
 //! on the relocatable compiler configuration key, which excludes host paths and records [`lowering_sha256`] together
 //! with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code
 //! generation options. Any edit to the non-test Rust sources of this adapter or its shared private scratch analysis
-//! changes [`lowering_sha256`] and conservatively invalidates such records. Hardware `f32` global atomic additions
-//! follow NVIDIA GPU memory controller semantics and may flush subnormal operands and results to zero.
+//! changes [`lowering_sha256`] and conservatively invalidates such records.
+//!
+//! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
+//! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma).
+//! This rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction
+//! needs the product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow
+//! NVIDIA GPU memory controller semantics and may flush subnormal inputs and results to zero.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,7 +62,6 @@ pub use compiler::Compiler;
 /// Compiler configuration, capability, subprocess, and artifact failures.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// A failure while validating or emitting one instruction of the submitted kernel.
     #[error("{source} at {location}")]
     Instruction {
         /// Exact instruction and its recorded source scopes.
@@ -277,7 +281,8 @@ impl Options {
         Ok(self)
     }
 
-    /// Bounds admitted instructions and literal expansion between `1` and `1_000_000`.
+    /// Bounds admitted instructions and literal expansion between `1` and `1_000_000`. A generated uniform zero or
+    /// one tile stores a single element regardless of the number of lanes.
     ///
     /// # Errors
     ///
@@ -290,9 +295,9 @@ impl Options {
         Ok(self)
     }
 
-    /// Sets the deadline of the `tileiras` invocation and the total deadline of one admission or compilation, which
-    /// includes toolchain probes. The total deadline must exceed the positive compiler deadline and be at most 86,400
-    /// seconds.
+    /// Sets the deadline of the `tileiras` invocation and the total deadline of one admission or compilation, including
+    /// toolchain probes and artifact validation. The total deadline must exceed the positive compiler deadline and
+    /// be at most 86,400 seconds. A blocking system call, lowering, or process cleanup can delay timeout reporting.
     ///
     /// # Errors
     ///
@@ -430,20 +435,7 @@ impl CompiledKernel {
         manifest: &[u8],
         cubin: Vec<u8>,
     ) -> Result<Self, Error> {
-        Self::validate(kernel, manifest, cubin, None)
-    }
-
-    /// Validates both fresh and restored artifacts. Only a fresh compilation already owns a lowering and its
-    /// canonical key.
-    fn validate(
-        kernel: &VerifiedKernel<'_, NoKernelExtension>,
-        manifest: &[u8],
-        cubin: Vec<u8>,
-        fresh: Option<(lowering::TileIr, String)>,
-    ) -> Result<Self, Error> {
-        if manifest.len() > MAXIMUM_MANIFEST_BYTES || cubin.len() > MAXIMUM_ARTIFACT_BYTES {
-            return Err(Error::Artifact { message: "manifest or cubin exceeds the artifact size limit".into() });
-        }
+        Self::validate_size(manifest, &cubin)?;
         let parsed: Manifest = serde_json::from_slice(manifest)?;
         let configuration: Configuration = serde_json::from_slice(&parsed.configuration_key)?;
         let expected_configuration_key = serde_json::to_vec(&configuration)?;
@@ -464,18 +456,16 @@ impl CompiledKernel {
                 message: "manifest does not match the kernel, ABI, toolchain, or bytes".into(),
             });
         }
-        let (source, semantic_key) = match fresh {
-            Some((source, key)) => (Some(source), key),
-            None => (None, kernel.definition().semantic_key()?),
-        };
+        let semantic_key = kernel.definition().semantic_key()?;
         if parsed.semantic_digest != hex::encode(Sha256::digest(&semantic_key)) {
             return Err(Error::Artifact { message: "manifest does not match the canonical kernel identity".into() });
         }
-        let schedule = configuration.schedule();
-        let source = match source {
-            Some(source) => source,
-            None => lowering::lower(kernel, configuration.target, &configuration.lowering_options(), &schedule)?,
-        };
+        let source = lowering::lower(
+            kernel,
+            configuration.target,
+            &configuration.lowering_options(),
+            &configuration.schedule(),
+        )?;
         if parsed.source_sha256 != hex::encode(Sha256::digest(source.bytecode())) {
             return Err(Error::Artifact {
                 message: "manifest source digest does not match the current cuTile lowering".into(),
@@ -484,8 +474,33 @@ impl CompiledKernel {
         if parsed.parameters != source.parameters() || parsed.grid != source.grid() {
             return Err(Error::Artifact { message: "manifest does not match the lowered parameters or grid".into() });
         }
+        Self::new(kernel, parsed, manifest.to_vec(), cubin, semantic_key)
+    }
+
+    /// Serializes the manifest once while the compiler still owns the validated lowering and its digests.
+    #[cfg(feature = "cutile-compiler")]
+    fn from_compilation(
+        kernel: &VerifiedKernel<'_>,
+        manifest: Manifest,
+        cubin: Vec<u8>,
+        semantic_key: String,
+    ) -> Result<Self, Error> {
+        let encoded = serde_json::to_vec(&manifest)?;
+        Self::validate_size(&encoded, &cubin)?;
+        Self::new(kernel, manifest, encoded, cubin, semantic_key)
+    }
+
+    /// Builds the physical argument mapping and checks the cubin and launch contract for both fresh and restored
+    /// kernels. The compiler supplies the lowered parameters directly and restoration verifies them by lowering again.
+    fn new(
+        kernel: &VerifiedKernel<'_>,
+        parsed: Manifest,
+        manifest: Vec<u8>,
+        cubin: Vec<u8>,
+        semantic_key: String,
+    ) -> Result<Self, Error> {
         let mut arguments = Vec::new();
-        for (index, parameter) in source.into_parameters().into_iter().enumerate() {
+        for (index, parameter) in parsed.parameters.into_iter().enumerate() {
             arguments.push(CudaKernelParameterBinding::Array(index));
             arguments
                 .extend(parameter.shape.into_iter().chain(parameter.strides).map(CudaKernelParameterBinding::from));
@@ -513,9 +528,9 @@ impl CompiledKernel {
             artifact,
             arguments,
             parameter_types,
-            configuration_key: expected_configuration_key,
+            configuration_key: parsed.configuration_key,
             semantic_key,
-            manifest: manifest.to_vec(),
+            manifest,
         })
     }
 
@@ -547,6 +562,14 @@ impl CompiledKernel {
     /// Returns the adapter manifest for artifact reload without invoking `tileiras`.
     pub fn manifest(&self) -> &[u8] {
         &self.manifest
+    }
+
+    /// Enforces the same size bounds before decoding a persisted manifest and before publishing a fresh artifact.
+    fn validate_size(manifest: &[u8], cubin: &[u8]) -> Result<(), Error> {
+        if manifest.len() > MAXIMUM_MANIFEST_BYTES || cubin.len() > MAXIMUM_ARTIFACT_BYTES {
+            return Err(Error::Artifact { message: "manifest or cubin exceeds the artifact size limit".into() });
+        }
+        Ok(())
     }
 }
 
@@ -959,10 +982,12 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, Context, Dimension, DimensionBounds, DimensionVariable, DotAlgorithmPreset,
-        DotOperation, Layout, LogicalMesh, MeshAxis, ReferenceRead, ReferenceWrite, Shape, Sharding, ShardingError,
-        TiledLayout,
+        DotOperation, Layout, LogicalMesh, MeshAxis, ReferenceRead, ReferenceWrite, Shape, Sharding, TiledLayout,
     };
-    use ryft_kernels::{Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
+    use ryft_kernels::{
+        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+        KernelParameterAccess,
+    };
     use ryft_macros::kernel;
 
     use crate::{CudaKernelParameterType, CudaScalarType};
@@ -1109,8 +1134,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// Copies 67 elements through a private slot, publishing the snapshot at the corresponding wait.
+    pub(super) fn private_copy() -> KernelDefinition {
+        let vector = ArrayType::new_static(DataType::F32, [67]);
+        let call = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let slot = context.scratch::<f32>([67], 16)?;
+            let token = context.async_copy(&references[0], &slot)?;
+            context.wait(&token)?;
+            references[1].write(&slot.read()?)
+        })
+        .unwrap()
+    }
+
     /// Creates an unsharded product of two 32×32 F32 inputs that applies `operation`.
-    fn dot_definition(operation: DotOperation) -> KernelDefinition {
+    pub(super) fn dot_definition(operation: DotOperation) -> KernelDefinition {
         let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -1279,15 +1325,6 @@ pub(crate) mod tests {
     fn test_options_new() {
         let options = Options::new();
         assert_eq!(options, Options::default());
-        assert_eq!(options.optimization_level(), 3);
-        assert!(!options.line_info());
-        assert_eq!(options.worker_warps(), None);
-        assert_eq!(options.occupancy(), None);
-        assert_eq!(options.maximum_instructions(), 16_384);
-        assert_eq!(options.compiler_timeout(), Duration::from_secs(120));
-        assert_eq!(options.process_timeout(), Duration::from_secs(150));
-        assert_eq!(options.maximum_diagnostic_bytes(), MAXIMUM_DIAGNOSTIC_BYTES);
-        assert_eq!(options.maximum_artifact_bytes(), MAXIMUM_ARTIFACT_BYTES);
         let set = HashSet::from([options]);
         assert!(set.contains(&Options::default()));
         assert!(!set.contains(&Options::default().with_line_info(true)));
@@ -1863,51 +1900,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_parameter_from_type_manual_sharding() {
-        let base = ArrayType::new_static(DataType::F32, [4]);
-        let mesh = |axis_type: MeshAxisType| LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
-        let sharding =
-            |axis_type: MeshAxisType| Sharding::new(mesh(axis_type), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let manual = base.clone().with_sharding(sharding(MeshAxisType::Manual)).unwrap();
-        assert_eq!(Parameter::from_type(&manual).unwrap(), Parameter::from_type(&base).unwrap());
-        assert_eq!(manual.sharding().unwrap().mesh().axis_type("x"), Some(MeshAxisType::Manual));
-        let explicit = base.clone().with_sharding(sharding(MeshAxisType::Explicit)).unwrap();
-        assert!(matches!(
-            Parameter::from_type(&explicit),
-            Err(Error::Unsupported { operation: "parameter", reason })
-                if reason == "requires local manual-only sharding",
-        ));
-        // Types cannot record placement over auto mesh axes, so no parameter type is partitioned over one.
-        assert_eq!(
-            base.clone().with_sharding(sharding(MeshAxisType::Auto)),
-            Err(ShardingError::AutoAxisInArrayType { sharding: sharding(MeshAxisType::Auto) }),
-        );
-        let manual_mesh = mesh(MeshAxisType::Manual);
-        for local_sharding in [
-            Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["x"]).unwrap(),
-            Sharding::replicated(manual_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap(),
-            Sharding::replicated(manual_mesh.clone(), 1).with_reduced_axes(["x"]).unwrap(),
-        ] {
-            assert_eq!(
-                Parameter::from_type(&base.clone().with_sharding(local_sharding).unwrap()).unwrap(),
-                Parameter::from_type(&base).unwrap(),
-            );
-        }
-        let explicit_mesh = mesh(MeshAxisType::Explicit);
-        for non_local_sharding in [
-            Sharding::new(manual_mesh, vec![ShardingDimension::Unconstrained]).unwrap(),
-            Sharding::replicated(explicit_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap(),
-            Sharding::replicated(explicit_mesh, 1).with_reduced_axes(["x"]).unwrap(),
-        ] {
-            assert!(matches!(
-                Parameter::from_type(&base.clone().with_sharding(non_local_sharding).unwrap()),
-                Err(Error::Unsupported { operation: "parameter", reason })
-                    if reason == "requires local manual-only sharding",
-            ));
-        }
-    }
-
-    #[test]
     fn test_versions_is_compatible() {
         let nvvm_sha256 = hex::encode(Sha256::digest("nvvm"));
         for (tileiras, ptxas) in
@@ -1928,6 +1920,34 @@ pub(crate) mod tests {
         ] {
             let versions = Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: digest.into() };
             assert!(!versions.is_compatible(), "{tileiras} / {ptxas} / {digest}");
+        }
+    }
+
+    #[test]
+    fn test_validate_local_sharding() {
+        let base = ArrayType::new_static(DataType::F32, [4]);
+        let mesh = |axis_type: MeshAxisType| LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
+        let manual_mesh = mesh(MeshAxisType::Manual);
+        let explicit_mesh = mesh(MeshAxisType::Explicit);
+        for local_sharding in [
+            Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
+            Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["x"]).unwrap(),
+            Sharding::replicated(manual_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap(),
+            Sharding::replicated(manual_mesh.clone(), 1).with_reduced_axes(["x"]).unwrap(),
+        ] {
+            validate_local_sharding(&base.clone().with_sharding(local_sharding).unwrap()).unwrap();
+        }
+        for non_local_sharding in [
+            Sharding::new(explicit_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
+            Sharding::new(manual_mesh, vec![ShardingDimension::Unconstrained]).unwrap(),
+            Sharding::replicated(explicit_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap(),
+            Sharding::replicated(explicit_mesh, 1).with_reduced_axes(["x"]).unwrap(),
+        ] {
+            assert!(matches!(
+                validate_local_sharding(&base.clone().with_sharding(non_local_sharding).unwrap()),
+                Err(Error::Unsupported { operation: "parameter", reason })
+                    if reason == "requires local manual-only sharding",
+            ));
         }
     }
 

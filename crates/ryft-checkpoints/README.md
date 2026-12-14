@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints-wordmark.svg"
     alt="ryft-checkpoints" width="626">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Checkpointing for Model Parameters and Training State
 </p>
+
+---
 
 `ryft-checkpoints` saves, loads, and imports the parameter structures of [`ryft-core`][ryft-core]. It follows the v1 API
 of [Orbax](https://orbax.readthedocs.io/): free functions (`save`, `save_async`, `load`, and their checkpointables

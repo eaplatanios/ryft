@@ -24,10 +24,11 @@ use crate::{
 /// Resource limits applied independently to each CUDA context and device kernel cache partition.
 ///
 /// Artifact bytes are a deterministic proxy for loaded module resources because the CUDA Driver API does not expose the
-/// actual memory occupied by a loaded module. The default retains up to 128 entries representing up to 256 MiB of
-/// source artifact bytes for each context and device pair. These limits bound modules owned by the launcher, including
-/// modules being loaded or retired. A failed unload ends ownership, though device memory may remain allocated until the
-/// external owner destroys the context.
+/// actual memory occupied by a loaded module. The byte count excludes the optional terminating NUL of a PTX image
+/// so both encodings of the same image cost the same. The default retains up to 128 entries representing up to
+/// 256 MiB of source artifact bytes for each context and device pair. These limits bound modules owned by the
+/// launcher, including modules being loaded or retired. A failed unload ends ownership, though device memory may
+/// remain allocated until the external owner destroys the context.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelCacheLimits {
     /// Maximum loaded modules retained for one CUDA context and device pair.
@@ -141,8 +142,8 @@ impl CudaKernelCacheStatistics {
 /// checked. When every module in a partition is already proven idle via completed stream events, cleanup unloads its
 /// modules without calling `cuCtxSynchronize`, otherwise synchronizing that partition's context once. Because
 /// `cuModuleUnload` itself interacts with CUDA stream capture, callers must exclude stream capture across any context
-/// whose cached modules are being unloaded, as documented on [`Self::clear_context`], [`Self::clear_current_context`],
-/// [`Self::clear`], and [`Self::shutdown`].
+/// whose cached modules are being unloaded, even on drop. Other launchers may continue to submit work using their
+/// own modules in those contexts. A context synchronization can also wait for such unrelated work.
 ///
 /// A miss can return [`Error::Unavailable`] when retaining the requested image would exceed a limit and no idle module
 /// can be retired. Completed stream events make modules eligible for eviction. If the driver failed to record an
@@ -248,9 +249,9 @@ impl CudaKernelLauncher {
     /// `stream` and its owning CUDA context must remain live throughout the call, and every external runtime owning an
     /// observed context must remain alive until that context is released via [`Self::clear_context`],
     /// [`Self::clear_current_context`], [`Self::clear`], or [`Self::shutdown`], or until the launcher is dropped.
-    /// Callers must exclude stream capture across the context during cold module loading and unloading and must not
-    /// retain CUDA graph references to launcher-managed modules. This unsafe boundary supports warming modules in
-    /// externally owned CUDA contexts.
+    /// Callers must exclude stream capture across the context during cold module loading and unloading, including
+    /// cleanup on drop, and must not retain CUDA graph references to launcher-managed modules. This unsafe boundary
+    /// supports warming modules in externally owned CUDA contexts.
     pub unsafe fn preload(&self, artifact: &CudaKernelArtifact, stream: CudaStream<'_>) -> Result<(), Error> {
         if self.is_shutdown {
             return Err(Error::unavailable("CUDA kernel launcher has been shut down"));
@@ -326,9 +327,9 @@ impl CudaKernelLauncher {
     ///
     /// # Safety
     ///
-    /// Every external runtime owning a retained context must remain alive, concurrent host submissions on those
-    /// contexts must be excluded, and no stream in any retained context with cached modules may be capturing a CUDA
-    /// graph. This function is exposed for integrations that control their externally owned contexts' lifecycles.
+    /// Every external runtime owning a retained context must remain alive, and no stream in any retained context
+    /// with cached modules may be capturing a CUDA graph. This function is exposed for integrations that control
+    /// their externally owned contexts' lifecycles.
     pub unsafe fn clear(&mut self) -> Result<(), Error> {
         self.clear_scope(None)
     }
@@ -345,10 +346,10 @@ impl CudaKernelLauncher {
     ///
     /// # Safety
     ///
-    /// The selected context and stream must remain alive throughout this call, concurrent host submissions on that
-    /// context must be excluded, and no stream in that context may be capturing a CUDA graph while cached modules are
-    /// unloaded. This function supports releasing one externally owned runtime from a launcher before that runtime
-    /// destroys its context while other retained contexts obey [`Self::launch`]'s contract.
+    /// The selected context and stream must remain alive throughout this call, and no stream in that context may be
+    /// capturing a CUDA graph while cached modules are unloaded. This function supports releasing one externally
+    /// owned runtime from a launcher before that runtime destroys its context while other retained contexts obey
+    /// [`Self::launch`]'s contract.
     pub unsafe fn clear_context(&mut self, stream: CudaStream<'_>) -> Result<(), Error> {
         // SAFETY: The caller guarantees `stream` and its owning context remain alive and non-capturing throughout
         // `clear_context`.
@@ -368,9 +369,9 @@ impl CudaKernelLauncher {
     ///
     /// # Safety
     ///
-    /// The current CUDA context must remain alive throughout this call, concurrent host submissions on that context
-    /// must be excluded, and no stream in that context may be capturing a CUDA graph while cached modules are unloaded.
-    /// This function exposes stream-free context teardown for integrations that manage raw CUDA contexts directly.
+    /// The current CUDA context must remain alive throughout this call, and no stream in that context may be capturing
+    /// a CUDA graph while cached modules are unloaded. This function exposes stream-free context teardown for
+    /// integrations that manage raw CUDA contexts directly.
     pub unsafe fn clear_current_context(&mut self) -> Result<(), Error> {
         let context = self.driver.current_context()?;
         self.clear_scope(Some(CudaKernelCacheScope::from(context)))
@@ -387,10 +388,9 @@ impl CudaKernelLauncher {
     ///
     /// # Safety
     ///
-    /// Every external runtime owning a retained context must remain alive, concurrent host submissions on those
-    /// contexts must be excluded, and no stream in any retained context with cached modules may be capturing a CUDA
-    /// graph. This function exposes deterministic cleanup for integrations controlling external resource lifecycles and
-    /// has the same cleanup obligations as [`Self::clear`].
+    /// Every external runtime owning a retained context must remain alive, and no stream in any retained context
+    /// with cached modules may be capturing a CUDA graph. This function exposes deterministic cleanup for integrations
+    /// controlling external resource lifecycles and has the same cleanup obligations as [`Self::clear`].
     pub unsafe fn shutdown(&mut self) -> Result<(), Error> {
         self.is_shutdown = true;
         // SAFETY: `shutdown` carries the exact same context-liveness and capture-exclusion preconditions as `clear`.
@@ -481,7 +481,7 @@ impl CudaKernelLauncher {
         // One admission at a time per partition accounts for all retiring and loading handles. A cache hit never takes
         // this lock, and no driver calls are made with either map lock held.
         let _admission = cache.admission.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = self.make_cache_space(cache, artifact.bytes().len()).and_then(|()| {
+        let result = self.make_cache_space(cache, artifact.image().len()).and_then(|()| {
             self.driver.load_kernel(context, artifact).map(Arc::new).map_err(|error| match error {
                 CudaKernelLoadError::NoModule(error) => error,
                 CudaKernelLoadError::Uncertain(error) => {
@@ -586,8 +586,9 @@ impl CudaKernelLauncher {
             }
             let context = entries[0].1.kernel.context();
             let kernels = entries.iter().map(|(_, entry)| entry.kernel.as_ref()).collect::<Vec<_>>();
-            // SAFETY: Callers of `clear`, `clear_context`, `clear_current_context`, `shutdown`, and `Drop` keep every
-            // retained context alive and exclude concurrent host submissions and stream capture across `context`.
+            // SAFETY: The caller keeps the context live and excludes capture across it. Only this launcher can
+            // submit these private modules, and exclusive access rules out any concurrent submission of them.
+            // The driver checks the completion events and synchronizes if needed before unloading the batch.
             let outcome = unsafe { self.driver.unload_kernels(context, &kernels) };
             let uncertain = outcome.uncertain_unloads();
             if uncertain > 0 {
@@ -629,8 +630,8 @@ impl Debug for CudaKernelLauncher {
 
 impl Drop for CudaKernelLauncher {
     fn drop(&mut self) {
-        // SAFETY: `preload` and `launch` require every external runtime owning an observed context to remain alive and
-        // non-capturing until explicit cleanup succeeds or this launcher is dropped.
+        // SAFETY: `preload` and `launch` require retained contexts to remain live through cleanup and their
+        // owners to exclude capture during module unload, including on drop.
         if let Err(error) = unsafe { self.clear() } {
             error.record_cleanup_error();
         }
@@ -729,6 +730,7 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::drivers::CudaBatchUnloadOutcome;
+    use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_artifact_with_bytes, test_cubin};
     use crate::{
         CudaArtifactFormat, CudaDevicePointer, CudaKernelAbi, CudaKernelLaunchDimensions, CudaKernelParameterType,
@@ -779,13 +781,24 @@ pub(crate) mod tests {
         F64(f64),
     }
 
-    /// Bounded rendezvous that holds a module borrow while a competing launch exercises eviction.
+    /// Bounded rendezvous that pauses a driver operation while a competing launch exercises the cache.
     struct TestLaunchGate {
-        /// Notifies the controlling test that the driver holds the active borrow.
+        /// Notifies the controlling test that the operation reached the gate.
         started: Sender<()>,
 
         /// Releases the driver after the competing cache operation finishes.
         resume: Receiver<()>,
+    }
+
+    impl TestLaunchGate {
+        /// Pauses the next operation at this gate and leaves later operations free to proceed.
+        fn pause_once(gate: &Mutex<Option<Self>>) {
+            let gate = gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.started.send(()).unwrap();
+                gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
     }
 
     /// Exercises cache policy at the driver trait boundary while native call details are covered in `drivers::tests`.
@@ -814,6 +827,7 @@ pub(crate) mod tests {
         fail_unload_context: AtomicU64,
         launch_gate: Mutex<Option<TestLaunchGate>>,
         load_gate: Mutex<Option<TestLaunchGate>>,
+        idle_gate: Mutex<Option<TestLaunchGate>>,
         hold_submissions: AtomicBool,
         outstanding: Mutex<HashSet<(usize, usize)>>,
         synchronized_contexts: Mutex<Vec<u64>>,
@@ -846,6 +860,7 @@ pub(crate) mod tests {
                 fail_unload_context: AtomicU64::new(0),
                 launch_gate: Mutex::new(None),
                 load_gate: Mutex::new(None),
+                idle_gate: Mutex::new(None),
                 hold_submissions: AtomicBool::new(false),
                 outstanding: Mutex::default(),
                 synchronized_contexts: Mutex::default(),
@@ -908,14 +923,10 @@ pub(crate) mod tests {
                 context,
                 module as *mut _,
                 module as *mut _,
-                artifact.bytes().len(),
+                artifact.image().len(),
                 artifact.launch_dimensions().dynamic_shared_memory_bytes(),
             );
-            let gate = self.load_gate.lock().unwrap().take();
-            if let Some(gate) = gate {
-                gate.started.send(()).unwrap();
-                gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
+            TestLaunchGate::pause_once(&self.load_gate);
             assert!(!self.panic_on_load.load(Ordering::SeqCst), "injected CUDA kernel load panic");
             if self.fail_after_module_load.load(Ordering::SeqCst) {
                 let load_error = Error::internal("injected CUDA symbol lookup failure");
@@ -939,11 +950,7 @@ pub(crate) mod tests {
             stream: *mut ffi::CUstream_st,
             parameters: *mut *mut c_void,
         ) -> Result<(), Error> {
-            let gate = self.launch_gate.lock().unwrap().take();
-            if let Some(gate) = gate {
-                gate.started.send(()).unwrap();
-                gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
+            TestLaunchGate::pause_once(&self.launch_gate);
             *self.recorded_launch.lock().unwrap() = Some((dimensions, stream as usize));
             if self.fail_launch.load(Ordering::SeqCst) {
                 return Err(Error::internal("injected CUDA kernel launch failure"));
@@ -976,7 +983,9 @@ pub(crate) mod tests {
         }
 
         fn is_idle(&self, kernel: &CudaLoadedKernel) -> Result<bool, Error> {
-            Ok(!self.outstanding.lock().unwrap().iter().any(|(module, _)| *module == kernel.module() as usize))
+            let idle = !self.outstanding.lock().unwrap().iter().any(|(module, _)| *module == kernel.module() as usize);
+            TestLaunchGate::pause_once(&self.idle_gate);
+            Ok(idle)
         }
 
         unsafe fn unload_kernel(&self, kernel: &CudaLoadedKernel) -> Result<(), CudaUnloadError> {
@@ -1057,36 +1066,19 @@ pub(crate) mod tests {
 
     /// Creates an empty execution frame on a selected synthetic stream.
     fn test_launch_on_stream(stream: usize) -> CudaKernelLaunch<'static> {
-        let stream = unsafe { CudaStream::from_c_api(stream as *mut _) }.unwrap();
-        CudaKernelLaunch::new(stream, Vec::new())
+        CudaKernelLaunch::new(test_stream(stream), Vec::new())
     }
 
-    /// Starts a launch and waits with a deadline until its module borrow is active inside the driver.
+    /// Starts a launch and pauses its driver at the chosen gate until the test releases it.
     fn start_blocked_launch(
         launcher: &Arc<CudaKernelLauncher>,
-        driver: &TestCudaDriver,
-        artifact: &CudaKernelArtifact,
-    ) -> (JoinHandle<Result<(), Error>>, Sender<()>) {
-        let (started, ready) = mpsc::channel();
-        let (resume, release) = mpsc::channel();
-        *driver.launch_gate.lock().unwrap() = Some(TestLaunchGate { started, resume: release });
-        let launcher = launcher.clone();
-        let artifact = artifact.clone();
-        let thread = std::thread::spawn(move || unsafe { launcher.launch(&artifact, &test_launch()) });
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        (thread, resume)
-    }
-
-    /// Pauses a particular cold load so a test can exercise a peer's lookup or admission.
-    fn start_blocked_load(
-        launcher: &Arc<CudaKernelLauncher>,
-        driver: &TestCudaDriver,
+        gate: &Mutex<Option<TestLaunchGate>>,
         artifact: &CudaKernelArtifact,
         stream: usize,
     ) -> (JoinHandle<Result<(), Error>>, Sender<()>) {
         let (started, ready) = mpsc::channel();
         let (resume, release) = mpsc::channel();
-        *driver.load_gate.lock().unwrap() = Some(TestLaunchGate { started, resume: release });
+        *gate.lock().unwrap() = Some(TestLaunchGate { started, resume: release });
         let launcher = launcher.clone();
         let artifact = artifact.clone();
         let thread = std::thread::spawn(move || unsafe { launcher.launch(&artifact, &test_launch_on_stream(stream)) });
@@ -1094,11 +1086,33 @@ pub(crate) mod tests {
         (thread, resume)
     }
 
+    /// Waits for a peer to borrow the in-flight result before allowing a paused load to finish.
+    fn wait_for_load_waiter(launcher: &CudaKernelLauncher, artifact: &CudaKernelArtifact) {
+        let cache = launcher.kernels.lock().unwrap().values().next().unwrap().clone();
+        let address = artifact.content_address();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        // The cache and loading thread each hold one reference. The third belongs to the waiter.
+        while Arc::strong_count(&cache.state.lock().unwrap().loading[&address]) < 3 {
+            assert!(Instant::now() < deadline, "peer failed to join the in-flight load");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Fails promptly if publishing a load result or unwinding the loader fails to wake its waiter.
+    fn join_waiter(waiter: JoinHandle<Result<(), Error>>) -> Result<(), Error> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !waiter.is_finished() {
+            assert!(Instant::now() < deadline, "waiter did not finish after the loader exited");
+            std::thread::yield_now();
+        }
+        waiter.join().unwrap()
+    }
+
     /// Owned CUDA context, stream, and output allocation used only by hardware driver tests.
     ///
     /// Each fixture creates a separate context so tests can run concurrently without sharing capture state. Launchers
     /// are explicitly shut down before fixture destruction, and every output read first synchronizes the stream.
-    struct TestContext {
+    pub(crate) struct TestContext {
         /// Keeps test-only entry points loaded until all resources have been destroyed.
         library: Library,
 
@@ -1120,7 +1134,7 @@ pub(crate) mod tests {
 
     impl TestContext {
         /// Creates an isolated context on device zero when a supported CUDA device is available.
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
                 eprintln!("skipping CUDA execution test on unsupported platform `{}`", std::env::consts::OS);
                 return None;
@@ -1188,9 +1202,26 @@ pub(crate) mod tests {
             }
         }
 
+        /// Returns the device's compute capability encoded as ten times the major version plus the minor version.
+        pub(crate) fn capability(&self) -> u32 {
+            self.capability
+        }
+
         /// Borrows the fixture's explicitly owned non-default stream.
-        fn stream(&self) -> CudaStream<'_> {
+        pub(crate) fn stream(&self) -> CudaStream<'_> {
+            // SAFETY: This fixture owns the stream and its current context throughout the borrow.
             unsafe { CudaStream::from_c_api(self.stream) }.unwrap()
+        }
+
+        /// Looks up a graph test entry point in the fixture's driver.
+        ///
+        /// # Safety
+        ///
+        /// `T` must match the named CUDA function's signature. The pointer must only be used while the fixture lives.
+        #[cfg(feature = "cutile-compiler")]
+        pub(crate) unsafe fn load<T: Copy>(&self, name: &CStr) -> T {
+            // SAFETY: The caller preserves the signature and lifetime required by `load`.
+            unsafe { load(&self.library, name) }
         }
 
         /// Borrows the output allocation and copies a scalar into a launch frame.
@@ -1277,7 +1308,8 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Creates a PTX kernel that adds one and optionally uses the last word of a 64 KiB shared memory allocation.
+    /// Creates a PTX kernel that adds the grid width and optionally uses the last word of a 64 KiB shared memory
+    /// allocation. Only the single thread in block zero writes to the output.
     fn test_ptx(shared_memory: bool) -> CudaKernelArtifact {
         let body = if shared_memory {
             "st.shared.u32 [scratch+65532], value; ld.shared.u32 value, [scratch+65532];"
@@ -1290,13 +1322,18 @@ pub(crate) mod tests {
                 .target sm_80
                 .address_size 64
                 .extern .shared .align 4 .b8 scratch[];
-                .visible .entry add_one(.param .u64 output, .param .u32 input) {{
+                .visible .entry add_grid_width(.param .u64 output, .param .u32 input) {{
                     .reg .u64 address;
-                    .reg .u32 value;
+                    .reg .u32 value, block_index, grid_width;
+                    .reg .pred skip;
+                    mov.u32 block_index, %ctaid.x;
+                    setp.ne.u32 skip, block_index, 0;
+                    @skip ret;
                     ld.param.u64 address, [output];
                     ld.param.u32 value, [input];
                     {body}
-                    add.u32 value, value, 1;
+                    mov.u32 grid_width, %nctaid.x;
+                    add.u32 value, value, grid_width;
                     st.global.u32 [address], value;
                     ret;
                 }}
@@ -1306,7 +1343,7 @@ pub(crate) mod tests {
         CudaKernelArtifact::new(
             CudaArtifactFormat::Ptx,
             source.into_bytes(),
-            "add_one",
+            "add_grid_width",
             "compute_80",
             CudaKernelLaunchDimensions::new([1; 3], [1; 3], if shared_memory { 65_536 } else { 0 }).unwrap(),
             test_abi(),
@@ -1469,7 +1506,7 @@ pub(crate) mod tests {
         let driver = Arc::new(TestCudaDriver::default());
         let mut launcher = test_launcher(driver.clone(), 4);
         let artifact = test_artifact(Vec::new());
-        let stream = unsafe { CudaStream::from_c_api(16usize as *mut _) }.unwrap();
+        let stream = test_stream(16);
 
         assert_eq!(unsafe { launcher.preload(&artifact, stream) }, Ok(()));
         assert_eq!(driver.load_count.load(Ordering::SeqCst), 1);
@@ -1543,7 +1580,7 @@ pub(crate) mod tests {
         let preload_launcher = launcher.clone();
         let preload_artifact = artifact.clone();
         let preload_thread = std::thread::spawn(move || {
-            let stream = unsafe { CudaStream::from_c_api(16usize as *mut _) }.unwrap();
+            let stream = test_stream(16);
             unsafe { preload_launcher.preload(&preload_artifact, stream) }
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1551,22 +1588,10 @@ pub(crate) mod tests {
         let launch_artifact = artifact.clone();
         let launch_thread =
             std::thread::spawn(move || unsafe { launch_launcher.launch(&launch_artifact, &test_launch()) });
-        let limit = Instant::now() + Duration::from_secs(4);
-        loop {
-            let caches = launcher.kernels.lock().unwrap();
-            let partition = caches.values().next().unwrap();
-            let state = partition.state.lock().unwrap();
-            if Arc::strong_count(&state.loading[&artifact.content_address()]) == 3 {
-                break;
-            }
-            drop(state);
-            drop(caches);
-            assert!(Instant::now() < limit, "launch failed to join the preload");
-            std::thread::yield_now();
-        }
+        wait_for_load_waiter(&launcher, &artifact);
         resume.send(()).unwrap();
         assert_eq!(preload_thread.join().unwrap(), Ok(()));
-        assert_eq!(launch_thread.join().unwrap(), Ok(()));
+        assert_eq!(join_waiter(launch_thread), Ok(()));
         assert_eq!(driver.load_count.load(Ordering::SeqCst), 1);
         assert_eq!(driver.launch_count.load(Ordering::SeqCst), 1);
 
@@ -1587,8 +1612,8 @@ pub(crate) mod tests {
         ];
         let mut launcher = test_launcher(driver.clone(), 4);
         let artifact = test_artifact(driver.parameter_types.lock().unwrap().clone());
-        let stream = unsafe { CudaStream::from_c_api(16usize as *mut _) }.unwrap();
-        let device_pointer = unsafe { CudaDevicePointer::from_c_api(0x1234usize as *mut c_void) }.unwrap();
+        let stream = test_stream(16);
+        let device_pointer = test_device_pointer(0x1234);
         let launch = CudaKernelLaunch::new(
             stream,
             vec![
@@ -1659,6 +1684,34 @@ pub(crate) mod tests {
         assert_eq!(launcher.cache_statistics().misses(), 3);
         assert_eq!(launcher.cache_statistics().evictions(), 1);
         assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launcher_launch_ptx_terminator_at_byte_limit() {
+        let [plain, terminated] = [b"ret;".as_slice(), b"ret;\0"].map(|bytes| {
+            CudaKernelArtifact::new(
+                CudaArtifactFormat::Ptx,
+                bytes,
+                "kernel",
+                "compute_80",
+                CudaKernelLaunchDimensions::from_1d(1, 1).unwrap(),
+                CudaKernelAbi::new("test", 1, []).unwrap(),
+            )
+            .unwrap()
+        });
+        let limits = CudaKernelCacheLimits::new(2, 4).unwrap();
+        for (first, second) in [(&plain, &terminated), (&terminated, &plain)] {
+            let driver = Arc::new(TestCudaDriver::default());
+            *driver.supported_architecture.lock().unwrap() = "compute_80".into();
+            let launcher = test_launcher_with_limits(driver.clone(), limits);
+            assert_eq!(unsafe { launcher.launch(first, &test_launch()) }, Ok(()));
+            assert_eq!(unsafe { launcher.launch(second, &test_launch()) }, Ok(()));
+            assert_eq!(driver.load_count.load(Ordering::SeqCst), 1);
+            assert_eq!(launcher.cache_statistics().hits(), 1);
+            let partitions = launcher.kernels.lock().unwrap();
+            let state = partitions.values().next().unwrap().state.lock().unwrap();
+            assert_eq!(state.entries[&first.content_address()].kernel.artifact_bytes(), 4);
+        }
     }
 
     #[test]
@@ -1832,7 +1885,7 @@ pub(crate) mod tests {
             let warm = test_artifact(Vec::new());
             assert_eq!(unsafe { launcher.launch(&warm, &test_launch_on_stream(17)) }, Ok(()));
             let cold = test_artifact_with_bytes(test_cubin(100, &[2]), Vec::new());
-            let (worker, resume) = start_blocked_load(&launcher, &driver, &cold, 16);
+            let (worker, resume) = start_blocked_launch(&launcher, &driver.load_gate, &cold, 16);
             let peer = unsafe { launcher.launch(&warm, &test_launch_on_stream(17)) };
             resume.send(()).unwrap();
             assert_eq!(peer, Ok(()));
@@ -1880,27 +1933,14 @@ pub(crate) mod tests {
             }
             let requested = test_artifact_with_bytes(test_cubin(100, &[3]), Vec::new());
             driver.fail_after_module_load.store(fail, Ordering::SeqCst);
-            let (first, resume) = start_blocked_load(&launcher, &driver, &requested, 16);
+            let (first, resume) = start_blocked_launch(&launcher, &driver.load_gate, &requested, 16);
             let peer_launcher = launcher.clone();
             let peer_artifact = requested.clone();
             let second = std::thread::spawn(move || unsafe { peer_launcher.launch(&peer_artifact, &test_launch()) });
-            let limit = Instant::now() + Duration::from_secs(4);
-            loop {
-                let caches = launcher.kernels.lock().unwrap();
-                let partition = caches.values().next().unwrap();
-                let state = partition.state.lock().unwrap();
-                // The cache, the loading thread, and the waiter each keep one copy of the result cell.
-                if Arc::strong_count(&state.loading[&requested.content_address()]) == 3 {
-                    break;
-                }
-                drop(state);
-                drop(caches);
-                assert!(Instant::now() < limit, "peer failed to join the load");
-                std::thread::yield_now();
-            }
+            wait_for_load_waiter(&launcher, &requested);
             resume.send(()).unwrap();
             let first_result = first.join().unwrap();
-            assert_eq!(second.join().unwrap(), first_result);
+            assert_eq!(join_waiter(second), first_result);
             assert_eq!(driver.load_count.load(Ordering::SeqCst), 3);
             assert_eq!(launcher.cache_statistics().evictions(), 1);
             if fail {
@@ -1923,27 +1963,15 @@ pub(crate) mod tests {
         driver.panic_on_load.store(true, Ordering::SeqCst);
         let launcher = Arc::new(test_launcher(driver.clone(), 2));
         let artifact = test_artifact(Vec::new());
-        let (loader, resume) = start_blocked_load(&launcher, &driver, &artifact, 16);
+        let (loader, resume) = start_blocked_launch(&launcher, &driver.load_gate, &artifact, 16);
         let peer_launcher = launcher.clone();
         let peer_artifact = artifact.clone();
         let waiter = std::thread::spawn(move || unsafe { peer_launcher.launch(&peer_artifact, &test_launch()) });
-        let limit = Instant::now() + Duration::from_secs(4);
-        loop {
-            let caches = launcher.kernels.lock().unwrap_or_else(PoisonError::into_inner);
-            let partition = caches.values().next().unwrap();
-            let state = partition.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if Arc::strong_count(&state.loading[&artifact.content_address()]) == 3 {
-                break;
-            }
-            drop(state);
-            drop(caches);
-            assert!(Instant::now() < limit, "peer failed to join the in-flight load");
-            std::thread::yield_now();
-        }
+        wait_for_load_waiter(&launcher, &artifact);
         resume.send(()).unwrap();
         assert!(loader.join().is_err());
         assert!(matches!(
-            waiter.join().unwrap(),
+            join_waiter(waiter),
             Err(Error::Internal { message, .. }) if message == "CUDA kernel load aborted unexpectedly",
         ));
         assert_eq!(cached_kernel_count(&launcher), 0);
@@ -1960,7 +1988,7 @@ pub(crate) mod tests {
         driver.hold_submissions.store(true, Ordering::SeqCst);
         let launcher = Arc::new(test_launcher(driver.clone(), 1));
         let first = test_artifact(Vec::new());
-        let (loader, resume) = start_blocked_load(&launcher, &driver, &first, 16);
+        let (loader, resume) = start_blocked_launch(&launcher, &driver.load_gate, &first, 16);
         let peer_launcher = launcher.clone();
         let peer = std::thread::spawn(move || {
             let second = test_artifact_with_bytes(test_cubin(100, &[2]), Vec::new());
@@ -2115,7 +2143,7 @@ pub(crate) mod tests {
         let launcher = Arc::new(test_launcher(driver.clone(), 1));
         let first = test_artifact(Vec::new());
         let second = test_artifact_with_bytes(test_cubin(100, &[4]), Vec::new());
-        let (thread, resume) = start_blocked_launch(&launcher, &driver, &first);
+        let (thread, resume) = start_blocked_launch(&launcher, &driver.launch_gate, &first, 16);
         let result = unsafe { launcher.launch(&second, &test_launch()) };
         resume.send(()).unwrap();
         assert_eq!(thread.join().unwrap(), Ok(()));
@@ -2139,7 +2167,7 @@ pub(crate) mod tests {
         let third = test_artifact_with_bytes(test_cubin(100, &[5]), Vec::new());
         assert_eq!(unsafe { launcher.launch(&first, &test_launch()) }, Ok(()));
         assert_eq!(unsafe { launcher.launch(&second, &test_launch()) }, Ok(()));
-        let (thread, resume) = start_blocked_launch(&launcher, &driver, &first);
+        let (thread, resume) = start_blocked_launch(&launcher, &driver.launch_gate, &first, 16);
         // Touch the idle module last so the older active module cannot be selected for eviction.
         let second_result = unsafe { launcher.launch(&second, &test_launch()) };
         let third_result = unsafe { launcher.launch(&third, &test_launch()) };
@@ -2149,6 +2177,28 @@ pub(crate) mod tests {
         assert_eq!(third_result, Ok(()));
         assert_eq!(*driver.unloaded_modules.lock().unwrap(), vec![2]);
         assert_eq!(launcher.cache_statistics().evictions(), 1);
+    }
+
+    #[test]
+    fn test_cuda_kernel_launcher_launch_hit_during_idle_query() {
+        let driver = Arc::new(TestCudaDriver::default());
+        let launcher = Arc::new(test_launcher(driver.clone(), 1));
+        let first = test_artifact(Vec::new());
+        let second = test_artifact_with_bytes(test_cubin(100, &[4]), Vec::new());
+        assert_eq!(unsafe { launcher.launch(&first, &test_launch()) }, Ok(()));
+
+        let (miss, resume) = start_blocked_launch(&launcher, &driver.idle_gate, &second, 16);
+        // The miss has already observed an idle module. Complete a host submission before the query returns
+        // so its borrow is gone but the new device work still needs the module.
+        driver.hold_submissions.store(true, Ordering::SeqCst);
+        assert_eq!(unsafe { launcher.launch(&first, &test_launch_on_stream(17)) }, Ok(()));
+        resume.send(()).unwrap();
+        let expected = "CUDA kernel cache partition is full and all cached modules in that context/device are in use";
+        assert!(matches!(miss.join().unwrap(), Err(Error::Unavailable { message, .. }) if message == expected));
+        assert_eq!(driver.unload_count.load(Ordering::SeqCst), 0);
+        driver.outstanding.lock().unwrap().clear();
+        assert_eq!(unsafe { launcher.launch(&second, &test_launch()) }, Ok(()));
+        assert_eq!(*driver.unloaded_modules.lock().unwrap(), [1]);
     }
 
     #[test]
@@ -2192,7 +2242,7 @@ pub(crate) mod tests {
         let grid_variant =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([2, 1, 1], [1; 3], 65_536).unwrap());
         assert_eq!(unsafe { launcher.launch(&grid_variant, &context.launch(45)) }, Ok(()));
-        assert_eq!(context.read(), 46);
+        assert_eq!(context.read(), 47);
         assert_eq!(launcher.cache_statistics().hits(), 1);
         let larger = artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1; 3], [1; 3], 66_560).unwrap());
         assert_eq!(unsafe { launcher.launch(&larger, &context.launch(51)) }, Ok(()));
@@ -2214,7 +2264,7 @@ pub(crate) mod tests {
             Err(error) => panic!("failed to run nvcc ({error})"),
         }
         // The major architecture's base cubin also tests forward minor compatibility on newer minor revisions.
-        let architecture = context.capability / 10 * 10;
+        let architecture = context.capability() / 10 * 10;
         let directory = tempfile::tempdir().unwrap();
         let image = directory.path().join("add_one.cubin");
         let source = directory.path().join("add_one.cu");
@@ -2357,7 +2407,7 @@ pub(crate) mod tests {
         assert_eq!(unsafe { launcher.launch(&artifact, &test_launch()) }, Ok(()));
         driver.context_id.store(2, Ordering::SeqCst);
         assert_eq!(unsafe { launcher.launch(&artifact, &test_launch()) }, Ok(()));
-        let stream = unsafe { CudaStream::from_c_api(16usize as *mut _) }.unwrap();
+        let stream = test_stream(16);
         assert_eq!(unsafe { launcher.clear_context(stream) }, Ok(()));
         assert_eq!(*driver.unload_contexts.lock().unwrap(), vec![2]);
         assert_eq!(cached_kernel_count(&launcher), 1);
@@ -2380,7 +2430,7 @@ pub(crate) mod tests {
             assert_eq!(unsafe { launcher.launch(&artifact, &test_launch()) }, Ok(()));
         }
         driver.fail_unload.store(true, Ordering::SeqCst);
-        let stream = unsafe { CudaStream::from_c_api(16usize as *mut _) }.unwrap();
+        let stream = test_stream(16);
         let Err(Error::Multiple { errors }) = (unsafe { launcher.clear_context(stream) }) else {
             panic!("expected both unload errors")
         };
@@ -2399,7 +2449,7 @@ pub(crate) mod tests {
         let mut launcher = test_launcher(driver.clone(), 2);
         assert_eq!(unsafe { launcher.launch(&test_artifact(Vec::new()), &test_launch()) }, Ok(()));
         driver.context_matches_stream.store(false, Ordering::SeqCst);
-        let stream = unsafe { CudaStream::from_c_api(16usize as *mut _) }.unwrap();
+        let stream = test_stream(16);
         assert!(matches!(
             unsafe { launcher.clear_context(stream) },
             Err(Error::InvalidArgument { message, .. })
@@ -2553,363 +2603,5 @@ pub(crate) mod tests {
         let huge_limits = CudaKernelCacheLimits::new(4, usize::MAX).unwrap();
         assert!(state.has_capacity(huge_limits, 10));
         assert!(!state.has_capacity(huge_limits, 11));
-    }
-
-    #[cfg(feature = "cutile-compiler")]
-    mod graphs {
-        //! Compare ordinary submission, a captured gather followed by an ordinary update, and the full pair.
-        //! The two kernels have distinct grids so a device trace can identify their order even though both
-        //! compiled artifacts use the same entry point name.
-
-        use std::ffi::c_void;
-        use std::time::Instant;
-
-        use pretty_assertions::assert_eq;
-        use ryft_core::{Array, ArrayType, DataType};
-        use ryft_kernels::{KernelDefinition, KernelSchedule};
-        use ryft_macros::kernel;
-
-        use crate::kernels::cutile::tests::fixture_output_for;
-        use crate::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
-        use crate::tests::CLEANUP_ERROR_TEST_LOCK;
-        use crate::{
-            CudaDevicePointer, CudaKernelArgument, CudaKernelGraph, CudaKernelLaunch, CudaKernelLauncher,
-            CudaKernelParameterBinding, CudaVersion, Error,
-        };
-
-        use super::{TestContext, load};
-
-        /// Four rows of 128 integers in each of the weight, intermediate and state buffers.
-        const WORDS: usize = 4 * 128;
-
-        /// Device storage of one fixed-size integer array, owned until every graph that borrows it has retired.
-        struct Buffer<'o, const N: usize> {
-            /// Isolated CUDA context that owns this allocation.
-            context: &'o TestContext,
-
-            /// Device address returned by `cuMemAlloc_v2`.
-            address: u64,
-        }
-
-        impl<'o, const N: usize> Buffer<'o, N> {
-            /// Allocates one array in the fixture's current context.
-            fn new(context: &'o TestContext) -> Self {
-                let mut address = 0;
-                unsafe {
-                    let allocate =
-                        load::<unsafe extern "C" fn(*mut u64, usize) -> i32>(&context.library, c"cuMemAlloc_v2");
-                    assert_eq!(allocate(&mut address, size_of::<[i32; N]>()), 0);
-                }
-                Self { context, address }
-            }
-
-            /// Borrows this allocation for an explicit launch or capture.
-            fn pointer(&self) -> CudaDevicePointer<'_> {
-                unsafe { CudaDevicePointer::from_c_api(self.address as usize as *mut c_void) }.unwrap()
-            }
-
-            /// Writes between completed steps. Wait for any staged copy on the default stream before submitting
-            /// work on the fixture's independent nonblocking stream.
-            fn write(&self, values: &[i32; N]) {
-                unsafe {
-                    let copy = load::<unsafe extern "C" fn(u64, *const c_void, usize) -> i32>(
-                        &self.context.library,
-                        c"cuMemcpyHtoD_v2",
-                    );
-                    assert_eq!(copy(self.address, values.as_ptr().cast(), size_of_val(values)), 0);
-                    let wait =
-                        load::<unsafe extern "C" fn(*mut c_void) -> i32>(&self.context.library, c"cuStreamSynchronize");
-                    assert_eq!(wait(std::ptr::null_mut()), 0);
-                }
-            }
-
-            /// Reads a prefix only after the stream has completed. Distinct short copies bracket trace intervals.
-            fn read(&self, words: usize) -> Vec<i32> {
-                assert!(words <= N);
-                let mut values = vec![0i32; words];
-                unsafe {
-                    let query =
-                        load::<unsafe extern "C" fn(*mut c_void) -> i32>(&self.context.library, c"cuStreamQuery");
-                    assert_eq!(query(self.context.stream), 0);
-                    let copy = load::<unsafe extern "C" fn(*mut c_void, u64, usize) -> i32>(
-                        &self.context.library,
-                        c"cuMemcpyDtoH_v2",
-                    );
-                    assert_eq!(copy(values.as_mut_ptr().cast(), self.address, size_of_val(values.as_slice())), 0);
-                }
-                values
-            }
-        }
-
-        impl<const N: usize> Drop for Buffer<'_, N> {
-            fn drop(&mut self) {
-                // The fixture destroys the context and its allocations on panic, including on a sticky CUDA error.
-                if !std::thread::panicking() {
-                    unsafe {
-                        let free = load::<unsafe extern "C" fn(u64) -> i32>(&self.context.library, c"cuMemFree_v2");
-                        assert_eq!(free(self.address), 0);
-                    }
-                }
-            }
-        }
-
-        impl TestContext {
-            /// Returns device-wide free bytes. Changes also include module loads and unrelated device activity.
-            fn free_bytes(&self) -> usize {
-                let (mut free, mut total) = (0, 0);
-                unsafe {
-                    let info =
-                        load::<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>(&self.library, c"cuMemGetInfo_v2");
-                    assert_eq!(info(&mut free, &mut total), 0);
-                }
-                free
-            }
-
-            /// Uses the compiler's physical argument order, including any scalar descriptors.
-            fn frame<'o>(&'o self, kernel: &CompiledKernel, arrays: &[CudaDevicePointer<'o>]) -> CudaKernelLaunch<'o> {
-                assert_eq!(kernel.parameter_types().len(), arrays.len());
-                let arguments = kernel.arguments().iter().map(|binding| match *binding {
-                    CudaKernelParameterBinding::Array(index) => CudaKernelArgument::from(arrays[index]),
-                    CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::from(value),
-                });
-                CudaKernelLaunch::new(self.stream(), arguments.collect::<Vec<_>>())
-            }
-
-            /// External capture must prevent both replay and destruction without invalidating the graph.
-            fn check_capture_rejection(&self, graph: &mut CudaKernelGraph<'_>) {
-                unsafe {
-                    let begin = load::<unsafe extern "C" fn(*mut c_void, i32) -> i32>(
-                        &self.library,
-                        c"cuStreamBeginCapture_v2",
-                    );
-                    let end = load::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(
-                        &self.library,
-                        c"cuStreamEndCapture",
-                    );
-                    let destroy = load::<unsafe extern "C" fn(*mut c_void) -> i32>(&self.library, c"cuGraphDestroy");
-                    let mut external = std::ptr::null_mut();
-                    assert_eq!(begin(self.stream, 0), 0);
-                    let launch = graph.launch();
-                    let shutdown = graph.shutdown();
-                    // End capture before asserting or dropping any CUDA resources.
-                    assert_eq!(end(self.stream, &mut external), 0);
-                    assert_eq!(destroy(external), 0);
-                    for result in [launch, shutdown] {
-                        assert!(matches!(
-                            result,
-                            Err(Error::Unavailable { message, .. })
-                                if message == "CUDA kernel launches on capturing streams are unsupported",
-                        ));
-                    }
-                }
-            }
-        }
-
-        /// Returns a gather controlled by resident row indices and an in-place update of the running state.
-        fn definitions() -> [KernelDefinition; 2] {
-            #[kernel(crate = "ryft_kernels", grid(i = 4))]
-            fn gather(
-                #[input(data_type = I32, rank = 1, block = [1], index = [i])] rows: &Array,
-                #[input(data_type = I32, rank = 2)] weights: &Array,
-                #[output(data_type = I32, shape = [4, 128], block = [1, 128], index = [i, 0])] output: &mut Array,
-            ) {
-                let row = rows.index(0, 0).load();
-                output.index(0, 0).store(weights.dynamic_index(0, row).load());
-            }
-
-            #[kernel(crate = "ryft_kernels", grid(i = 2))]
-            fn update(
-                #[input(data_type = I32, rank = 2, block = [2, 128], index = [i, 0])] values: &Array,
-                #[inout(data_type = I32, rank = 2, block = [2, 128], index = [i, 0])] state: &mut Array,
-            ) {
-                state.store(state.load() + values.load());
-            }
-
-            let rows = ArrayType::new_static(DataType::I32, [4]);
-            let matrix = ArrayType::new_static(DataType::I32, [4, 128]);
-            [gather::definition(&rows, &matrix).unwrap(), update::definition(&matrix, &matrix).unwrap()]
-        }
-
-        /// Changes row indices and includes two readers of the same row.
-        fn routes(step: usize) -> [i32; 4] {
-            let row = (step % 4) as i32;
-            [row, 3 - row, row, (row + 1) % 4]
-        }
-
-        /// Distinguishes every row, column and weight generation using exactly representable values.
-        fn weights(generation: i32) -> [i32; WORDS] {
-            std::array::from_fn(|index| generation * 1000 + index as i32)
-        }
-
-        /// Computes the reference without using the kernel bodies or a device readback.
-        fn advance(state: &mut [i32; WORDS], weights: &[i32; WORDS], rows: [i32; 4]) {
-            for (index, value) in state.iter_mut().enumerate() {
-                *value += weights[rows[index / 128] as usize * 128 + index % 128];
-            }
-        }
-
-        #[test]
-        fn test_cuda_kernel_graph_workload() {
-            let [gather, update] = definitions();
-            let first = fixture_output_for(&gather.verify().unwrap());
-            let second = fixture_output_for(&update.verify().unwrap());
-            assert_eq!(first.artifact().launch_dimensions().grid(), [4, 1, 1]);
-            assert_eq!(second.artifact().launch_dimensions().grid(), [2, 1, 1]);
-            let weights = weights(1);
-            let matrix = Array::matrix(4, 128, weights.to_vec()).unwrap();
-            let mut state = Array::matrix(4, 128, vec![0i32; WORDS]).unwrap();
-            let mut expected = [0; WORDS];
-            for step in 0..4 {
-                let rows = routes(step);
-                let inputs = vec![Array::vector(rows.to_vec()).unwrap(), matrix.clone()];
-                let values = gather.interpret(inputs, 4).unwrap().remove(0);
-                state = update.interpret(vec![values, state], 2).unwrap().remove(0);
-                advance(&mut expected, &weights, rows);
-                assert_eq!(state.elements::<i32>().unwrap(), expected.to_vec());
-            }
-        }
-
-        #[test]
-        #[ignore = "requires a CUDA device and tileiras"]
-        fn test_cuda_kernel_graph_launch_gpu() {
-            let _guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
-            drop(Error::take_cleanup_errors());
-            let context = TestContext::new().expect("CUDA device required for the graph execution test");
-            let target = Target::new(context.capability / 10, context.capability % 10).unwrap();
-            let compiler = Compiler::from_env();
-            let [gather, update] = definitions().map(|definition| {
-                definition
-                    .verify()
-                    .unwrap()
-                    .compile(&compiler, &target, &Options::default(), &KernelSchedule::default())
-                    .unwrap()
-            });
-            let version = CudaVersion::CUDA_12_0;
-            let mut launcher = CudaKernelLauncher::new(version).unwrap();
-            // Resolve the ordinary stream wait once so timed submissions exclude dynamic symbol lookup.
-            let wait =
-                unsafe { load::<unsafe extern "C" fn(*mut c_void) -> i32>(&context.library, c"cuStreamSynchronize") };
-            // Keep both generations live so the allocator cannot recycle any of the original addresses.
-            let rows = [0, 1].map(|_| Buffer::<4>::new(&context));
-            let matrices = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
-            let values = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
-            let states = [0, 1].map(|_| Buffer::<WORDS>::new(&context));
-            let mut previous: Option<CudaKernelGraph<'_>> = None;
-            let mut retired_state = [0; WORDS];
-            println!("replay_mode native replay");
-            for (phase, marker, captured, generation) in
-                [("uncaptured", 257, 0, 0), ("segmented", 258, 1, 0), ("whole", 259, 2, 0), ("replacement", 260, 2, 1)]
-            {
-                let rows = &rows[generation];
-                let matrix = &matrices[generation];
-                let values = &values[generation];
-                let state = &states[generation];
-                let weights = weights(generation as i32 + 1);
-                let mut expected = [0; WORDS];
-                rows.write(&routes(0));
-                matrix.write(&weights);
-                state.write(&expected);
-                let first = context.frame(&gather, &[rows.pointer(), matrix.pointer(), values.pointer()]);
-                let second = context.frame(&update, &[values.pointer(), state.pointer()]);
-                let commands = [(gather.artifact(), &first), (update.artifact(), &second)];
-
-                // The original launcher and the graph must own separate module lifetimes. Warm the ordinary
-                // cache before measuring capture, then clear it between two whole-region replays.
-                for (artifact, _) in commands {
-                    assert_eq!(unsafe { launcher.preload(artifact, context.stream()) }, Ok(()));
-                }
-                println!("replay_begin native {phase} {} 20", marker * size_of::<i32>());
-                assert_eq!(state.read(marker), expected[..marker]);
-                let before = context.free_bytes();
-                let start = Instant::now();
-                // SAFETY: Both frames follow the verified definitions and physical compiler bindings. The
-                // context, stream and four distinct arrays per generation outlive all replays and graph cleanup.
-                let mut graph = (captured > 0)
-                    .then(|| unsafe { CudaKernelGraph::capture(version, &commands[..captured]).unwrap() });
-                let capture_ns = if captured > 0 { start.elapsed().as_nanos() } else { 0 };
-                let after = context.free_bytes();
-                if let Some(graph) = &graph {
-                    assert_eq!(graph.kernel_count(), captured);
-                }
-                if let Some(mut previous) = previous.take() {
-                    assert_eq!(previous.shutdown(), Ok(()));
-                    assert_eq!(previous.shutdown(), Ok(()));
-                    assert!(matches!(
-                        unsafe { previous.launch() },
-                        Err(Error::Unavailable { message, .. }) if message == "CUDA kernel graph has been shut down",
-                    ));
-                }
-
-                // Warm up once, time 16 completed steps with changing metadata, then queue three more steps
-                // without waiting or changing bindings. Exclude host copies and reference work from the timings.
-                let mut samples = Vec::with_capacity(16);
-                for step in 0..20 {
-                    let routes = routes(step.min(16));
-                    if step <= 16 {
-                        rows.write(&routes);
-                    }
-                    let start = Instant::now();
-                    if let Some(graph) = &mut graph {
-                        assert_eq!(unsafe { graph.launch() }, Ok(()));
-                    }
-                    for (artifact, frame) in &commands[captured..] {
-                        assert_eq!(unsafe { launcher.launch(artifact, frame) }, Ok(()));
-                    }
-                    if step <= 16 {
-                        if captured == 2 {
-                            assert_eq!(graph.as_mut().unwrap().synchronize(), Ok(()));
-                        } else {
-                            assert_eq!(unsafe { wait(context.stream) }, 0);
-                        }
-                        if step != 0 {
-                            samples.push(start.elapsed().as_nanos());
-                        }
-                    }
-                    advance(&mut expected, &weights, routes);
-                    if step <= 16 {
-                        assert_eq!(state.read(WORDS), expected.to_vec());
-                    }
-                    if step == 0 && captured == 2 {
-                        assert_eq!(unsafe { launcher.clear() }, Ok(()));
-                    }
-                }
-
-                match phase {
-                    "uncaptured" => assert_eq!(unsafe { wait(context.stream) }, 0),
-                    "segmented" => {
-                        assert_eq!(graph.as_mut().unwrap().shutdown(), Ok(()));
-                        assert_eq!(unsafe { wait(context.stream) }, 0);
-                    }
-                    "whole" => {
-                        assert_eq!(graph.as_mut().unwrap().synchronize(), Ok(()));
-                        retired_state = expected;
-                        previous = graph.take();
-                    }
-                    // Destructor cleanup must drain the outstanding graph launches. The following read checks
-                    // readiness with a stream query before issuing any transfer or synchronization.
-                    "replacement" => {
-                        drop(graph);
-                        assert!(Error::take_cleanup_errors().is_empty());
-                    }
-                    _ => unreachable!(),
-                }
-                assert_eq!(state.read(WORDS), expected.to_vec());
-                assert_eq!(state.read(marker), expected[..marker]);
-                println!("replay_end native {phase}");
-                println!("replay_ns native {phase} {samples:?}");
-                println!(
-                    "native_graph phase={phase} generation={generation} capture_ns={capture_ns} free_before={before} \
-                     free_after={after} binding_bytes={} artifact_bytes={}",
-                    (3 * WORDS + 4) * size_of::<i32>(),
-                    gather.artifact().bytes().len() + update.artifact().bytes().len(),
-                );
-                if let Some(graph) = &mut previous {
-                    context.check_capture_rejection(graph);
-                }
-            }
-            assert!(previous.is_none());
-            assert_eq!(states[0].read(WORDS), retired_state.to_vec());
-            assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
-        }
     }
 }

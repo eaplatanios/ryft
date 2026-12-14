@@ -218,14 +218,78 @@ pub(crate) type CuLaunchKernel = unsafe extern "C" fn(
     extra: *mut *mut c_void,
 ) -> i32;
 
+/// Signature of `cuPointerGetAttributes` for 64-bit device pointers.
+pub(crate) type CuPointerGetAttributes =
+    unsafe extern "C" fn(count: u32, attributes: *mut i32, outputs: *mut *mut c_void, address: u64) -> i32;
+
+/// Signature of `cuStreamBeginCapture` at the selected CUDA ABI version.
+pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstream_st, mode: i32) -> i32;
+
+/// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
+pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
+
+/// Signature of `cuGraphGetNodes` at the selected CUDA ABI version.
+pub(crate) type CuGraphGetNodes =
+    unsafe extern "C" fn(graph: *mut CUgraph_st, nodes: *mut *mut CUgraphNode_st, count: *mut usize) -> i32;
+
+/// The explicit three-argument `cuGraphInstantiateWithFlags` entry point avoids the older five-argument ABI.
+pub(crate) type CuGraphInstantiateWithFlags =
+    unsafe extern "C" fn(executable: *mut *mut CUgraphExec_st, graph: *mut CUgraph_st, flags: u64) -> i32;
+
+/// Signature of `cuGraphUpload` at the selected CUDA ABI version.
+pub(crate) type CuGraphUpload = unsafe extern "C" fn(executable: *mut CUgraphExec_st, stream: *mut CUstream_st) -> i32;
+
+/// Signature of `cuGraphLaunch` at the selected CUDA ABI version.
+pub(crate) type CuGraphLaunch = unsafe extern "C" fn(executable: *mut CUgraphExec_st, stream: *mut CUstream_st) -> i32;
+
+/// Signature of `cuStreamSynchronize` at the selected CUDA ABI version.
+pub(crate) type CuStreamSynchronize = unsafe extern "C" fn(stream: *mut CUstream_st) -> i32;
+
+/// Signature of `cuGraphExecDestroy` at the selected CUDA ABI version.
+pub(crate) type CuGraphExecDestroy = unsafe extern "C" fn(executable: *mut CUgraphExec_st) -> i32;
+
+/// Signature of `cuGraphDestroy` at the selected CUDA ABI version.
+pub(crate) type CuGraphDestroy = unsafe extern "C" fn(graph: *mut CUgraph_st) -> i32;
+
 /// Signature of `cuGetErrorName` at the selected CUDA ABI version.
 pub(crate) type CuGetErrorName = unsafe extern "C" fn(error: i32, name: *mut *const c_char) -> i32;
 
 /// Signature of `cuGetErrorString` at the selected CUDA ABI version.
 pub(crate) type CuGetErrorString = unsafe extern "C" fn(error: i32, message: *mut *const c_char) -> i32;
 
-/// Declares the typed driver table and its version-pinned resolution from one list of entry points.
+/// Declares typed CUDA driver tables and their version-pinned resolution from lists of entry points.
 macro_rules! driver_api {
+    // Graph capture resolves these additional entry points on demand from the same library.
+    (@graph $(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?) => {
+        /// Additional CUDA functions for direct graph execution. The owning [`Api`] keeps the driver loaded.
+        pub(crate) struct GraphApi {
+            $(
+                #[doc = $description]
+                $field: $signature,
+            )+
+        }
+
+        impl GraphApi {
+            $(
+                #[doc = $description]
+                pub(crate) fn $field(&self) -> $signature {
+                    self.$field
+                }
+            )+
+        }
+
+        impl Api {
+            /// Resolves the graph functions. Ordinary launches and the XLA provider do not require these symbols.
+            pub(crate) fn graph_api(&self) -> Result<GraphApi, Error> {
+                Ok(GraphApi {
+                    $(
+                        // SAFETY: Each signature matches its CUDA 12.0 symbol. The graph retains this API and library.
+                        $field: unsafe { self.bootstrap.resolve($name)? },
+                    )+
+                })
+            }
+        }
+    };
     // Generates `Api` fields, version-checked bootstrap loading, typed accessors, and status validation.
     ($(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?) => {
         /// Loaded CUDA functions and the library that owns them.
@@ -305,89 +369,93 @@ macro_rules! driver_api {
 driver_api! {
     /// Queries a numeric device attribute.
     device_get_attribute: CuDeviceGetAttribute = "cuDeviceGetAttribute",
+
     /// Reads the context bound to the calling host thread.
     context_get_current: CuCtxGetCurrent = "cuCtxGetCurrent",
+
     /// Queries the process-unique identity of a context.
     context_get_id: CuCtxGetId = "cuCtxGetId",
+
     /// Queries the current context's device ordinal.
     context_get_device: CuCtxGetDevice = "cuCtxGetDevice",
+
     /// Changes the context bound to the calling host thread.
     context_set_current: CuCtxSetCurrent = "cuCtxSetCurrent",
+
     /// Waits for all preceding work in the current context.
     context_synchronize: CuCtxSynchronize = "cuCtxSynchronize",
+
     /// Queries the context owning a stream.
     stream_get_context: CuStreamGetCtx = "cuStreamGetCtx",
+
     /// Queries the process-unique stream identity.
     stream_get_id: CuStreamGetId = "cuStreamGetId",
+
     /// Creates a completion event.
     event_create: CuEventCreate = "cuEventCreate",
+
     /// Records an event on a stream.
     event_record: CuEventRecord = "cuEventRecord",
+
     /// Queries completion without blocking.
     event_query: CuEventQuery = "cuEventQuery",
+
     /// Releases an event.
     event_destroy: CuEventDestroy = "cuEventDestroy",
+
     /// Inspects stream capture without changing its state.
     stream_is_capturing: CuStreamIsCapturing = "cuStreamIsCapturing",
+
     /// Queries a loaded function's resource requirements.
     function_get_attribute: CuFuncGetAttribute = "cuFuncGetAttribute",
+
     /// Configures a loaded function's resource allowance.
     function_set_attribute: CuFuncSetAttribute = "cuFuncSetAttribute",
+
     /// Loads a CUDA image with optional JIT compilation settings.
     module_load_data_ex: CuModuleLoadDataEx = "cuModuleLoadDataEx",
+
     /// Releases a loaded module.
     module_unload: CuModuleUnload = "cuModuleUnload",
+
     /// Resolves a kernel symbol in a loaded module.
     module_get_function: CuModuleGetFunction = "cuModuleGetFunction",
+
     /// Enqueues a function with explicit dimensions and host argument storage.
     launch_kernel: CuLaunchKernel = "cuLaunchKernel",
 }
 
-/// Additional CUDA 12.0 entry points resolved only for direct graph execution. The owning [`Api`] retains
-/// the library. Ordinary launches and the XLA provider have no dependency on these entry points.
-pub(crate) struct GraphApi {
-    /// Queries the attributes of a single `CUdeviceptr` on the supported 64-bit hosts.
-    pub(crate) pointer_get_attributes: unsafe extern "C" fn(u32, *mut i32, *mut *mut c_void, u64) -> i32,
-    /// Starts recording commands on one explicit stream.
-    pub(crate) stream_begin_capture: unsafe extern "C" fn(*mut CUstream_st, i32) -> i32,
-    /// Ends capture and returns the source graph.
-    pub(crate) stream_end_capture: unsafe extern "C" fn(*mut CUstream_st, *mut *mut CUgraph_st) -> i32,
-    /// Queries the number of captured nodes when passed a null node array.
-    pub(crate) graph_get_nodes: unsafe extern "C" fn(*mut CUgraph_st, *mut *mut CUgraphNode_st, *mut usize) -> i32,
-    /// Instantiates the source graph with flags.
-    pub(crate) graph_instantiate: unsafe extern "C" fn(*mut *mut CUgraphExec_st, *mut CUgraph_st, u64) -> i32,
-    /// Prepares the executable for later submissions.
-    pub(crate) graph_upload: unsafe extern "C" fn(*mut CUgraphExec_st, *mut CUstream_st) -> i32,
-    /// Enqueues the executable on the bound stream.
-    pub(crate) graph_launch: unsafe extern "C" fn(*mut CUgraphExec_st, *mut CUstream_st) -> i32,
-    /// Waits for prior work in one stream.
-    pub(crate) stream_synchronize: unsafe extern "C" fn(*mut CUstream_st) -> i32,
-    /// Releases an instantiated graph.
-    pub(crate) graph_exec_destroy: unsafe extern "C" fn(*mut CUgraphExec_st) -> i32,
-    /// Releases a captured source graph.
-    pub(crate) graph_destroy: unsafe extern "C" fn(*mut CUgraph_st) -> i32,
-}
+driver_api! {
+    @graph
+    /// Queries the attributes of a single device pointer.
+    pointer_get_attributes: CuPointerGetAttributes = "cuPointerGetAttributes",
 
-impl Api {
-    /// Resolves graph operations from the same library as the ordinary driver calls.
-    pub(crate) fn graph_api(&self) -> Result<GraphApi, Error> {
-        // SAFETY: These signatures match the CUDA 12.0 Driver API. Resolve the explicit three-argument
-        // symbol used by CUDA's cuGraphInstantiate macro, avoiding the older five-argument ABI.
-        unsafe {
-            Ok(GraphApi {
-                pointer_get_attributes: self.bootstrap.resolve("cuPointerGetAttributes")?,
-                stream_begin_capture: self.bootstrap.resolve("cuStreamBeginCapture")?,
-                stream_end_capture: self.bootstrap.resolve("cuStreamEndCapture")?,
-                graph_get_nodes: self.bootstrap.resolve("cuGraphGetNodes")?,
-                graph_instantiate: self.bootstrap.resolve("cuGraphInstantiateWithFlags")?,
-                graph_upload: self.bootstrap.resolve("cuGraphUpload")?,
-                graph_launch: self.bootstrap.resolve("cuGraphLaunch")?,
-                stream_synchronize: self.bootstrap.resolve("cuStreamSynchronize")?,
-                graph_exec_destroy: self.bootstrap.resolve("cuGraphExecDestroy")?,
-                graph_destroy: self.bootstrap.resolve("cuGraphDestroy")?,
-            })
-        }
-    }
+    /// Starts recording commands on one explicit stream.
+    stream_begin_capture: CuStreamBeginCapture = "cuStreamBeginCapture",
+
+    /// Ends capture and returns the source graph.
+    stream_end_capture: CuStreamEndCapture = "cuStreamEndCapture",
+
+    /// Queries the number of captured nodes when passed a null node array.
+    graph_get_nodes: CuGraphGetNodes = "cuGraphGetNodes",
+
+    /// Instantiates the source graph with flags.
+    graph_instantiate: CuGraphInstantiateWithFlags = "cuGraphInstantiateWithFlags",
+
+    /// Prepares the executable for later submissions.
+    graph_upload: CuGraphUpload = "cuGraphUpload",
+
+    /// Enqueues the executable on the bound stream.
+    graph_launch: CuGraphLaunch = "cuGraphLaunch",
+
+    /// Waits for prior work in one stream.
+    stream_synchronize: CuStreamSynchronize = "cuStreamSynchronize",
+
+    /// Releases an instantiated graph.
+    graph_exec_destroy: CuGraphExecDestroy = "cuGraphExecDestroy",
+
+    /// Releases a captured source graph.
+    graph_destroy: CuGraphDestroy = "cuGraphDestroy",
 }
 
 /// Resolves entry points with legacy default stream behavior while explicit streams retain their own semantics.
@@ -610,19 +678,18 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use crate::drivers::tests::resolve;
+
     use super::*;
 
     /// Builds the adapter through the normal symbol resolver, using a table of deterministic test functions.
-    pub(crate) fn stub_api(
-        get_procedure_address: CuGetProcAddressV2,
-        get_error_name: CuGetErrorName,
-        get_error_string: CuGetErrorString,
-    ) -> Api {
+    pub(crate) fn stub_api(get_error_name: CuGetErrorName, get_error_string: CuGetErrorString) -> Api {
         #[cfg(unix)]
         let library = libloading::os::unix::Library::this().into();
         #[cfg(windows)]
         let library = libloading::os::windows::Library::this().unwrap().into();
-        Api::from_bootstrap(library, BootstrapApi { get_procedure_address, get_error_name, get_error_string }).unwrap()
+        let bootstrap = BootstrapApi { get_procedure_address: resolve, get_error_name, get_error_string };
+        Api::from_bootstrap(library, bootstrap).unwrap()
     }
 
     /// Resolver outputs and recorded calls isolated to the current test thread.
@@ -682,7 +749,7 @@ pub(crate) mod tests {
         })
     }
 
-    /// Records the requested exact symbol spelling, ABI version, and stream semantics.
+    /// Records resolver arguments and supplies a typed pointer only for `cuInit`.
     unsafe extern "C" fn get_procedure_address(
         symbol: *const c_char,
         function: *mut *mut c_void,
@@ -690,10 +757,16 @@ pub(crate) mod tests {
         flags: u64,
         symbol_status: *mut i32,
     ) -> i32 {
+        // SAFETY: The bootstrap caller provides a NUL-terminated name and writable function and status slots.
         STATE.with_borrow_mut(|state| unsafe {
-            state.queries.push((CStr::from_ptr(symbol).to_string_lossy().into_owned(), cuda_version, flags));
+            let symbol = CStr::from_ptr(symbol);
+            state.queries.push((symbol.to_string_lossy().into_owned(), cuda_version, flags));
             *symbol_status = state.symbol_status;
-            *function = if state.null_function { std::ptr::null_mut() } else { initialize as *mut c_void };
+            *function = if state.null_function || symbol != c"cuInit" {
+                std::ptr::null_mut()
+            } else {
+                initialize as CuInit as *mut c_void
+            };
             state.result
         })
     }
@@ -717,7 +790,7 @@ pub(crate) mod tests {
     #[test]
     fn test_api_validate_status() {
         STATE.with_borrow_mut(|state| *state = TestBootstrapState::default());
-        let api = stub_api(get_procedure_address, get_error_name, get_error_string);
+        let api = stub_api(get_error_name, get_error_string);
         assert_eq!(api.validate_status(SUCCESS, "cuInit"), Ok(()));
         assert!(matches!(
             api.validate_status(701, "cuInit"),

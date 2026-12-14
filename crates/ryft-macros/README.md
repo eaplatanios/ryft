@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros-wordmark.svg"
     alt="ryft-macros" width="480">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Procedural Macros for Parameters, Operations, and Kernels
 </p>
+
+---
 
 `ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
 parameters, extend the operations Ryft supports, and write portable kernels. Two more macros render diagrams in rustdoc

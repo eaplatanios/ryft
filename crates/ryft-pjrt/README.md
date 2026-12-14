@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt-wordmark.svg"
     alt="ryft-pjrt" width="361">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Rust APIs for Compiling and Running Programs with PJRT
 </p>
+
+---
 
 `ryft-pjrt` lets you compile a program for a device, supply its inputs, and run it from Rust.
 [PJRT](https://openxla.org/xla/pjrt) gives each platform a common interface through a _plugin_. The plugin provides

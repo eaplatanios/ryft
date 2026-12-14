@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton-wordmark.svg"
     alt="ryft-triton" width="424">
-</h1>
+</p>
+
+---
 
 <p align="center">
   A Triton Backend for Ryft Kernels on NVIDIA and AMD GPUs
 </p>
+
+---
 
 Direct Triton compilation of verified Ryft kernels. The adapter constructs typed TTIR through `ryft-mlir` and invokes
 the linked `ryft-xla-sys` C ABI. It has no dependency on Python or JAX Pallas lowering, and it depends on `ryft-xla`

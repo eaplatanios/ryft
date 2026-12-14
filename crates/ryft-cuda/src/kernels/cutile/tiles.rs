@@ -25,8 +25,8 @@
 //!      atomic read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses
 //!      memory carries the token of the last operation after its other values, followed by the token of the last store
 //!      when it writes memory.
-//!   3. **Multiply-add fusion** replaces a floating-point sum or difference with a product that has no other use by one
-//!      fused multiply-add operation.
+//!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it.
+//!      The fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
 //!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
 //!      defined outside of the loop in front of the outermost loop that they do not depend on. Memory loads and
 //!      operations with side effects never hoist out of potentially zero-trip loops.
@@ -59,10 +59,10 @@ pub(super) enum Reduction {
     /// Product of the elements.
     Product,
 
-    /// Maximum of the elements.
+    /// Maximum of the elements, propagating floating-point NaNs.
     Maximum,
 
-    /// Minimum of the elements.
+    /// Minimum of the elements, propagating floating-point NaNs.
     Minimum,
 
     /// Bitwise or logical conjunction of the elements.
@@ -210,13 +210,16 @@ impl Function {
         Ok(())
     }
 
-    /// Appends a scalar constant with element type `element` whose value has the low bits of `bits` that the type
-    /// holds. A floating-point constant takes the bits of its encoding, which preserves every NaN payload.
+    /// Appends a scalar constant with element type `element` using the low bits of `bits` that the type holds.
+    /// A Boolean is true for any nonzero `bits`. Floating-point constants preserve every NaN payload.
     pub(super) fn scalar(&mut self, element: ScalarType, bits: u64) -> Result<Value, Error> {
         self.full(&[], element, bits)
     }
 
     /// Appends a constant tile of the given shape whose elements all have the value that [`Self::scalar`] encodes.
+    /// Its [Tile IR representation][splat] stores one element regardless of the tile shape.
+    ///
+    /// [splat]: https://github.com/NVIDIA/cuda-tile/blob/v13.3.3/lib/Bytecode/Reader/BytecodeReader.cpp#L701-L751
     pub(super) fn full(&mut self, shape: &[i64], element: ScalarType, bits: u64) -> Result<Value, Error> {
         let width = match element {
             ScalarType::I1 | ScalarType::I8 | ScalarType::F8E4M3FN | ScalarType::F8E5M2 => 1,
@@ -225,15 +228,13 @@ impl Function {
             ScalarType::I64 | ScalarType::F64 => 8,
             _ => return Err(invalid("constants require an integer or floating-point element type")),
         };
-        // A true Boolean constant in Tile IR sets all bits of the storage byte.
+        validate_tile_shape(shape)?;
+        // A true Boolean sets every bit so that the byte also encodes the packed bits of a tile with up to eight lanes.
         let bits = if element == ScalarType::I1 && bits != 0 { u64::MAX } else { bits };
-        let count = validate_tile_shape(shape)?;
         let r#type = tile(shape, element);
-        let value = DenseElements {
-            element_type: r#type.clone(),
-            shape: shape.to_vec(),
-            data: bits.to_le_bytes()[..width].repeat(count),
-        };
+        // `cutile-ir` prints the stored values according to `shape` and takes the tile shape from the result type.
+        let value =
+            DenseElements { element_type: r#type.clone(), shape: vec![], data: bits.to_le_bytes()[..width].to_vec() };
         let attributes = vec![("value", Attribute::DenseElements(value))];
         Ok(self.append(Opcode::Constant, vec![], vec![r#type], attributes)[0])
     }
@@ -689,7 +690,7 @@ impl Function {
             return Err(invalid("reductions require an axis of the operand"));
         }
         shape.remove(axis);
-        let (identity, body) = self.reduction_region(reduction, element, signedness)?;
+        let (identity, body) = self.reduction_region(reduction, element, signedness, 0.0)?;
         let attributes = vec![("dim", Attribute::i32(axis as i64)), ("identities", Attribute::Array(vec![identity]))];
         Ok(self.append_nested(Opcode::Reduce, vec![value], vec![tile(&shape, element)], attributes, vec![body])[0])
     }
@@ -708,7 +709,8 @@ impl Function {
         if axis >= shape.len() {
             return Err(invalid("scans require an axis of the operand"));
         }
-        let (identity, body) = self.reduction_region(reduction, element, signedness)?;
+        // An inclusive scan may combine its first element with the identity. Adding `-0.0` preserves either zero sign.
+        let (identity, body) = self.reduction_region(reduction, element, signedness, -0.0)?;
         let attributes = vec![
             ("dim", Attribute::i32(axis as i64)),
             ("reverse", Attribute::Bool(reverse)),
@@ -757,8 +759,8 @@ impl Function {
         if !offset_element.is_integer() {
             return Err(invalid("pointer offsets require an integer offset tile"));
         }
+        self.pointee(pointer)?;
         let pointers = self.broadcast(pointer, &shape)?;
-        self.pointee(pointers)?;
         let r#type = self.r#type(pointers).clone();
         Ok(self.append(Opcode::Offset, vec![pointers, offsets], vec![r#type], vec![])[0])
     }
@@ -1070,12 +1072,14 @@ impl Function {
         Ok(self.append(opcode, vec![value], vec![r#type], attributes)[0])
     }
 
-    /// Builds the identity attribute and scalar combiner block for a reduction or scan over `element`.
+    /// Builds the identity attribute and scalar combiner block for a reduction or scan over `element`. A floating-point
+    /// sum uses `sum_identity` to distinguish the initial zero of a reduction from the zero that preserves a prefix.
     fn reduction_region(
         &mut self,
         reduction: Reduction,
         element: ScalarType,
         signedness: Signedness,
+        sum_identity: f64,
     ) -> Result<(Attribute, Block), Error> {
         let float = is_arithmetic_float(element);
         let width = if element.is_integer() { scalar_bits(element) } else { 0 };
@@ -1089,7 +1093,7 @@ impl Function {
             return Err(invalid("Boolean reductions require extremum or logical operators"));
         }
         let identity = match (reduction, float, signedness) {
-            (Reduction::Sum, true, _) => Attribute::float(0.0, element),
+            (Reduction::Sum, true, _) => Attribute::float(sum_identity, element),
             (Reduction::Product, true, _) => Attribute::float(1.0, element),
             (Reduction::Maximum, true, _) => Attribute::float(f64::NEG_INFINITY, element),
             (Reduction::Minimum, true, _) => Attribute::float(f64::INFINITY, element),
@@ -1109,6 +1113,10 @@ impl Function {
         let combined = match reduction {
             Reduction::Sum => self.add(operands[0], operands[1])?,
             Reduction::Product => self.multiply(operands[0], operands[1])?,
+            Reduction::Maximum | Reduction::Minimum if float => {
+                let opcode = if reduction == Reduction::Maximum { Opcode::MaxF } else { Opcode::MinF };
+                self.binary(opcode, operands[0], operands[1], vec![("propagate_nan", Attribute::Bool(true))])?
+            }
             Reduction::Maximum => self.maximum(operands[0], operands[1], signedness)?,
             Reduction::Minimum => self.minimum(operands[0], operands[1], signedness)?,
             Reduction::And => self.and(operands[0], operands[1])?,
@@ -1453,6 +1461,15 @@ pub(super) fn element_type(data_type: DataType) -> Option<ScalarType> {
     }
 }
 
+/// Returns the logical bit width of `element`, including types narrower than their storage byte.
+pub(super) fn scalar_bits(element: ScalarType) -> usize {
+    match element {
+        ScalarType::I1 => 1,
+        ScalarType::I4 | ScalarType::F4E2M1FN => 4,
+        _ => element.byte_width() * 8,
+    }
+}
+
 /// Returns the type of a tile with the given shape whose elements are scalars of type `element`.
 pub(super) fn tile(shape: &[i64], element: ScalarType) -> Type {
     Type::Tile(TileType { shape: shape.to_vec(), element_type: TileElementType::Scalar(element) })
@@ -1691,15 +1708,6 @@ fn validate_tile_shape(shape: &[i64]) -> Result<usize, Error> {
     Ok(count as usize)
 }
 
-/// Returns the logical bit width of `element`.
-fn scalar_bits(element: ScalarType) -> usize {
-    match element {
-        ScalarType::I1 => 1,
-        ScalarType::I4 | ScalarType::F4E2M1FN => 4,
-        _ => element.byte_width() * 8,
-    }
-}
-
 /// Encodes `signedness` as the integer attribute expected by Tile IR operations.
 fn signedness_attribute(signedness: Signedness) -> Attribute {
     Attribute::i32(signedness as i64)
@@ -1711,7 +1719,7 @@ fn is_arithmetic_float(element: ScalarType) -> bool {
     matches!(element, ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64)
 }
 
-/// Returns whether `element` is any Tile IR floating-point scalar type, including FP8 and `tf32` storage and
+/// Returns whether `element` is a supported floating-point scalar type, including FP8 and `tf32` storage and
 /// conversion types.
 fn is_float(element: ScalarType) -> bool {
     matches!(
@@ -1829,7 +1837,8 @@ fn collect_fusions(
     }
 }
 
-/// Returns whether `opcode` is a side-effect-free value operation eligible for loop-invariant code motion.
+/// Returns whether `opcode` is a side-effect-free value operation eligible for loop-invariant code motion. New
+/// operations stay in their loops until they are known to be safe to execute even when the loop has no iterations.
 fn is_pure_hoistable_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
@@ -1841,73 +1850,50 @@ fn is_pure_hoistable_opcode(opcode: Opcode) -> bool {
             | Opcode::Atan2
             | Opcode::Bitcast
             | Opcode::Broadcast
-            | Opcode::Cat
             | Opcode::Ceil
             | Opcode::CmpF
             | Opcode::CmpI
             | Opcode::Constant
             | Opcode::Cos
-            | Opcode::CosH
             | Opcode::DivF
             | Opcode::DivI
             | Opcode::Exp
-            | Opcode::Exp2
             | Opcode::ExtI
-            | Opcode::Extract
             | Opcode::Floor
             | Opcode::Fma
-            | Opcode::FPowI
             | Opcode::FToF
             | Opcode::FToI
-            | Opcode::GetIndexSpaceShape
-            | Opcode::GetNumTileBlocks
-            | Opcode::GetTensorShape
             | Opcode::GetTileBlockId
-            | Opcode::Insert
-            | Opcode::IntToPtr
             | Opcode::Iota
             | Opcode::IToF
             | Opcode::Log
-            | Opcode::Log2
-            | Opcode::MakeGatherScatterView
             | Opcode::MakePartitionView
-            | Opcode::MakeStridedView
             | Opcode::MakeTensorView
             | Opcode::MaxF
             | Opcode::MaxI
             | Opcode::MinF
             | Opcode::MinI
             | Opcode::MmaF
-            | Opcode::MmaFScaled
-            | Opcode::MmaI
             | Opcode::MulF
-            | Opcode::MulhiI
             | Opcode::MulI
             | Opcode::NegF
             | Opcode::NegI
             | Opcode::Offset
             | Opcode::OrI
-            | Opcode::Pack
             | Opcode::Permute
             | Opcode::Pow
-            | Opcode::PtrToInt
-            | Opcode::PtrToPtr
             | Opcode::RemF
             | Opcode::RemI
             | Opcode::Reshape
             | Opcode::Rsqrt
             | Opcode::Select
-            | Opcode::ShLI
-            | Opcode::ShRI
             | Opcode::Sin
-            | Opcode::SinH
             | Opcode::Sqrt
             | Opcode::SubF
             | Opcode::SubI
             | Opcode::Tan
             | Opcode::TanH
             | Opcode::TruncI
-            | Opcode::Unpack
             | Opcode::XOrI,
     )
 }
@@ -2046,12 +2032,11 @@ mod tests {
         body(&module)
     }
 
-    /// Returns the message of the failure of `result`.
+    /// Returns the diagnostic for malformed Tile IR, failing the test for any other outcome.
     fn failure<T>(result: Result<T, Error>) -> String {
         match result {
             Err(Error::Invalid { message }) => message,
-            Err(Error::Unsupported { reason, .. }) => reason,
-            _ => panic!("expected a malformed or unsupported module"),
+            _ => panic!("expected malformed Tile IR"),
         }
     }
 
@@ -2381,9 +2366,17 @@ mod tests {
     #[test]
     fn test_function_full() {
         let (mut function, _) = Function::new(vec![]);
-        let value = function.full(&[2, 4], ScalarType::F32, 1.5f32.to_bits() as u64).unwrap();
-        assert_eq!(function.shape(value).unwrap(), &[2, 4]);
-        function.full(&[4], ScalarType::I1, 1).unwrap();
+        for (element, bits, data) in [
+            (ScalarType::I1, 1, vec![0xff]),
+            (ScalarType::F32, 0x7fc0_1234, vec![0x34, 0x12, 0xc0, 0x7f]),
+            (ScalarType::F64, (-0.0f64).to_bits(), vec![0, 0, 0, 0, 0, 0, 0, 0x80]),
+        ] {
+            let value = function.full(&[2, 4], element, bits).unwrap();
+            assert_eq!(function.shape(value).unwrap(), &[2, 4]);
+            let operation = function.blocks[0].operations.last().unwrap();
+            let expected = DenseElements { element_type: tile(&[2, 4], element), shape: vec![], data };
+            assert_eq!(operation.attributes, [("value", Attribute::DenseElements(expected))]);
+        }
         assert_eq!(
             failure(function.full(&[3], ScalarType::F32, 0)),
             "malformed Tile IR: tile dimensions must be positive powers of two",
@@ -2395,8 +2388,9 @@ mod tests {
         assert_eq!(
             appended(function),
             indoc! {"
-                %0 = constant <f32: 1.5> : tile<2x4xf32>
-                %1 = constant <i1: 1> : tile<4xi1>
+                %0 = constant <i1: 1> : tile<2x4xi1>
+                %1 = constant <f32: nan> : tile<2x4xf32>
+                %2 = constant <f64: -0.0> : tile<2x4xf64>
             "},
         );
     }
@@ -2816,162 +2810,72 @@ mod tests {
 
     #[test]
     fn test_function_exp() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.exp(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.exp(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = exp %1 {rounding_mode = 5} : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.exp(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = exp %0 {rounding_mode = 5} : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_log() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.log(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.log(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = log %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.log(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = log %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_sqrt() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.sqrt(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.sqrt(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = sqrt %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.sqrt(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = sqrt %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_rsqrt() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.rsqrt(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.rsqrt(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = rsqrt %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.rsqrt(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = rsqrt %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_sin() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.sin(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.sin(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = sin %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.sin(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = sin %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_cos() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.cos(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.cos(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = cos %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.cos(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = cos %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_tan() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.tan(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.tan(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = tan %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.tan(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = tan %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_tanh() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.tanh(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.tanh(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = tanh %1 {rounding_mode = 5} : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.tanh(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = tanh %0 {rounding_mode = 5} : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_floor() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.floor(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.floor(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = floor %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.floor(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = floor %0 : tile<4xf32>\n");
     }
 
     #[test]
     fn test_function_ceil() {
-        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
-        function.ceil(arguments[1]).unwrap();
-        assert_eq!(
-            failure(function.ceil(arguments[0])),
-            "malformed Tile IR: unary mathematical operations require a floating-point operand",
-        );
-        assert_eq!(
-            appended(function),
-            indoc! {"
-                %2 = ceil %1 : tile<4xf32>
-            "},
-        );
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::F32)]);
+        function.ceil(arguments[0]).unwrap();
+        assert_eq!(appended(function), "%1 = ceil %0 : tile<4xf32>\n");
     }
 
     #[test]
@@ -3240,7 +3144,7 @@ mod tests {
         assert_eq!(
             body(&module),
             indoc! {"
-                %5 = scan %0 dim=1 reverse=false identities=[0] : tile<2x4xf32> -> tile<2x4xf32> {
+                %5 = scan %0 dim=1 reverse=false identities=[-0] : tile<2x4xf32> -> tile<2x4xf32> {
                 ^bb0(%2: tile<f32>, %3: tile<f32>):
                   %4 = addf %2, %3 : tile<f32>
                   yield %4 : tile<f32>
@@ -3291,8 +3195,6 @@ mod tests {
                 %4 = reshape %0 : tile<ptr<f32>> -> tile<1xptr<f32>>
                 %5 = broadcast %4 : tile<1xptr<f32>> -> tile<4xptr<f32>>
                 %6 = offset %5, %3 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
-                %7 = reshape %2 : tile<i32> -> tile<1xi32>
-                %8 = broadcast %7 : tile<1xi32> -> tile<4xi32>
             "},
         );
     }
@@ -3567,6 +3469,15 @@ mod tests {
     }
 
     #[test]
+    fn test_function_unary_float() {
+        let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32)]);
+        assert_eq!(
+            failure(function.unary_float(Opcode::Log, arguments[0], vec![])),
+            "malformed Tile IR: unary mathematical operations require a floating-point operand",
+        );
+    }
+
+    #[test]
     fn test_function_eliminate_dead_code() {
         // Unused loads and loops that perform no writes are eliminated, leaving no load token to join before the store.
         let (mut function, source, target, index, _) = views();
@@ -3827,10 +3738,14 @@ mod tests {
 
     #[test]
     fn test_function_fuse_multiply_add() {
-        // Single-use products feeding a sum or difference fuse into `fma`, negating the subtracted term first.
+        // The first sum has a finite result only when the product and sum round together.
+        let [left, right, accumulator] = [f32::MAX, 2.0, -f32::MAX];
+        assert_eq!(left * right + accumulator, f32::INFINITY);
+        assert_eq!(left.mul_add(right, accumulator), f32::MAX);
+
         let (mut function, _, target, index, _) = views();
-        let [a, b, c] =
-            [1.0f32, 2.0, 3.0].map(|value| function.full(&[4], ScalarType::F32, value.to_bits() as u64).unwrap());
+        let [a, b, c] = [left, right, accumulator]
+            .map(|value| function.full(&[4], ScalarType::F32, value.to_bits() as u64).unwrap());
         let product = function.multiply(a, b).unwrap();
         let first = function.add(product, c).unwrap();
         let product = function.multiply(a, b).unwrap();
@@ -3846,9 +3761,9 @@ mod tests {
             finished(function),
             indoc! {"
                 %4 = make_token : token
-                %5 = constant <f32: 1.0> : tile<4xf32>
+                %5 = constant <f32: 340282346638528860000000000000000000000.0> : tile<4xf32>
                 %6 = constant <f32: 2.0> : tile<4xf32>
-                %7 = constant <f32: 3.0> : tile<4xf32>
+                %7 = constant <f32: -340282346638528860000000000000000000000.0> : tile<4xf32>
                 %8 = fma %5, %6, %7 : tile<4xf32>
                 %9 = fma %5, %6, %7 : tile<4xf32>
                 %10 = negf %7 : tile<4xf32>
@@ -4142,6 +4057,16 @@ mod tests {
         ] {
             assert_eq!(element_type(data_type), expected);
         }
+    }
+
+    #[test]
+    fn test_scalar_bits() {
+        assert_eq!(scalar_bits(ScalarType::I1), 1);
+        assert_eq!(scalar_bits(ScalarType::I4), 4);
+        assert_eq!(scalar_bits(ScalarType::I32), 32);
+        assert_eq!(scalar_bits(ScalarType::TF32), 32);
+        assert_eq!(scalar_bits(ScalarType::F8E4M3FN), 8);
+        assert_eq!(scalar_bits(ScalarType::F4E2M1FN), 4);
     }
 
     #[test]
