@@ -230,7 +230,7 @@ attached to a kernel instruction, trace it inside the call's context. For exampl
 use std::cell::Cell;
 
 use ryft::ParameterProjection;
-use ryft::xla::stage_kernel_with_jvp;
+use ryft::xla::KernelStagingContext;
 
 let calls = Cell::new(0);
 let program = trace_with_context(
@@ -240,7 +240,7 @@ let program = trace_with_context(
             calls.set(calls.get() + 1);
             Ok((x.clone() * x.clone(), (x.clone() + x) * dx))
         })?;
-        let outputs = stage_kernel_with_jvp(context, &definition, &jvp, &[x.into_value()])?;
+        let outputs = context.stage_kernel_with_jvp(&definition, &jvp, &[x.into_value()])?;
         finish(outputs.project_parameters::<ArrayType>()?)
     },
     ArrayType::scalar(DataType::F32),
@@ -250,19 +250,20 @@ assert_eq!(calls.get(), 1);
 ```
 
 For reverse mode, `context.trace_projected_vjp` takes the inputs, the number of primal outputs and the two functions.
-Pass its programs to `stage_kernel_with_vjp`. Use `stage_kernel_with_rules` for an existing native or lifted rule
-source. Retain the registration to reuse cached specializations.
+Pass its programs to `context.stage_kernel_with_vjp`. Use `context.stage_kernel_with_rules` for an existing native or
+lifted rule source. Retain the registration to reuse cached specializations.
 
-For a [definition without a callable][kernel-definition], use the [staging functions][kernel-staging] directly.
-A kernel with no inputs needs an explicit context. With `ryft::kernels::KernelCallContext` in scope, use
-`context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs,
+For a [definition without a callable][kernel-definition], import [`ryft::kernels::KernelCallContext`][kernel-calls]
+and call `context.call_kernel(&definition, &inputs)`. For projected arrays, use `context.call_projected_kernel`. Both
+methods accept portable kernels and adapter-specific definitions. A kernel with no inputs needs an explicit context,
+as in `context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs,
 use the fresh context supplied by `context.trace_projected` and attach the program explicitly.
 
-Use `context.trace_projected` and `stage_kernel_with_fallback` to differentiate a pure computation you guarantee is
-equivalent to the kernel. A placed signature preserves variation across manual axes. Ryft can also retrace a program
-matching the unplaced declaration on compatible placed inputs. It checks signatures and rejects references and
-observable effects such as ordered assertions. The fallback supplies derivatives. A failure to compile the
-native kernel still fails the call.
+Use `context.trace_projected` and `context.stage_kernel_with_fallback` to differentiate a pure computation that you
+guarantee is equivalent to the kernel. A placed signature preserves variation across manual axes. Ryft can retrace a
+program matching the unplaced declaration on compatible placed inputs. It checks signatures and rejects references and
+observable effects such as ordered assertions. The fallback supplies derivatives. A failure to compile the native kernel
+still fails the call.
 
 ### Compiling and Tuning
 
@@ -300,7 +301,7 @@ cannot win. The [schedule comparison][schedules] shows how to measure execution 
 [kernel-definition]: https://crates.io/crates/ryft-macros#choosing-what-to-specialize
 [kernel-example]: https://crates.io/crates/ryft-kernels#example
 [composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/projections.rs
-[kernel-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
+[kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
 [mlir-example]: https://crates.io/crates/ryft-mlir#example
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs

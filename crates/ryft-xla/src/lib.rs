@@ -61,10 +61,9 @@ pub use kernels::{
     ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension, DistributedKernel,
     DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
     KernelCompilationReport, KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter, KernelDeviceFacts,
-    KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget, KernelTuner, KernelTuningBudget,
-    KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
-    SessionKernelTuningRunner, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp,
-    stage_kernel_with_rules, stage_kernel_with_vjp,
+    KernelExecutionFacts, KernelExtension, KernelOperation, KernelStagingContext, KernelTarget, KernelTuner,
+    KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
+    SessionKernelTuningRunner,
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, BoundaryInputDimension, BoundaryMapping, BoundaryOutputDimension, CompositeReplacement,

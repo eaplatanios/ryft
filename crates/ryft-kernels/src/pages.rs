@@ -281,7 +281,12 @@ impl<'o, V, const N: usize, P, T, E> KernelPageSubmission<'o, V, N, P, T, E> {
 #[must_use = "commit the replacements or drop the update to reject them"]
 #[derive(Debug)]
 pub struct KernelPageUpdate<'o, V, const N: usize> {
+    /// Pool that owns the reserved slots. Commit publishes replacements here, and dropping the update releases
+    /// the reservations whether or not the caller committed.
     pool: &'o KernelPagePool<V, N>,
+
+    /// Reserved accesses and their original arrays in request order. Commit checks replacement types against
+    /// these arrays and keeps them alive until after releasing the pool lock.
     bindings: Vec<(KernelPageAccess, Arc<[V; N]>)>,
 }
 

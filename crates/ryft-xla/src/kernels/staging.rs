@@ -8,8 +8,8 @@
 //!   - [`KernelOperation`] wraps canonical kernel operations so attached kernel bodies stay visible to effect,
 //!     reference, partial evaluation, and batching passes, including per-device `shard_map` batching when a batch axis
 //!     is sharded outside enclosing manual regions.
-//!   - [`stage_kernel`], [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], [`stage_kernel_with_rules`], and
-//!     [`stage_kernel_with_fallback`] bind kernel calls with optional explicit derivative contracts.
+//!   - [`KernelCallContext`] binds portable and adapter-extended kernels. [`KernelStagingContext`] attaches explicit
+//!     derivative rules or a pure fallback to a call.
 //!   - [`KernelDeviceFacts`], [`KernelExecutionFacts`], [`KernelTarget`], and [`KernelCompilerBinding`] join live PJRT
 //!     device and plugin facts with an explicitly chosen compiler and [`KernelCustomCallAdapter`]. Before lowering,
 //!     Ryft uses this binding to replace reachable kernel calls with verified XLA custom calls.
@@ -42,8 +42,8 @@ use ryft_core::{
     Value, ZeroOperation,
 };
 use ryft_kernels::{
-    KernelBatch, KernelCall, KernelCallOperation, KernelCallOperationFamily, KernelCompiler, KernelDefinition,
-    KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
+    KernelBatch, KernelCall, KernelCallContext, KernelCallOperation, KernelCallOperationFamily, KernelCompiler,
+    KernelDefinition, KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
     KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
     NoKernelExtension,
 };
@@ -69,8 +69,8 @@ use crate::{
 /// compare equal only when they hold equal operations of the same family. A [`KernelCompilerBinding`] recovers the
 /// family of its compiler with [`Self::downcast`] and rejects every other one.
 ///
-/// An adapter makes its family usable with [`stage_kernel`] and [`KernelCompilerBinding::new_with_extensions`] by
-/// implementing `From<Family> for KernelExtension` with [`Self::new`] and `TryFrom<KernelExtension> for Family` with
+/// To use a family with [`KernelCallContext::call_kernel`] and [`KernelCompilerBinding::new_with_extensions`],
+/// implement `From<Family> for KernelExtension` with [`Self::new`] and `TryFrom<KernelExtension> for Family` with
 /// [`Self::downcast`].
 #[derive(Clone, Debug)]
 pub struct KernelExtension(Arc<dyn ErasedKernelExtension>);
@@ -322,8 +322,8 @@ impl TryFrom<KernelExtension> for NoKernelExtension {
 /// differentiation requires a kernel rule supported by the owner and rejects this carrier. Reference discharge replays
 /// a kernel call over value inputs with its local body region intact, so unselected calls in dormant custom rules
 /// survive outer reference discharge, while rejecting individual kernel body instructions.
-/// [`Operation::region_data_flow`](CoreOperation::region_data_flow) forwards the payload's declaration unchanged,
-/// including custom rules and opaque carriers that publish references.
+/// [`Operation::region_data_flow`](ryft_core::Operation::region_data_flow) forwards the payload's declaration
+/// unchanged, including custom rules and opaque carriers that publish references.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelOperation(PortableKernelOperation<KernelExtension>);
 
@@ -631,11 +631,9 @@ where
                 error @ KernelTransformError::Unsupported { .. } => ProgramError::custom(error).into(),
             })?;
 
-        let values = stage_kernel(
-            context.parent(),
-            &definition,
-            &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
-        )?;
+        let values = context
+            .parent()
+            .call_kernel(&definition, &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>())?;
 
         batch.wrap_outputs(context.parent(), definition.operation(), &axes, values)
     }
@@ -696,10 +694,12 @@ impl LowerableOperation for KernelOperation {
     }
 }
 
-impl KernelCallOperationFamily<Constant> for Operation {
+impl<Extension: PortableKernelExtension + Into<KernelExtension>> KernelCallOperationFamily<Constant, Extension>
+    for Operation
+{
     #[inline]
     fn stage_kernel_call(
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError> {
         Ok((Self::Kernel(KernelOperation::call(definition.operation().clone())), stage_body(definition)?))
     }
@@ -709,11 +709,13 @@ impl KernelCall for XlaArray {
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError> {
         let first = inputs.first().ok_or_else(|| {
             ProgramError::Type(TypeError::invalid(
-                "zero-input XLA kernel calls require an explicit context via `Session::call_kernel` or `stage_kernel`",
+                "zero-input XLA kernel calls require an explicit context via `KernelCallContext::call_kernel`",
             ))
         })?;
         let values = inputs.iter().cloned().map(XlaValue::Array).collect::<Vec<_>>();
-        stage_kernel(first.session(), definition, &values)?
+        first
+            .session()
+            .call_kernel(definition, &values)?
             .into_iter()
             .map(|value| match value {
                 XlaValue::Array(array) => Ok(array),
@@ -723,217 +725,196 @@ impl KernelCall for XlaArray {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Binds an unselected kernel with its real body attached to the surrounding XLA program.
+/// Stages kernel calls with explicit derivative rules in XLA contexts.
 ///
-/// Portable instructions and enabled typed extensions remain visible to ordinary region, effect, and reference
-/// traversal. A tracing context records the call without acquiring native runtime resources. Lowering selects the
-/// compiler and custom call adapter from the compilation options or the enclosing XLA session. A live [`Session`]
-/// can also execute the call directly. Use [`KernelDefinition::specialize_prefetch`] before staging to bind scalar
-/// prefetch values on the host. Partial evaluation keeps the kernel call in the residual program and rejects a
-/// complete set of known prefetch inputs because it cannot implicitly transfer captured XLA values to the host.
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] if `definition` fails qualification or if binding the call into `context` fails.
-pub fn stage_kernel<C, Extension>(
-    context: &C,
-    definition: &KernelDefinition<Extension>,
-    inputs: &[C::Value],
-) -> Result<Vec<C::Value>, ProgramError>
-where
-    C: Context<Type = Type, Constant = Constant, Operation = Operation>,
-    Extension: PortableKernelExtension + Into<KernelExtension>,
-{
-    context.bind(
-        Operation::Kernel(KernelOperation::call(definition.operation().clone())),
-        vec![stage_body(definition)?],
-        inputs,
-    )
-}
-
-/// Stages a native kernel primal with an explicit Jacobian-vector product (JVP) region. The [`CompositeOperation`]
-/// receives one tangent per primal input and returns one tangent per primal output in its JVP region. Each group of
-/// tangents follows the corresponding group of primals and includes slots for zero differential spaces. The supplied
-/// rule owns derivative semantics, and the mutable kernel body is never implicitly differentiated. Stage the rule
-/// for the actual types of `inputs`, including their placement (refer to [`KernelCallOperation`]).
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] if `definition` fails qualification or if binding the composite operation fails.
-pub fn stage_kernel_with_jvp<C, Extension>(
-    context: &C,
-    definition: &KernelDefinition<Extension>,
-    jvp: &FlatProgram<Session>,
-    inputs: &[C::Value],
-) -> Result<Vec<C::Value>, ProgramError>
-where
-    C: Context<Type = Type, Constant = Constant, Operation = Operation>,
-    Extension: PortableKernelExtension + Into<KernelExtension>,
-{
-    context.bind(
-        CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Explicit, false),
-        vec![kernel_program(definition, input_types(inputs))?, jvp.clone()],
-        inputs,
-    )
-}
-
-/// Stages a native kernel primal with explicit canonical forward and backward VJP regions. The forward region returns
-/// primal outputs and residuals. The backward region receives residuals and output cotangents and returns input
-/// cotangents. A [`CompositeOperation`] with reverse mode rules validates these boundaries and retains its contract
-/// that supports only reverse mode. A forward rule may itself stage a kernel when its primal must execute natively
-/// during differentiation.
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] if `definition` fails qualification or if binding the composite operation fails.
-pub fn stage_kernel_with_vjp<C, Extension>(
-    context: &C,
-    definition: &KernelDefinition<Extension>,
-    forward: &FlatProgram<Session>,
-    backward: &FlatProgram<Session>,
-    inputs: &[C::Value],
-) -> Result<Vec<C::Value>, ProgramError>
-where
-    C: Context<Type = Type, Constant = Constant, Operation = Operation>,
-    Extension: PortableKernelExtension + Into<KernelExtension>,
-{
-    context.bind(
-        CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Absent, true),
-        vec![kernel_program(definition, input_types(inputs))?, forward.clone(), backward.clone()],
-        inputs,
-    )
-}
-
-/// Stages a native kernel primal whose derivative rules are the retained callbacks of a registered custom rule set.
-/// The rules are traced lazily, on the first derivative request of each specialization, and ordinary execution only
-/// ever runs the native kernel. `rules` is either a [`CustomRuleReference`](ryft_core::CustomRuleReference) to a rule
-/// set registered in the XLA operation family, whose rules are written against XLA tracers, or a
-/// [`LiftedCustomRules`](ryft_core::LiftedCustomRules) of a rule set registered in the array member family, whose
-/// rules are written against array tracers and whose specializations are converted into this family.
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] if `definition` fails qualification or if binding the composite operation fails.
-pub fn stage_kernel_with_rules<C, Extension, S>(
-    context: &C,
-    definition: &KernelDefinition<Extension>,
-    rules: S,
-    inputs: &[C::Value],
-) -> Result<Vec<C::Value>, ProgramError>
-where
-    C: Context<Type = Type, Constant = Constant, Operation = Operation>,
-    Extension: PortableKernelExtension + Into<KernelExtension>,
-    S: CustomRuleSource<Constant, Operation>,
-    Operation: From<CompositeOperation<Constant, Operation, S>>,
-{
-    context.bind(CompositeOperation::new(rules), vec![kernel_program(definition, input_types(inputs))?], inputs)
-}
-
-/// Uses a pure equivalent program for differentiation while ordinary execution retains the native kernel primal.
-/// The caller guarantees equivalence for every admitted input. Compilation failures propagate to the caller.
-/// The complete signature must match the placed call or the unplaced kernel declaration. A fallback supplied for
-/// the declaration is staged again on placed inputs and must give the outputs of the call. For inputs varying over
-/// manual axes, supply the placed signature directly. The fallback and its derivative rules must be free
-/// of references and effects. The native call cannot have observable effects beyond its confined local reference state,
-/// which [`KernelDefinition::effects`] summarizes together with the assertions of its mappings and scalar prefetch
-/// conversions. If [`KernelDefinition::verify`] succeeds within the staging budget,
-/// [`VerifiedKernel::effects`](ryft_kernels::VerifiedKernel::effects) excludes the assertion that the call declares
-/// solely because qualification may exceed that budget. Inconclusive verification retains the assertion. A failed
-/// check rejects the definition with the corresponding error. State that the body declares explicitly (e.g., through
-/// an external call) is observable and is rejected, as it is at the compiled custom call boundary.
-/// Existing canonical JVP construction derives the fallback rule, so reverse mode uses the same primitive transpose
-/// machinery and rematerialization can recompute only the explicitly selected pure derivative computation.
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] if `fallback` does not preserve the kernel signature, if `inputs` do not match the
-/// kernel call, if `definition` has observable effects or fails qualification, if `fallback` or its JVP contains
-/// references or effects, or if JVP construction or staging fails.
-pub fn stage_kernel_with_fallback<C, Extension>(
-    context: &C,
-    definition: &KernelDefinition<Extension>,
-    fallback: &FlatProgram<Session>,
-    inputs: &[C::Value],
-) -> Result<Vec<C::Value>, ProgramError>
-where
-    C: Context<Type = Type, Constant = Constant, Operation = Operation>,
-    Extension: PortableKernelExtension + Into<KernelExtension>,
-{
-    /// Differentiation can activate a dormant rule whose effects the entry region's summary excludes. Check the
-    /// complete closure, including reference atoms that no instruction uses.
-    fn validate_purity(program: &FlatProgram<Session>) -> Result<(), ProgramError> {
-        if program.entry_region_ref().any_region_in_closure(|region| {
-            !region.effects().is_pure() || region.atoms().iter().any(|atom| atom.r#type().is_reference())
-        }) {
-            return Err(ProgramError::UnsupportedOperation {
-                message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
-            });
-        }
-        Ok(())
+/// Use [`KernelCallContext::call_kernel`] for an ordinary call. Kernel calls have no implicit derivative. To
+/// differentiate a call, supply explicit derivative programs, a registered rule source, or a pure fallback program.
+pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operation = Operation> {
+    /// Stages a native kernel primal with an explicit Jacobian-vector product (JVP) region. The [`CompositeOperation`]
+    /// receives one tangent per primal input and returns one tangent per primal output in its JVP region. Each group of
+    /// tangents follows the corresponding primals and includes slots for zero differential spaces. The supplied
+    /// rule defines the derivative. Ryft never implicitly differentiates the mutable kernel body. Stage the rule
+    /// for the actual types of `inputs`, including their placement (refer to [`KernelCallOperation`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if `definition` fails qualification or if binding the composite operation fails.
+    #[inline]
+    fn stage_kernel_with_jvp<Extension: PortableKernelExtension + Into<KernelExtension>>(
+        &self,
+        definition: &KernelDefinition<Extension>,
+        jvp: &FlatProgram<Session>,
+        inputs: &[Self::Value],
+    ) -> Result<Vec<Self::Value>, ProgramError> {
+        self.bind(
+            CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Explicit, false),
+            vec![kernel_program(definition, input_types(inputs))?, jvp.clone()],
+            inputs,
+        )
     }
 
-    // Validate the actual call inputs, definition effects, and original fallback purity before restaging on placed
-    // inputs so invalid definitions or unused reference atoms in `fallback` fail before `interpret_in_context` runs.
-    let actual_types = input_types(inputs);
-    let expected_outputs = definition.operation().output_types_for(&actual_types)?;
-    let signature_error_message = "pure kernel fallback must preserve the complete signature";
-    let matches_call = fallback.input_types().as_ref() == actual_types.as_slice();
-    let valid = if matches_call {
-        fallback.output_types().as_ref() == expected_outputs.as_slice()
-    } else {
-        fallback.input_types() == definition.operation().input_types()
-            && fallback.output_types() == definition.operation().output_types()
-    };
-    if !valid {
-        return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
+    /// Stages a native kernel primal with explicit canonical forward and backward VJP regions. The forward region
+    /// returns primal outputs and residuals. The backward region receives residuals and output cotangents and returns
+    /// input cotangents. The [`CompositeOperation`] validates these boundaries and supports only reverse mode.
+    /// A forward rule may itself stage a kernel when its primal must execute natively during differentiation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if `definition` fails qualification or if binding the composite operation fails.
+    #[inline]
+    fn stage_kernel_with_vjp<Extension: PortableKernelExtension + Into<KernelExtension>>(
+        &self,
+        definition: &KernelDefinition<Extension>,
+        forward: &FlatProgram<Session>,
+        backward: &FlatProgram<Session>,
+        inputs: &[Self::Value],
+    ) -> Result<Vec<Self::Value>, ProgramError> {
+        self.bind(
+            CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Absent, true),
+            vec![kernel_program(definition, input_types(inputs))?, forward.clone(), backward.clone()],
+            inputs,
+        )
     }
 
-    // Only the private reference state of the body may be dropped with the primal. State that the body declares
-    // explicitly (e.g., an external call) is observable, like every other effect class. An assertion may only stand
-    // for a qualification that the call alone cannot predict to finish, which verifying the definition discharges.
-    let mut effects = definition.effects();
-    if effects.classes().contains(EffectClass::OrderedAssertion) {
-        match definition.verify() {
-            Ok(verified) => effects = verified.effects(),
-            Err(error) if error.is_deferrable() => {}
-            Err(error) => return Err(ProgramError::custom(error)),
-        }
-    }
-    if effects.has_explicit_ordered_state()
-        || effects.classes().into_iter().any(|effect| effect != EffectClass::OrderedState)
+    /// Stages a native kernel primal with the retained callbacks of a registered custom rule set. Ryft traces the
+    /// rules on the first derivative request for each specialization. Ordinary execution runs only the native kernel.
+    ///
+    /// Pass a [`CustomRuleReference`](ryft_core::CustomRuleReference) for rules written against XLA tracers and
+    /// registered in the XLA operation family. For rules written against array tracers and registered in the array
+    /// member family, use [`LiftedCustomRules`](ryft_core::LiftedCustomRules) to convert their specializations to XLA.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if `definition` fails qualification or if binding the composite operation fails.
+    #[inline]
+    fn stage_kernel_with_rules<Extension, S>(
+        &self,
+        definition: &KernelDefinition<Extension>,
+        rules: S,
+        inputs: &[Self::Value],
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Extension: PortableKernelExtension + Into<KernelExtension>,
+        S: CustomRuleSource<Constant, Operation>,
+        Operation: From<CompositeOperation<Constant, Operation, S>>,
     {
-        return Err(ProgramError::UnsupportedOperation {
-            message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
-        });
+        self.bind(CompositeOperation::new(rules), vec![kernel_program(definition, input_types(inputs))?], inputs)
     }
-    validate_purity(fallback)?;
 
-    // A typed callback traces against the placed inputs directly. Replaying an unplaced trace would lose its
-    // manual variation because a value varying on a manual axis cannot be bound to an unplaced parameter.
-    let restaged;
-    let fallback = if matches_call {
-        fallback
-    } else {
-        let (output_types, program) = TracingContext::<Constant, Operation>::trace_with_context_and_named_axes(
-            |context, values: Vec<Tracer<TracingContext<Constant, Operation>>>| {
-                fallback.interpret_in_context(context, values)
-            },
-            actual_types,
-            Vec::new(),
-        )?;
-        if output_types != expected_outputs {
+    /// Uses a pure equivalent program for differentiation while ordinary execution retains the native kernel primal.
+    /// The caller guarantees equivalence for every admitted input. Compilation failures propagate to the caller.
+    /// The complete signature must match the placed call or the unplaced kernel declaration. A fallback supplied for
+    /// the declaration is staged again on placed inputs and must give the outputs of the call. For inputs varying over
+    /// manual axes, supply the placed signature directly. The fallback and its derivative rules must be free of
+    /// references and effects. The native call cannot have observable effects beyond its confined local reference
+    /// state, which [`KernelDefinition::effects`] summarizes together with the assertions of its mappings and scalar
+    /// prefetch conversions. If [`KernelDefinition::verify`] succeeds within the staging budget,
+    /// [`VerifiedKernel::effects`](ryft_kernels::VerifiedKernel::effects) excludes the assertion that the call declares
+    /// solely because qualification may exceed that budget. Inconclusive verification retains the assertion. A failed
+    /// check rejects the definition with the corresponding error. State that the body declares explicitly (e.g.,
+    /// through an external call) is observable and is rejected, as it is at the compiled custom call boundary.
+    /// Existing canonical JVP construction derives the fallback rule, so reverse mode uses the same primitive transpose
+    /// machinery and rematerialization can recompute only the explicitly selected pure derivative computation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if `fallback` does not preserve the kernel signature, if `inputs` do not match the
+    /// kernel call, if `definition` has observable effects or fails qualification, if `fallback` or its JVP contains
+    /// references or effects, or if JVP construction or staging fails.
+    fn stage_kernel_with_fallback<Extension: PortableKernelExtension + Into<KernelExtension>>(
+        &self,
+        definition: &KernelDefinition<Extension>,
+        fallback: &FlatProgram<Session>,
+        inputs: &[Self::Value],
+    ) -> Result<Vec<Self::Value>, ProgramError> {
+        /// Differentiation can activate a dormant rule whose effects the entry region's summary excludes.
+        /// Check the complete closure, including reference atoms that no instruction uses.
+        fn validate_purity(program: &FlatProgram<Session>) -> Result<(), ProgramError> {
+            if program.entry_region_ref().any_region_in_closure(|region| {
+                !region.effects().is_pure() || region.atoms().iter().any(|atom| atom.r#type().is_reference())
+            }) {
+                return Err(ProgramError::UnsupportedOperation {
+                    message: "pure kernel fallback cannot contain references or observable effects".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        // Validate the actual call inputs, definition effects, and original fallback purity before restaging on placed
+        // inputs so invalid definitions or unused reference atoms in `fallback` fail before interpretation.
+        let actual_types = input_types(inputs);
+        let expected_outputs = definition.operation().output_types_for(&actual_types)?;
+        let signature_error_message = "pure kernel fallback must preserve the complete signature";
+        let matches_call = fallback.input_types().as_ref() == actual_types.as_slice();
+
+        let valid = if matches_call {
+            fallback.output_types().as_ref() == expected_outputs.as_slice()
+        } else {
+            fallback.input_types() == definition.operation().input_types()
+                && fallback.output_types() == definition.operation().output_types()
+        };
+
+        if !valid {
             return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
         }
-        restaged = program.into_flat_program();
-        &restaged
-    };
-    let jvp = fallback_jvp(fallback)?;
-    // A retained derivative callback can introduce new operations when the fallback is differentiated.
-    validate_purity(&jvp)?;
-    stage_kernel_with_jvp(context, definition, &jvp, inputs)
+
+        // Only the private reference state of the body may be dropped with the primal. State that the body declares
+        // explicitly (e.g., an external call) is observable, like every other effect class. An assertion may only stand
+        // for a qualification that the call alone cannot predict to finish, which verifying the definition discharges.
+        let mut effects = definition.effects();
+        if effects.classes().contains(EffectClass::OrderedAssertion) {
+            match definition.verify() {
+                Ok(verified) => effects = verified.effects(),
+                Err(error) if error.is_deferrable() => {}
+                Err(error) => return Err(ProgramError::custom(error)),
+            }
+        }
+
+        if effects.has_explicit_ordered_state()
+            || effects.classes().into_iter().any(|effect| effect != EffectClass::OrderedState)
+        {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
+            });
+        }
+
+        validate_purity(fallback)?;
+
+        // A typed callback traces against the placed inputs directly. Replaying an unplaced trace would lose its manual
+        // variation because a value varying on a manual axis cannot be bound to an unplaced parameter.
+        let restaged;
+        let fallback = if matches_call {
+            fallback
+        } else {
+            let (output_types, program) = TracingContext::<Constant, Operation>::trace_with_context_and_named_axes(
+                |context, values: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                    fallback.interpret_in_context(context, values)
+                },
+                actual_types,
+                Vec::new(),
+            )?;
+
+            if output_types != expected_outputs {
+                return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
+            }
+
+            restaged = program.into_flat_program();
+
+            &restaged
+        };
+
+        let jvp = fallback_jvp(fallback)?;
+
+        // A retained derivative callback can introduce new operations when the fallback is differentiated.
+        validate_purity(&jvp)?;
+
+        self.stage_kernel_with_jvp(definition, &jvp, inputs)
+    }
 }
+
+impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> KernelStagingContext for C {}
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// PJRT facts for one selected execution device, in the mesh's device order.
 #[derive(Clone, Debug, PartialEq)]
@@ -1595,16 +1576,9 @@ pub(super) fn kernel_program<Extension: PortableKernelExtension + Into<KernelExt
     let mut builder = ProgramBuilder::new();
     let input_count = input_types.len();
     let inputs = input_types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-    let body = stage_body(definition)?;
+    let (operation, body) = Operation::stage_kernel_call(definition)?;
     let body_region = builder.import_program(body);
-    let outputs = builder
-        .add_instruction(
-            Operation::Kernel(KernelOperation::call(definition.operation().clone())),
-            vec![body_region],
-            inputs,
-            None,
-        )?
-        .to_vec();
+    let outputs = builder.add_instruction(operation, vec![body_region], inputs, None)?.to_vec();
     builder.build(
         outputs,
         vec![Placeholder; input_count],
@@ -2346,9 +2320,8 @@ mod tests {
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
-        KERNEL_CALL_OPERATION_NAME, KernelCallContext, KernelCompilationError, KernelContextExtension,
-        KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation,
-        VerifiedKernel,
+        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelContextExtension, KernelInitializationError,
+        KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
     };
     use ryft_macros::kernel;
     use sha2::{Digest, Sha256};
@@ -2514,6 +2487,20 @@ mod tests {
         .unwrap()
     }
 
+    /// Traces a scalar identity through a typed operation of the fixture adapter.
+    fn extended_definition() -> KernelDefinition<FixtureExtension<0>> {
+        KernelDefinition::trace(scalar_call(), |(references, _)| {
+            let input = references[0].read()?;
+            let output = references[0].context().bind(
+                PortableKernelOperation::Extension(FixtureExtension::<0> { key: 1 }),
+                vec![],
+                &[input],
+            )?;
+            references[0].write(&output[0])
+        })
+        .unwrap()
+    }
+
     /// Returns an identity kernel whose native body stays opaque to derivative construction.
     fn differentiable_definition() -> KernelDefinition {
         KernelDefinition::trace(scalar_call(), |(references, _)| references[0].write(&references[0].read()?)).unwrap()
@@ -2641,7 +2628,7 @@ mod tests {
     fn program() -> FlatProgram<Session> {
         let definition = definition();
         TestContext::trace(
-            |inputs: Vec<TestTracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
+            |inputs: Vec<TestTracer>| inputs[0].context().call_kernel(&definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap()
@@ -2877,7 +2864,7 @@ mod tests {
         types: Vec<Type>,
     ) -> Result<FlatProgram<Session>, ProgramError> {
         let (_, program) = TestContext::trace_with_context_and_named_axes(
-            |context, inputs: Vec<TestTracer>| stage_kernel_with_fallback(context, definition, fallback, &inputs),
+            |context, inputs: Vec<TestTracer>| context.stage_kernel_with_fallback(definition, fallback, &inputs),
             types,
             Vec::new(),
         )?;
@@ -2888,7 +2875,7 @@ mod tests {
     fn unused_kernel_program(definition: &KernelDefinition) -> FlatProgram<Session> {
         TestContext::trace(
             |inputs: Vec<TestTracer>| {
-                stage_kernel(inputs[0].context(), definition, &inputs)?;
+                inputs[0].context().call_kernel(definition, &inputs)?;
                 Ok(Vec::<TestTracer>::new())
             },
             definition.operation().input_types(),
@@ -3380,7 +3367,7 @@ mod tests {
         let backward = identity_program(vec![Type::Array(scalar.clone())]);
         let (_, composite_program) = TestContext::trace(
             |inputs: Vec<TestTracer>| {
-                stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
+                inputs[0].context().stage_kernel_with_vjp(&definition, &forward, &backward, &inputs)
             },
             vec![Type::Array(scalar.clone())],
         )
@@ -5321,7 +5308,7 @@ mod tests {
         assert_eq!(
             Array::call_kernel(&definition, &[]).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid(
-                "zero-input XLA kernel calls require an explicit context via `Session::call_kernel` or `stage_kernel`",
+                "zero-input XLA kernel calls require an explicit context via `KernelCallContext::call_kernel`",
             ))),
         );
     }
@@ -5370,126 +5357,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_projected_no_inputs() {
-        assert_eq!(
-            one::<ArrayTracer>().unwrap_err(),
-            ProgramError::Type(TypeError::invalid(
-                "symbolic zero-input kernel calls require an explicit context and definition binding",
-            )),
-        );
-        let context = TestContext::new();
-        let definition = one::definition().unwrap();
-        let outputs = context.call_projected_kernel(&definition, &[]).unwrap();
-        assert_eq!(outputs[0].r#type().as_ref(), &ArrayType::scalar(DataType::F32));
-        let copy = identity::definition(&outputs[0].r#type()).unwrap();
-        assert_eq!(
-            TestContext::new().call_projected_kernel(&copy, &outputs).unwrap_err(),
-            ProgramError::MismatchedProgramBuilders,
-        );
-        let program =
-            trace_identity(|context, definition, x| stage_kernel(context, definition, &[x.into_value()])).unwrap();
-        let direct = trace_with_context(|_, x| identity(&x), ArrayType::scalar(DataType::F32)).unwrap();
-        assert_eq!(program.to_string(), direct.to_string());
-        assert_eq!(
-            program.jvp().unwrap_err(),
-            DifferentiationError::from(ProgramError::MalformedProgram(
-                "unselected kernel operation `kernel_call` has no differentiation rule".to_owned(),
-            )),
-        );
-    }
-
-    #[test]
-    fn test_stage_kernel_with_rules_no_inputs() {
-        // An explicit context stages the primal. The threaded batch extent supplies the fresh rule context.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let definition = one::definition().unwrap();
-        let rules =
-            CustomRuleDefinition::<Constant, Operation>::new("one").with_batching_support().with_batching_rule({
-                let calls = calls.clone();
-                let definition = definition.clone();
-                move |inputs, axes, _, boundary| {
-                    assert!(inputs.is_empty());
-                    assert!(axes.is_empty());
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let outputs = stage_kernel(boundary[0].context(), &definition, &[])?;
-                    Ok((outputs, vec![BatchAxis::replicated()]))
-                }
-            });
-        let registration = CustomRuleRegistration::new(rules);
-        let program = trace_with_context(
-            |context, ()| {
-                stage_kernel_with_rules(context, &definition, registration.reference(), &[])?
-                    .project_parameters::<ArrayType>()
-            },
-            (),
-        )
-        .unwrap()
-        .into_flat_program();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let (_, axes) = batch(&program, &[]).unwrap();
-        assert_eq!(axes, vec![BatchAxis::replicated()]);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn test_stage_kernel_projected_jvp() {
-        let scalar = ArrayType::scalar(DataType::F32);
-        let inputs = (ArrayType::scalar(DataType::I32), scalar.clone());
-        let function = composite(|(i, x): (ArrayTracer, ArrayTracer)| pair(&i, &x)).with_jvp(|inputs, tangents| {
-            assert_eq!(tangents.0.r#type().as_ref(), &ArrayType::scalar(DataType::Zero));
-            Ok((inputs, tangents))
-        });
-        let staged = trace_with_context(|_, inputs| function.call(inputs), inputs.clone()).unwrap();
-        let other = trace_with_context(
-            |context, (i, x)| {
-                let (definition, inputs, finish) = pair::prepare(&i, &x)?;
-                let fallback = context.trace_projected(&inputs, |_, inputs| Ok(inputs))?;
-                let (i, x) = inputs;
-                let values =
-                    stage_kernel_with_fallback(context, &definition, &fallback, &[i.into_value(), x.into_value()])?;
-                finish(values.project_parameters::<ArrayType>()?)
-            },
-            inputs.clone(),
-        )
-        .unwrap();
-        let derivative = staged.into_flat_program().jvp().unwrap().into_simplified().unwrap();
-        let derived = other.into_flat_program().jvp().unwrap().into_simplified().unwrap();
-        assert_eq!(derivative.to_string(), derived.to_string());
-        let expected = [Type::Array(inputs.0), Type::Array(inputs.1), Type::Array(scalar)];
-        assert_eq!(derivative.input_types().as_ref(), &expected);
-        assert_eq!(derivative.output_types().as_ref(), &expected);
-    }
-
-    #[test]
-    fn test_stage_kernel_projected_jvp_inactive_input() {
-        let scalar = ArrayType::scalar(DataType::F32);
-        let inputs = (scalar.clone(), scalar.clone());
-        let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| add(&x, &y))
-            .with_jvp(|(x, y), (dx, dy)| Ok((x + y, dx + dy)));
-        let program = trace_with_context(|_, inputs| function.call(inputs), inputs.clone()).unwrap();
-        let other = trace_with_context(
-            |context, (x, y)| {
-                let (definition, inputs, finish) = add::prepare(&x, &y)?;
-                let fallback = context.trace_projected(&inputs, |_, (x, y)| Ok(x + y))?;
-                let (x, y) = inputs;
-                let values =
-                    stage_kernel_with_fallback(context, &definition, &fallback, &[x.into_value(), y.into_value()])?;
-                finish(values.project_parameters::<ArrayType>()?)
-            },
-            inputs,
-        )
-        .unwrap();
-        let (program, other) = (program.into_flat_program(), other.into_flat_program());
-        for index in [0, 1] {
-            let derivative = program.jvp_with_respect_to(&[index]).unwrap();
-            let derived = other.jvp_with_respect_to(&[index]).unwrap();
-            assert_eq!(derivative.to_string(), derived.to_string());
-            assert_eq!(derivative.input_types().as_ref(), vec![Type::Array(scalar.clone()); 3]);
-        }
-    }
-
-    #[test]
-    fn test_stage_kernel_projected_vjp() {
+    fn test_kernel_call_projected_vjp() {
         let function = composite(|x: ArrayTracer| identity(&x)).with_vjp(
             |x| Ok((x.clone(), (x.clone(), vec![x]))),
             |(first, rest), dy| {
@@ -5534,56 +5402,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_projected_fallback() {
-        let program = trace_identity(|context, definition, x| {
-            let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
-            stage_kernel_with_fallback(context, definition, &fallback, &[x.into_value()])
-        })
-        .unwrap();
-        let context = TestContext::new();
-        let unknown = PartialValue::Unknown(program.input_types()[0].clone());
-        let residual = program.partially_evaluate_in_context(&context, &[unknown]).unwrap();
-        assert_eq!(residual.program().to_string(), program.to_string());
-
-        let axis = BatchAxis::new(0);
-        let (batched, axes) = batch(&program, &[axis]).unwrap();
-        assert_eq!(axes, vec![axis]);
-        let (derivative, axes) = batch(&program.jvp().unwrap(), &[axis, axis]).unwrap();
-        assert_eq!(axes, vec![axis, axis]);
-        assert_eq!(batched.jvp().unwrap().to_string(), derivative.to_string());
-    }
-
-    #[test]
-    fn test_stage_kernel_projected_fallback_invalid_signature() {
-        let program = trace_identity(|context, definition, x| {
-            let fallback = context.trace_projected(&x, |_, x| Ok((x.clone(), x)))?;
-            stage_kernel_with_fallback(context, definition, &fallback, &[x.into_value()])
-        });
-        assert_eq!(
-            program.unwrap_err(),
-            ProgramError::Type(TypeError::invalid("pure kernel fallback must preserve the complete signature")),
-        );
-    }
-
-    #[test]
-    fn test_stage_kernel_projected_custom() {
-        let source = CustomRuleDefinition::<Constant, Operation>::new("identity")
-            .with_jvp(|x, dx| Ok((x.to_vec(), dx.to_vec())));
-        let registration = CustomRuleRegistration::new(source);
-        let program = trace_identity(|context, definition, x| {
-            stage_kernel_with_rules(context, definition, registration.reference(), &[x.into_value()])
-        })
-        .unwrap();
-        let direct = trace_identity(|context, definition, x| {
-            let jvp = context.trace_projected_jvp(&x, |x, dx| Ok((x, dx)))?;
-            stage_kernel_with_jvp(context, definition, &jvp, &[x.into_value()])
-        })
-        .unwrap();
-        assert_eq!(program.jvp().unwrap().to_string(), direct.jvp().unwrap().to_string());
-    }
-
-    #[test]
-    fn test_stage_kernel_projected_batching() {
+    fn test_kernel_call_projected_batching() {
         let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| add(&x, &y))
             .with_name("kernel_batch")
             .with_batching(|(x, y), axes, extent| {
@@ -5618,7 +5437,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_projected_batching_invalid_axes() {
+    fn test_kernel_call_projected_batching_invalid_axes() {
         let function =
             composite(|x: ArrayTracer| Ok(vec![identity(&x)?])).with_batching(|x, _, _| Ok((vec![x], vec![])));
         let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32)).unwrap();
@@ -5630,36 +5449,6 @@ mod tests {
                 Vec::<Placeholder>::new(),
             )))),
         );
-    }
-
-    #[test]
-    fn test_stage_kernel() {
-        let program = program();
-        assert_eq!(
-            program.to_string(),
-            indoc! {"
-                lambda %0:i32[] .
-                let %1:i32[] = kernel_call [
-                    grid=[],
-                    parameter_0=read-write i32[] [] InBounds,
-                    mapping_0={
-                        lambda  .
-                        in ()
-                    },
-                ] %0 [
-                    body={
-                        lambda %0:ref<i32[]> .
-                        let %1:i32[] = reference_read %0
-                            () = reference_write %0 %1
-                        in ()
-                    },
-                ]
-                in (%1)
-            "}
-            .trim_end(),
-        );
-        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
-        assert!(!program.effects().has_explicit_ordered_state());
     }
 
     #[test]
@@ -5719,7 +5508,37 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_rejects_unqualified_definition() {
+    fn test_kernel_call_context_call_kernel() {
+        let program = program();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[] .
+                let %1:i32[] = kernel_call [
+                    grid=[],
+                    parameter_0=read-write i32[] [] InBounds,
+                    mapping_0={
+                        lambda  .
+                        in ()
+                    },
+                ] %0 [
+                    body={
+                        lambda %0:ref<i32[]> .
+                        let %1:i32[] = reference_read %0
+                            () = reference_write %0 %1
+                        in ()
+                    },
+                ]
+                in (%1)
+            "}
+            .trim_end(),
+        );
+        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+        assert!(!program.effects().has_explicit_ordered_state());
+    }
+
+    #[test]
+    fn test_kernel_call_context_call_kernel_rejects_unqualified_definition() {
         // A write-only output that the body never writes fails qualification. Its call declares no effect, so staging
         // reports the failure instead of staging a call that simplification could delete.
         let unwritten = KernelCallOperation::new(
@@ -5736,12 +5555,12 @@ mod tests {
         let unwritten: KernelDefinition = KernelDefinition::trace(unwritten, |_| Ok(())).unwrap();
         let incomplete = ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 });
         assert_eq!(Operation::stage_kernel_call(&unwritten).unwrap_err(), incomplete);
-        assert_eq!(stage_kernel(&TestContext::new(), &unwritten, &[]).unwrap_err(), incomplete);
+        assert_eq!(TestContext::new().call_kernel(&unwritten, &[]).unwrap_err(), incomplete);
         assert_eq!(kernel_program(&unwritten, vec![]).unwrap_err(), incomplete);
     }
 
     #[test]
-    fn test_stage_kernel_unused_outputs_preserve_assertions() {
+    fn test_kernel_call_context_call_kernel_unused_outputs_preserve_assertions() {
         let logical = definition().operation().clone();
         let definition = KernelDefinition::<NoKernelExtension>::trace(logical, |(references, _)| {
             let value = references[0].read()?;
@@ -5788,7 +5607,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_unused_outputs_preserve_mapping_assertions() {
+    fn test_kernel_call_context_call_kernel_unused_outputs_preserve_mapping_assertions() {
         let program = unused_kernel_program(&mapping_assertion_definition());
         assert!(program.effects().classes().contains(EffectClass::OrderedAssertion));
         let simplified = program.clone().into_simplified().unwrap();
@@ -5811,7 +5630,58 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_jvp() {
+    fn test_kernel_call_context_call_projected_kernel() {
+        let definition = extended_definition();
+        let scalar = ArrayType::scalar(DataType::F32);
+        let projected = trace_with_context(
+            |context, input: ArrayTracer| context.call_projected_kernel(&definition, &[input]),
+            scalar.clone(),
+        )
+        .unwrap()
+        .into_flat_program();
+        let (_, ordinary) = TestContext::trace(
+            |inputs: Vec<TestTracer>| inputs[0].context().call_kernel(&definition, &inputs),
+            definition.operation().input_types(),
+        )
+        .unwrap();
+        assert_eq!(projected.output_types().as_ref(), &[Type::Array(scalar)]);
+        assert_eq!(projected.to_string(), ordinary.to_string());
+        let body = projected.instructions()[0].regions()[0];
+        let restored = definition_from_body(definition.operation(), projected.region_ref(body).unwrap()).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+    }
+
+    #[test]
+    fn test_kernel_call_context_call_projected_kernel_no_inputs() {
+        assert_eq!(
+            one::<ArrayTracer>().unwrap_err(),
+            ProgramError::Type(TypeError::invalid(
+                "symbolic zero-input kernel calls require an explicit context and definition binding",
+            )),
+        );
+        let context = TestContext::new();
+        let definition = one::definition().unwrap();
+        let outputs = context.call_projected_kernel(&definition, &[]).unwrap();
+        assert_eq!(outputs[0].r#type().as_ref(), &ArrayType::scalar(DataType::F32));
+        let copy = identity::definition(&outputs[0].r#type()).unwrap();
+        assert_eq!(
+            TestContext::new().call_projected_kernel(&copy, &outputs).unwrap_err(),
+            ProgramError::MismatchedProgramBuilders,
+        );
+        let program =
+            trace_identity(|context, definition, x| context.call_kernel(definition, &[x.into_value()])).unwrap();
+        let direct = trace_with_context(|_, x| identity(&x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(program.to_string(), direct.to_string());
+        assert_eq!(
+            program.jvp().unwrap_err(),
+            DifferentiationError::from(ProgramError::MalformedProgram(
+                "unselected kernel operation `kernel_call` has no differentiation rule".to_owned(),
+            )),
+        );
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_jvp() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
         let mut builder = TestBuilder::new();
@@ -5829,7 +5699,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![primal, doubled], vec![Placeholder; 2], vec![Placeholder; 2])
             .unwrap();
         let (_, program) = TestContext::trace(
-            |inputs: Vec<TestTracer>| stage_kernel_with_jvp(inputs[0].context(), &definition, &rule, &inputs),
+            |inputs: Vec<TestTracer>| inputs[0].context().stage_kernel_with_jvp(&definition, &rule, &inputs),
             vec![scalar],
         )
         .unwrap();
@@ -5870,7 +5740,9 @@ mod tests {
         let typed = trace_with_context(
             |context, x: ArrayTracer| {
                 let jvp = context.trace_projected_jvp(&x, |x, dx| Ok((x, dx.clone() + dx)))?;
-                stage_kernel_with_jvp(context, &definition, &jvp, &[x.into_value()])?.project_parameters::<ArrayType>()
+                context
+                    .stage_kernel_with_jvp(&definition, &jvp, &[x.into_value()])?
+                    .project_parameters::<ArrayType>()
             },
             ArrayType::scalar(DataType::F32),
         )
@@ -5882,7 +5754,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_vjp() {
+    fn test_kernel_staging_context_stage_kernel_with_vjp() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
         let forward = identity_program(vec![scalar.clone()]);
@@ -5909,7 +5781,7 @@ mod tests {
             .unwrap();
         let (_, program) = TestContext::trace(
             |inputs: Vec<TestTracer>| {
-                stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
+                inputs[0].context().stage_kernel_with_vjp(&definition, &forward, &backward, &inputs)
             },
             vec![scalar],
         )
@@ -5961,7 +5833,8 @@ mod tests {
                     |x| Ok((x, ())),
                     |(), dy| Ok(dy.clone() + dy.clone() + dy),
                 )?;
-                stage_kernel_with_vjp(context, &definition, &forward, &backward, &[x.into_value()])?
+                context
+                    .stage_kernel_with_vjp(&definition, &forward, &backward, &[x.into_value()])?
                     .project_parameters::<ArrayType>()
             },
             ArrayType::scalar(DataType::F32),
@@ -5980,7 +5853,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_rules() {
+    fn test_kernel_staging_context_stage_kernel_with_rules() {
         // A rule set registered in the XLA family, whose rules are written against XLA tracers, and one registered in
         // the array member family, whose rules are written against array tracers, both double the tangent of the
         // identity kernel.
@@ -6002,15 +5875,14 @@ mod tests {
         );
         let (_, native_program) = TestContext::trace(
             |inputs: Vec<TestTracer>| {
-                stage_kernel_with_rules(inputs[0].context(), &definition, native.reference(), &inputs)
+                inputs[0].context().stage_kernel_with_rules(&definition, native.reference(), &inputs)
             },
             vec![scalar.clone()],
         )
         .unwrap();
         let (_, member_program) = TestContext::trace(
             |inputs: Vec<TestTracer>| {
-                stage_kernel_with_rules(
-                    inputs[0].context(),
+                inputs[0].context().stage_kernel_with_rules(
                     &definition,
                     LiftedCustomRules::Member(member.reference()),
                     &inputs,
@@ -6025,7 +5897,8 @@ mod tests {
         assert!(matches!(member_program.instructions()[0].operation(), Operation::LiftedComposite(_)));
         let typed = trace_with_context(
             |context, x: ArrayTracer| {
-                stage_kernel_with_rules(context, &definition, native.reference(), &[x.into_value()])?
+                context
+                    .stage_kernel_with_rules(&definition, native.reference(), &[x.into_value()])?
                     .project_parameters::<ArrayType>()
             },
             ArrayType::scalar(DataType::F32),
@@ -6067,7 +5940,58 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback() {
+    fn test_kernel_staging_context_stage_kernel_with_rules_no_inputs() {
+        // An explicit context stages the primal. The threaded batch extent supplies the fresh rule context.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let definition = one::definition().unwrap();
+        let rules =
+            CustomRuleDefinition::<Constant, Operation>::new("one").with_batching_support().with_batching_rule({
+                let calls = calls.clone();
+                let definition = definition.clone();
+                move |inputs, axes, _, boundary| {
+                    assert!(inputs.is_empty());
+                    assert!(axes.is_empty());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let outputs = boundary[0].context().call_kernel(&definition, &[])?;
+                    Ok((outputs, vec![BatchAxis::replicated()]))
+                }
+            });
+        let registration = CustomRuleRegistration::new(rules);
+        let program = trace_with_context(
+            |context, ()| {
+                context
+                    .stage_kernel_with_rules(&definition, registration.reference(), &[])?
+                    .project_parameters::<ArrayType>()
+            },
+            (),
+        )
+        .unwrap()
+        .into_flat_program();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let (_, axes) = batch(&program, &[]).unwrap();
+        assert_eq!(axes, vec![BatchAxis::replicated()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_rules_projected_jvp() {
+        let source = CustomRuleDefinition::<Constant, Operation>::new("identity")
+            .with_jvp(|x, dx| Ok((x.to_vec(), dx.to_vec())));
+        let registration = CustomRuleRegistration::new(source);
+        let program = trace_identity(|context, definition, x| {
+            context.stage_kernel_with_rules(definition, registration.reference(), &[x.into_value()])
+        })
+        .unwrap();
+        let direct = trace_identity(|context, definition, x| {
+            let jvp = context.trace_projected_jvp(&x, |x, dx| Ok((x, dx)))?;
+            context.stage_kernel_with_jvp(definition, &jvp, &[x.into_value()])
+        })
+        .unwrap();
+        assert_eq!(program.jvp().unwrap().to_string(), direct.jvp().unwrap().to_string());
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_fallback() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
         let fallback = identity_program(vec![scalar.clone()]);
@@ -6108,7 +6032,8 @@ mod tests {
         let typed = trace_with_context(
             |context, x: ArrayTracer| {
                 let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
-                stage_kernel_with_fallback(context, &definition, &fallback, &[x.into_value()])?
+                context
+                    .stage_kernel_with_fallback(&definition, &fallback, &[x.into_value()])?
                     .project_parameters::<ArrayType>()
             },
             ArrayType::scalar(DataType::F32),
@@ -6121,7 +6046,96 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_placed_inputs() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_projected_jvp() {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let inputs = (ArrayType::scalar(DataType::I32), scalar.clone());
+        let function = composite(|(i, x): (ArrayTracer, ArrayTracer)| pair(&i, &x)).with_jvp(|inputs, tangents| {
+            assert_eq!(tangents.0.r#type().as_ref(), &ArrayType::scalar(DataType::Zero));
+            Ok((inputs, tangents))
+        });
+        let staged = trace_with_context(|_, inputs| function.call(inputs), inputs.clone()).unwrap();
+        let other = trace_with_context(
+            |context, (i, x)| {
+                let (definition, inputs, finish) = pair::prepare(&i, &x)?;
+                let fallback = context.trace_projected(&inputs, |_, inputs| Ok(inputs))?;
+                let (i, x) = inputs;
+                let values =
+                    context.stage_kernel_with_fallback(&definition, &fallback, &[i.into_value(), x.into_value()])?;
+                finish(values.project_parameters::<ArrayType>()?)
+            },
+            inputs.clone(),
+        )
+        .unwrap();
+        let derivative = staged.into_flat_program().jvp().unwrap().into_simplified().unwrap();
+        let derived = other.into_flat_program().jvp().unwrap().into_simplified().unwrap();
+        assert_eq!(derivative.to_string(), derived.to_string());
+        let expected = [Type::Array(inputs.0), Type::Array(inputs.1), Type::Array(scalar)];
+        assert_eq!(derivative.input_types().as_ref(), &expected);
+        assert_eq!(derivative.output_types().as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_fallback_projected_jvp_inactive_input() {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let inputs = (scalar.clone(), scalar.clone());
+        let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| add(&x, &y))
+            .with_jvp(|(x, y), (dx, dy)| Ok((x + y, dx + dy)));
+        let program = trace_with_context(|_, inputs| function.call(inputs), inputs.clone()).unwrap();
+        let other = trace_with_context(
+            |context, (x, y)| {
+                let (definition, inputs, finish) = add::prepare(&x, &y)?;
+                let fallback = context.trace_projected(&inputs, |_, (x, y)| Ok(x + y))?;
+                let (x, y) = inputs;
+                let values =
+                    context.stage_kernel_with_fallback(&definition, &fallback, &[x.into_value(), y.into_value()])?;
+                finish(values.project_parameters::<ArrayType>()?)
+            },
+            inputs,
+        )
+        .unwrap();
+        let (program, other) = (program.into_flat_program(), other.into_flat_program());
+        for index in [0, 1] {
+            let derivative = program.jvp_with_respect_to(&[index]).unwrap();
+            let derived = other.jvp_with_respect_to(&[index]).unwrap();
+            assert_eq!(derivative.to_string(), derived.to_string());
+            assert_eq!(derivative.input_types().as_ref(), vec![Type::Array(scalar.clone()); 3]);
+        }
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_fallback_projected_inputs() {
+        let program = trace_identity(|context, definition, x| {
+            let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
+            context.stage_kernel_with_fallback(definition, &fallback, &[x.into_value()])
+        })
+        .unwrap();
+        let context = TestContext::new();
+        let unknown = PartialValue::Unknown(program.input_types()[0].clone());
+        let residual = program.partially_evaluate_in_context(&context, &[unknown]).unwrap();
+        assert_eq!(residual.program().to_string(), program.to_string());
+
+        let axis = BatchAxis::new(0);
+        let (batched, axes) = batch(&program, &[axis]).unwrap();
+        assert_eq!(axes, vec![axis]);
+        let (derivative, axes) = batch(&program.jvp().unwrap(), &[axis, axis]).unwrap();
+        assert_eq!(axes, vec![axis, axis]);
+        assert_eq!(batched.jvp().unwrap().to_string(), derivative.to_string());
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_fallback_projected_inputs_invalid_signature() {
+        let program = trace_identity(|context, definition, x| {
+            let fallback = context.trace_projected(&x, |_, x| Ok((x.clone(), x)))?;
+            context.stage_kernel_with_fallback(definition, &fallback, &[x.into_value()])
+        });
+        assert_eq!(
+            program.unwrap_err(),
+            ProgramError::Type(TypeError::invalid("pure kernel fallback must preserve the complete signature")),
+        );
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_fallback_placed_inputs() {
         // The input is replicated on a mesh. Ordinary staging accepts it, and so does the fallback staging, which
         // stages the fallback and its derivative rule for the placed type. The output has the type of the input.
         let definition = differentiable_definition();
@@ -6131,7 +6145,7 @@ mod tests {
         let placed = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
         let placed = Type::Array(placed);
         let (staged_outputs, staged_program) = TestContext::trace(
-            |inputs: Vec<TestTracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
+            |inputs: Vec<TestTracer>| inputs[0].context().call_kernel(&definition, &inputs),
             vec![placed.clone()],
         )
         .unwrap();
@@ -6164,7 +6178,8 @@ mod tests {
         let typed = trace_with_context(
             |context, x: ArrayTracer| {
                 let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
-                stage_kernel_with_fallback(context, &definition, &fallback, &[x.into_value()])?
+                context
+                    .stage_kernel_with_fallback(&definition, &fallback, &[x.into_value()])?
                     .project_parameters::<ArrayType>()
             },
             array,
@@ -6208,7 +6223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_zero_differential_space() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_zero_differential_space() {
         // The compact derivative omits integer tangents. The explicit composite rule needs their zero slots.
         let float = ArrayType::scalar(DataType::F32);
         let integer = ArrayType::scalar(DataType::I32);
@@ -6247,7 +6262,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_zero_inputs() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_zero_inputs() {
         let scalar = ArrayType::scalar(DataType::F32);
         let zero_call = KernelCallOperation::new(
             Grid::empty(),
@@ -6306,7 +6321,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_invalid_call_inputs() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_invalid_call_inputs() {
         let definition = differentiable_definition();
         let fallback = identity_program(definition.operation().input_types());
         let expected = ProgramError::Type(TypeError::invalid(format!(
@@ -6318,7 +6333,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_qualification_assertion() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_qualification_assertion() {
         // The call cannot prove that overlapping windows are safe until verification sees that the body never
         // writes them. A reversed copy has no affine proof, so its assertion survives beyond the verification budget.
         let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
@@ -6379,7 +6394,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_changed_signature() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_changed_signature() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
         let expected =
@@ -6394,7 +6409,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_effectful_fallback() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_effectful_fallback() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
         let mut fallback = TestBuilder::new();
@@ -6417,7 +6432,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_effectful_attached_rule() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_effectful_attached_rule() {
         let definition = differentiable_definition();
         let scalar = Type::Array(ArrayType::scalar(DataType::F32));
         let primal = identity_program(vec![scalar.clone()]);
@@ -6449,7 +6464,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_effectful_generated_jvp() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_effectful_generated_jvp() {
         let definition = differentiable_definition();
         let scalar = Type::Array(ArrayType::scalar(DataType::F32));
         let primal = identity_program(vec![scalar.clone()]);
@@ -6479,7 +6494,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_reference_fallback() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_reference_fallback() {
         // A fallback region containing an unused `Type::Reference` atom declares no effect classes, so this exercises
         // the `Type::Reference` atom guard directly.
         let definition = differentiable_definition();
@@ -6512,7 +6527,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_external_state() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_external_state() {
         // The body calls an external function that declares state. A pure fallback would replace the primal under
         // differentiation, and that call with it, although only the private reference state of a body may be dropped.
         let definition = differentiable_definition();
@@ -6551,7 +6566,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_fallible_tile_loads() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_fallible_tile_loads() {
         // The body loads the tile of extent one at start 4 of its `f32[4]` parameter, which lies beyond the parameter
         // and fails when the kernel runs. An identity fallback would drop that failure under differentiation. A load
         // at start 3 is proved valid and leaves the kernel free of observable effects.
@@ -6586,7 +6601,7 @@ mod tests {
                     let array = ryft_core::ValueProjection::<ArrayType>::into_projected(input)?;
                     let context = array.value().context();
                     let fallback = context.trace_projected(&array, |_, x| Ok(x))?;
-                    stage_kernel_with_fallback(context, &definition, &fallback, &[array.value().clone()])?;
+                    context.stage_kernel_with_fallback(&definition, &fallback, &[array.value().clone()])?;
                     Ok(())
                 },
                 types[0].clone(),
@@ -6605,7 +6620,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_observable_primal_effects() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_observable_primal_effects() {
         let definition = differentiable_definition();
         let scalar = definition.operation().input_types()[0].clone();
         let mut body = KernelBuilder::new();
@@ -6640,7 +6655,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_kernel_with_fallback_rejects_mapping_assertions() {
+    fn test_kernel_staging_context_stage_kernel_with_fallback_rejects_mapping_assertions() {
         let definition = mapping_assertion_definition();
         let types = definition.operation().input_types();
         let fallback = identity_program(types.clone());
@@ -6840,18 +6855,9 @@ mod tests {
 
     #[test]
     fn test_kernel_compiler_binding_new_with_extensions() {
-        let definition = KernelDefinition::<FixtureExtension<0>>::trace(scalar_call(), |(references, _)| {
-            let input = references[0].read()?;
-            let output = references[0].context().bind(
-                PortableKernelOperation::Extension(FixtureExtension::<0> { key: 1 }),
-                vec![],
-                &[input],
-            )?;
-            references[0].write(&output[0])
-        })
-        .unwrap();
+        let definition = extended_definition();
         let (_, program) = TestContext::trace(
-            |inputs: Vec<TestTracer>| stage_kernel(inputs[0].context(), &definition, &inputs),
+            |inputs: Vec<TestTracer>| inputs[0].context().call_kernel(&definition, &inputs),
             definition.operation().input_types(),
         )
         .unwrap();
@@ -7772,7 +7778,7 @@ mod tests {
         let backward = identity_program(forward.output_types().into_owned());
         let (_, vjp_program) = TestContext::trace(
             |inputs: Vec<TestTracer>| {
-                stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
+                inputs[0].context().stage_kernel_with_vjp(&definition, &forward, &backward, &inputs)
             },
             definition.operation().input_types(),
         )
@@ -7809,7 +7815,7 @@ mod tests {
             .unwrap();
         let staged = StagedProgram::<Session>::stage(
             |_, _, inputs| {
-                Ok(stage_kernel_with_rules(inputs[0].context(), &definition, composite_rules.reference(), &inputs)?)
+                Ok(inputs[0].context().stage_kernel_with_rules(&definition, composite_rules.reference(), &inputs)?)
             },
             vec![],
             vec![scalar_type],

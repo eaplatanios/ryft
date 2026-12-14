@@ -623,13 +623,17 @@ impl Debug for KernelTuner {
 ///
 /// [`Self::new`] validates single process mesh addressability and builds its [`KernelTuningRequest`] from a single set
 /// of compiler and adapter configuration queries without allocating device buffers or invoking external compiler
-/// tools. During [`Self::tune`], undonated outer seed [`Array`]s are materialized and awaited lazily on the first
-/// candidate preparation inside [`KernelTuner::run`]'s gate, cooperative cancellation check, and `maximum_time`
-/// budget. Each candidate's [`KernelCompilerBinding::configuration`] is verified against the fingerprinted request
-/// before compilation, and trials submit asynchronously via [`Session`] wrapping the whole invocation
-/// [`ExecutionFence`] in [`Execution`]. [`Self::new`] rejects a kernel that writes no parameter and has no effect
-/// other than the local reference state that [`KernelCustomCall`](crate::kernels::KernelCustomCall) discharges, because
-/// nothing would then use the custom call, so lowering or XLA removes it, and no trial would run the kernel.
+/// tools. During [`Self::tune`], the runner materializes and awaits the undonated seed [`Array`]s when preparing
+/// the first candidate. As in [`KernelTuner::run`], the tuner holds the measurement gate, checks for cancellation
+/// before and after preparation, and counts preparation toward the [time budget](KernelTuningBudget::maximum_time).
+///
+/// Before compilation, the runner checks each candidate's [`KernelCompilerBinding::configuration`] against the
+/// fingerprinted request. It submits trials asynchronously through the [`Session`] and wraps the entire invocation's
+/// [`ExecutionFence`] in [`Execution`].
+///
+/// [`Self::new`] rejects kernels that write no parameter and have no effects beyond the local reference state
+/// discharged by [`KernelCustomCall`](crate::kernels::KernelCustomCall). Lowering or XLA would remove the unused
+/// custom call, so no trial would run the kernel.
 pub struct SessionKernelTuningRunner {
     /// Fingerprinted tuning request paired with this runner.
     request: KernelTuningRequest,

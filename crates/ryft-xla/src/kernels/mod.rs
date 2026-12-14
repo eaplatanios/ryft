@@ -2,11 +2,15 @@
 //!
 //! # Staging and Compilation
 //!
-//! [`stage_kernel`] attaches a kernel call and its body to the surrounding program, where they remain available to
-//! batching, control flow, and rematerialization. The body can contain portable operations and [`KernelExtension`]
-//! operations enabled by the configured [`KernelCompilerBinding`]. During lowering, XLA uses that binding to compile
-//! the body and replace the kernel call with a custom call. The resulting program uses the same executable caching,
-//! persistence, and PJRT completion fences as other XLA programs.
+//! [`KernelCallContext::call_kernel`](ryft_kernels::KernelCallContext::call_kernel) attaches a kernel call and its
+//! body to the surrounding program for batching, control flow, and rematerialization. For projected arrays, use
+//! [`KernelCallContext::call_projected_kernel`](ryft_kernels::KernelCallContext::call_projected_kernel). Both
+//! functions accept portable kernels and kernels with adapter operations that convert into [`KernelExtension`].
+//!
+//! Tracing records the call without acquiring native runtime resources. During lowering, XLA uses the
+//! [`KernelCompilerBinding`] from the compilation options or session to compile the body and replace the call with
+//! a custom call. The resulting program uses the same executable caching, persistence, and PJRT completion fences
+//! as other XLA programs. A live [`Session`](crate::Session) can also execute the call directly.
 //!
 //! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
 //! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
@@ -17,10 +21,12 @@
 //!
 //! Wrap an ordinary kernel in [`composite`](ryft_core::composite) to give its call a derivative or batching rule on
 //! [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. Plain calls have no implicit
-//! derivative. For rules traced immediately, attach the programs with [`stage_kernel_with_jvp`],
-//! [`stage_kernel_with_vjp`] or [`stage_kernel_with_fallback`]. A registered rule source can be attached with
-//! [`stage_kernel_with_rules`]. Specialize scalar prefetch values with [`KernelDefinition::specialize_prefetch`]
-//! before XLA staging, because transforms never read captured device buffers back to the host.
+//! derivative. For rules traced immediately, attach the programs with [`KernelStagingContext::stage_kernel_with_jvp`],
+//! [`KernelStagingContext::stage_kernel_with_vjp`], or [`KernelStagingContext::stage_kernel_with_fallback`].
+//! Use [`KernelStagingContext::stage_kernel_with_rules`] for a registered rule source. Specialize scalar prefetch
+//! values with [`KernelDefinition::specialize_prefetch`] before staging. Partial evaluation keeps the call in the
+//! residual program and rejects a complete set of known prefetch inputs because it cannot implicitly transfer
+//! captured XLA values to the host.
 //!
 //! Per-shard compilation retains the full sharding metadata and requires inputs to be local to the device. Each axis
 //! that an input is sharded over or varies along must be manual and bound by an enclosing shard map with the same
@@ -39,8 +45,8 @@
 //!
 //! ```no_run
 //! # use ryft_core::{DeviceMesh, StagedFunction};
-//! # use ryft_kernels::KernelDefinition;
-//! # use ryft_xla::{CompilationOptions, Error, KernelCompilerBinding, Session, Type, Value, stage_kernel};
+//! # use ryft_kernels::{KernelCallContext, KernelDefinition};
+//! # use ryft_xla::{CompilationOptions, Error, KernelCompilerBinding, Session, Type, Value};
 //!
 //! fn run_kernel(
 //!     session: &Session,
@@ -51,7 +57,7 @@
 //! ) -> Result<Vec<Value>, Error> {
 //!     let options = CompilationOptions::new(mesh).with_kernel_compiler_binding(binding);
 //!     let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
-//!         |_, _, inputs| Ok(stage_kernel(inputs[0].context(), definition, &inputs)?),
+//!         |_, _, inputs| Ok(inputs[0].context().call_kernel(definition, &inputs)?),
 //!         Vec::new(),
 //!         definition.operation().input_types(),
 //!         options,
@@ -149,8 +155,8 @@ pub mod tuning;
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
 pub use staging::{
-    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
-    stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
+    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation,
+    KernelStagingContext, KernelTarget,
 };
 pub use tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
