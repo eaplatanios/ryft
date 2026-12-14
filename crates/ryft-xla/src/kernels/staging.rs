@@ -599,43 +599,245 @@ where
             error => ProgramError::custom(error),
         })?;
 
-        // One kernel call runs on one device, so a batch that is placed on mesh axes outside of every manual region
-        // is batched per device inside a `shard_map` over those axes. Scalar prefetched inputs are not parameters and
-        // must be specialized before batching, which the ordinary path reports. The placement is the batch axis
-        // sharding that preparing the inputs reconciles. The batching context may place the batch explicitly while
-        // a mapped input is unplaced. A copy broadcast from a placed replicated input then carries that placement.
-        let bound_axes = context.parent().manual_axes();
+        // Use the placement reconciled by `KernelBatch`. The context can place the batch axis even when a
+        // mapped input is unplaced, and a broadcast copy of a replicated input can carry that placement.
+        let parent = context.parent();
+        let bound_axes = parent.manual_axes();
         let batch = KernelBatch::new(context, &definition, inputs.to_vec())?;
+        let inputs = batch.inputs();
+
+        // An enclosing manual region binds an axis only on a mesh with the same topology. If it binds all
+        // the batch axes, the batch is already local, even when the region does not track manual variation.
+        let is_bound = |mesh: &LogicalMesh, axis: &str| {
+            bound_axes.iter().any(|(name, binding)| {
+                name == axis && matches!(binding, NamedAxis::Mesh { mesh: bound, .. } if bound.has_same_topology(mesh))
+            })
+        };
+
         let placement = match (batch.mesh(), batch.axis_sharding()) {
             (Some(mesh), ShardingDimension::Sharded(axes))
                 if call.prefetch_types().is_empty()
-                    && batch.inputs().iter().any(|input| input.batch_axis_position().is_some()) =>
+                    && inputs.iter().any(|input| input.batch_axis_position().is_some()) =>
             {
-                unbound_batch_placement(mesh.clone(), axes.clone(), &bound_axes)?
+                let bound_count = axes.iter().filter(|axis| is_bound(mesh, axis)).count();
+                match bound_count {
+                    0 => Some((mesh, axes)),
+                    count if count == axes.len() => None,
+                    // A partially bound batch would mix local and global extents along one dimension.
+                    _ => {
+                        return Err(BatchingError::UnsupportedOperation {
+                            message: format!(
+                                "kernel batch axis is placed on `{}`, of which an enclosing manual region \
+                                 binds only a part",
+                                batch.axis_sharding(),
+                            ),
+                        });
+                    }
+                }
             }
             _ => None,
         };
 
-        if let Some((mesh, axes)) = placement {
-            return batch_in_shard_map(context.parent(), &definition, batch.inputs(), &mesh, axes, &bound_axes);
+        // Batch local and replicated inputs directly. This path also reports scalar prefetch values that
+        // still need host specialization because they have no corresponding kernel parameter.
+        let Some((mesh, axes)) = placement else {
+            // Staging verifies the batched call like every other staged call.
+            let (definition, axes) = definition
+                .batched_inputs_unverified(inputs, batch.explicit_batch_size())
+                .map_err(|error| match error {
+                    KernelTransformError::Kernel(KernelError::Type(error)) => BatchingError::from(error),
+                    error @ KernelTransformError::Kernel(_) => ProgramError::custom(error).into(),
+                    error @ KernelTransformError::Initialization(_) => ProgramError::custom(error).into(),
+                    KernelTransformError::Batching(error) => error,
+                    error @ KernelTransformError::Unsupported { .. } => ProgramError::custom(error).into(),
+                })?;
+
+            let values = parent
+                .call_kernel(&definition, &inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>())?;
+
+            return batch.wrap_outputs(parent, definition.operation(), &axes, values);
+        };
+
+        // A kernel runs on one device and its compiler cannot partition it. As in JAX's `pallas_call` batching
+        // rule, stage a `shard_map` so each device runs the grid for its own independent batch items.
+        let explicit_count = axes.iter().filter(|axis| mesh.axis_type(axis) == Some(MeshAxisType::Explicit)).count();
+        if explicit_count != 0 && explicit_count != axes.len() {
+            return Err(BatchingError::UnsupportedOperation {
+                message: format!(
+                    "kernel batch axis is placed on `{}`, which mixes explicit and manual mesh axes",
+                    batch.axis_sharding(),
+                ),
+            });
+        }
+        let map_mesh = mesh.with_axis_types(axes, MeshAxisType::Manual).map_err(ProgramError::custom)?;
+        let is_bound_manual_axis =
+            |mesh: &LogicalMesh, axis: &str| mesh.axis_type(axis) == Some(MeshAxisType::Manual) && is_bound(mesh, axis);
+
+        // Describe each packed input on the mesh that the map body sees.
+        let mut input_types = Vec::with_capacity(inputs.len());
+        let mut input_shardings = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs.iter().enumerate() {
+            let r#type = input.value().r#type();
+            let Type::Array(r#type) = r#type.as_ref() else {
+                return Err(BatchingError::UnsupportedOperation {
+                    message: "kernel batching accepts only ordinary array inputs".to_owned(),
+                });
+            };
+
+            // The map partitions only the batch. Each device must already hold complete items, including any
+            // local shards of enclosing manual regions. The caller decides whether to pay for a gather or reduction.
+            if let Some(sharding) = r#type.sharding() {
+                if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
+                    return Err(BatchingError::UnsupportedOperation {
+                        message: format!(
+                            "kernel input {index} carries a pending reduction, which a kernel cannot complete",
+                        ),
+                    });
+                }
+
+                if let Some(axis) =
+                    sharding.varying_manual_axes().iter().find(|axis| !is_bound_manual_axis(sharding.mesh(), axis))
+                {
+                    return Err(BatchingError::UnsupportedOperation {
+                        message: unbound_kernel_axis_message(index, axis),
+                    });
+                }
+
+                for (dimension_index, dimension) in sharding.dimensions().iter().enumerate() {
+                    match dimension {
+                        ShardingDimension::Replicated => {}
+                        ShardingDimension::Sharded(names) => {
+                            let is_batch_dimension = input.batch_axis_position() == Some(dimension_index);
+                            if let Some(axis) = names.iter().find(|name| {
+                                !(is_batch_dimension && axes.contains(name) && sharding.mesh().has_same_topology(mesh))
+                                    && !is_bound_manual_axis(sharding.mesh(), name)
+                            }) {
+                                return Err(BatchingError::UnsupportedOperation {
+                                    message: unbound_kernel_axis_message(index, axis),
+                                });
+                            }
+                        }
+                        ShardingDimension::Unconstrained => {
+                            return Err(BatchingError::UnsupportedOperation {
+                                message: format!(
+                                    "kernel input {index} has an unconstrained dimension placement, so it is \
+                                     not known to be a local shard",
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Split every mapped input along its batch dimension, including unplaced inputs and copies broadcast
+            // from replicated read-write inputs. Preserve the placement of all other dimensions.
+            let mut dimensions = match r#type.sharding() {
+                Some(sharding) => sharding.dimensions().to_vec(),
+                None => vec![ShardingDimension::Replicated; r#type.rank()],
+            };
+
+            if let Some(axis) = input.batch_axis_position() {
+                *dimensions.get_mut(axis).ok_or_else(|| BatchingError::UnsupportedOperation {
+                    message: "kernel batch axis is out of bounds for its parameter".to_owned(),
+                })? = ShardingDimension::Sharded(axes.clone());
+            }
+
+            input_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
+            input_types.push(r#type.clone());
         }
 
-        // Staging verifies the batched call like every other staged call.
-        let (definition, axes) = definition
-            .batched_inputs_unverified(batch.inputs(), batch.explicit_batch_size())
-            .map_err(|error| match error {
-                KernelTransformError::Kernel(KernelError::Type(error)) => BatchingError::from(error),
-                error @ KernelTransformError::Kernel(_) => ProgramError::custom(error).into(),
-                error @ KernelTransformError::Initialization(_) => ProgramError::custom(error).into(),
-                KernelTransformError::Batching(error) => error,
-                error @ KernelTransformError::Unsupported { .. } => ProgramError::custom(error).into(),
+        // The kernel signature includes write-only parameters, but only readable parameters consume packed inputs.
+        // Record the batch axis of each mapped result and retain the input of each unchanged, replicated result.
+        let mut packed = inputs.iter().enumerate();
+        let mut unbatched = Cow::Borrowed(&definition);
+        let mut batch_axes = Vec::with_capacity(definition.operation().parameters().len());
+        let mut output_shardings = Vec::new();
+        let mut outputs = Vec::new();
+        for (index, parameter) in definition.operation().parameters().iter().enumerate() {
+            let input = match parameter.access() {
+                KernelParameterAccess::WriteOnly => None,
+                _ => Some(packed.next().ok_or_else(|| BatchingError::UnsupportedOperation {
+                    message: "kernel batching requires one input for every readable parameter".to_owned(),
+                })?),
+            };
+
+            let axis = input.map_or(Some(0), |(_, input)| input.batch_axis_position());
+            batch_axes.push(axis);
+
+            match (parameter.access(), axis, input) {
+                (KernelParameterAccess::ReadOnly, _, _) => {}
+                (access, Some(axis), input) => {
+                    // Read-write outputs inherit the input's enclosing manual shardings. Write-only outputs
+                    // shard only the new batch dimension.
+                    let mut dimensions = match (access, input) {
+                        (KernelParameterAccess::ReadWrite, Some((input_index, _))) => {
+                            input_shardings[input_index].dimensions().to_vec()
+                        }
+                        _ => vec![ShardingDimension::Replicated; parameter.r#type().rank() + 1],
+                    };
+
+                    *dimensions.get_mut(axis).ok_or_else(|| BatchingError::UnsupportedOperation {
+                        message: "kernel batch axis is out of bounds for its parameter".to_owned(),
+                    })? = ShardingDimension::Sharded(axes.clone());
+
+                    output_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
+                    outputs.push(Ok(axis));
+                }
+                (_, None, Some((_, input))) => {
+                    // `KernelBatch` maps every mutated read-write parameter. A replicated one is therefore unchanged.
+                    // Declare it read-only locally because a writable input must vary along the manual axes, and
+                    // return the original input outside the map.
+                    let shared = unbatched.with_parameter_access(index, KernelParameterAccess::ReadOnly);
+                    unbatched = Cow::Owned(shared.map_err(ProgramError::custom)?);
+                    outputs.push(Err(input));
+                }
+                (_, None, None) => unreachable!("every write-only parameter is mapped"),
+            }
+        }
+
+        // The body runs on manual axes. Restore explicit axes at the boundary when the caller used explicit sharding.
+        let boundary = ShardMapBoundary::new(map_mesh, input_shardings, output_shardings, axes.clone())
+            .map_err(ProgramError::custom)?;
+        let boundary = if explicit_count != 0 { boundary.with_explicit_caller_axes() } else { boundary };
+
+        // Derive the grid extent from the local shard, keeping each input in the memory declared by the kernel.
+        let local_input_types = input_types
+            .iter()
+            .enumerate()
+            .map(|(index, r#type)| boundary.local_input_type(index, &boundary.global_input_type(index, r#type)?))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::custom)?;
+        let local_batch_size = inputs
+            .iter()
+            .zip(&local_input_types)
+            .find_map(|(input, r#type)| Some(r#type.static_shape()?.dimensions()[input.batch_axis_position()?]))
+            .ok_or_else(|| BatchingError::UnsupportedOperation {
+                message: "kernel batching requires a mapped input with a static shape".to_owned(),
             })?;
 
-        let values = context
-            .parent()
-            .call_kernel(&definition, &batch.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>())?;
+        // Staging verifies the kernel against the local input types before binding the map in the parent context.
+        let local = unbatched.batched_unverified(local_batch_size, &batch_axes).map_err(ProgramError::custom)?;
+        let body = kernel_program(&local, local_input_types.into_iter().map(Type::Array).collect())?;
+        let operation =
+            ShardMapOperation::from_program(&body, input_types.into_iter().map(Type::Array).collect(), boundary)
+                .map_err(ProgramError::custom)?;
+        let output_count = operation.global_output_types().len();
+        let values = parent.bind(
+            Operation::ShardMap(Box::new(operation)),
+            vec![body],
+            &inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
+        )?;
+        check_count!("output", values, output_count, ProgramError);
 
-        batch.wrap_outputs(context.parent(), definition.operation(), &axes, values)
+        // Only mapped results cross the boundary. Restore the replicated inputs in their original result slots.
+        let mut values = values.into_iter();
+        outputs
+            .into_iter()
+            .map(|output| match output {
+                Ok(axis) => ArrayIrBatch::new(values.next().unwrap(), BatchAxis::from_position(axis)),
+                Err(input) => Ok(input.clone()),
+            })
+            .collect::<Result<Vec<_>, _>>()
     }
 }
 
@@ -1927,248 +2129,12 @@ where
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Returns `mesh` and `axes`, the mesh axes that the batch axis of a kernel call is placed on, when no enclosing manual
-/// region binds those axes, and [`None`] when the batch is already the local batch of an enclosing manual region.
-///
-/// `bound_axes` are the mesh axes that the enclosing manual regions made manual. A batch dimension that is placed on
-/// such axes is a local shard, whether or not the region tracks manual variation, and one that is placed on other axes
-/// is a global value.
-///
-/// # Errors
-///
-/// Returns [`BatchingError::UnsupportedOperation`] when the enclosing manual regions bind only a part of `axes`.
-fn unbound_batch_placement(
-    mesh: LogicalMesh,
-    axes: Vec<String>,
-    bound_axes: &[(String, NamedAxis)],
-) -> Result<Option<(LogicalMesh, Vec<String>)>, BatchingError> {
-    let bound_count = axes
-        .iter()
-        .filter(|axis| {
-            bound_axes.iter().any(|(name, binding)| {
-                name == *axis
-                    && matches!(binding, NamedAxis::Mesh { mesh: bound, .. } if bound.has_same_topology(&mesh))
-            })
-        })
-        .count();
-    match bound_count {
-        0 => Ok(Some((mesh, axes))),
-        bound if bound == axes.len() => Ok(None),
-        _ => Err(BatchingError::UnsupportedOperation {
-            message: format!(
-                "kernel batch axis is placed on `{}`, of which an enclosing manual region binds only a part",
-                ShardingDimension::Sharded(axes),
-            ),
-        }),
-    }
-}
-
-/// Batches `definition` over packed `inputs` whose batch axes are placed on the `axes` of `mesh`, by staging a
-/// `shard_map` over those axes whose body batches the kernel over the local batch of each device. A kernel runs on one
-/// device and its compiler cannot partition it, while its batch items are independent, so every device runs the grid
-/// of its own items. This follows the batching rule of JAX's `pallas_call`, which binds the batched call inside a
-/// `shard_map` over the mesh axes of the batch with the local batch size.
-///
-/// The body batches the kernel over the local batch extent and applies it directly to each local shard.
-/// Its outputs vary along the manual axes like its inputs, and the output
-/// shardings of the map place the batch axis of every output on those axes while preserving enclosing manual axis
-/// shardings on read-write outputs. The outputs are typed over `mesh`, which types the axes either as manual or, for a
-/// caller in JAX's explicit sharding mode, as explicit (refer to [`ShardMapBoundary::caller_mesh`]).
-///
-/// The input of a read-write parameter that the body only reads may stay replicated (refer to
-/// [`KernelBatch::new`]). The output of that parameter is that input, so the local kernel declares the parameter
-/// read-only and the returned output is the input itself, which keeps its placement and stays unbatched.
-///
-/// An input that carries pending reductions, unconstrained dimensions, unbound manual variation, or non-batch
-/// dimensions placed on axes that no enclosing manual region binds (i.e., none of `bound_axes` with matching mesh
-/// topology) is rejected, because one device would hold only a part of it or an incomplete reduction.
-fn batch_in_shard_map<C>(
-    context: &C,
-    definition: &KernelDefinition<KernelExtension>,
-    inputs: &[ArrayIrBatch<C::Value>],
-    mesh: &LogicalMesh,
-    axes: Vec<String>,
-    bound_axes: &[(String, NamedAxis)],
-) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError>
-where
-    C: Context<Type = Type, Constant = Constant, Operation = Operation>,
-{
-    let explicit_count = axes.iter().filter(|axis| mesh.axis_type(axis) == Some(MeshAxisType::Explicit)).count();
-    if explicit_count != 0 && explicit_count != axes.len() {
-        return Err(BatchingError::UnsupportedOperation {
-            message: format!(
-                "kernel batch axis is placed on `{}`, which mixes explicit and manual mesh axes",
-                ShardingDimension::Sharded(axes),
-            ),
-        });
-    }
-    let map_mesh = mesh.with_axis_types(&axes, MeshAxisType::Manual).map_err(ProgramError::custom)?;
-    let is_bound = |sharding_mesh: &LogicalMesh, axis: &str| {
-        sharding_mesh.axis_type(axis) == Some(MeshAxisType::Manual)
-            && bound_axes.iter().any(|(name, binding)| {
-                name == axis
-                    && matches!(binding, NamedAxis::Mesh { mesh: bound, .. } if bound.has_same_topology(sharding_mesh))
-            })
-    };
-
-    // The placement of every input over the mesh of the map, and the batch axis of every parameter.
-    let mut input_types = Vec::with_capacity(inputs.len());
-    let mut input_shardings = Vec::with_capacity(inputs.len());
-    for (index, input) in inputs.iter().enumerate() {
-        let r#type = input.value().r#type();
-        let Type::Array(r#type) = r#type.as_ref() else {
-            return Err(BatchingError::UnsupportedOperation {
-                message: "kernel batching accepts only ordinary array inputs".to_owned(),
-            });
-        };
-
-        // The map makes only the axes of the batch manual. An input with pending reductions, unconstrained
-        // dimensions, unbound manual variation, or non-batch dimensions placed on axes that no enclosing manual region
-        // binds would reach the kernel split across devices or incomplete, and gathering or reducing it is a choice
-        // with a communication cost that belongs to the caller.
-        if let Some(sharding) = r#type.sharding() {
-            if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
-                return Err(BatchingError::UnsupportedOperation {
-                    message: format!(
-                        "kernel input {index} carries a pending reduction, which a kernel cannot complete",
-                    ),
-                });
-            }
-            if let Some(axis) = sharding.varying_manual_axes().iter().find(|axis| !is_bound(sharding.mesh(), axis)) {
-                return Err(BatchingError::UnsupportedOperation { message: unbound_kernel_axis_message(index, axis) });
-            }
-            for (dimension_index, dimension) in sharding.dimensions().iter().enumerate() {
-                match dimension {
-                    ShardingDimension::Replicated => {}
-                    ShardingDimension::Sharded(names) => {
-                        let is_batch_dimension = input.batch_axis_position() == Some(dimension_index);
-                        if let Some(axis) = names.iter().find(|name| {
-                            !(is_batch_dimension && axes.contains(name) && sharding.mesh().has_same_topology(mesh))
-                                && !is_bound(sharding.mesh(), name)
-                        }) {
-                            return Err(BatchingError::UnsupportedOperation {
-                                message: unbound_kernel_axis_message(index, axis),
-                            });
-                        }
-                    }
-                    ShardingDimension::Unconstrained => {
-                        return Err(BatchingError::UnsupportedOperation {
-                            message: format!(
-                                "kernel input {index} has an unconstrained dimension placement, so it is not known to \
-                                 be a local shard",
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        // A mapped input enters the map split along its batch axis, so that every device receives its own batch items.
-        // The mapped inputs that are placed either place their batch axes on `axes` already or replicate them, while
-        // an unplaced mapped input and the copy that batching broadcasts from an unplaced replicated input of a
-        // mutated read-write parameter carry no placement.
-        let mut dimensions = match r#type.sharding() {
-            Some(sharding) => sharding.dimensions().to_vec(),
-            None => vec![ShardingDimension::Replicated; r#type.rank()],
-        };
-        if let Some(axis) = input.batch_axis_position() {
-            *dimensions.get_mut(axis).ok_or_else(|| BatchingError::UnsupportedOperation {
-                message: "kernel batch axis is out of bounds for its parameter".to_owned(),
-            })? = ShardingDimension::Sharded(axes.clone());
-        }
-        input_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
-        input_types.push(r#type.clone());
-    }
-    let mut packed = inputs.iter().enumerate();
-    let mut unbatched = Cow::Borrowed(definition);
-    let mut batch_axes = Vec::with_capacity(definition.operation().parameters().len());
-    let mut output_shardings = Vec::new();
-    let mut outputs = Vec::new();
-    for (index, parameter) in definition.operation().parameters().iter().enumerate() {
-        let input = match parameter.access() {
-            KernelParameterAccess::WriteOnly => None,
-            _ => Some(packed.next().ok_or_else(|| BatchingError::UnsupportedOperation {
-                message: "kernel batching requires one input for every readable parameter".to_owned(),
-            })?),
-        };
-        let axis = input.map_or(Some(0), |(_, input)| input.batch_axis_position());
-        batch_axes.push(axis);
-        match (parameter.access(), axis, input) {
-            (KernelParameterAccess::ReadOnly, _, _) => {}
-            // Read-write outputs preserve enclosing manual shardings on non-batch dimensions from their inputs, while
-            // write-only outputs shard only their batch axis on the map's axes.
-            (access, Some(axis), input) => {
-                let mut dimensions = match (access, input) {
-                    (KernelParameterAccess::ReadWrite, Some((input_index, _))) => {
-                        input_shardings[input_index].dimensions().to_vec()
-                    }
-                    _ => vec![ShardingDimension::Replicated; parameter.r#type().rank() + 1],
-                };
-                *dimensions.get_mut(axis).ok_or_else(|| BatchingError::UnsupportedOperation {
-                    message: "kernel batch axis is out of bounds for its parameter".to_owned(),
-                })? = ShardingDimension::Sharded(axes.clone());
-                output_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
-                outputs.push(Ok(axis));
-            }
-            // Preparing the inputs maps every read-write parameter that the body mutates, so the body only reads a
-            // parameter whose input stays replicated, and the output of that parameter is its input. The local kernel
-            // declares the parameter read-only, because a read-write input must vary along the manual axes like the
-            // mapped inputs, and the caller keeps the replicated input as the output.
-            (_, None, Some((_, input))) => {
-                let shared = unbatched.with_parameter_access(index, KernelParameterAccess::ReadOnly);
-                unbatched = Cow::Owned(shared.map_err(ProgramError::custom)?);
-                outputs.push(Err(input));
-            }
-            (_, None, None) => unreachable!("every write-only parameter is mapped"),
-        }
-    }
-
-    let boundary =
-        ShardMapBoundary::new(map_mesh, input_shardings, output_shardings, axes).map_err(ProgramError::custom)?;
-    let boundary = if explicit_count != 0 { boundary.with_explicit_caller_axes() } else { boundary };
-    // The local shard of an input keeps the memory of that input, which is the memory that the kernel declares.
-    let local_input_types = input_types
-        .iter()
-        .enumerate()
-        .map(|(index, r#type)| boundary.local_input_type(index, &boundary.global_input_type(index, r#type)?))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ProgramError::custom)?;
-    let local_batch_size = inputs
-        .iter()
-        .zip(&local_input_types)
-        .find_map(|(input, r#type)| Some(r#type.static_shape()?.dimensions()[input.batch_axis_position()?]))
-        .ok_or_else(|| BatchingError::UnsupportedOperation {
-            message: "kernel batching requires a mapped input with a static shape".to_owned(),
-        })?;
-    // Staging the body of the local kernel verifies it like every other staged call.
-    let local = unbatched.batched_unverified(local_batch_size, &batch_axes).map_err(ProgramError::custom)?;
-    let body = kernel_program(&local, local_input_types.into_iter().map(Type::Array).collect())?;
-    let operation =
-        ShardMapOperation::from_program(&body, input_types.into_iter().map(Type::Array).collect(), boundary)
-            .map_err(ProgramError::custom)?;
-    let output_count = operation.global_output_types().len();
-    let values = context.bind(
-        Operation::ShardMap(Box::new(operation)),
-        vec![body],
-        &inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
-    )?;
-    check_count!("output", values, output_count, ProgramError);
-    let mut values = values.into_iter();
-    outputs
-        .into_iter()
-        .map(|output| match output {
-            Ok(axis) => ArrayIrBatch::new(values.next().unwrap(), BatchAxis::from_position(axis)),
-            Err(input) => Ok(input.clone()),
-        })
-        .collect::<Result<Vec<_>, _>>()
-}
-
 /// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts its body into the XLA value
 /// universe without hiding its region graph. Every staging path of a kernel call converts its body here, so a
 /// definition that fails static qualification is rejected before its call is staged.
 ///
 /// This is a structural conversion of the whole arena, like
-/// [`Program::map_operations`](ryft_core::Program::map_operations), so atom and region identifiers stay stable,
+/// [`Program::map_operations`], so atom and region identifiers stay stable,
 /// including shared descendants. Array literal atoms become variables defined by existing constant instructions at the
 /// region entrance. No runtime buffers, captures, or references become literal XLA values.
 fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
