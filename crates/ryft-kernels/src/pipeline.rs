@@ -75,8 +75,9 @@ use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use ryft_core::{Array, ProgramError};
+use ryft_core::{Array, Execution, ProgramError};
 
 use crate::inputs::{KernelInputBatch, KernelInputBuffers, KernelPreparedInputs};
 use crate::pages::{KernelPageSubmission, KernelPageUpdate};
@@ -105,6 +106,40 @@ pub trait KernelPending {
     ///
     /// Returns the submission failure once the whole request has drained.
     fn r#await(self) -> Result<Self::Output, Self::Error>;
+
+    /// Waits for this submission, polling for up to `budget` before blocking. Between unsuccessful polls the calling
+    /// thread yields to other runnable threads. On an idle core it can still use the entire core during that interval.
+    /// Use this for short calls where waking the caller adds measurable latency.
+    ///
+    /// The budget limits polling only. A scheduler delay or a single poll can exceed it. A zero budget calls
+    /// [`Self::await`] directly. Every path drains the submission, including after a poll reports a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same result and errors as [`Self::await`], including failures during output reconstruction.
+    #[inline]
+    fn await_with_polling(self, budget: Duration) -> Result<Self::Output, Self::Error>
+    where
+        Self: Sized,
+    {
+        poll_for(budget, || (!matches!(self.is_ready(), Ok(false))).then_some(()));
+        self.r#await()
+    }
+}
+
+impl<T, E> KernelPending for Execution<T, E> {
+    type Output = T;
+    type Error = E;
+
+    #[inline]
+    fn is_ready(&self) -> Result<bool, E> {
+        self.is_ready()
+    }
+
+    #[inline]
+    fn r#await(self) -> Result<T, E> {
+        self.r#await()
+    }
 }
 
 impl<P, T, E> KernelPending for KernelSubmission<P, T, E> {
@@ -234,6 +269,20 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     pub fn complete(&mut self) -> Option<(K, Result<S::Output, S::Error>)> {
         self.try_complete()
             .or_else(|| self.pending.pop_front().map(|(key, request)| (key, request.wait(&mut self.slots))))
+    }
+
+    /// Collects the first ready request, polling the queue for up to `budget` before falling back to
+    /// [`Self::complete`]. A later request can finish during that interval while the oldest is still pending.
+    /// Returns immediately for an empty queue. A zero budget calls [`Self::complete`] directly.
+    ///
+    /// As with [`KernelPending::await_with_polling`], the budget limits active polling, which can occupy a CPU core.
+    /// The subsequent blocking wait has no timeout. Each poll checks at most the queue capacity.
+    #[inline]
+    pub fn complete_with_polling(&mut self, budget: Duration) -> Option<(K, Result<S::Output, S::Error>)> {
+        if self.is_empty() {
+            return None;
+        }
+        poll_for(budget, || self.try_complete()).or_else(|| self.complete())
     }
 
     /// Drains only the named submission and discards the output and any publication rights. Returns [`None`]
@@ -637,16 +686,36 @@ fn dispatch_failure() -> ProgramError {
     ProgramError::InvalidArgument { message: "kernel dispatch worker disconnected".to_string() }
 }
 
+/// Yield between checks so a completion callback sharing the caller's CPU can make progress.
+fn poll_for<T>(budget: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+    if budget.is_zero() {
+        return None;
+    }
+
+    let start = Instant::now();
+    loop {
+        if let Some(value) = poll() {
+            return Some(value);
+        }
+
+        if start.elapsed() >= budget {
+            return None;
+        }
+
+        thread::yield_now();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Weak;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayType, DataType, Execution, ReferenceCompletion, ReferenceCompletionBackend, TypeError};
+    use ryft_core::{ArrayType, DataType, ReferenceCompletion, ReferenceCompletionBackend, TypeError};
 
     use crate::pages::{KernelPageAccess, KernelPagePool};
     use crate::profiles::{
@@ -678,6 +747,27 @@ mod tests {
             }
             self.waited.store(true, Ordering::SeqCst);
             Ok(())
+        }
+    }
+
+    /// Counts readiness checks before the final wait, independent of scheduler timing.
+    #[derive(Default)]
+    struct Counted {
+        polls: Cell<usize>,
+        ready_after: usize,
+    }
+
+    impl KernelPending for Counted {
+        type Output = usize;
+        type Error = ProgramError;
+
+        fn is_ready(&self) -> Result<bool, ProgramError> {
+            self.polls.set(self.polls.get() + 1);
+            Ok(self.polls.get() >= self.ready_after)
+        }
+
+        fn r#await(self) -> Result<usize, ProgramError> {
+            Ok(self.polls.get())
         }
     }
 
@@ -729,11 +819,39 @@ mod tests {
         let (catalog, profile) = catalog(1);
         let selection = catalog.select(&profile, KernelRequest::new(1, 1)).unwrap();
         let input = Array::scalar(packet[0])?;
-        Ok(selection
-            .submit(vec![input], |_, _| {
-                Execution::pending(Ok(packet[0]), completion, |error| ProgramError::MalformedProgram(error.to_string()))
-            })
-            .unwrap())
+        Ok(selection.submit(vec![input], |_, _| {
+            Execution::pending(Ok(packet[0]), completion, |error| ProgramError::MalformedProgram(error.to_string()))
+        })?)
+    }
+
+    #[test]
+    fn test_kernel_pending_await_with_polling() {
+        let budget = Duration::from_secs(1);
+        assert_eq!(Counted::default().await_with_polling(Duration::ZERO), Ok(0));
+        let pending = Counted { ready_after: 3, ..Counted::default() };
+        assert_eq!(pending.await_with_polling(budget), Ok(3));
+
+        let delayed = ReferenceCompletion::new(Delayed::default());
+        let execution = Execution::pending(Ok(7), delayed.clone(), |error| error);
+        assert_eq!(execution.await_with_polling(Duration::from_micros(5)), Ok(7));
+        assert_eq!(delayed.is_ready(), Ok(true));
+
+        let error = Err::<u8, Arc<str>>("reconstruction failed".into());
+        assert_eq!(Execution::ready(error.clone()).await_with_polling(budget), error);
+        let failure = ReferenceCompletion::ready(Err("device failed".into()));
+        let execution = Execution::pending(error, failure, |error| error);
+        assert_eq!(execution.await_with_polling(budget), Err("device failed".into()));
+    }
+
+    #[test]
+    fn test_kernel_pending_await_with_polling_drains_chain() {
+        let failure = ReferenceCompletion::ready(Err("producer failed".into()));
+        let delayed = ReferenceCompletion::new(Delayed::default());
+        let submission = submit(Arc::from([7]), failure)
+            .unwrap()
+            .then(|value| Execution::pending(Ok(value), delayed.clone(), |error| error));
+        assert_eq!(submission.await_with_polling(Duration::from_micros(5)), Err("producer failed".into()));
+        assert_eq!(delayed.is_ready(), Ok(true));
     }
 
     #[test]
@@ -875,6 +993,23 @@ mod tests {
         assert_eq!(second.is_ready(), Ok(false));
         assert_eq!(pipeline.complete(), Some((2, Ok(7))));
         assert_eq!(pipeline.complete(), None);
+    }
+
+    #[test]
+    fn test_kernel_pipeline_complete_with_polling() {
+        let (batch, input) = batch();
+        let mut pipeline = KernelPipeline::new(&batch, 2).unwrap();
+        let budget = Duration::from_secs(1);
+        assert_eq!(pipeline.complete_with_polling(budget), None);
+        for (key, ready_after) in [(1, usize::MAX), (2, 2)] {
+            let submit = |_| Ok::<_, ProgramError>(Counted { ready_after, ..Counted::default() });
+            assert_eq!(pipeline.try_submit(&batch, key, &[&input], submit), Ok(true));
+        }
+        assert_eq!(pipeline.complete_with_polling(budget), Some((2, Ok(2))));
+
+        // Two scans for the second request and one ordinary scan before waiting for the first.
+        assert_eq!(pipeline.complete_with_polling(Duration::ZERO), Some((1, Ok(3))));
+        assert!(pipeline.is_empty());
     }
 
     #[test]
