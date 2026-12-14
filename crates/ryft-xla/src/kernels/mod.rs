@@ -89,9 +89,10 @@
 //! # Distributed Execution
 //!
 //! Native kernel calls require a fixed device mesh whose devices are all addressable by the submitting process.
-//! XLA checks the mesh before resharding inputs, donating buffers, or submitting work, including for restored
-//! executables and stateful calls. The PJRT [`ExecutionFence`](ryft_pjrt::ExecutionFence) joins completion and
-//! asynchronous failures across all participating local devices.
+//! XLA uses [`ClientKernelExtension::validate_kernel_participants`] to check the mesh before resharding inputs,
+//! donating buffers, or submitting work, including for restored executables and stateful calls. The PJRT
+//! [`ExecutionFence`](ryft_pjrt::ExecutionFence) joins completion and asynchronous failures across all
+//! participating local devices.
 //!
 //! The [`DistributedRuntime`](crate::DistributedRuntime) owns compilation agreement. Its
 //! [artifact exchange](crate::DistributedRuntime::new_compilation_artifact_exchange) addresses every checksummed
@@ -118,7 +119,7 @@
 //! Use a trusted runtime service and cooperative participants. The key-value store allocates returned values before
 //! receivers can check their size, and the service retains records for the lifetime of the runtime launch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -126,27 +127,27 @@ use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
 
 use ryft_core::{
-    ArrayType, Context, CustomCallAttribute, CustomCallOperation, EffectClass, EffectsSummary, LogicalMesh, Memory,
-    MeshAxisType, Operation, ProgramError, Sharding, ShardingDimension, TypeError, Typed,
+    ArrayType, Context, CustomCallAttribute, CustomCallOperation, Device, DeviceMesh, EffectClass, EffectsSummary,
+    LogicalMesh, Memory, MeshAxisType, Operation, ProgramError, Sharding, ShardingDimension, TypeError, Typed,
 };
 use ryft_kernels::{
     KERNEL_KEY_VERSION, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
     KernelExtension as PortableKernelExtension, KernelInitializationError, KernelSchedule, NoKernelExtension,
     VerifiedKernel,
 };
-use ryft_pjrt::Error as PjrtError;
+use ryft_pjrt::{Client, Error as PjrtError};
 
-use crate::{CompilationOptions, Type};
+use crate::{CompilationOptions, FromPjrt, Type};
 
 pub mod compilation;
 pub mod distributed;
+pub mod rules;
 pub mod staging;
 pub mod tuning;
 
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
-pub use distributed::{
-    DistributedKernel, DistributedKernelError, DistributedKernelOptions, validate_kernel_participants,
-};
+pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
+pub use rules::KernelRules;
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
     stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
@@ -156,10 +157,10 @@ pub use tuning::{
     SessionKernelTuningRunner,
 };
 
-/// Represents errors produced while compiling a kernel or converting it to an XLA custom call
-/// through [`KernelCustomCall`]. Converting to [`Error`](crate::Error) preserves the concrete error in
-/// [`Error::KernelCall`](crate::Error::KernelCall). Compiler, platform, and JSON sources compare by
-/// identity and are shared by clones of the error.
+/// Represents errors produced while compiling a kernel, converting it to an XLA custom call through
+/// [`KernelCustomCall`], or validating its participants before execution. Converting to [`Error`](crate::Error)
+/// preserves the concrete error in [`Error::KernelCall`](crate::Error::KernelCall). Compiler, platform, and JSON
+/// sources compare by identity and are shared by clones of the error.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum KernelCallError {
     #[error(transparent)]
@@ -555,6 +556,43 @@ impl KernelCallOperationExtension for KernelCallOperation {
     }
 }
 
+/// Extends the PJRT [`Client`] with validation of the devices participating in a kernel call.
+pub trait ClientKernelExtension {
+    /// Checks that every device in `mesh` belongs to this client's process and is addressable by this client.
+    /// A native kernel call can span multiple local devices. Calls across processes would require a shared
+    /// protocol for ordering submissions and reporting completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::Invalid`] if any device belongs to another process or is not addressable by this
+    /// client, or [`KernelCallError::Runtime`] if querying the client or its devices fails.
+    fn validate_kernel_participants(&self, mesh: &DeviceMesh) -> Result<(), KernelCallError>;
+}
+
+impl ClientKernelExtension for Client<'_> {
+    fn validate_kernel_participants(&self, mesh: &DeviceMesh) -> Result<(), KernelCallError> {
+        let process = self.process_index()?;
+        if mesh.devices().iter().any(|device| device.process_index() != process) {
+            return Err(KernelCallError::Invalid {
+                message:
+                    "cross-process kernel execution requires a qualified collective ordering and completion contract"
+                        .to_owned(),
+            });
+        }
+
+        let addressable =
+            self.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<HashSet<_>, _>>()?;
+        if mesh.devices().iter().any(|device| !addressable.contains(device)) {
+            return Err(KernelCallError::Invalid {
+                message: "kernel execution requires every mesh device to be addressable by the submitting client"
+                    .to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
 /// Compiles a verified kernel and builds the custom call shared by direct and staged XLA compilation.
 trait VerifiedKernelCompilationExtension {
     /// Kernel extension used by the operations in this verified kernel.
@@ -893,17 +931,18 @@ pub(crate) mod tests {
 
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, CustomCallBatching, CustomCallUnrolling, DataType,
-        DimensionBounds, DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, Layout, MeshAxis,
-        Operation as CoreOperation, Placeholder, ProgramBuilder as CoreProgramBuilder, ProvenanceScope, ReferenceRead,
-        ReferenceWrite, ShardingError, StridedLayout, TiledLayout, Tracer, TracingContext,
+        DimensionBounds, DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, InstructionId, Layout,
+        MeshAxis, Operation as CoreOperation, Placeholder, ProgramBuilder as CoreProgramBuilder, ProvenanceScope,
+        ReferenceRead, ReferenceWrite, ShardingError, StridedLayout, TiledLayout, Tracer, TracingContext,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
-        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelOperation as PortableKernelOperation,
-        KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
+        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelInstructionLocation,
+        KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess, MappingExpression,
+        ParameterWindow,
     };
 
-    use crate::tests::{device_mesh_2x2, hash_of};
+    use crate::tests::{cpu_client, device_mesh_2x2, execution_client, hash_of};
     use crate::{Constant, Error, LoweringOptions, Operation, ProgramLoweringExtension};
 
     use super::*;
@@ -911,6 +950,11 @@ pub(crate) mod tests {
     /// Typed fixture compiler of any extension family that admits only a caller-selected target and retains exact
     /// option identity.
     pub(super) struct FixtureCompiler;
+
+    impl FixtureCompiler {
+        /// Reject the third instruction by position so repeated operation names cannot hide a provenance mismatch.
+        pub(super) const REJECT_INSTRUCTION: u32 = u32::MAX - 1;
+    }
 
     impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for FixtureCompiler {
         type Target = FixtureTarget;
@@ -937,12 +981,24 @@ pub(crate) mod tests {
             options: &u32,
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<io::Error>> {
-            let _ = (kernel, options, schedule);
-            if matches!(target, FixtureTarget::Available) {
-                Ok(())
-            } else {
-                Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() })
+            let _ = schedule;
+            if !matches!(target, FixtureTarget::Available) {
+                return Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() });
             }
+            if *options == Self::REJECT_INSTRUCTION {
+                let body = kernel.definition().body();
+                let id = InstructionId::new(body.entry_region_ref().id(), 2);
+                let instruction = body.instruction(id).unwrap();
+                return Err(KernelCompilationError::Unsupported {
+                    owner: "fixture".to_owned(),
+                    operation: instruction.operation().name(),
+                    requested: "exact arithmetic".to_owned(),
+                    capability: "native arithmetic".to_owned(),
+                    location: Some(Box::new(KernelInstructionLocation::new(id, instruction.provenance().clone()))),
+                    source: Some(Box::new(io::Error::other("fixture instruction rejected"))),
+                });
+            }
+            Ok(())
         }
 
         fn compile(
@@ -2014,6 +2070,75 @@ pub(crate) mod tests {
                 Err(KernelCallError::Invalid { message: "fixture kernel requires static device array buffers".into() }),
             );
         }
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants() {
+        let client = execution_client();
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .iter()
+            .map(Device::from_pjrt)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("device", devices.len(), MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices,
+        )
+        .unwrap();
+        assert_eq!(client.validate_kernel_participants(&mesh), Ok(()));
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants_multiple_local_devices() {
+        let client = cpu_client(2);
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .iter()
+            .map(Device::from_pjrt)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(devices.len(), 2);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices,
+        )
+        .unwrap();
+        assert_eq!(client.validate_kernel_participants(&mesh), Ok(()));
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants_remote_process() {
+        let client = execution_client();
+        let device = client.addressable_devices().unwrap().remove(0);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::new(device.id().unwrap(), client.process_index().unwrap() + 1)],
+        )
+        .unwrap();
+        let expected =
+            "cross-process kernel execution requires a qualified collective ordering and completion contract";
+        assert!(matches!(
+            client.validate_kernel_participants(&mesh),
+            Err(KernelCallError::Invalid { message }) if message == expected,
+        ));
+    }
+
+    #[test]
+    fn test_client_validate_kernel_participants_nonaddressable_device() {
+        let client = execution_client();
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::new(usize::MAX, client.process_index().unwrap())],
+        )
+        .unwrap();
+        let expected = "kernel execution requires every mesh device to be addressable by the submitting client";
+        assert!(matches!(
+            client.validate_kernel_participants(&mesh),
+            Err(KernelCallError::Invalid { message }) if message == expected,
+        ));
     }
 
     #[test]

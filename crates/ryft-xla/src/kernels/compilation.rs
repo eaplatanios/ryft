@@ -712,7 +712,9 @@ impl LoadedKernel {
     ///
     /// # Errors
     ///
-    /// Returns [`CompiledKernelError::Xla`] if input validation or submission fails.
+    /// Returns [`CompiledKernelError::Xla`] if input validation, submission or output reconstruction fails. If
+    /// reconstruction fails after submission, this function waits for completion before returning the error and
+    /// reports any completion failure first.
     #[inline]
     pub fn execute_async(&self, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, CompiledKernelError> {
         Ok(self.session.execute_async_using_arrays(&self.program, inputs)?)
@@ -1457,6 +1459,28 @@ pub(super) mod tests {
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
         let async_outputs = loaded.execute_async(vec![input]).unwrap().block_until_ready().unwrap();
         assert_eq!(async_outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+    }
+
+    #[test]
+    fn test_session_compile_kernel_cached_provenance() {
+        let client = cpu_client(1);
+        ensure_add_one_handler_registered(client).unwrap();
+        let mesh = single_device_mesh(client);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let binding = cpu_binding(b"cpu-kernel-compiler", ADD_ONE_CUSTOM_CALL_TARGET, 16);
+        let options = CompilationOptions::new(mesh).with_kernel_compiler_binding(binding);
+        let definition = add_one_definition();
+        assert_eq!(session.cached_program_count(), 0);
+        let cold = session.compile_kernel(&definition, options.clone(), 16).unwrap();
+        assert_eq!(session.cached_program_count(), 1);
+        let cached = session.compile_kernel(&definition, options, 16).unwrap();
+        assert_eq!(session.cached_program_count(), 1);
+        assert_eq!(cold.report().semantic_digest(), cached.report().semantic_digest());
+        assert_eq!(cold.report().provenance(), &["storage", "add"]);
+        assert_eq!(cached.report().provenance(), cold.report().provenance());
+        for (index, instruction) in definition.body().instructions().iter().enumerate() {
+            assert_eq!(cached.definition().body().instructions()[index].provenance(), instruction.provenance());
+        }
     }
 
     #[test]

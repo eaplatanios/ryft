@@ -764,8 +764,9 @@ where
 
 /// Uses a pure equivalent program for differentiation while ordinary execution retains the native kernel primal.
 /// The caller guarantees equivalence for every admitted input. Compilation failures propagate to the caller.
-/// Complete input and output types must agree with the declared signature. For placed inputs the fallback is staged
-/// again over their types and must give the outputs of the call. The fallback and its derivative rules must be free
+/// The complete signature must match the placed call or the unplaced kernel declaration. A fallback supplied for
+/// the declaration is staged again on placed inputs and must give the outputs of the call. For inputs varying over
+/// manual axes, supply the placed signature directly. The fallback and its derivative rules must be free
 /// of references and effects. The native call cannot have observable effects beyond its confined local reference state,
 /// which [`KernelDefinition::effects`] summarizes together with the assertions of its mappings and scalar prefetch
 /// conversions. If [`KernelDefinition::verify`] succeeds within the staging budget,
@@ -804,17 +805,21 @@ where
         Ok(())
     }
 
-    let signature_error_message = "pure kernel fallback must preserve the complete signature";
-    if fallback.input_types() != definition.operation().input_types()
-        || fallback.output_types() != definition.operation().output_types()
-    {
-        return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
-    }
-
     // Validate the actual call inputs, definition effects, and original fallback purity before restaging on placed
     // inputs so invalid definitions or unused reference atoms in `fallback` fail before `interpret_in_context` runs.
     let actual_types = input_types(inputs);
     let expected_outputs = definition.operation().output_types_for(&actual_types)?;
+    let signature_error_message = "pure kernel fallback must preserve the complete signature";
+    let matches_call = fallback.input_types().as_ref() == actual_types.as_slice();
+    let valid = if matches_call {
+        fallback.output_types().as_ref() == expected_outputs.as_slice()
+    } else {
+        fallback.input_types() == definition.operation().input_types()
+            && fallback.output_types() == definition.operation().output_types()
+    };
+    if !valid {
+        return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
+    }
 
     // Only the private reference state of the body may be dropped with the primal. State that the body declares
     // explicitly (e.g., an external call) is observable, like every other effect class. An assertion may only stand
@@ -836,11 +841,10 @@ where
     }
     validate_purity(fallback)?;
 
-    // The fallback uses the declared kernel signature. For placed inputs it is staged again over their types, so
-    // that it and its derivative rule have the interface of this call, and it must then give the outputs the types
-    // that the kernel call gives them.
+    // A typed callback traces against the placed inputs directly. Replaying an unplaced trace would lose its
+    // manual variation because a value varying on a manual axis cannot be bound to an unplaced parameter.
     let restaged;
-    let fallback = if actual_types.as_slice() == fallback.input_types().as_ref() {
+    let fallback = if matches_call {
         fallback
     } else {
         let (output_types, program) = TracingContext::<Constant, Operation>::trace_with_context_and_named_axes(
@@ -2122,7 +2126,7 @@ fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
 }
 
 /// Returns the types of `inputs`, which are the types that a kernel call on them is staged for.
-fn input_types<V: Value<Type = Type>>(inputs: &[V]) -> Vec<Type> {
+pub(super) fn input_types<V: Value<Type = Type>>(inputs: &[V]) -> Vec<Type> {
     inputs.iter().map(|input| input.r#type().into_owned()).collect()
 }
 
@@ -2277,6 +2281,7 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
 
+    use crate::kernels::rules::KernelRules;
     use crate::kernels::tests::{
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding, cpu_binding, definition,
         mapping_assertion_definition,
@@ -5276,6 +5281,31 @@ mod tests {
         assert_eq!(session_output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
     }
 
+    /// Matches the CPU add-one fixture used by [`add_one_session`].
+    #[ryft_macros::kernel(crate = "ryft_kernels")]
+    fn add_one(#[input(data_type = F32, rank = 1)] x: &Array, #[output(data_type = F32, shape = [2])] y: &mut Array) {
+        y.store(x.load() + ones::<f32>([2]));
+    }
+
+    #[test]
+    fn test_session_call_kernel_generated_rules() {
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| Ok((add_one(&x)?, dx)));
+        let program = trace_with_context(|_, x| add_one::call_with(rule, &x), vector).unwrap().into_flat_program();
+        let execute =
+            |session: &Session| program.interpret_in_context(session, vec![Value::Array(add_one_input(session))]);
+        let (session, mesh) = add_one_session();
+        let outputs = execute(&session).unwrap();
+        let [Value::Array(actual)] = outputs.as_slice() else { panic!("expected one array") };
+        let expected = add_one(&CoreArray::vector(vec![1.5f32, 2.5]).unwrap()).unwrap();
+        assert_eq!(actual.copy_to_host().unwrap().elements::<f32>().unwrap(), expected.elements::<f32>().unwrap());
+
+        // The derivative never acts as an execution fallback when the session lacks a native compiler.
+        let unbound = Session::builder().client(cpu_client(1)).build().unwrap().with_device_mesh(mesh);
+        let direct = add_one(&add_one_input(&unbound)).unwrap_err();
+        assert_eq!(execute(&unbound).unwrap_err(), direct);
+    }
+
     #[test]
     fn test_array_compilation_tracer_call_kernel() {
         let (session, mesh) = add_one_session();
@@ -5444,7 +5474,12 @@ mod tests {
             "}
             .trim_end(),
         );
-        assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 8.0]);
+        let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| Ok((x, dx.clone() + dx)));
+        let typed = trace_with_context(|_, x| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(typed.to_string(), program.to_string());
+        for program in [program, typed.into_flat_program()] {
+            assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 8.0]);
+        }
     }
 
     #[test]
@@ -5519,13 +5554,18 @@ mod tests {
             "}
             .trim_end(),
         );
-        let context = TestContext::new();
-        let input = context.input(program.input_types()[0].clone());
-        let (_, pullback) = context
-            .vjp(|input, ()| program.interpret_in_context(input.context(), vec![input.clone()]), input, ())
-            .unwrap();
-        let backward = pullback.transposed_program(&[CotangentDestinationKind::Return]).unwrap().into_program();
-        assert_eq!(execute_derivative(&backward, &[2.0]), vec![6.0]);
+        let rule = KernelRules::new().vjp(|x: ArrayTracer| Ok((x, ())), |(), dy| Ok(dy.clone() + dy.clone() + dy));
+        let typed = trace_with_context(|_, x| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(typed.to_string(), program.to_string());
+        for program in [program, typed.into_flat_program()] {
+            let context = TestContext::new();
+            let input = context.input(program.input_types()[0].clone());
+            let (_, pullback) = context
+                .vjp(|input, ()| program.interpret_in_context(input.context(), vec![input.clone()]), input, ())
+                .unwrap();
+            let backward = pullback.transposed_program(&[CotangentDestinationKind::Return]).unwrap().into_program();
+            assert_eq!(execute_derivative(&backward, &[2.0]), vec![6.0]);
+        }
     }
 
     #[test]
@@ -5572,6 +5612,10 @@ mod tests {
         // operation variants distinguish the definition registered in this family from the lifted member definition.
         assert!(matches!(native_program.instructions()[0].operation(), Operation::Composite(_)));
         assert!(matches!(member_program.instructions()[0].operation(), Operation::LiftedComposite(_)));
+        let rule = KernelRules::new().custom(native.reference());
+        let typed =
+            trace_with_context(|_, x: ArrayTracer| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(typed.to_string(), native_program.to_string());
         for program in [native_program, member_program] {
             assert_eq!(
                 program.to_string(),
@@ -5645,7 +5689,12 @@ mod tests {
             "}
             .trim_end(),
         );
-        assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 4.0]);
+        let rule = KernelRules::new().fallback(|x: ArrayTracer| Ok(x));
+        let typed = trace_with_context(|_, x| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(typed.to_string(), program.to_string());
+        for program in [program, typed.into_flat_program()] {
+            assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 4.0]);
+        }
     }
 
     #[test]
@@ -5688,6 +5737,10 @@ mod tests {
             .trim_end(),
         );
         let fallback_program = trace_fallback(&definition, &fallback, vec![placed.clone()]).unwrap();
+        let rule = KernelRules::new().fallback(|x: ArrayTracer| Ok(x));
+        let Type::Array(array) = placed.clone() else { unreachable!() };
+        let typed = trace_with_context(|_, x| rule(&definition, x), array).unwrap();
+        assert_eq!(typed.to_string(), fallback_program.to_string());
         assert_eq!(fallback_program.output_types().as_ref(), &[placed]);
         assert_eq!(
             fallback_program.to_string(),
@@ -6098,7 +6151,18 @@ mod tests {
                 KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
             let types = vec![Type::Array(vector)];
             let fallback = identity_program(types.clone());
-            trace_fallback(&definition, &fallback, types).map(|_| ())
+            let rule = KernelRules::new().fallback(|x: ArrayTracer| Ok(x));
+            let typed = TestContext::trace(
+                |input: TestTracer| {
+                    let array = ryft_core::ValueProjection::<ArrayType>::into_projected(input)?;
+                    let _ = rule(&definition, array)?;
+                    Ok(())
+                },
+                types[0].clone(),
+            );
+            let explicit = trace_fallback(&definition, &fallback, types).map(|_| ());
+            assert_eq!(typed.map(|_| ()), explicit);
+            explicit
         };
         assert_eq!(
             stage(4),
@@ -7502,6 +7566,75 @@ mod tests {
             Err(KernelCallError::Compiler(error))
                 if error.to_string() == "kernel compiler is unavailable: fixture target unavailable",
         ));
+    }
+
+    /// Returns the same operation as the direct call in [`repeated_roots`] through two inline helpers.
+    #[ryft_macros::kernel(crate = "ryft_kernels", inline)]
+    fn inner_root(value: &Array) -> Array {
+        value.sqrt()
+    }
+
+    /// Provides a second call site for the diagnostic to retain.
+    #[ryft_macros::kernel(crate = "ryft_kernels", inline)]
+    fn outer_root(value: &Array) -> Array {
+        inner_root(value)
+    }
+
+    /// The fixture compiler admits the direct square root and rejects the second one.
+    #[ryft_macros::kernel(crate = "ryft_kernels")]
+    fn repeated_roots(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let first = input.load().sqrt();
+        let second = outer_root(first);
+        output.store(second);
+    }
+
+    #[test]
+    fn test_select_kernels_instruction_location() {
+        let definition = repeated_roots::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let batched = definition.batched(2, &[Some(0), Some(0)], 2).unwrap();
+        let binding = KernelCompilerBinding::new(
+            Compiler,
+            FixtureTarget::Available,
+            Compiler::REJECT_INSTRUCTION,
+            KernelSchedule::default(),
+            Adapter::new("fixture"),
+            2,
+        )
+        .unwrap();
+        for definition in [&definition, &batched] {
+            let body = definition.body().entry_region_ref();
+            let id = InstructionId::new(body.id(), 2);
+            let expected = body.instructions()[2].provenance();
+            assert_ne!(expected, body.instructions()[1].provenance());
+            let program = kernel_primal(definition).unwrap();
+            let error =
+                select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
+                    .unwrap_err();
+            let KernelCallError::Compiler(cause) = &error else { panic!("{error:?}") };
+            let Some(KernelCompilationError::Unsupported {
+                owner,
+                operation: "sqrt",
+                requested,
+                capability,
+                location: Some(location),
+                source: Some(source),
+            }) = cause.downcast_ref::<KernelCompilationError<io::Error>>()
+            else {
+                panic!("{cause:?}")
+            };
+            assert_eq!(owner, "fixture");
+            assert_eq!(requested, "exact arithmetic");
+            assert_eq!(capability, "native arithmetic");
+            assert_eq!(location.instruction(), id);
+            assert_eq!(location.provenance(), expected);
+            assert_eq!(source.to_string(), "fixture instruction rejected");
+            assert_eq!(error.source().unwrap().source().unwrap().to_string(), source.to_string());
+            assert!(error.to_string().contains(&expected.to_string()));
+            assert_eq!(expected.to_string().matches(file!()).count(), 3);
+        }
     }
 
     #[test]

@@ -264,8 +264,9 @@ impl KernelTuningRequest {
     /// Returns [`KernelTuningError::Invalid`] if `candidates` is empty, exceeds `budget.maximum_candidates()`, or
     /// contains duplicate schedules, if `environment` is empty, if the kernel semantic key cannot be encoded, or if
     /// the encoded request identity or sample budget exceeds the size limit. Returns [`KernelTuningError::KernelCall`]
-    /// if `target`, `adapter`, or `facts` fail validation, [`KernelTuningError::Compiler`] if querying a candidate's
-    /// compiler configuration key fails, and [`KernelTuningError::Payload`] if JSON serialization fails.
+    /// if `target`, `adapter`, or `facts` fail validation or a candidate's compiler configuration query fails.
+    /// [`KernelCallError::Compiler`] retains the original compiler error and its source chain. JSON serialization
+    /// failures return [`KernelTuningError::Payload`].
     #[allow(clippy::too_many_arguments)]
     pub fn new<Extension, Compiler, Adapter>(
         kernel: &VerifiedKernel<'_, Extension>,
@@ -280,7 +281,7 @@ impl KernelTuningRequest {
     ) -> Result<Self, KernelTuningError>
     where
         Extension: PortableKernelExtension,
-        Compiler: KernelCompiler<Extension>,
+        Compiler: KernelCompiler<Extension, Error: 'static + Send + Sync>,
         Compiler::Target: KernelTarget,
         Adapter: KernelCustomCallAdapter<Compiler::Output, Extension>,
     {
@@ -304,7 +305,7 @@ impl KernelTuningRequest {
             compiler_configurations.push(
                 compiler
                     .configuration_key(target, options, schedule)
-                    .map_err(|error| KernelTuningError::Compiler { message: error.to_string() })?,
+                    .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?,
             );
         }
         let keys = candidates
@@ -1277,7 +1278,6 @@ fn kernel_call_error(error: &Error) -> Option<&KernelCallError> {
 /// Maps an XLA [`Error`] from lowering or candidate compilation into [`KernelTuningError`].
 fn map_xla_error(error: Error) -> KernelTuningError {
     match kernel_call_error(&error) {
-        Some(KernelCallError::Compiler(inner)) => KernelTuningError::Compiler { message: inner.to_string() },
         Some(error) => KernelTuningError::KernelCall(error.clone()),
         None => KernelTuningError::Compiler { message: error.to_string() },
     }
@@ -1715,7 +1715,10 @@ mod tests {
     }
 
     /// Checks that each wrapper of a kernel call error preserves the same classification and error identity.
-    fn check_kernel_call_errors(map: fn(Error) -> KernelTuningError, expected_compiler_error: KernelTuningError) {
+    fn check_kernel_call_errors(
+        map: fn(Error) -> KernelTuningError,
+        expected_compiler_error: fn(KernelCallError) -> KernelTuningError,
+    ) {
         let runtime = KernelCallError::from(PjrtError::internal("runtime failure"));
         let platform = KernelCallError::Platform(Arc::new(io::Error::other("platform failure")));
         let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
@@ -1733,7 +1736,7 @@ mod tests {
             for preserved in [&runtime, &platform, &payload, &r#type, &invalid, &unsupported] {
                 assert_eq!(map(wrap(preserved.clone())), KernelTuningError::KernelCall(preserved.clone()));
             }
-            assert_eq!(map(wrap(compiler.clone())), expected_compiler_error);
+            assert_eq!(map(wrap(compiler.clone())), expected_compiler_error(compiler.clone()));
         }
     }
 
@@ -1984,7 +1987,9 @@ mod tests {
                 vec![KernelSchedule::default()],
                 budget,
             ),
-            Err(KernelTuningError::Compiler { message }) if message == "broken compiler key",
+            Err(KernelTuningError::KernelCall(KernelCallError::Compiler(error)))
+                if matches!(error.downcast_ref::<KernelCompilationError<io::Error>>(),
+                    Some(KernelCompilationError::Compiler(source)) if source.to_string() == "broken compiler key"),
         ));
     }
 
@@ -3162,7 +3167,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             runner.tune(&KernelTuner::new(None), &AtomicBool::new(false)),
-            Err(KernelTuningError::Compiler { message }) if message == "second candidate failed",
+            Err(KernelTuningError::KernelCall(KernelCallError::Compiler(error)))
+                if matches!(error.downcast_ref::<KernelCompilationError<io::Error>>(),
+                    Some(KernelCompilationError::Compiler(source)) if source.to_string() == "second candidate failed"),
         ));
         assert!(runner.state.prepared_program.is_none());
     }
@@ -3411,7 +3418,7 @@ mod tests {
 
     #[test]
     fn test_map_xla_error() {
-        check_kernel_call_errors(map_xla_error, KernelTuningError::Compiler { message: "compiler failure".into() });
+        check_kernel_call_errors(map_xla_error, KernelTuningError::KernelCall);
         assert_eq!(
             map_xla_error(Error::custom(io::Error::other("extension failure"))),
             KernelTuningError::Compiler { message: "extension failure".into() },
@@ -3420,10 +3427,9 @@ mod tests {
 
     #[test]
     fn test_map_execution_error() {
-        check_kernel_call_errors(
-            map_execution_error,
-            KernelTuningError::Execution { message: "kernel compilation failed: compiler failure".into() },
-        );
+        check_kernel_call_errors(map_execution_error, |_| KernelTuningError::Execution {
+            message: "kernel compilation failed: compiler failure".into(),
+        });
         assert_eq!(
             map_execution_error(Error::custom(io::Error::other("extension failure"))),
             KernelTuningError::Execution { message: "extension failure".into() },

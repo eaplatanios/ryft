@@ -3,18 +3,16 @@
 //! [`DistributedKernel`] executes one [`LoadedKernel`] per round across every process of a [`DistributedRuntime`],
 //! using the runtime's key-value store for preflight agreement, bounded input transfers, and terminal completion
 //! barriers. Each participant invokes the same kernel in the same order and supplies its complete local input vector
-//! together with a routing slice identifying which process provides each input.
-//!
-//! Each participant downloads each required local input once and publishes it only if a peer requested it. The
-//! participant uploads locally sourced inputs into fresh device buffers without going through the store, so
-//! functional read-write aliases never mutate the caller's inputs. [`DistributedKernel::execute_async`] returns an
-//! [`Execution`] whose await returns the output arrays once every participant completes the collective readiness
-//! barrier. [`DistributedKernelOptions`] bounds the byte budget, chunk size, coordination timeout, and round count for
-//! each coordinator. [`validate_kernel_participants`] enforces single-process addressable participant placement before
-//! native submission, and [`DistributedKernelError`] reports configuration, coordination, transfer, and execution
-//! failures.
+//! together with a routing slice identifying which process provides each input. Each participant downloads each
+//! required local input once and publishes it only if a peer requested it. The participant uploads locally sourced
+//! inputs into fresh device buffers without going through the store, so functional read-write aliases never mutate the
+//! caller's inputs. [`DistributedKernel::execute_async`] returns an [`Execution`] whose await returns the output arrays
+//! once every participant completes the collective readiness barrier. [`DistributedKernelOptions`] bounds the byte
+//! budget, chunk size, coordination timeout, and round count for each coordinator. Before native submission,
+//! [`ClientKernelExtension::validate_kernel_participants`] checks that every device in the local mesh belongs to
+//! the submitting process and is addressable by its client. [`DistributedKernelError`] reports configuration,
+//! coordination, transfer, and execution failures.
 
-use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,18 +23,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
 
-use ryft_core::{
-    ArrayAddressing, Device, DeviceMesh, Execution, ReferenceCompletion, ReferenceCompletionBackend, Typed,
-};
-use ryft_pjrt::{Client, Error as PjrtError, Execution as PjrtExecution, ExecutionFence, KeyValueStore, Layout};
+use ryft_core::{ArrayAddressing, Execution, ReferenceCompletion, ReferenceCompletionBackend, Typed};
+use ryft_pjrt::{Error as PjrtError, Execution as PjrtExecution, ExecutionFence, KeyValueStore, Layout};
 
 use crate::execution::validate_input_type;
-use crate::kernels::KernelCallError;
 use crate::kernels::compilation::{CompiledKernelError, LoadedKernel};
 use crate::kernels::staging::KernelExecutionFacts;
-use crate::{Array, DistributedRuntime, Error, FromPjrt};
+use crate::kernels::{ClientKernelExtension, KernelCallError};
+use crate::{Array, DistributedRuntime, Error};
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
 /// Represents errors produced while configuring or executing a [`DistributedKernel`]. The host drains submitted device
 /// work before returning an execution error. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants
@@ -312,8 +308,7 @@ impl<'o> DistributedKernel<'o> {
         let prefix = runtime.reserve_key_prefix(COORDINATION_PROTOCOL);
         kernel.validate_distributed_effects()?;
         let (session, inputs, mesh, identity, execution) = kernel.distributed_parts();
-        let client = session.client();
-        validate_kernel_participants(client, mesh)?;
+        session.client().validate_kernel_participants(mesh)?;
         if mesh.devices().len() != 1 || inputs.is_empty() || inputs.len() > 64 {
             return Err(DistributedKernelError::invalid(
                 "host transport requires one local device and one to 64 array inputs",
@@ -659,30 +654,6 @@ impl Debug for DistributedKernel<'_> {
             .field("sizes", &self.sizes)
             .finish_non_exhaustive()
     }
-}
-
-/// Rejects participant sets without a qualified collective completion contract before any native submission.
-///
-/// # Errors
-///
-/// Returns [`KernelCallError::Invalid`] if `mesh` includes devices belonging to another process or devices that are not
-/// addressable by `client`, or [`KernelCallError::Runtime`] if querying `client` fails.
-pub fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelCallError> {
-    let process = client.process_index()?;
-    if mesh.devices().iter().any(|device| device.process_index() != process) {
-        return Err(KernelCallError::Invalid {
-            message: "cross-process kernel execution requires a qualified collective ordering and completion contract"
-                .to_owned(),
-        });
-    }
-    let addressable = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<HashSet<_>, _>>()?;
-    if mesh.devices().iter().any(|device| !addressable.contains(device)) {
-        return Err(KernelCallError::Invalid {
-            message: "kernel execution requires every mesh device to be addressable by the submitting client"
-                .to_owned(),
-        });
-    }
-    Ok(())
 }
 
 /// Unchecked serialized representation of [`DistributedKernelOptions`], validated via [`TryFrom`] on deserialization.
@@ -1040,20 +1011,20 @@ mod tests {
     use serde_json::Value as JsonValue;
 
     use ryft_core::{
-        ArrayType, DataType, Error as CoreError, LogicalMesh, Memory, MeshAxis, MeshAxisType, ProgramError,
-        ReferenceRead, ReferenceWrite,
+        ArrayType, DataType, Device, DeviceMesh, Error as CoreError, LogicalMesh, Memory, MeshAxis, MeshAxisType,
+        ProgramError, ReferenceRead, ReferenceWrite,
     };
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
-    use ryft_pjrt::load_cpu_plugin;
+    use ryft_pjrt::{Client, load_cpu_plugin};
 
     use crate::distributed::tests::{run_cpu_processes, test_process};
     use crate::kernels::compilation::tests::kernel_with_executable;
     use crate::kernels::tests::{binding, cpu_binding};
     use crate::tests::{
-        ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
-        loopback_address, other_cpu_client,
+        ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, hash_of, loopback_address,
+        other_cpu_client,
     };
-    use crate::{CompilationOptions, Session};
+    use crate::{CompilationOptions, FromPjrt, Session};
 
     use super::*;
 
@@ -2249,75 +2220,6 @@ mod tests {
             ),
             2,
         );
-    }
-
-    #[test]
-    fn test_validate_kernel_participants() {
-        let client = execution_client();
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(Device::from_pjrt)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("device", devices.len(), MeshAxisType::Auto).unwrap()]).unwrap(),
-            devices,
-        )
-        .unwrap();
-        assert_eq!(validate_kernel_participants(client, &mesh), Ok(()));
-    }
-
-    #[test]
-    fn test_validate_kernel_participants_multiple_local_devices() {
-        let client = cpu_client(2);
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(Device::from_pjrt)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(devices.len(), 2);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap()]).unwrap(),
-            devices,
-        )
-        .unwrap();
-        assert_eq!(validate_kernel_participants(client, &mesh), Ok(()));
-    }
-
-    #[test]
-    fn test_validate_kernel_participants_remote_process() {
-        let client = execution_client();
-        let device = client.addressable_devices().unwrap().remove(0);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::new(device.id().unwrap(), client.process_index().unwrap() + 1)],
-        )
-        .unwrap();
-        let expected =
-            "cross-process kernel execution requires a qualified collective ordering and completion contract";
-        assert!(matches!(
-            validate_kernel_participants(client, &mesh),
-            Err(KernelCallError::Invalid { message }) if message == expected,
-        ));
-    }
-
-    #[test]
-    fn test_validate_kernel_participants_nonaddressable_device() {
-        let client = execution_client();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::new(usize::MAX, client.process_index().unwrap())],
-        )
-        .unwrap();
-        let expected = "kernel execution requires every mesh device to be addressable by the submitting client";
-        assert!(matches!(
-            validate_kernel_participants(client, &mesh),
-            Err(KernelCallError::Invalid { message }) if message == expected,
-        ));
     }
 
     #[test]

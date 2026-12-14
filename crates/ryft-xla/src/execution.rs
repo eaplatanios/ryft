@@ -36,13 +36,13 @@ use ryft_pjrt::{
 use crate::arrays::metadata::OutputArrayMetadata;
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::devices::MemoryExtension;
-use crate::kernels::distributed::validate_kernel_participants;
 use crate::sessions::effects::{EffectReservation, validate_effect_dispatch};
 use crate::sessions::synchronization::WorkReservation;
 use crate::types::DataTypeExtension;
 use crate::{
-    Array, ArrayError, ArrayShard, BoundaryMapping, BoundaryPosition, BoundarySide, CompilationError, CompiledProgram,
-    Error, ExecutionResources, FromPjrt, InvocationMetadata, Session, ToPjrt, Type, Value,
+    Array, ArrayError, ArrayShard, BoundaryMapping, BoundaryPosition, BoundarySide, ClientKernelExtension,
+    CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt, InvocationMetadata, Session, ToPjrt, Type,
+    Value,
 };
 
 /// Represents errors produced while invoking a [`CompiledProgram`]. The failures of waiting for submitted work and of
@@ -309,7 +309,8 @@ impl Session {
     /// boundaries can introduce additional waits. Inputs below their bounds are padded to those bounds before launch,
     /// and each dynamic output reads its hidden extent scalar before constructing the logical output type. Erased
     /// inputs of the zero data type await producer completion before launch because they have no physical buffer to
-    /// carry that dependency.
+    /// carry that dependency. A failure to reconstruct the outputs waits for completion before returning an error,
+    /// because only a successful return can carry the fence.
     pub(crate) fn execute_async_using_arrays(
         &self,
         program: &CompiledProgram,
@@ -342,6 +343,7 @@ impl Session {
     /// not run for a call that fails before that, so it tells such a call from one that fails while it reconstructs the
     /// outputs of submitted work. Returns the submission together with whatever `start_profiler` returned, so that the
     /// caller can stop a started profiler on every path, including a submission that failed after the profiler started.
+    #[inline]
     pub(crate) fn execute_with_profiler_using_arrays<P, F>(
         &self,
         program: &CompiledProgram,
@@ -352,66 +354,18 @@ impl Session {
     where
         F: FnOnce(&Session) -> Option<P>,
     {
-        // Public call surfaces screen stateful programs out before reaching this entry point, because only the stateful
-        // call path owns holder leases and pending generations. A stateful program arriving here must therefore already
-        // carry state values as plain arrays (e.g., as ABI tests do), and its hidden outputs that carry final reference
-        // states are returned verbatim.
-        let mut profiler_state = None;
-
-        // The closure lets the steps below return early with `?` while this function still returns the profiler state
-        // on every path, so that the caller can stop a profiler that started before a failure.
-        let result = (|| -> Result<PjrtExecution<Vec<Array>>, Error> {
-            let mut resources = self.prepare_execution_resources(program)?;
-            let prepared = self.prepare_execution(program, logical_inputs, &[])?;
-            let output_commitment = prepared.output_commitment;
-            let input_fences = prepared.input_fences();
-            let (arguments, input_refinements) = prepared.into_arguments()?;
-            let submission = self.prepare_submission(program, input_fences, &[])?;
-
-            if let Some(start_profiler) = start_profiler
-                && wait_for_local_inputs(&submission.input_fences, &arguments, submission.ordered_tokens.as_deref())
-            {
-                profiler_state = start_profiler(self);
-            }
-
-            let execution =
-                self.submit_executable(program, arguments, submission, &mut resources, |_| after_submission())?;
-            let (executable_outputs, fence) = execution.into_parts();
-            let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
-
-            let outputs = self.reconstruct_outputs(
-                program,
-                &mut executable_outputs,
-                fence.clone(),
-                0..program.logical_output_types().len(),
-                output_commitment,
-            )?;
-
-            // Static outputs cannot disagree with the input refinements, so only builds with debug assertions
-            // re-validate them.
-            if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
-                program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
-            }
-
-            if executable_outputs.iter().any(Option::is_some) {
-                return Err(
-                    ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
-                );
-            }
-
-            Ok(PjrtExecution::new(outputs, fence))
-        })();
-
-        (result, profiler_state)
+        let (submission, profiler) =
+            self.submit_with_profiler_using_arrays(program, logical_inputs, start_profiler, after_submission);
+        (drain_failed_submission(submission), profiler)
     }
 
-    /// Submits a compiled program that binds no external reference on flat `inputs` and, when
-    /// `start_profiler` is given, starts a profiler right before the submission to PJRT. This is the part of
-    /// [`Self::execute_async_with_profiler`] for such programs. Callers that know that their program binds no
-    /// reference use it directly, because the returned [`PjrtExecution`] allocates no completion and reports a failed
-    /// wait as the error of its fence. It carries completion even when the program returns no outputs. Refer to
+    /// Submits a compiled program that binds no external reference on flat `inputs` and, when `start_profiler`
+    /// is given, starts a profiler right before the submission to PJRT. A successful submission returns a
+    /// [`PjrtExecution`] without allocating a separate completion, even for a program without outputs. If
+    /// output reconstruction fails, this function waits for the execution before reporting the failure. Refer to
     /// [`Self::execute_with_profiler_using_arrays`] for when the profiler starts, for when `after_submission` runs,
     /// and for what this function returns.
+    #[inline]
     pub(crate) fn execute_without_references_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
@@ -422,52 +376,14 @@ impl Session {
     where
         F: FnOnce(&Session) -> Option<P>,
     {
-        let mut profiler_state = None;
-
-        // The closure lets the steps below return early with `?` while this function still returns the profiler state
-        // on every path, so that the caller can stop a profiler that started before a failure.
-        let result = (|| -> Result<PjrtExecution<Vec<Value>>, Error> {
-            if program.requires_stateful_call() {
-                return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
-            }
-
-            check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
-
-            for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
-                // Array inputs borrow their types, while the array IR type of other inputs is built
-                // only to report them.
-                match input {
-                    Value::Array(array) => validate_input_type(declared, &array.r#type())?,
-                    input => validate_input_type(
-                        declared,
-                        <&ArrayType>::try_from(input.r#type().as_ref()).map_err(ProgramError::from)?,
-                    )?,
-                }
-            }
-
-            let inputs = inputs
-                .into_iter()
-                .map(ValueProjection::<ArrayType>::into_projected)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(ProgramError::from)?;
-
-            let (execution_result, started) =
-                self.execute_with_profiler_using_arrays(program, inputs, start_profiler, after_submission);
-
-            profiler_state = started;
-            let (outputs, fence) = execution_result?.into_parts();
-
-            program.validate_output_types(&outputs)?;
-
-            Ok(PjrtExecution::new(outputs.into_iter().map(Value::Array).collect(), fence))
-        })();
-
-        (result, profiler_state)
+        let (submission, profiler) =
+            self.submit_without_references_with_profiler(program, inputs, start_profiler, after_submission);
+        (drain_failed_submission(submission), profiler)
     }
 
     /// Submits `program` on flat `inputs` without profile-guidance dispatch and returns an [`Execution`] that carries
     /// the completion of the whole call. A program that binds external references runs as a reference transaction,
-    /// and any other program runs through [`Self::execute_without_references_with_profiler`]. When `start_profiler`
+    /// and any other program runs through [`Self::submit_without_references_with_profiler`]. When `start_profiler`
     /// is given, a profiler starts right before the submission to PJRT. The profiled submission first waits, before
     /// it locks any reference, for the reference dependencies, the producer fences, the addressable shard buffers,
     /// and the ordered tokens of this process. `after_submission` runs as it does for
@@ -489,19 +405,19 @@ impl Session {
 
         if program.invocation().reference_states().is_empty() {
             let (execution, profiler_state) =
-                self.execute_without_references_with_profiler(program, inputs, start_profiler.take(), after_submission);
+                self.submit_without_references_with_profiler(program, inputs, start_profiler.take(), after_submission);
 
-            let stateful = match execution {
+            let execution = match execution {
                 Ok(execution) => {
                     let (outputs, fence) = execution.into_parts();
-                    Execution::pending(Ok(outputs), ReferenceCompletion::new(ExecutionCompletion { fence }), |reason| {
+                    Execution::pending(outputs, ReferenceCompletion::new(ExecutionCompletion { fence }), |reason| {
                         Error::Execution(ExecutionError::AsynchronousFailure { reason })
                     })
                 }
                 Err(error) => Execution::ready(Err(error)),
             };
 
-            return (stateful, profiler_state);
+            return (execution, profiler_state);
         }
 
         let mut profiler_state = None;
@@ -806,31 +722,30 @@ impl Session {
                     profiler_state = start_profiler.take().and_then(|start| start(self));
                 }
 
-                let execution =
-                    self.submit_executable(program, arguments, submission.take().unwrap(), &mut resources, |fence| {
-                        after_submission();
-                        let mut completions = dependencies;
-                        completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
+                let execution = self.submit(program, arguments, submission.take().unwrap(), &mut resources, |fence| {
+                    after_submission();
+                    let mut completions = dependencies;
+                    completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
 
-                        #[cfg(test)]
-                        if let Some(injected) = tests::take_stateful_completion_injection() {
-                            completions.push(injected);
-                        }
+                    #[cfg(test)]
+                    if let Some(injected) = tests::take_stateful_completion_injection() {
+                        completions.push(injected);
+                    }
 
-                        let completion = ReferenceCompletion::joined(completions);
-                        for guard in read_only_guard_storage.borrow_mut().iter_mut() {
-                            guard.preserve_value_until(completion.clone());
-                        }
+                    let completion = ReferenceCompletion::joined(completions);
+                    for guard in read_only_guard_storage.borrow_mut().iter_mut() {
+                        guard.preserve_value_until(completion.clone());
+                    }
 
-                        let mut transactions = replacement_transactions.borrow_mut();
-                        for (logical_output_index, prepared) in
-                            std::mem::take(&mut *prepared_replacement_storage.borrow_mut())
-                        {
-                            transactions.push((logical_output_index, prepared.begin(completion.clone())));
-                        }
+                    let mut transactions = replacement_transactions.borrow_mut();
+                    for (logical_output_index, prepared) in
+                        std::mem::take(&mut *prepared_replacement_storage.borrow_mut())
+                    {
+                        transactions.push((logical_output_index, prepared.begin(completion.clone())));
+                    }
 
-                        *publication.borrow_mut() = Some(completion);
-                    });
+                    *publication.borrow_mut() = Some(completion);
+                });
 
                 break (
                     execution,
@@ -855,10 +770,12 @@ impl Session {
             // leave the replacements that the submission began without a value, so both poison them below.
             let submitted = execution.and_then(|execution| {
                 let (executable_outputs, fence) = execution.into_parts();
-                let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
+                let mut executable_outputs = executable_outputs?.into_iter().map(Some).collect::<Vec<_>>();
 
                 #[cfg(test)]
-                tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforeHiddenReplacementCommit)?;
+                tests::take_execution_failure_injection(
+                    tests::ExecutionFailureInjection::BeforeHiddenReplacementCommit,
+                )?;
 
                 let hidden_outputs = self.reconstruct_outputs(
                     program,
@@ -945,7 +862,7 @@ impl Session {
             // failure as the public result of the pending execution instead, which still carries the completion.
             let public_result = (|| -> Result<_, Error> {
                 #[cfg(test)]
-                tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforePublicReconstruction)?;
+                tests::take_execution_failure_injection(tests::ExecutionFailureInjection::BeforePublicReconstruction)?;
 
                 let public_outputs = self.reconstruct_outputs(
                     program,
@@ -993,7 +910,7 @@ impl Session {
 
         let invocation = program.invocation();
         if invocation.kernel_execution_facts().is_some() {
-            validate_kernel_participants(self.client(), invocation.mesh())?;
+            self.client().validate_kernel_participants(invocation.mesh())?;
         }
 
         let resources = self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())?;
@@ -1373,8 +1290,142 @@ impl Session {
         Ok(submission)
     }
 
+    /// Like [`Self::execute_with_profiler_using_arrays`], preserving the fence on output errors so that
+    /// [`Self::execute_async_with_profiler`] can return it without waiting.
+    fn submit_with_profiler_using_arrays<P, F>(
+        &self,
+        program: &CompiledProgram,
+        logical_inputs: Vec<Array>,
+        start_profiler: Option<F>,
+        after_submission: impl FnOnce(),
+    ) -> (Submission<Vec<Array>>, Option<P>)
+    where
+        F: FnOnce(&Session) -> Option<P>,
+    {
+        // Public call surfaces screen stateful programs out before reaching this entry point, because only the stateful
+        // call path owns holder leases and pending generations. A stateful program arriving here must therefore already
+        // carry state values as plain arrays (e.g., as ABI tests do), and its hidden outputs that carry final reference
+        // states are returned verbatim.
+        let mut profiler_state = None;
+
+        // The closure lets the steps below return early with `?` while this function still returns the profiler state
+        // on every path, so that the caller can stop a profiler that started before a failure.
+        let result = (|| -> Submission<Vec<Array>> {
+            let mut resources = self.prepare_execution_resources(program)?;
+            let prepared = self.prepare_execution(program, logical_inputs, &[])?;
+            let output_commitment = prepared.output_commitment;
+            let input_fences = prepared.input_fences();
+            let (arguments, input_refinements) = prepared.into_arguments()?;
+            let submission = self.prepare_submission(program, input_fences, &[])?;
+
+            if let Some(start_profiler) = start_profiler
+                && wait_for_local_inputs(&submission.input_fences, &arguments, submission.ordered_tokens.as_deref())
+            {
+                profiler_state = start_profiler(self);
+            }
+
+            let execution = self.submit(program, arguments, submission, &mut resources, |_| after_submission())?;
+            let (executable_outputs, fence) = execution.into_parts();
+            let outputs = executable_outputs.and_then(|executable_outputs| {
+                #[cfg(test)]
+                tests::take_execution_failure_injection(tests::ExecutionFailureInjection::BeforePublicReconstruction)?;
+
+                let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
+
+                let outputs = self.reconstruct_outputs(
+                    program,
+                    &mut executable_outputs,
+                    fence.clone(),
+                    0..program.logical_output_types().len(),
+                    output_commitment,
+                )?;
+
+                // Static outputs cannot disagree with the input refinements, so only builds with debug assertions
+                // re-validate them.
+                if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
+                    program.validate_output_refinements(
+                        &input_refinements,
+                        program.logical_output_types(),
+                        &outputs,
+                    )?;
+                }
+
+                if executable_outputs.iter().any(Option::is_some) {
+                    return Err(
+                        ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
+                    );
+                }
+
+                Ok(outputs)
+            });
+
+            Ok(PjrtExecution::new(outputs, fence))
+        })();
+
+        (result, profiler_state)
+    }
+
+    /// Like [`Self::execute_without_references_with_profiler`], preserving the fence on output errors so that
+    /// [`Self::execute_async_with_profiler`] can return it without waiting.
+    fn submit_without_references_with_profiler<P, F>(
+        &self,
+        program: &CompiledProgram,
+        inputs: Vec<Value>,
+        start_profiler: Option<F>,
+        after_submission: impl FnOnce(),
+    ) -> (Submission<Vec<Value>>, Option<P>)
+    where
+        F: FnOnce(&Session) -> Option<P>,
+    {
+        let mut profiler_state = None;
+
+        // The closure lets the steps below return early with `?` while this function still returns the profiler state
+        // on every path, so that the caller can stop a profiler that started before a failure.
+        let result = (|| -> Submission<Vec<Value>> {
+            if program.requires_stateful_call() {
+                return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
+            }
+
+            check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
+
+            for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
+                // Array inputs borrow their types, while the array IR type of other inputs is built
+                // only to report them.
+                match input {
+                    Value::Array(array) => validate_input_type(declared, &array.r#type())?,
+                    input => validate_input_type(
+                        declared,
+                        <&ArrayType>::try_from(input.r#type().as_ref()).map_err(ProgramError::from)?,
+                    )?,
+                }
+            }
+
+            let inputs = inputs
+                .into_iter()
+                .map(ValueProjection::<ArrayType>::into_projected)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ProgramError::from)?;
+
+            let (execution_result, started) =
+                self.submit_with_profiler_using_arrays(program, inputs, start_profiler, after_submission);
+
+            profiler_state = started;
+            let (outputs, fence) = execution_result?.into_parts();
+
+            let outputs = outputs.and_then(|outputs| {
+                program.validate_output_types(&outputs)?;
+                Ok(outputs.into_iter().map(Value::Array).collect())
+            });
+
+            Ok(PjrtExecution::new(outputs, fence))
+        })();
+
+        (result, profiler_state)
+    }
+
     /// Submits at the common executable boundary and transposes array outputs, retaining hidden effect tokens in the
-    /// active scope. No scope lock is held across PJRT, which may execute callbacks inline on this thread.
+    /// active scope. No scope lock is held across PJRT, which may execute callbacks inline on this thread. Once
+    /// `after_submission` runs, even malformed outputs return with the fence of the submitted execution.
     ///
     /// # Parameters
     ///
@@ -1390,14 +1441,14 @@ impl Session {
     ///   - `after_submission`: Callback that runs synchronously on this thread, exactly once, with the fence of the
     ///     whole execution right after PJRT accepts the submission and before the outputs are checked. It does not
     ///     run when submission fails.
-    fn submit_executable(
+    fn submit(
         &self,
         program: &CompiledProgram,
         mut arguments: ExecutionArguments,
         submission: PreparedSubmission,
         resources: &mut ExecutionResources,
         after_submission: impl FnOnce(&ExecutionFence),
-    ) -> Result<PjrtExecution<Vec<Vec<Buffer<'static>>>>, Error> {
+    ) -> Submission<Vec<Vec<Buffer<'static>>>> {
         validate_effect_dispatch()?;
 
         let addressable_device_count = arguments.addressable_device_ids().len();
@@ -1429,16 +1480,16 @@ impl Session {
         );
 
         #[cfg(test)]
-        tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforeSubmission)?;
+        tests::take_execution_failure_injection(tests::ExecutionFailureInjection::BeforeSubmission)?;
 
         // The custom options mark exactly the executions that carry a context, for native handlers to check.
         let (context, custom_options, retained_resources) = resources.take_for_submission();
 
-        // On error PJRT destroys the context before returning, and if submission succeeded it first waits for every
-        // device. The caller still owns the resources that the context borrows.
-        let (mut device_outputs, fence) = program
+        // A rejected launch destroys the context before returning. An accepted launch may already have consumed
+        // donated inputs even if PJRT fails to convert the output handles. Publish it before checking those outputs.
+        let (device_outputs, fence) = program
             .executable()
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, &custom_options)?
+            .submit(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, &custom_options)?
             .into_parts();
         work.track_fence(fence.clone());
 
@@ -1453,48 +1504,35 @@ impl Session {
 
         let executable_output_count = program.invocation().boundary_mapping().executable_output_count();
 
-        let invalid_outputs = device_outputs
-            .iter()
-            .find(|outputs| outputs.outputs.len() != executable_output_count)
-            .map(|outputs| {
-                format!("expected {} output(s) per device, but got {}", executable_output_count, outputs.outputs.len())
-            });
+        let device_outputs = device_outputs.map_err(Error::from).and_then(|outputs| {
+            #[cfg(test)]
+            tests::take_execution_failure_injection(tests::ExecutionFailureInjection::AfterHandoff)?;
 
-        let boundary_error = invalid_outputs.as_ref().map(|message| {
-            let error = Error::Pjrt(PjrtError::invalid_argument(message.clone()));
-            work.track_error(error.clone());
-            error
+            if let Some(device) = outputs.iter().find(|device| device.outputs.len() != executable_output_count) {
+                return Err(Error::Pjrt(PjrtError::invalid_argument(format!(
+                    "expected {executable_output_count} output(s) per device, but got {}",
+                    device.outputs.len(),
+                ))));
+            }
+            Ok(outputs)
         });
+        let mut device_outputs = match device_outputs {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                work.track_error(error.clone());
+                if let Some(reservation) = effects {
+                    reservation.publish(Err(Arc::from(error.to_string())), &fence);
+                }
+                return Ok(PjrtExecution::new(Err(error), joined_fence.unwrap_or(fence)));
+            }
+        };
 
         if let Some(reservation) = effects {
-            let tokens = if let Some(message) = invalid_outputs {
-                Err(Arc::from(message))
-            } else if program.invocation().boundary_mapping().has_ordered_io() {
-                Ok(Some(
-                    device_outputs
-                        .iter_mut()
-                        .map(|outputs| {
-                            Arc::new(
-                                outputs
-                                    .outputs
-                                    .remove(program.invocation().boundary_mapping().ordered_io_output_index().unwrap()),
-                            )
-                        })
-                        .collect(),
-                ))
-            } else {
-                Ok(None)
-            };
-
-            reservation.publish(tokens, &fence);
+            let tokens = program.invocation().boundary_mapping().ordered_io_output_index().map(|index| {
+                device_outputs.iter_mut().map(|outputs| Arc::new(outputs.outputs.remove(index))).collect()
+            });
+            reservation.publish(Ok(tokens), &fence);
         }
-
-        if let Some(error) = boundary_error {
-            return Err(error);
-        }
-
-        #[cfg(test)]
-        tests::take_stateful_failure_injection(tests::StatefulFailureInjection::AfterHandoff)?;
 
         let array_output_count = program.invocation().boundary_mapping().output_array_count();
         let mut executable_output_buffers =
@@ -1505,7 +1543,7 @@ impl Session {
             }
         }
 
-        Ok(PjrtExecution::new(executable_output_buffers, joined_fence.unwrap_or(fence)))
+        Ok(PjrtExecution::new(Ok(executable_output_buffers), joined_fence.unwrap_or(fence)))
     }
 
     /// Places `inputs` on `mesh` according to `expected_shardings` at the call boundary. Inputs that already match
@@ -2440,6 +2478,23 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
     }
 }
 
+/// A rejection has no fence. After PJRT accepts a submission, even a failed reconstruction of its outputs carries the
+/// fence of the whole execution.
+type Submission<T> = Result<PjrtExecution<Result<T, Error>>, Error>;
+
+/// Returns the execution to a caller whose error cannot carry a fence. On a failure after submission, wait for all
+/// producers and devices. As when awaiting an [`Execution`], a completion failure takes precedence.
+fn drain_failed_submission<T>(submission: Submission<T>) -> Result<PjrtExecution<T>, Error> {
+    let (outputs, fence) = submission?.into_parts();
+    match outputs {
+        Ok(outputs) => Ok(PjrtExecution::new(outputs, fence)),
+        Err(error) => {
+            fence.block_until_ready()?;
+            Err(error)
+        }
+    }
+}
+
 /// Checks the commitment of a public input against the physical devices of a fixed call boundary. The order identifies
 /// the device assigned to each partition. Logical mesh names and shardings can differ.
 pub(crate) fn validate_committed_input_devices(input: &Array, index: usize, mesh: &DeviceMesh) -> Result<(), Error> {
@@ -2630,14 +2685,13 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Deterministic failure point of an execution that binds references, used by the tests of its transaction
-    /// protocol.
+    /// Deterministic failure point before submission or while processing a submission's outputs.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub(crate) enum StatefulFailureInjection {
+    pub(crate) enum ExecutionFailureInjection {
         /// Fails immediately before PJRT submission, after input preparation but before publication.
         BeforeSubmission,
 
-        /// Fails after mutable inputs cross the execution handoff boundary.
+        /// Fails immediately after PJRT accepts the submission, before the outputs are checked.
         AfterHandoff,
 
         /// Fails after state publication but before the hidden replacements of final states are reconstructed and
@@ -2651,7 +2705,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// Failure injection, consumed once, scoped to the invoking test thread.
-        static STATEFUL_FAILURE_INJECTION: Cell<Option<StatefulFailureInjection>> = const {
+        static EXECUTION_FAILURE_INJECTION: Cell<Option<ExecutionFailureInjection>> = const {
             Cell::new(None)
         };
 
@@ -2662,18 +2716,18 @@ pub(crate) mod tests {
 
     /// Consumes the pending failure and returns it as an error, only when execution reaches its selected injection
     /// point `expected`.
-    pub(super) fn take_stateful_failure_injection(expected: StatefulFailureInjection) -> Result<(), Error> {
-        STATEFUL_FAILURE_INJECTION.with(|injection| {
+    pub(super) fn take_execution_failure_injection(expected: ExecutionFailureInjection) -> Result<(), Error> {
+        EXECUTION_FAILURE_INJECTION.with(|injection| {
             if injection.get() != Some(expected) {
                 return Ok(());
             }
 
             injection.set(None);
             let point = match expected {
-                StatefulFailureInjection::BeforeSubmission => "before execution submission",
-                StatefulFailureInjection::AfterHandoff => "after execution handoff",
-                StatefulFailureInjection::BeforeHiddenReplacementCommit => "before hidden state replacement commit",
-                StatefulFailureInjection::BeforePublicReconstruction => "before public output reconstruction",
+                ExecutionFailureInjection::BeforeSubmission => "before execution submission",
+                ExecutionFailureInjection::AfterHandoff => "after execution handoff",
+                ExecutionFailureInjection::BeforeHiddenReplacementCommit => "before hidden state replacement commit",
+                ExecutionFailureInjection::BeforePublicReconstruction => "before public output reconstruction",
             };
 
             Err(Error::Pjrt(PjrtError::internal(format!("injected failure {point}"))))
@@ -2685,9 +2739,9 @@ pub(crate) mod tests {
         STATEFUL_COMPLETION_INJECTION.with(|injection| injection.borrow_mut().take())
     }
 
-    /// Injects one deterministic failure into the next call that binds references on the current test thread.
-    pub(crate) fn inject_stateful_failure(failure: StatefulFailureInjection) {
-        STATEFUL_FAILURE_INJECTION.with(|injection| injection.set(Some(failure)));
+    /// Injects one deterministic failure into the next call on the current test thread.
+    pub(crate) fn inject_execution_failure(failure: ExecutionFailureInjection) {
+        EXECUTION_FAILURE_INJECTION.with(|injection| injection.set(Some(failure)));
     }
 
     /// Joins one deterministic dependency into the next call that binds references on the current test thread.
@@ -2918,9 +2972,9 @@ pub(crate) mod tests {
         let prepared = session.prepare_execution(program, inputs, &[]).unwrap();
         let submission = session.prepare_submission(program, prepared.input_fences(), &[]).unwrap();
         let (arguments, _) = prepared.into_arguments().unwrap();
-        let execution = session.submit_executable(program, arguments, submission, &mut resources, |_| {}).unwrap();
+        let execution = session.submit(program, arguments, submission, &mut resources, |_| {}).unwrap();
         let (executable_outputs, fence) = execution.into_parts();
-        (executable_outputs.into_iter().map(Some).collect(), fence)
+        (executable_outputs.unwrap().into_iter().map(Some).collect(), fence)
     }
 
     #[test]
@@ -3784,6 +3838,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_session_execute_async_using_arrays_drains_after_reconstruction_failure() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let input = f32_scalar(&session, &mesh, 1.0);
+        let compiled = compile_doubling_function(&session, input.r#type().into_owned(), CompilationOptions::new(mesh));
+
+        // An error on the array path cannot carry a fence. The producer fails after submission, so its error can
+        // take precedence only if the call waits for it before reporting the reconstruction failure.
+        let (producer, promise) = client.event(()).unwrap();
+        let input = input.with_execution_fence(ExecutionFence::new(vec![producer]));
+        let (submitted, submission) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            inject_execution_failure(ExecutionFailureInjection::BeforePublicReconstruction);
+            let (execution, _) = session.execute_with_profiler_using_arrays(
+                compiled.program(),
+                vec![input],
+                None::<fn(&Session) -> Option<()>>,
+                || submitted.send(()).unwrap(),
+            );
+            finished.send(execution.err()).unwrap();
+        });
+        let accepted = submission.recv_timeout(Duration::from_secs(60));
+        let pending = result.try_recv();
+        promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
+        assert_eq!(accepted, Ok(()));
+        assert_eq!(pending, Err(mpsc::TryRecvError::Empty));
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(Error::Pjrt(PjrtError::Aborted { message, .. })) if message == "producer failed",
+        ));
+    }
+
+    #[test]
     fn test_session_execute_async_using_arrays_withholds_effects_from_failed_inputs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
@@ -3973,7 +4062,7 @@ pub(crate) mod tests {
 
         // A submission that PJRT does not accept skips `after_submission`, and the state of the profiler that started
         // before it comes back together with the error, so that the caller can stop that profiler.
-        inject_stateful_failure(StatefulFailureInjection::BeforeSubmission);
+        inject_execution_failure(ExecutionFailureInjection::BeforeSubmission);
         let (execution, profiler_state) = session.execute_with_profiler_using_arrays(
             compiled.program(),
             vec![input.clone()],
@@ -3988,7 +4077,7 @@ pub(crate) mod tests {
         assert_eq!((profiler_state, starts.take(), submissions.take()), (Some(7), 1, 0));
 
         // A failure after PJRT accepted the submission follows `after_submission` and also returns the profiler state.
-        inject_stateful_failure(StatefulFailureInjection::AfterHandoff);
+        inject_execution_failure(ExecutionFailureInjection::AfterHandoff);
         let (execution, profiler_state) = session.execute_with_profiler_using_arrays(
             compiled.program(),
             vec![input],
@@ -4379,6 +4468,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_session_execute_async_preserves_completion_on_output_errors() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let input = f32_scalar(&session, &mesh, 1.0);
+        let compiled = compile_doubling_function(&session, input.r#type().into_owned(), CompilationOptions::new(mesh));
+
+        // A rejected call never takes ownership of its input's pending work.
+        let (producer, promise) = client.event(()).unwrap();
+        let pending = input.clone().with_execution_fence(ExecutionFence::new(vec![producer]));
+        let (submitting_session, program) = (session.clone(), compiled.program().clone());
+        let rejected = submit_on_thread(move || {
+            inject_execution_failure(ExecutionFailureInjection::BeforeSubmission);
+            submitting_session.execute_async(&program, vec![Value::Array(pending)])
+        });
+        let ready = rejected.is_ready();
+        promise.set(None).unwrap();
+        assert_eq!(ready, Ok(true));
+        assert!(matches!(
+            rejected.r#await(),
+            Err(Error::Pjrt(PjrtError::Internal { message, .. }))
+                if message == "injected failure before execution submission",
+        ));
+
+        // An accepted call can fail even before the executable buffers have been grouped by output.
+        let (producer, promise) = client.event(()).unwrap();
+        let pending = input.clone().with_execution_fence(ExecutionFence::new(vec![producer]));
+        let (submitting_session, program) = (session.clone(), compiled.program().clone());
+        let submitted = submit_on_thread(move || {
+            inject_execution_failure(ExecutionFailureInjection::AfterHandoff);
+            submitting_session.execute_async(&program, vec![Value::Array(pending)])
+        });
+        let ready = submitted.is_ready();
+        promise.set(None).unwrap();
+        assert_eq!(ready, Ok(false));
+        assert!(matches!(
+            submitted.r#await(),
+            Err(Error::Pjrt(PjrtError::Internal { message, .. }))
+                if message == "injected failure after execution handoff",
+        ));
+
+        // A failure on one device cannot make the call terminal while another is pending. Once both finish,
+        // the producer failure takes precedence over the public reconstruction failure.
+        let (first, first_promise) = client.event(()).unwrap();
+        let (second, second_promise) = client.event(()).unwrap();
+        let pending = input.with_execution_fence(ExecutionFence::new(vec![first, second]));
+        let submitted = submit_on_thread(move || {
+            inject_execution_failure(ExecutionFailureInjection::BeforePublicReconstruction);
+            session.execute_async(compiled.program(), vec![Value::Array(pending)])
+        });
+        first_promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
+        let ready = submitted.is_ready();
+        second_promise.set(None).unwrap();
+        assert_eq!(ready, Ok(false));
+        assert!(matches!(
+            submitted.r#await(),
+            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason })) if &*reason == "producer failed",
+        ));
+    }
+
+    #[test]
     fn test_session_execute_async_without_references_or_outputs() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
@@ -4392,6 +4542,23 @@ pub(crate) mod tests {
         )
         .unwrap()
         .into_executable();
+
+        // Even without outputs to reconstruct, a failure after handoff retains the pending input's fence.
+        let (producer, promise) = client.event(()).unwrap();
+        let pending = input.clone().with_execution_fence(ExecutionFence::new(vec![producer]));
+        let (submitting_session, program) = (session.clone(), compiled.compiled_program().clone());
+        let submitted = submit_on_thread(move || {
+            inject_execution_failure(ExecutionFailureInjection::AfterHandoff);
+            submitting_session.execute_async(&program, vec![Value::Array(pending)])
+        });
+        let ready = submitted.is_ready();
+        promise.set(None).unwrap();
+        assert_eq!(ready, Ok(false));
+        assert!(matches!(
+            submitted.r#await(),
+            Err(Error::Pjrt(PjrtError::Internal { message, .. }))
+                if message == "injected failure after execution handoff",
+        ));
 
         // The executable retains the input so its producer's fence reaches the call even though it returns nothing.
         // Fail the producer after receiving the handle to distinguish submission from completion.
@@ -5157,7 +5324,7 @@ pub(crate) mod tests {
         let pre_submission_second = ArrayReference::new(f32_scalar(&session, &mesh, 10.0));
         let pre_submission_read_only = ArrayReference::new(f32_scalar(&session, &mesh, 20.0));
         let update = f32_scalar(&session, &mesh, 2.0);
-        inject_stateful_failure(StatefulFailureInjection::BeforeSubmission);
+        inject_execution_failure(ExecutionFailureInjection::BeforeSubmission);
         assert!(matches!(
             compiled.execute(
                 &session,
@@ -5181,7 +5348,7 @@ pub(crate) mod tests {
         let post_handoff_second = ArrayReference::new(f32_scalar(&session, &mesh, 10.0));
         let post_handoff_read_only = ArrayReference::new(f32_scalar(&session, &mesh, 20.0));
         let update = f32_scalar(&session, &mesh, 2.0);
-        inject_stateful_failure(StatefulFailureInjection::AfterHandoff);
+        inject_execution_failure(ExecutionFailureInjection::AfterHandoff);
         assert!(matches!(
             compiled.execute(
                 &session,
@@ -5208,7 +5375,7 @@ pub(crate) mod tests {
         let pre_commit_second = ArrayReference::new(f32_scalar(&session, &mesh, 10.0));
         let pre_commit_read_only = ArrayReference::new(f32_scalar(&session, &mesh, 20.0));
         let update = f32_scalar(&session, &mesh, 2.0);
-        inject_stateful_failure(StatefulFailureInjection::BeforeHiddenReplacementCommit);
+        inject_execution_failure(ExecutionFailureInjection::BeforeHiddenReplacementCommit);
         assert!(matches!(
             compiled.execute(
                 &session,
@@ -5253,7 +5420,7 @@ pub(crate) mod tests {
         let committed_second = ArrayReference::new(f32_scalar(&session, &mesh, 10.0));
         let committed_read_only = ArrayReference::new(f32_scalar(&session, &mesh, 20.0));
         let update = f32_scalar(&session, &mesh, 2.0);
-        inject_stateful_failure(StatefulFailureInjection::BeforePublicReconstruction);
+        inject_execution_failure(ExecutionFailureInjection::BeforePublicReconstruction);
         assert!(matches!(
             compiled.execute(
                 &session,
@@ -5270,6 +5437,64 @@ pub(crate) mod tests {
         assert_eq!(read_first_shard::<f32>(client, &committed_first.read().unwrap()), vec![3.0]);
         assert_eq!(read_first_shard::<f32>(client, &committed_second.read().unwrap()), vec![12.0]);
         assert_eq!(read_first_shard::<f32>(client, &committed_read_only.read().unwrap()), vec![20.0]);
+    }
+
+    #[test]
+    fn test_session_execute_async_preserves_reference_completion_on_output_errors() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let program = reference_add_update_program(replicated_scalar_type(&mesh, DataType::F32), true);
+        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let update = Value::Array(f32_scalar(&session, &mesh, 2.0));
+
+        // A missing hidden output poisons the replacement, but the submission still has to complete.
+        let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
+        let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
+        let gate = ControlledReferenceCompletion::new();
+        inject_stateful_completion(ReferenceCompletion::new(gate.clone()));
+        inject_execution_failure(ExecutionFailureInjection::BeforeHiddenReplacementCommit);
+        let execution = session.execute_async(&compiled, vec![reference, update.clone()]);
+        let ready = execution.is_ready();
+        gate.complete(Err(Arc::from("late failure")));
+        assert_eq!(ready, Ok(false));
+        assert!(matches!(
+            execution.r#await(),
+            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason })) if &*reason == "late failure",
+        ));
+        assert_eq!(
+            holder.read().unwrap_err().downcast_custom::<ReferenceError>(),
+            Some(&ReferenceError::ExecutionPoisoned {
+                reason: "injected failure before hidden state replacement commit".to_string(),
+            }),
+        );
+
+        // A missing public output leaves the replacement pending. Even if the caller drops the handle, reading
+        // that holder still waits for the submission and observes a failure that arrives after the drop.
+        let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
+        let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
+        let (started, observed) = mpsc::channel();
+        let gate = ControlledReferenceCompletion::with_await_notification("holder", started);
+        inject_stateful_completion(ReferenceCompletion::new(gate.clone()));
+        inject_execution_failure(ExecutionFailureInjection::BeforePublicReconstruction);
+        let execution = session.execute_async(&compiled, vec![reference, update]);
+        let ready = execution.is_ready();
+        drop(execution);
+        let (finished, result) = mpsc::channel();
+        std::thread::spawn(move || finished.send(holder.read()).unwrap());
+        let waiting = observed.recv_timeout(Duration::from_secs(5));
+        gate.complete(Err(Arc::from("failed after drop")));
+        assert_eq!(ready, Ok(false));
+        assert_eq!(waiting, Ok("holder"));
+        assert_eq!(
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+                .downcast_custom::<ReferenceError>(),
+            Some(&ReferenceError::ExecutionPoisoned { reason: "failed after drop".to_string() }),
+        );
     }
 
     #[test]
@@ -6290,7 +6515,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_submit_executable() {
+    fn test_session_submit() {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build().unwrap();
@@ -6316,13 +6541,10 @@ pub(crate) mod tests {
         // within each output, per device in the order of the arguments.
         let submissions = Cell::new(0);
         let execution = session
-            .submit_executable(program, arguments, submission, &mut resources, |_| {
-                submissions.set(submissions.get() + 1)
-            })
+            .submit(program, arguments, submission, &mut resources, |_| submissions.set(submissions.get() + 1))
             .unwrap();
         assert_eq!(submissions.get(), 1);
-        let (outputs, fence) = execution.into_parts();
-        fence.block_until_ready().unwrap();
+        let outputs = execution.block_until_ready().unwrap().unwrap();
         let read = |buffer: &Buffer<'static>| {
             let device_id = Device::from_pjrt(&buffer.device().unwrap()).unwrap().id();
             let bytes = buffer.copy_to_host(None).unwrap().r#await().unwrap();
@@ -6338,7 +6560,42 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_submit_executable_releases_resources_after_publishing_work() {
+    fn test_session_submit_publishes_output_failure_after_caller_drop() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let (session, prints) = session_with_print_capture(client).unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(replicated_scalar_type(&mesh, DataType::F32).into());
+        builder
+            .add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![input], None)
+            .unwrap();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![]).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let input = Value::Array(f32_scalar(&session, &mesh, 41.0));
+
+        // An accepted launch can have performed an effect before the failure to recover its token. Both trackers
+        // must observe that failure even if the caller discards its execution without inspecting the result.
+        inject_execution_failure(ExecutionFailureInjection::AfterHandoff);
+        drop(session.execute_async(&compiled, vec![input]));
+        assert!(matches!(
+            session.synchronize(),
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
+                if matches!(&failures[..], [(_, Error::Pjrt(PjrtError::Internal { message, .. }))]
+                    if message == "injected failure after execution handoff"),
+        ));
+        assert_eq!(session.synchronize(), Ok(()));
+        assert_eq!(
+            session.effects_barrier(),
+            Err(Error::Session(SessionError::EffectSubmissionFailures {
+                failures: vec![(0, Arc::from("injected failure after execution handoff"))],
+            })),
+        );
+        assert_eq!(prints.take_lines(), vec!["value: 41.0"]);
+    }
+
+    #[test]
+    fn test_session_submit_releases_resources_after_publishing_work() {
         /// An extension resource whose destructor waits for this session's outstanding submissions.
         struct SynchronizeOnDrop(Weak<Session>, mpsc::Sender<Result<(), Error>>);
 
@@ -6374,9 +6631,9 @@ pub(crate) mod tests {
             let prepared = session.prepare_execution(&program, vec![input.clone()], &[]).unwrap();
             let submission = session.prepare_submission(&program, prepared.input_fences(), &[]).unwrap();
             let (arguments, _) = prepared.into_arguments().unwrap();
-            let execution = session.submit_executable(&program, arguments, submission, &mut resources, |_| {}).unwrap();
+            let execution = session.submit(&program, arguments, submission, &mut resources, |_| {}).unwrap();
             drop(resources);
-            execution.block_until_ready().unwrap();
+            execution.block_until_ready().unwrap().unwrap();
 
             // PJRT rejects the device count after the context has been taken. This submission's own resources must
             // also be released after its work reservation has been canceled.
@@ -6385,7 +6642,7 @@ pub(crate) mod tests {
             let prepared = session.prepare_execution(&program, vec![input], &[]).unwrap();
             let submission = session.prepare_submission(&program, prepared.input_fences(), &[]).unwrap();
             let arguments = ExecutionArguments::from_arrays(Vec::new(), &[]).unwrap();
-            let result = session.submit_executable(&program, arguments, submission, &mut resources, |_| {});
+            let result = session.submit(&program, arguments, submission, &mut resources, |_| {});
             assert!(matches!(
                 result,
                 Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))

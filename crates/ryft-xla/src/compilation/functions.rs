@@ -338,8 +338,9 @@ where
     /// Submits one retained specialization and returns its [`Execution`], which carries the completion of the call.
     /// The returned [`Execution`] may already carry reconstructed public outputs backed by pending device values.
     /// Awaiting it observes the completion of the whole invocation, including asynchronous execution errors that
-    /// would otherwise surface only when the affected reference is next accessed. Dropping the result never cancels
-    /// submitted work.
+    /// would otherwise surface only when the affected reference is next accessed. If output reconstruction fails,
+    /// awaiting the call still waits for every dependency and reports any completion failure first. Dropping the
+    /// result never cancels submitted work.
     #[inline]
     pub fn execute_async(
         &self,
@@ -833,7 +834,9 @@ where
     /// whole invocation, including for a function with no array outputs. Await the returned [`Execution`] to observe
     /// asynchronous execution failures, or take its outputs with [`Execution::into_output`] to use them while the
     /// invocation is still pending. A failure before submission is the result of an [`Execution`] that has already
-    /// completed.
+    /// completed. A failure to reconstruct outputs after submission retains the completion of the call. Awaiting the
+    /// call waits for all input producers and devices and reports any completion failure first. Taking the outputs
+    /// or dropping the handle does not establish that it is safe to reuse storage borrowed by the call.
     ///
     /// When this function follows a profile-guided optimization lifecycle, asynchronous submissions here participate
     /// in cross-process executable selection and run the active baseline or optimized executable without blocking on

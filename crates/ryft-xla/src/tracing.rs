@@ -36,7 +36,7 @@ pub type ArrayTracer = ProjectedValue<ArrayType, Tracer>;
 /// [`ArrayTracer`] spelled without the type aliases over [`Session`] that it goes through, which contain projections.
 /// The compiler does not match a bound whose trait argument is spelled through them, so the bounds of [`trace`] and
 /// [`trace_with_context`] on the structure of the traced outputs name this type instead.
-type NormalizedArrayTracer = ProjectedValue<ArrayType, CoreTracer<TracingContext<Constant, Operation>>>;
+pub(crate) type NormalizedArrayTracer = ProjectedValue<ArrayType, CoreTracer<TracingContext<Constant, Operation>>>;
 
 /// Traced XLA program over global array types structured as `Input` and `Output`, as returned by [`trace`]. It is the
 /// staged [`Program`] of `ryft-core` itself, whose entry region carries the global input and output types, which

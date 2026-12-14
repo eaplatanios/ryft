@@ -3220,7 +3220,7 @@ mod tests {
     use crate::compilation::options::CompilationOptions;
     use crate::compilation::tests::OutputAssignmentFixture;
     use crate::distributed::tests::{run_cpu_processes, test_process};
-    use crate::execution::tests::{StatefulFailureInjection, inject_stateful_failure};
+    use crate::execution::tests::{ExecutionFailureInjection, inject_execution_failure};
     use crate::sessions::tests::{
         SkipProfileGuidedClientValidation, domain_mesh, f32_scalar, f32_vector, replicated_scalar_type,
         replicated_vector_type, shares_effect_scope,
@@ -6347,7 +6347,7 @@ mod tests {
             records.insert(key(&follower, "/init"), ProfileGuidedOptimizationRecord::Continue.to_bytes());
             records.insert(key(&follower, "/proposal/1"), ProfileGuidedOptimizationRecord::Continue.to_bytes());
             let input = Value::Array(f32_vector(&base_session, &local_mesh, &[0.0, 1.0, 2.0, 3.0]));
-            inject_stateful_failure(StatefulFailureInjection::AfterHandoff);
+            inject_execution_failure(ExecutionFailureInjection::AfterHandoff);
             let error = execute(&follower, &follower.state.creation_session, vec![input]).unwrap_err();
             let injected = PjrtError::internal("injected failure after execution handoff".to_string());
             assert_eq!(error, Error::Pjrt(injected));

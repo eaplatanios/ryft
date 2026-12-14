@@ -58,13 +58,13 @@ pub use errors::Error;
 pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
-    CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension, DistributedKernel, DistributedKernelError,
-    DistributedKernelOptions, KernelCallError, KernelCallOperationExtension, KernelCompilationReport,
-    KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter, KernelDeviceFacts, KernelExecutionFacts,
-    KernelExtension, KernelOperation, KernelTarget, KernelTuner, KernelTuningBudget, KernelTuningError,
-    KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, SessionKernelTuningRunner, stage_kernel,
-    stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
-    validate_kernel_participants,
+    ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension, DistributedKernel,
+    DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
+    KernelCompilationReport, KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter, KernelDeviceFacts,
+    KernelExecutionFacts, KernelExtension, KernelOperation, KernelRules, KernelTarget, KernelTuner, KernelTuningBudget,
+    KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
+    SessionKernelTuningRunner, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp,
+    stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, BoundaryInputDimension, BoundaryMapping, BoundaryOutputDimension, CompositeReplacement,
