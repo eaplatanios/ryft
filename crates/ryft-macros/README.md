@@ -4,6 +4,10 @@
     alt="ryft-macros" width="480">
 </h1>
 
+<p align="center">
+  Procedural Macros for Parameters, Operations, and Kernels
+</p>
+
 `ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
 parameters, extend the operations Ryft supports, and write portable kernels. Two more macros render diagrams in rustdoc
 and track changes to compiler sources.
@@ -222,6 +226,8 @@ same name.
 - `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. For each new vector,
   `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding, and returns
   the input and result checker without tracing again. Keep the binder with its definition or compiled executable.
+- `binder.family("square", 1, target, numerics)?` describes a versioned reference computation with the binder's
+  signature and updates. [Check each implementation][kernel-families] against that reference before measuring it.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
@@ -349,6 +355,9 @@ An ordinary Rust function can still call the two kernels in sequence.
   limit of 1,024 unrolled iterations across nested loops and helpers. Use a plain `for` to stage one loop body or a
   plain `if` to choose a branch at execution time. Staged regions capture the values and references their operations
   depend on, so an independent computation can run between `source.copy_to(buffer)` and the matching `token.wait()`.
+- Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
+  read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
+  two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product.
   The [attribute reference][kernel] lists the operations and their argument forms.
@@ -522,6 +531,7 @@ Comments and whitespace in the production code count toward the digest.
 [grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
+[kernel-families]: https://crates.io/crates/ryft-kernels#checking-alternative-implementations
 [kernels]: https://crates.io/crates/ryft-kernels#example
 [mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
@@ -529,6 +539,7 @@ Comments and whitespace in the production code count toward the digest.
 [parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
 [parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
+[pipeline]: https://crates.io/crates/ryft-kernels#pipelining-a-few-tiles
 [rules]: https://crates.io/crates/ryft-xla#kernel-rules
 [ryft]: https://crates.io/crates/ryft
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html

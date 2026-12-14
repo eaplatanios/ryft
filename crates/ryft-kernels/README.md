@@ -4,6 +4,10 @@
     alt="ryft-kernels" width="472">
 </h1>
 
+<p align="center">
+  Writing and Verifying Portable Compute Kernels in Rust
+</p>
+
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks
 that the kernel writes every output element and that parallel blocks can run without data races. You can run the same
 kernel with the reference interpreter on the CPU or compile it for a GPU using a [kernel compiler adapter][compiler]
@@ -116,6 +120,27 @@ Pass the interpreter's outputs to `finish` to recover the same result type as `s
 The five values may change. A different shape, layout, memory or sharding needs a different specialization. For several
 arguments, pass them to `bind` in declaration order. It returns the arrays in executable order, with scalar prefetch
 values last. Keep lengths and page tables in those inputs when the capacity stays fixed.
+
+### Checking Alternative Implementations
+
+Use the same binder to describe a `KernelFamily` when several implementations can produce the same result. Add this
+check after the [specialization example](#reusing-a-specialization). The ordinary Rust calculation supplies the
+reference result, and the kernel uses the same inputs.
+
+```rust
+use ryft::kernels::{KernelNumerics, KernelProfileTarget};
+
+let family = binder.family("square", 1, KernelProfileTarget::Interpreter, KernelNumerics::Exact)?;
+let reference = Array::vector(next.elements::<f32>()?.into_iter().map(|x| x * x).collect())?;
+family.validate_kernel(&definition.verify()?)?;
+family.validate_outputs(&[reference], &[result])?;
+```
+
+Change the version when the reference computation changes. Check each candidate's placed signature and updates
+before running it. For multiple launches, use `family.validate_region` with just the public inputs, outputs and
+pairs of output and input positions that share storage. Compare all returned arrays, including updated state, using
+fresh copies of the same initial inputs. State must match bit for bit. Keep the ordinary implementation available
+when no candidate qualifies.
 
 ### Selecting a Warmed Program
 
@@ -317,6 +342,13 @@ callback. Use private outputs for changes that might be rejected.
 Use zero workers for the same error and completion contract with inline execution. Compare whole-request latency and the
 amount of simultaneous GPU work before enabling concurrent dispatch for a given backend.
 
+For a long-lived queue, use `KernelPipeline::prepared(binder.batch(), capacity)?` to allocate one reply channel per
+slot. Once a request arrives, call `binder.prepare_inputs(...)?` on its batch arguments. The result borrows their
+validated bytes. Pass it to `pipeline.try_prepare` with the request key and hand the resulting packet to
+`packet.try_dispatch`. If the queue is full, retry with the same borrowed inputs. Until handoff, dropping the packet
+abandons the attempt without running a callback. Worker callbacks still allocate a box. Device buffer ownership and
+placement remain the responsibility of the backend.
+
 ### Publishing Independent Pages
 
 Use [`KernelPagePool`][pages] to own state in independently replaceable groups of arrays. Create `pool` with
@@ -327,6 +359,10 @@ expected page generation. Both types come from `ryft::kernels`.
 Pass the catalog selection, page accesses, remaining inputs and your launch callback to `pool.submit`. Ryft prepends
 the old page arrays to the inputs in access order. Let `submission` be the resulting `KernelPageSubmission`. Other
 calls can read the same prefix and reserve different tails concurrently.
+
+If the remaining inputs have a fixed count, pass an array such as `[packet, weights]` to `pool.submit_with_inputs`.
+This avoids allocating a separate vector for those arguments. Every submission still checks the page generations
+and the complete placed input signature.
 
 Treat all bound pages as immutable. Suppose your callback returns the complete new tail in two private output arrays.
 Then `let ((keys, values), update) = submission.r#await()?;` gives you the new tail and Ryft's `KernelPageUpdate`.
@@ -485,10 +521,18 @@ The 4,096-byte budget permits both compilations. A budget of zero rejects them. 
 semantic key and produce different Mosaic GPU configuration keys. If you change `WIDTH` from 256 to 128, the grid
 grows from four programs to eight, changing the semantic key.
 
-Pipeline stages and buffering depth both take a `NonZeroUsize`. Mosaic GPU ignores a `with_buffering_depth` hint.
-[Triton][triton] rejects that hint and accepts 1 through 8 pipeline stages, defaulting to two. [cuTile][cutile] ignores
-both hints and rejects explicit scratch budgets, including zero. A different configuration key alone does not establish
-that execution will be faster.
+Use `KernelCompiler::report` with the verified body, target, options and schedule to inspect the adapter's choices.
+In this example, neither stage count affects the addition because Mosaic GPU uses pipeline stages for WGMMA.
+Both choices have the same `effective_configuration_key` for tuning. To require a particular hint, call
+`report.require_applied("pipeline_stages")?` before accepting the candidate. This check rejects both schedules
+for the addition. Check `KernelCompiler::admit` separately for target support and resource limits.
+
+Pipeline stages and buffering depth both take a `NonZeroUsize`. On Mosaic GPU, `with_buffering_depth` limits the number
+of outstanding `cp.async` groups per thread to a value from 1 to 8. The default is one. This limit has no effect on
+kernels without those copies, including kernels that use only the Tensor Memory Accelerator for transfers.
+[Triton][triton] rejects the buffering hint and accepts 1 through 8 pipeline stages, defaulting to two. [cuTile][cutile]
+ignores both hints and rejects explicit scratch budgets, including zero. A different configuration key alone does not
+establish that execution will be faster.
 
 ### From Rust to a Running Kernel
 
@@ -614,6 +658,52 @@ For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes t
 closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
 order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and
 each reference must still identify the same allocation.
+
+### Pipelining a Few Tiles
+
+For a small, fixed number of rows, start copying the next row before computing with the current one. The following
+kernel sums each column of a matrix with at most eight rows. The bound limits the number of iterations traced into
+the program. Each iteration counts toward the definition's shared limit of 1,024 unrolled iterations.
+
+```rust
+use ryft::{Array, ProgramError, kernel};
+
+#[kernel]
+fn column_sums(
+    #[input(data_type = F32, rank = 2)] matrix: &Array,
+    #[output(data_type = F32, shape = [matrix.shape()[1]])] output: &mut Array,
+) {
+    let mut sums = zeros::<f32>([matrix.shape()[1]]);
+    #[pipeline(8)]
+    for (_, row) in matrix {
+        sums += row;
+    }
+    output.store(sums);
+}
+
+fn main() -> Result<(), ProgramError> {
+    let matrix = Array::matrix(3, 2, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?;
+    assert_eq!(column_sums(&matrix)?, Array::vector(vec![9.0f32, 12.0])?);
+    Ok(())
+}
+```
+
+The first two rows go to separate scratch buffers. Ryft waits for the first copy, adds that row and then reuses its
+buffer for the third row. An empty matrix needs no buffer, and one row needs only one. To compare with serial loads,
+replace the loop and its attribute with the following code.
+
+```rust
+#[unroll]
+for i in 0..matrix.shape()[0] {
+    sums += matrix.index(0, i).load();
+}
+```
+
+Use `(i, row)` to access the static row index in a pipeline. Supply a read-only input or a static view of one.
+Every copy needs a fully valid tile. For a padded window, select the valid prefix and read the tail separately with
+`load_or`. The [explicit tracing API][authoring] offers the same operation as `KernelContextExtension::tile_pipeline`.
+Both forms issue and wait in the current program and region. An adapter may serialize these operations, so measure
+the effect of buffering on the intended device.
 
 ### Reusing and Extending a Kernel
 

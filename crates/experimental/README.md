@@ -1,5 +1,7 @@
 # Ryft Experimental
 
+_Integration Tests and Benchmarks for GPU Kernels_
+
 This unpublished crate contains test-only integration seam probes. It does not expose supported runtime APIs.
 
 The cuTile CUDA probe exports a cubin and a JSON metadata record with `tools/cutile/export_vector_add.py`. The test
@@ -93,6 +95,103 @@ A separate set of variations checks observable predicate effects, `argmax` on th
 axis, interior and nested batch axes, copies from a shared input, updates to two independent caches and attention
 with 19 tokens in one split. These checks and the separate merge kernels fall outside the eight source cases used
 for the admission count.
+
+### Selecting and reloading a family
+
+Run the [attention comparison](src/kernels/selection.rs) with the three adapter switches above and the
+[projection comparison](../ryft-experiments/src/inkling2_decode/benchmark.rs) with cuTile. Build the test
+executables once. Start each command in a fresh process, with an empty directory for the first search.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_KERNEL_SELECTION_CACHE="$(mktemp -d)"
+for mode in prepare reload; do
+  RYFT_KERNEL_SELECTION=$mode timeout 600 cargo test --locked --release -p ryft-experimental \
+    --features cuda-13,cutile,mosaic-gpu,triton --lib kernels::selection::test_attention_on_cuda \
+    -- --exact --nocapture --test-threads=1
+  RYFT_KERNEL_SELECTION=$mode timeout 600 cargo test --locked --release -p ryft-experiments \
+    --features cuda-13,cutile --lib inkling2_decode::benchmark::test_selection_on_cuda \
+    -- --exact --nocapture --test-threads=1
+done
+```
+
+Check the selected implementation, exclusions, ordinary result, samples, executable cache statistics and
+measurement cache hit. The first workload compares a split and merge region with a fused worker. Both expose
+the normalized result. The second uses synthetic BF16 weights at reduced and Mini shapes. The down projection
+stays on the ordinary path. A reload rechecks live eligibility and results. Once published, the same selection
+can serve repeated requests without going through preparation again.
+
+### Comparing independently written kernels
+
+Use [the Rust fixture test](src/kernels/comparison.rs) to freeze all seven workloads. The interpreter checks
+the scalar references before export. Inputs include partially occupied product tiles, repeated routes, empty
+pages with NaN padding, skewed lengths and a physically permuted page pool. Each trial checks the complete
+output and all original inputs. The mutable cache and rejected writes are checked separately by the
+[page workload](#measuring-prepared-dispatch). These are small operator comparisons.
+
+Set `test_binary` to the executable printed by `timeout 600 cargo test --locked --release -p ryft-experimental
+--features cuda-13,cutile,mosaic-gpu,triton --lib --no-run`. Enable all three adapter switches. Run Python
+in separate [pinned environments](tools/kernel_comparison_requirements.txt) with CUDA and Python development
+headers. Set `jax_python` and `torch_python` to their interpreters. Use a fresh working directory for the results
+and keep the command paths relative to the repository root.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export TRITON_CACHE_DIR="$(mktemp -d)"
+compare=crates/experimental/tools/kernel_comparison.py
+RYFT_KERNEL_FIXTURES=inputs.json timeout 600 "$test_binary" --exact kernels::comparison::test_fixtures
+RYFT_KERNEL_COMPARISON=run timeout 600 "$test_binary" --exact kernels::comparison::test_comparison_on_cuda \
+  --nocapture --test-threads=1 > ryft.log 2>&1
+timeout 600 "$jax_python" "$compare" inputs.json --run pallas > pallas.log
+timeout 600 "$torch_python" "$compare" inputs.json --run triton > triton.log
+for name in ryft pallas triton; do
+  python3 "$compare" inputs.json --log "$name.log" > "$name.csv"
+done
+```
+
+Repeat with `timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node --cuda-memory-usage=true
+--sample=none --cpuctxsw=none --export=sqlite -o NAME` in place of `timeout 600`. Use
+`RYFT_KERNEL_COMPARISON=trace` for Rust and append `--profile` for Python. Redirect each second run to
+`NAME-profile.log`, including stderr, then append `--trace NAME-profile.log NAME.sqlite` to the matching
+analysis command. A 1,324-byte device readback precedes each resident call. The next result copy closes the
+window. The device span includes gaps between kernels. The process memory peak in those windows includes
+previously allocated pools. It cannot be attributed exclusively to one kernel.
+
+- The [Pallas](tools/kernel_pallas.py) and [Triton](tools/kernel_triton.py) kernels both try four and eight
+  warps at one stage. The Ryft variants use the same alternatives as the [schedule comparison](#comparing-schedules)
+  for warp count, cuTile optimization level and Mosaic thread count. Ordinary XLA and PyTorch matrix multiplication
+  use their library defaults. F32 products use exact dyadic inputs. Attention uses F32 accumulation and rescales
+  every page, rounding the weights for the value product and the final answer to BF16.
+- Each candidate must pass before three warmups. The first five synchronized resident samples select between
+  variants. The remaining ten report median and tail latency. Each sample also measures a separate call from
+  fresh host input copies to fully materialized host output. First-result time includes setup and validation
+  after fixture construction and framework initialization. Compilation measures preparation of one specialization.
+  Repeated Python signatures report reuse time separately. Triton reports cubin and shared memory bytes. XLA and
+  Pallas report serialized executable and temporary bytes. Missing metrics are left blank.
+- [Triton autotuning](https://triton-lang.org/main/python-api/generated/triton.autotune.html) can select launch
+  configurations with a decorator and a key. Here the driver explicitly enumerates the two configurations so
+  each has identical checks and a held-out series. Ryft's selection API also compares different definitions
+  and multi-launch regions and validates their output and state contracts.
+
+### Checking finite tile pipelines
+
+The [tile comparison](src/kernels/tiles.rs) checks direct loads, one scratch slot, two slots with a drain
+before each new issue and two slots allowing two pending groups. Both two-slot forms can issue the next copy
+before computing on the current tile. The second permits partial waits. Compare them separately to isolate
+the effect of the wait policy. Use the same binary and Mosaic switch as above.
+
+```sh
+for order in 1 reverse; do
+  RYFT_KERNEL_TILES=$order timeout 600 "$test_binary" --exact kernels::tiles::test_tiles_on_cuda \
+    --nocapture --test-threads=1 > "tiles-$order.log" 2>&1
+done
+```
+
+Use a separate Nsight Systems run to inspect kernel durations, registers and shared memory. Set
+`MOSAIC_GPU_DUMP_PTX=1` and `MOSAIC_GPU_DUMP_TO` to an empty directory for that run. Check the eight issues,
+seven waits with one group remaining, the final drain and the assembler's spill counts. These prove the
+schedule was emitted. They do not measure the number of cycles during which a transfer overlapped arithmetic.
 
 ### Comparing Schedules
 
@@ -479,6 +578,33 @@ includes the callback. With four workers the callback can run after handoff, so 
 host dispatch. Compare arrival through delivery or discard, total elapsed time and the separate device
 intersections. Validation compares every readback byte across policies, including rejected speculation.
 
+### Measuring prepared dispatch
+
+Keep the four independent request streams and depth four. The
+[held-out comparison](src/kernels/pages.rs) changes token values and preserves the masks, shared prefix,
+two replacements, cancellation and rejection schedule. It repeats both host dispatch policies and both copy
+types, then runs prepared submission with typed and raw copies. Two further policies compare independent
+row outputs with a fixed two-row grid. Only active rows already present under one request key can share
+a launch. There is no wait for another arrival. Each key owns its own page publication decision.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+for order in forward reverse; do
+  RYFT_KERNEL_PHASE2=$order timeout 600 "$test_binary" --exact kernels::overlap::test_phase2_on_cuda \
+    --nocapture --test-threads=1 > "dispatch-$order.log" 2>&1
+  python3 crates/experimental/tools/megakernel_overlap.py "dispatch-$order.log" \
+    --samples "requests-$order.csv" --controls "controls-$order.csv" > "dispatch-$order.csv"
+done
+```
+
+Use the [same profiling command](#dispatching-short-kernels-concurrently) with
+`RYFT_KERNEL_PHASE2=forward` and `kernels::overlap::test_phase2_on_cuda`. Add `--trace dispatch.sqlite
+--export reduced.sqlite` to the analyzer for that log. Retain unprofiled latency and throughput separately.
+Controls keep the inputs on device and vary unpacking and result assembly. The host records allocation
+and upload together, then submission, dependent copy, completion, wakeup and publication. Simultaneous
+worker intervals contribute only once to wall time. When the clocks and submitting thread cannot identify
+a unique request, the analyzer keeps that device work in the total and reports it as unattributed.
+
 ### Checking graph replay
 
 The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,
@@ -508,6 +634,23 @@ markers and associates CUDA graph launches with actual kernel nodes. Check the `
 Uppercase letters mean graph nodes and lowercase letters mean ordinary launches. The letters X and R denote XLA
 and explicit Ryft kernels, respectively. Use the same analyzer on the [direct CUDA test](../ryft-cuda/README.md).
 That test owns private modules and fixed bindings. It does not enable capture in either PJRT launcher.
+
+For physical traffic on an authorized device, first produce `kernels.csv` for the **uncaptured** control.
+The [counter checker](tools/megakernel_counters.py) selects one measured invocation after warmup. Use the
+same binary, inputs, adapter, device and environment in a separate process. Repeat for each control and retain
+the profiler version, launch names, grids, registers, pass counts and raw units.
+
+```bash
+counter=crates/experimental/tools/megakernel_counters.py
+python3 "$counter" --definitions > metrics.csv
+read -ra options <<< "$(python3 "$counter" kernels.csv --options)"
+timeout 600 ncu "${options[@]}" --log-file raw.csv "$test_binary" --exact kernels::replay::test_replay_on_cuda \
+  --nocapture --test-threads=1
+python3 "$counter" kernels.csv --raw raw.csv > counters.csv
+```
+
+A permission failure or a missing metric leaves the measurement open. Logical transfer sizes and Nsight
+Systems intervals cannot determine DRAM traffic or warp stalls.
 
 ### Mosaic GPU
 

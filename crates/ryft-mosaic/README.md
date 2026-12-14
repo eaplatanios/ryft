@@ -4,6 +4,10 @@
     alt="ryft-mosaic" width="467">
 </h1>
 
+<p align="center">
+  An Experimental Mosaic GPU Backend for Ryft Kernels
+</p>
+
 Experimental Mosaic GPU compilation of portable `ryft_kernels` definitions. The adapter owns typed GPU target
 contracts, lowering, compiler payloads and communication simulation. It emits binary Mosaic source for the existing
 native runtime; it does not own an executable cache, CUDA launcher or PJRT client. TPU support is not enabled.
@@ -34,16 +38,23 @@ failure path. XLA preserves these ordered assertions with a token chain. Native 
 and result tokens without interpreting them as arrays. Dimension arithmetic requiring other runtime assertions is
 rejected before native construction.
 
-Asynchronous copies require statically known global source windows and shared scratch destinations with matching
-4- or 8-byte elements. Batching can introduce a singleton axis into a source window. Selecting its only element
-still covers the whole window. For example, two programs can copy different rows of an F32 array of shape `[2, 67]`
-into private scratch. The adapter checks the source offsets, layout, alignment and separation of mutable windows.
-Each thread issues its assigned copies, commits a group and waits before a block-wide publication barrier.
-Cooperative work between an outstanding copy and its wait is rejected. The adapter checks emitted copy groups and
-barriers with its deterministic synchronization simulator. Portable verification checks logical initialization
-and reference lifetimes. Advanced options and the `GpuOperation` and `TmemOperation` families select TMA, warpgroup
-or cluster communication under the separate type, geometry, architecture and lifetime contracts in the
-[GPU module][gpu].
+Asynchronous copies move complete static selections of read-only global windows into private shared scratch.
+For example, two programs can each select a different F32 row of an array of shape `[2, 67]`. The adapter accepts
+matching 4- or 8-byte elements and packs adjacent BF16 pairs into 4-byte transfers. Every BF16 pair must start
+on a 4-byte boundary in every program. A single row of odd length ends with one scalar transfer.
+For multiple odd-length rows, pad the physical rows to an even width and mask or zero their padding explicitly.
+For a partially masked window, copy the in-bounds prefix and read the remaining elements with a padded load.
+
+Inside one program, `#[pipeline(8)]` can unroll up to eight tiles using two alternating scratch allocations.
+To let work on one tile overlap the next transfer, set `KernelSchedule::with_buffering_depth` to two. The default
+depth of one drains the previous group before issuing another. For each asynchronous transfer every thread
+commits a group, even when it has no elements to copy. A scalar-only tile requires no hardware group.
+Each wait completes the oldest groups through its named token.
+A block-wide barrier publishes those results while newer groups retain their reservations. Nested regions,
+native extensions and cluster publication require a full drain. Portable verification enforces initialization
+and reference lifetimes. The adapter simulates the emitted transfers, waits, scratch reads and barriers.
+TMA, warpgroup and cluster communication have separate type, geometry, architecture and lifetime requirements
+documented in the [GPU module][gpu].
 
 For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an F32 scalar to an
 in-bounds, naturally aligned global F32 scalar declared as `inout`. The accumulator must have exclusively atomic
@@ -58,8 +69,9 @@ the installed PTX assembler and driver. The source configuration key includes th
 serialization versions.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count
-for warpgroup matrix products and ignores the buffering depth hint. To vary the launch itself, the comparison also
-tries `Target::with_threads_per_block(64)`. The adapter still enforces each operation's thread requirements.
+for warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups.
+To vary the launch itself, the comparison also tries `Target::with_threads_per_block(64)`. The adapter still
+enforces each operation's thread requirements.
 
 Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect
 verified MLIR, or compile it to obtain binary source and its exact hash. XLA execution is configured separately

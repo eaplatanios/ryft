@@ -289,6 +289,37 @@ to replace the default zeros with representative data. Give that workload its ow
 different inputs cannot win. The [schedule comparison][schedules] shows how to measure execution separately from
 transfers and readback.
 
+### Selecting an Implementation
+
+The [CPU example][selection-example] uses a generated binder to give two kernel definitions and an ordinary
+implementation one public contract. Run it from the workspace with `cargo run -p ryft --example kernel_selection`.
+It shows the reason each native kernel was excluded on a session without a compiler binding. Both subsequent
+submissions use the warmed ordinary executable.
+
+For a device search, create a [`KernelRegion`][selection] for the ordinary computation and one for each alternative.
+Supply each kernel's verified compiler configuration through its `CompilationOptions`. A region can call several
+kernels and expose only the final results. Declare every public state change as an output-to-input pair. Supply
+concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes.
+Use `KernelSelectionOptions::with_expected` for an independent check of the reference. The family compares exact
+state and each result's numerical policy. Passing this finite check is evidence for the supplied cases only.
+
+Call `KernelTuner::prepare_family` once for the entire search. Qualification copies every output to the host.
+Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
+includes a fresh upload of every mutable input. One cooperative deadline covers admission, preparation and timing.
+Set the combined compilation and artifact budgets, the per-executable scratch and tail limits, and the intended
+call count for short deployments. The report records all measured samples and the reason for each exclusion.
+It distinguishes reuse of measurements from executable reuse through the session compilation cache.
+
+Share one tuner per device. Identify the workload, driver and compiler choices that the runtime cannot infer in
+the environment bytes. The record also binds seed contents, versioned reference, ordered lowerings, target,
+aliases, precision, bounds and timing policy. Reuse still stages and admits the candidates and rechecks the
+ordinary and selected results. Use `with_refresh(true)` to measure again. Store artifacts only in a trusted cache.
+
+The coordinator supports one device and uncaptured, fixed-membership execution. It publishes a new generation of
+one family's catalog only after preparation succeeds. Repeated selection by profile and generation does no
+compilation or search. An outstanding submission retains the prior executable until all dependent work drains.
+An execution error ends the search without retrying a write. A numerical mismatch excludes that alternative.
+
 ## Further Examples
 
 - The [compilation guide][compilation] explains when to use `stage` to compose functions or `compile` to prepare one
@@ -326,6 +357,8 @@ transfers and readback.
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
 [schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
+[selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
+[selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_selection.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
 [xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example

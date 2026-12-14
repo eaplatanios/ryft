@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  Work-in-progress model definitions and importers
+  Neural Networks, Tokenizers, and Checkpoint Importers
 </p>
 
 > [!WARNING]
