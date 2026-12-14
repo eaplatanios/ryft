@@ -103,16 +103,18 @@ impl KernelTuner {
         catalog: &mut KernelCatalog<PreparedKernel>,
         generation: u64,
     ) -> Result<KernelSelectionReport, KernelTuningError> {
+        // Share one deadline and one device gate across staging, qualification and measurement. A concurrent
+        // schedule search on this tuner would otherwise interfere with the timings.
         let started = Instant::now();
-
         options.budget.validate_progress(cancelled, started)?;
-
         let _guard = self.enter()?;
 
         if generation <= catalog.generation() {
             return Err(KernelTuningError::Invalid { message: "replacement generation must increase".into() });
         }
 
+        // Each candidate, including the reference, may run every seed. Bound the total without multiplying two
+        // caller-supplied counts.
         if alternatives.len() >= options.budget.maximum_candidates()
             || seeds.is_empty()
             || seeds.len() > MAXIMUM_TOTAL_SAMPLES / (alternatives.len() + 1)
@@ -137,6 +139,8 @@ impl KernelTuner {
             });
         };
 
+        // The contract can outlive the session that created it. Resolve its devices against this client before
+        // using either the compiler binding or cached measurements.
         let facts = KernelExecutionFacts::from_target(
             session.target().map_err(KernelTuningError::from_execution_error)?,
             mesh,
@@ -160,6 +164,8 @@ impl KernelTuner {
             admitted: Vec::new(),
         };
 
+        // Keep a slot for each rejected region so report indices also identify lowerings on a cache hit. Index
+        // zero supplies the reference outputs and wins an exact tie.
         let mut candidates = Vec::<KernelCandidateReport>::new();
         let mut lowerings = Vec::new();
         for region in std::iter::once(reference).chain(alternatives) {
@@ -182,6 +188,7 @@ impl KernelTuner {
             lowerings.push(lowering);
         }
 
+        // Look up timings only after staging has established which proposals the current compilers admit.
         let identity = search.identity(&candidates, seeds, execution)?;
         search.check()?;
 
@@ -200,6 +207,8 @@ impl KernelTuner {
 
             let mut stored: Record = serde_json::from_slice(&bytes)?;
             stored.validate(&record, options)?;
+
+            // Moving a declaration leaves the measurements valid. Diagnostics should point to the current call site.
             for (report, current) in stored.candidates.iter_mut().zip(record.candidates) {
                 report.location = current.location;
             }
@@ -273,6 +282,8 @@ impl<'o> KernelRegion<'o> {
     /// Stages a single portable definition and takes its output-to-input alias map from the call itself.
     #[track_caller]
     pub fn kernel(name: impl Into<String>, options: CompilationOptions, definition: &'o KernelDefinition) -> Self {
+        // A trace receives only the arguments. With no argument to supply a context, the caller must provide
+        // one through a custom tracing closure.
         let mut region = Self::new(name, options, |inputs| {
             let context = inputs
                 .first()
@@ -552,6 +563,8 @@ impl KernelCandidateReport {
     pub fn p95(&self) -> Option<Duration> {
         let mut sorted = self.samples.clone();
         sorted.sort_unstable();
+
+        // Ranks start at one. A rank of zero means the proposal has no samples.
         sorted.get((sorted.len() * 95).div_ceil(100).checked_sub(1)?).copied()
     }
 
@@ -584,14 +597,16 @@ struct Record {
 }
 
 impl Record {
-    /// Exact integer arithmetic keeps the ordering independent of floating-point rounding. The validated durations
-    /// are bounded by the experiment deadline. Use a quotient and remainder for very large deployment counts.
+    /// Ranks qualified implementations by median latency including any amortized startup cost. The 95th percentile
+    /// breaks ties, followed by declaration order.
     fn best(&self, options: &KernelSelectionOptions) -> Result<usize, KernelTuningError> {
         self.candidates
             .iter()
             .enumerate()
             .filter(|(_, report)| report.rejection.is_none() && !report.samples.is_empty())
             .min_by_key(|(_, report)| {
+                // All candidates share a denominator. Comparing remainders preserves subnanosecond differences
+                // without multiplying each median by a potentially large call count.
                 let startup = report.startup.as_nanos();
                 let (whole, remainder) = options
                     .call_count
@@ -614,6 +629,8 @@ impl Record {
         let mut elapsed = Duration::ZERO;
         let mut bytes = 0u64;
         for (index, (stored, proposal)) in self.candidates.iter().zip(&live.candidates).enumerate() {
+            // Live admission failures must agree. A proposal that passed admission may still have failed
+            // qualification before timing. Measured proposals must reproduce the same deployment decision.
             if stored.name != proposal.name
                 || stored.identity != proposal.identity
                 || stored.configuration != proposal.configuration
@@ -637,6 +654,7 @@ impl Record {
             }
         }
 
+        // Reconstruct the totals and winner before using the stored index to choose which programs to compile.
         if bytes > options.artifact_limit
             || elapsed >= options.budget.maximum_time()
             || self.winner != self.best(options)?
@@ -837,8 +855,12 @@ impl Search<'_> {
             rejection: None,
         };
 
+        // Preserve the evidence gathered up to a failed check. A failed alternative gets a report, while a
+        // failed reference leaves no basis for comparing the other proposals.
         let result = (|| {
             let (options, trace) = region.implementation.map_err(|message| KernelTuningError::Invalid { message })?;
+
+            // A background replacement could change the executable between qualification and timing.
             if options.profile_guided_optimization().is_some() {
                 return Err(KernelTuningError::Invalid {
                     message: "contract execution requires a fixed executable without background optimization".into(),
@@ -860,6 +882,8 @@ impl Search<'_> {
 
             let inputs = contract.input_types().iter().cloned().map(Type::Array).collect();
 
+            // Each invocation gets a fresh copy of only the declared state inputs. Donating any other buffer
+            // would invalidate a resident input needed by later trials.
             if let Some(flags) = options.donation_flags()
                 && (flags.len() != contract.input_types().len()
                     || flags.iter().enumerate().any(|(index, donated)| {
@@ -892,6 +916,8 @@ impl Search<'_> {
                 .validate_region(contract.input_types(), &outputs, &region.aliases)
                 .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
+            // The boundary check covers public updates. Inspect the full staged computation as nested regions
+            // can introduce effects and native calls through private intermediates.
             let program =
                 staged.lifted_program().map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
             let effects = program.effects();
@@ -929,6 +955,8 @@ impl Search<'_> {
                         });
                     }
 
+                    // Rebuild the definition from the body attached to this call. Conversion fails if the body
+                    // requires a target extension that the portable compiler binding cannot inspect.
                     let [body] = instruction.regions() else {
                         return Err(KernelTuningError::Invalid { message: "expected one kernel body".into() });
                     };
@@ -944,6 +972,7 @@ impl Search<'_> {
                     let definition = KernelDefinition::new(definition.operation().clone(), portable)
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
+                    // Keep the semantic identity of the prefix even if the compiler rejects this call.
                     let key = definition
                         .semantic_key()
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
@@ -995,6 +1024,8 @@ impl Search<'_> {
             }
         };
 
+        // An identical request is a duplicate. Distinct requests may share a trial only when every call
+        // supplied a tuning key. Two missing keys give no evidence of equivalent code generation.
         for (other, index) in &self.admitted {
             if *other != admission {
                 continue;
@@ -1014,12 +1045,15 @@ impl Search<'_> {
             }
         }
 
+        // Lowering can invoke the native compiler once per call. Charge these separately from the enclosing
+        // executable request, which is made only for regions that proceed to execution.
         self.admitted.push((admission, candidates.len()));
         self.charge(keys.len())?;
 
         let lowered = staged.lower(&self.session).map_err(KernelTuningError::from_compilation_error)?;
         self.check()?;
 
+        // A session constant could change the computation without changing any of the supplied seeds.
         if !lowered.lowered_program().session_constants().is_empty() {
             return Err(KernelTuningError::Invalid {
                 message: "pass runtime constants as explicit contract inputs".into(),
@@ -1074,6 +1108,8 @@ impl Search<'_> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
+        // Changing a limit can change the winner. Refresh and the catalog generation only control reuse
+        // and publication, so neither belongs in the measurement key.
         let limits = (
             options.budget,
             &options.occupancy,
@@ -1085,6 +1121,7 @@ impl Search<'_> {
             options.call_count,
         );
 
+        // Keep rejected proposals and declaration order because the cached report includes both.
         let proposals = reports
             .iter()
             .map(|report| {
@@ -1111,6 +1148,8 @@ impl Search<'_> {
 
         let mut identity = Sha256::new();
         identity.update(Sha256::digest(metadata));
+        // Prefix each sequence with its length to distinguish seed boundaries and the start of expected results.
+        // Shared storage is hashed once. Only the type and content digests enter the key, so it survives a restart.
         let mut previous = HashMap::new();
         for sets in [seeds, options.expected.as_deref().unwrap_or_default()] {
             identity.update((sets.len() as u64).to_le_bytes());
@@ -1146,35 +1185,34 @@ impl Search<'_> {
     ) -> Result<KernelCatalog<PreparedKernel>, KernelTuningError> {
         let contract = self.contract;
 
+        // Place the snapshots before starting any candidate timer. Wait between transfers so the next deadline
+        // check can stop the search without leaving uploads in flight.
         let mut resident: Vec<Vec<Array>> = Vec::with_capacity(seeds.len());
         let mut uploads = HashMap::new();
         for seed in seeds {
             self.check()?;
-            let mut inputs = Vec::new();
             if seed.len() != contract.input_types().len() {
                 return Err(KernelTuningError::Invalid {
                     message: "seed input count differs from the contract".into(),
                 });
             }
 
+            let mut inputs = Vec::with_capacity(seed.len());
             for (index, (array, r#type)) in seed.iter().zip(contract.input_types()).enumerate() {
-                // Reuse a shared immutable table across seeds, independent of the addresses in the persistent key.
                 self.check()?;
-                let key = (index, array.r#type(), std::ptr::from_ref(array.storage_bytes()));
-                let previous = uploads.insert(key, resident.len());
-                inputs.push(match previous {
+                let host = array.r#type();
+                if host.data_type() != r#type.data_type() || host.static_shape() != r#type.static_shape() {
+                    return Err(KernelTuningError::Execution {
+                        message: "contract seed type differs from its input".into(),
+                    });
+                }
+
+                // Cloned seeds can share a large immutable table. Include the argument index because the same
+                // host storage may need different placements at different positions in the contract.
+                let key = (index, host, std::ptr::from_ref(array.storage_bytes()));
+                inputs.push(match uploads.insert(key, resident.len()) {
                     Some(row) => resident[row][index].clone(),
                     None => {
-                        let host = array.r#type();
-                        if host.data_type() != r#type.data_type() || host.static_shape() != r#type.static_shape() {
-                            return Err(KernelTuningError::from_execution_error(
-                                ProgramError::InvalidArgument {
-                                    message: "contract seed type differs from its input".into(),
-                                }
-                                .into(),
-                            ));
-                        }
-
                         let bytes = dense_host_value_bytes(array).map_err(KernelTuningError::from_execution_error)?;
                         let placed = Array::from_host_buffer(&self.session, r#type.clone(), None, None, bytes)
                             .map_err(KernelTuningError::from_execution_error)?;
@@ -1191,6 +1229,8 @@ impl Search<'_> {
         let mut programs = Vec::new();
         for (index, lowering) in lowerings.into_iter().enumerate() {
             let Some(lowering) = lowering else { continue };
+
+            // Only the reference and winner need to reproduce their results when reusing measurements.
             if cache_hit && index != 0 && index != record.winner {
                 continue;
             }
@@ -1204,6 +1244,8 @@ impl Search<'_> {
 
             self.check()?;
 
+            // Even a hit in the executable cache consumes artifact space. Count the serialized program before
+            // any further checks can disqualify it.
             let bytes = self
                 .session
                 .serialize_program(compiled.program())
@@ -1227,6 +1269,8 @@ impl Search<'_> {
             let scratch = u64::try_from(memory.device_temporary_size_in_bytes)
                 .map_err(|_| KernelTuningError::Invalid { message: "missing temporary storage estimate".into() })?;
 
+            // A changed allocation invalidates the cached ranking. In a fresh search an oversized reference
+            // still has to produce the answers used to qualify the alternatives.
             if cache_hit {
                 if scratch != report.scratch_bytes {
                     return Err(KernelTuningError::Invalid { message: "cached temporary storage changed".into() });
@@ -1241,9 +1285,11 @@ impl Search<'_> {
                 }
             }
 
-            let program = PreparedKernel { session: self.session.clone(), executable: compiled.executable().clone() };
+            let program = PreparedKernel { session: self.session.clone(), executable: compiled.into_executable() };
 
             let invoke = |row: usize| -> Result<Vec<Value>, KernelTuningError> {
+                // Shared inputs stay resident. Restore every permitted update from the validated seed inside
+                // the timed invocation so each trial pays for its own reset and starts with the same state.
                 let mut inputs = resident[row].clone();
                 for &(_, input) in contract.aliases() {
                     let bytes =
@@ -1257,6 +1303,8 @@ impl Search<'_> {
                 program.submit(inputs).r#await().map_err(KernelTuningError::from_execution_error)
             };
 
+            // Independent expected results check the reference. Compare every alternative to that same reference
+            // because agreement within a tolerance need not be transitive.
             for row in 0..seeds.len() {
                 self.check()?;
                 let actual = invoke(row)?
@@ -1274,6 +1322,8 @@ impl Search<'_> {
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     expected.push(actual);
                 } else if let Err(error) = contract.validate_outputs(&expected[row], &actual) {
+                    // A cached winner that no longer qualifies invalidates the whole selection. The other
+                    // candidates have no fresh measurements to fall back on.
                     if cache_hit {
                         return Err(KernelTuningError::Invalid { message: error.to_string() });
                     }
@@ -1289,12 +1339,15 @@ impl Search<'_> {
                     .options
                     .budget
                     .measure(self.started, self.cancelled, |sample| invoke(sample % seeds.len()).map(drop))?;
+                // The timer includes compilation and the measured samples. Remove both to isolate additional
+                // startup work such as qualification and warmup. Compilation is already in `compile_time`.
                 let measured = report.samples.iter().copied().sum::<Duration>();
                 report.startup = report.compile_time + start.elapsed().saturating_sub(compile_time + measured);
                 report.rejection = report.limit(self.options).map(str::to_owned);
             }
 
             if report.rejection.is_none() {
+                // Keep the eligible reference as a fallback and release any displaced winner immediately.
                 programs.push((index, program));
                 let winner = record.best(self.options)?;
                 programs.retain(|(index, _)| *index == 0 || *index == winner);
@@ -1356,7 +1409,7 @@ mod tests {
 
     use ryft_core::{
         Add, Array, ArrayType, DataType, Device, DeviceMesh, DiskCache, FillLike, Layout, MeshAxis, MeshAxisType,
-        ParameterProjection, ProgramError, TiledLayout, Typed,
+        ParameterProjection, ProgramError, StagedFunction, TiledLayout, Typed,
     };
     use ryft_kernels::{
         KernelCallContext, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelExecutionKey,
@@ -1369,7 +1422,7 @@ mod tests {
     use crate::kernels::tuning::tests::schedule_binding;
     use crate::kernels::tuning::{KernelTuner, KernelTuningBudget, KernelTuningError};
     use crate::tests::{ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered};
-    use crate::{CompilationOptions, Error, KernelCallError, Session};
+    use crate::{CompilationOptions, Error, KernelCallError, Session, Type};
 
     use super::{KernelRegion, KernelSelectionOptions, NAMESPACE, PreparedKernel, Record};
 
@@ -1455,37 +1508,20 @@ mod tests {
         })
     }
 
-    /// Prepares a pass-through program whose arguments can be inspected independently after upload.
+    /// Compiles a pass-through program so the upload tests can inspect placement without timing any executions.
     fn identity(inputs: &[Array]) -> PreparedKernel {
         let fixture = Fixture::new();
-        let types = inputs.iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
-        let contract = KernelContract::new(
-            "identity",
-            1,
-            fixture.contract.environment().clone(),
-            KernelNumerics::Exact,
-            types.clone(),
-            types,
+        let session = fixture.session.with_device_mesh(fixture.compilation.mesh().clone());
+        let types = inputs.iter().map(|array| Type::Array(array.r#type().into_owned())).collect();
+        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, inputs| Ok(inputs),
             vec![],
+            types,
+            fixture.compilation,
         )
         .unwrap();
-        let mut catalog = KernelCatalog::new(0);
-        KernelTuner::new(None)
-            .prepare_contract(
-                &fixture.session,
-                &contract,
-                KernelRegion::new("ordinary", fixture.compilation, Ok),
-                vec![],
-                &[inputs.to_vec()],
-                &fixture.options,
-                &AtomicBool::new(false),
-                &mut catalog,
-                1,
-            )
-            .unwrap();
-        let selected = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
-        let program = selected.program();
-        PreparedKernel { session: program.session.clone(), executable: program.executable.clone() }
+        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        PreparedKernel { session, executable: compiled.into_executable() }
     }
 
     #[test]
@@ -1712,6 +1748,24 @@ mod tests {
             Err(KernelTuningError::Invalid { message: "contract artifact limit exceeded".into() }),
         );
         assert_eq!(catalog.generation(), 1);
+    }
+
+    #[test]
+    fn test_kernel_tuner_prepare_contract_invalid_seed() {
+        let mut fixture = Fixture::new();
+        let tuner = KernelTuner::new(None);
+        let mut catalog = KernelCatalog::new(0);
+        fixture.seeds[1].clear();
+        assert_eq!(
+            fixture.prepare(&tuner, vec![], &mut catalog),
+            Err(KernelTuningError::Invalid { message: "seed input count differs from the contract".into() }),
+        );
+        fixture.seeds[1].push(Array::vector(vec![1u32, 2]).unwrap());
+        assert_eq!(
+            fixture.prepare(&tuner, vec![], &mut catalog),
+            Err(KernelTuningError::Execution { message: "contract seed type differs from its input".into() }),
+        );
+        assert_eq!(catalog.generation(), 0);
     }
 
     #[test]
