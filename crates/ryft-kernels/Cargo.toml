@@ -1,6 +1,6 @@
 [package]
 name = "ryft-kernels"
-version = "0.0.1"
+version = "0.0.2"
 readme = "README.md"
 description = "Portable kernel authoring, verification, and interpretation for Ryft."
 keywords = ["ryft", "kernels", "compiler", "gpu", "machine-learning"]

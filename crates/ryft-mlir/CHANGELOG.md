@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2026-12-14
+
 ### Added
 
 - Added `ryft_mlir::Error` and converted instances of panics throughout the library to fallible functions.

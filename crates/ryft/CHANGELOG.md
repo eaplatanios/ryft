@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2026-12-14
+
 ### Added
 
 - Added `ryft::kernels`, which re-exports the new `ryft-kernels` crate.
