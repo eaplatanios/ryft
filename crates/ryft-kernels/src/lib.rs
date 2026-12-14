@@ -523,7 +523,7 @@ pub use indexing::{
 pub use initialization::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
 };
-pub use inputs::{KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs, upload_kernel_inputs};
+pub use inputs::{KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions, KernelInterpretationError, KernelTraceAccess,
     KernelTraceEntry,

@@ -1,4 +1,4 @@
-//! Contains functionality for transferring several read-only kernel inputs as a single byte vector.
+//! Provides functionality for packing read-only kernel inputs into one byte vector for transfer to the device.
 //!
 //! A [`KernelInputBatch`] fixes the types and order of the inputs. Pack each new set of host values with the same batch
 //! and stage its inverse once before the kernel call. The kernel still receives its original typed inputs. The packed

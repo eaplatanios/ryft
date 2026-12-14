@@ -10,13 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
+  CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
 - Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.
 - Added `KernelCompiler::code_generation_key` to identify equivalent choices when tuning the same verified kernel.
   `KernelCompiler::configuration_key` still identifies the full configuration for artifact compatibility checks.
 - Added `VerifiedKernel::counted_loop` so compilers can lower a proven unit-step range directly. A one-tile pipeline
   window now uses the loop index without extra multiplication or addition.
-- Added `KernelFamily` to check the placed signature, allowed updates and per-output agreement of a kernel or region
-  against a versioned reference computation.
+- Added `KernelContract` for qualification, tuning and catalog selection. The contract includes the reference
+  version, placed array types, target, permitted updates and numerical policy.
 - Added `KernelContextExtension::tile_pipeline` to stage bounded sequences of tile copies, waits and consumers in
   one region with at most two scratch buffers. Use `tile_pipeline_with_stages` to choose the number of buffers or
   `tile_pipeline_loop` to carry state through bounded windows of tiles.
@@ -27,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelInputGroup` for packing several prepared requests into one reusable packet with aligned field offsets.
   `KernelPagePool::submit_group` reserves their pages for one invocation and `KernelPageSubmission::await_group` returns
   independent updates after completion.
+
+### Changed
+
+- Catalog publication, lookup and invalidation now distinguish reference versions and output-to-input aliases.
+  Use `KernelContractTarget` to identify the environment and `KernelContractError` for contract and catalog errors.
+- Renamed the shared kernel analysis digest to `KERNEL_ANALYSIS_SHA256`. It covers private scratch, counted loops,
+  block mappings and the memory, reference and initialization contracts they depend on.
 
 ## [0.0.1] - 2026-12-14
 
