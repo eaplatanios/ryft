@@ -1120,7 +1120,7 @@ impl Session {
             return Err(ExportError::UnsupportedReferenceState.into());
         }
 
-        if invocation.kernel_execution_facts().is_some() {
+        if invocation.kernel_execution_key().is_some() {
             return Err(ExportError::UnsupportedKernels.into());
         }
 

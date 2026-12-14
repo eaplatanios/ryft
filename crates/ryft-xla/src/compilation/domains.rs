@@ -11,6 +11,7 @@ use ryft_core::{
     ReferenceDischargeTarget, RegionId, SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError,
     StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
 };
+use ryft_kernels::KernelExecutionKey;
 use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpShardingType, OptionOverride, OptionValue};
 
@@ -799,7 +800,7 @@ impl Session {
             donation_flags.into(),
             executable_input_shardings.into(),
             outputs.device_assignment,
-            self.kernel_execution_facts(program, options.mesh(), target_platforms)?,
+            self.kernel_execution_key(program, options.mesh(), target_platforms)?,
         )
         .with_automatic_layouts(options.automatic_input_layouts().into(), options.automatic_output_layouts().into());
 
@@ -1713,14 +1714,14 @@ impl Session {
         Ok(LogicalOutputBoundary { types, shardings, open, committed, device_assignment })
     }
 
-    /// Returns the configuration key of the live execution facts of this session for `mesh` when the module that
-    /// lowering emits for `program` across `target_platforms` embeds kernels, and [`None`] otherwise.
-    fn kernel_execution_facts(
+    /// Returns the session's [`KernelExecutionKey`] for `mesh` if lowering `program` for `target_platforms` embeds
+    /// kernels in the module, or [`None`] otherwise.
+    fn kernel_execution_key(
         &self,
         program: &FlatProgram<Session>,
         mesh: &DeviceMesh,
         target_platforms: &[String],
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<Option<KernelExecutionKey>, Error> {
         let target = self.target()?;
 
         let embeds_kernels = target_platforms.iter().any(|platform| {
@@ -1741,7 +1742,7 @@ impl Session {
             return Ok(None);
         }
 
-        Ok(Some(KernelExecutionFacts::from_target(target, mesh)?.configuration_key()?))
+        Ok(Some(KernelExecutionFacts::from_target(target, mesh)?.execution_key()?))
     }
 }
 

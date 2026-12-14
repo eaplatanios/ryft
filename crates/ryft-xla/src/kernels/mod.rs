@@ -5,7 +5,7 @@
 //! [`KernelCallContext::call_kernel`](ryft_kernels::KernelCallContext::call_kernel) attaches a kernel call and its
 //! body to the surrounding program for batching, control flow, and rematerialization. For projected arrays, use
 //! [`KernelCallContext::call_projected_kernel`](ryft_kernels::KernelCallContext::call_projected_kernel). Both
-//! functions accept portable kernels and kernels with adapter operations that convert into [`KernelExtension`].
+//! functions accept portable kernels and kernels with compiler extensions that convert into [`KernelExtension`].
 //!
 //! Tracing records the call without acquiring native runtime resources. During lowering, XLA uses the
 //! [`KernelCompilerBinding`] from the compilation options or session to compile the body and replace the call with
@@ -80,6 +80,10 @@
 //! submitting work, retains its buffers, and awaits every submitted invocation. Compare schedules under the measured
 //! device and workload conditions.
 //!
+//! For different implementations of one public signature, use [`KernelTuner::prepare_contract`]. It accepts an ordinary
+//! reference and [`KernelRegion`]s that may each contain several calls. Every proposed write must be an explicit array
+//! result. The [selection] module describes qualification and publication of the warmed program.
+//!
 //! # Ahead-of-Time Deployment
 //!
 //! [`Session::compile_kernel`](crate::Session::compile_kernel) compiles a standalone program ahead of time so that a
@@ -149,11 +153,15 @@ use crate::{CompilationOptions, FromPjrt, Type};
 
 pub mod compilation;
 pub mod distributed;
+pub mod selection;
 pub mod staging;
 pub mod tuning;
 
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
+pub use selection::{
+    KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelSelectionReport, PreparedKernel,
+};
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation,
     KernelStagingContext, KernelTarget,
