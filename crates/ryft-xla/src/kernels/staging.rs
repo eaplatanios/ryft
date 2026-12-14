@@ -899,11 +899,71 @@ impl LowerableOperation for KernelOperation {
 impl<Extension: PortableKernelExtension + Into<KernelExtension>> KernelCallOperationFamily<Constant, Extension>
     for Operation
 {
-    #[inline]
     fn stage_kernel_call(
         definition: &KernelDefinition<Extension>,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError> {
-        Ok((Self::Kernel(KernelOperation::call(definition.operation().clone())), stage_body(definition)?))
+        // The effects of a staged call rely on static qualification of its attached body.
+        definition.validate_for_staging().map_err(ProgramError::custom)?;
+
+        // Convert the entire region arena in its original order. Keeping atom and region identifiers stable preserves
+        // references to shared descendants, including those reached through more than one instruction.
+        let body = definition.body();
+        let regions = body
+            .regions()
+            .iter()
+            .map(|region| {
+                let mut instructions = Vec::new();
+                let atoms = region
+                    .atoms()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, atom)| {
+                        Ok(match atom {
+                            Atom::Variable(r#type) => Atom::Variable(r#type.clone()),
+                            Atom::Constant(ArrayIrValue::Dimension(value)) => {
+                                Atom::Constant(Constant::Dimension(value.clone()))
+                            }
+                            Atom::Constant(ArrayIrValue::Array(value)) => {
+                                // Materialize array literals at region entry using their original atom identifiers.
+                                // This keeps runtime buffers, captures and references out of the XLA literal family.
+                                instructions.push(Instruction::new(
+                                    ConstantOperation::new(value.clone()).into(),
+                                    vec![],
+                                    vec![AtomId::new(index)],
+                                    vec![],
+                                ));
+                                Atom::Variable(Type::Array(value.r#type().into_owned()))
+                            }
+                            Atom::Constant(ArrayIrValue::Reference(_)) => {
+                                return Err(ProgramError::MalformedProgram(
+                                    "kernel body cannot capture a literal reference".to_owned(),
+                                ));
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ProgramError>>()?;
+                instructions.extend(region.instructions().iter().map(|instruction| {
+                    Instruction::new(
+                        Operation::Kernel(KernelOperation::from(instruction.operation().clone())),
+                        instruction.inputs().to_vec(),
+                        instruction.outputs().to_vec(),
+                        instruction.regions().to_vec(),
+                    )
+                    .with_provenance(instruction.provenance().clone())
+                }));
+
+                Ok(Region::new(atoms, region.input_ids().to_vec(), region.output_ids().to_vec(), instructions))
+            })
+            .collect::<Result<Vec<_>, ProgramError>>()?;
+
+        let body = Program::new(
+            vec![Placeholder; body.input_count()],
+            vec![Placeholder; body.output_count()],
+            regions,
+            body.entry(),
+        )?;
+
+        Ok((Self::Kernel(KernelOperation::call(definition.operation().clone())), body))
     }
 }
 
@@ -1105,7 +1165,42 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
             &restaged
         };
 
-        let jvp = fallback_jvp(fallback)?;
+        // `Program::jvp` omits tangent slots whose differential space contains only zero. The composite rule requires
+        // one tangent per primal on both boundaries, so expand the compact JVP only when slots are missing.
+        let mut jvp = fallback.jvp()?;
+        let input_count = 2 * fallback.input_count();
+        let output_count = 2 * fallback.output_count();
+        if jvp.input_count() != input_count || jvp.output_count() != output_count {
+            // Declare the complete input boundary, passing only live tangent slots to the compact program.
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input_types = fallback.input_types();
+            let mut jvp_inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
+            for r#type in input_types.iter() {
+                let tangent = r#type.tangent()?;
+                let live = !tangent.is_zero_space();
+                let input = builder.add_input(tangent);
+                if live {
+                    jvp_inputs.push(input);
+                }
+            }
+
+            // Restore each omitted output tangent in primal order, preserving the placement and manual variation
+            // of the corresponding static array when constructing its zero.
+            let mut outputs = builder.splice_program(&jvp, &jvp_inputs)?;
+            let mut tangents = outputs.split_off(fallback.output_count()).into_iter();
+            for r#type in fallback.output_types().iter() {
+                let tangent = r#type.tangent()?;
+                let output = if tangent.is_zero_space() {
+                    let zero = Operation::<Constant>::provide(ZeroOperation::new(tangent), &[])?;
+                    builder.add_instruction(zero, vec![], vec![], None)?[0]
+                } else {
+                    tangents.next().unwrap()
+                };
+                outputs.push(output);
+            }
+
+            jvp = builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])?;
+        }
 
         // A retained derivative callback can introduce new operations when the fallback is differentiated.
         validate_purity(&jvp)?;
@@ -2129,112 +2224,14 @@ where
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts its body into the XLA value
-/// universe without hiding its region graph. Every staging path of a kernel call converts its body here, so a
-/// definition that fails static qualification is rejected before its call is staged.
-///
-/// This is a structural conversion of the whole arena, like
-/// [`Program::map_operations`], so atom and region identifiers stay stable,
-/// including shared descendants. Array literal atoms become variables defined by existing constant instructions at the
-/// region entrance. No runtime buffers, captures, or references become literal XLA values.
-fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
-    definition: &KernelDefinition<Extension>,
-) -> Result<FlatProgram<Session>, ProgramError> {
-    definition.validate_for_staging().map_err(ProgramError::custom)?;
-    let body = definition.body();
-    let regions = body
-        .regions()
-        .iter()
-        .map(|region| {
-            let mut instructions = Vec::new();
-            let atoms = region
-                .atoms()
-                .iter()
-                .enumerate()
-                .map(|(index, atom)| {
-                    Ok(match atom {
-                        Atom::Variable(r#type) => Atom::Variable(r#type.clone()),
-                        Atom::Constant(ArrayIrValue::Dimension(value)) => {
-                            Atom::Constant(Constant::Dimension(value.clone()))
-                        }
-                        Atom::Constant(ArrayIrValue::Array(value)) => {
-                            instructions.push(Instruction::new(
-                                ConstantOperation::new(value.clone()).into(),
-                                vec![],
-                                vec![AtomId::new(index)],
-                                vec![],
-                            ));
-                            Atom::Variable(Type::Array(value.r#type().into_owned()))
-                        }
-                        Atom::Constant(ArrayIrValue::Reference(_)) => {
-                            return Err(ProgramError::MalformedProgram(
-                                "kernel body cannot capture a literal reference".to_owned(),
-                            ));
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>, ProgramError>>()?;
-            instructions.extend(region.instructions().iter().map(|instruction| {
-                Instruction::new(
-                    Operation::Kernel(KernelOperation::from(instruction.operation().clone())),
-                    instruction.inputs().to_vec(),
-                    instruction.outputs().to_vec(),
-                    instruction.regions().to_vec(),
-                )
-                .with_provenance(instruction.provenance().clone())
-            }));
-            Ok(Region::new(atoms, region.input_ids().to_vec(), region.output_ids().to_vec(), instructions))
-        })
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-    Program::new(vec![Placeholder; body.input_count()], vec![Placeholder; body.output_count()], regions, body.entry())
-}
-
 /// Returns the types of `inputs`, which are the types that a kernel call on them is staged for.
 pub(super) fn input_types<V: Value<Type = Type>>(inputs: &[V]) -> Vec<Type> {
     inputs.iter().map(|input| input.r#type().into_owned()).collect()
 }
 
-/// Derives the [`CompositeOperation`] JVP rule for a pure kernel fallback. [`Program::jvp`] omits slots whose
-/// differential space contains only zero, while an attached rule has one tangent slot per primal on each boundary.
-fn fallback_jvp(fallback: &FlatProgram<Session>) -> Result<FlatProgram<Session>, ProgramError> {
-    let jvp = fallback.jvp()?;
-    let input_count = 2 * fallback.input_count();
-    let output_count = 2 * fallback.output_count();
-    if jvp.input_count() == input_count && jvp.output_count() == output_count {
-        return Ok(jvp);
-    }
-
-    // Declare the complete input boundary, passing only live tangent slots to the compact program.
-    let mut builder = ProgramBuilder::<Constant, Operation>::new();
-    let input_types = fallback.input_types();
-    let mut inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
-    for r#type in input_types.iter() {
-        let tangent = r#type.tangent()?;
-        let live = !tangent.is_zero_space();
-        let input = builder.add_input(tangent);
-        if live {
-            inputs.push(input);
-        }
-    }
-    let mut outputs = builder.splice_program(&jvp, &inputs)?;
-    let mut tangents = outputs.split_off(fallback.output_count()).into_iter();
-    for r#type in fallback.output_types().iter() {
-        let tangent = r#type.tangent()?;
-        let output = if tangent.is_zero_space() {
-            // Kernel outputs are static arrays. The tangent type retains their placement and manual variation.
-            let zero = Operation::<Constant>::provide(ZeroOperation::new(tangent), &[])?;
-            builder.add_instruction(zero, vec![], vec![], None)?[0]
-        } else {
-            tangents.next().unwrap()
-        };
-        outputs.push(output);
-    }
-    builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])
-}
-
-/// Restores the current attached body for the core verifier, folding array constant instructions emitted by
-/// [`stage_body`] back into literal atoms while keeping explicit kernel constant instructions intact. Retained
-/// operation metadata is never a body proof.
+/// Restores the attached body for the core verifier. Fold the array constants that
+/// [`KernelCallOperationFamily::stage_kernel_call`] materialized back into literal atoms and keep explicit kernel
+/// constant instructions intact. Retained operation metadata is never a body proof.
 fn definition_from_body(
     operation: &KernelCallOperation,
     body: RegionRef<'_, Constant, Operation>,
@@ -2324,6 +2321,8 @@ mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+    use sha2::{Digest, Sha256};
+
     use ryft_core::{
         ADD_OPERATION_NAME, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayReference,
         ArrayReferenceDischarge, ArrayType, AssertOperation, AttachedRegions, BatchedProgram, BatchingLevelExtent,
@@ -2345,7 +2344,6 @@ mod tests {
         KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
     };
     use ryft_macros::kernel;
-    use sha2::{Digest, Sha256};
 
     use crate::kernels::tests::{
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding, cpu_binding, definition,
@@ -2685,7 +2683,8 @@ mod tests {
         accumulator: ArrayType,
         axis_sharding: ShardingDimension,
     ) -> (FlatProgram<Session>, Vec<Option<usize>>) {
-        let callees = [Arc::new(stage_body(definition).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(definition).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let mut axes = Vec::new();
@@ -2740,7 +2739,8 @@ mod tests {
         packed: ArrayType,
         bound_axes: Vec<(String, NamedAxis)>,
     ) -> Result<(FlatProgram<Session>, Vec<Option<usize>>), BatchingError> {
-        let callees = [Arc::new(stage_body(definition).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(definition).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let mut result = None;
@@ -2957,7 +2957,7 @@ mod tests {
     /// Reconstructs the portable identity from its staged body, as selection does before compilation.
     fn restored_definition() -> KernelDefinition<KernelExtension> {
         let portable = definition();
-        let staged = stage_body(&portable).unwrap();
+        let (_, staged) = Operation::stage_kernel_call(&portable).unwrap();
         definition_from_body(portable.operation(), staged.entry_region_ref()).unwrap()
     }
 
@@ -3496,8 +3496,9 @@ mod tests {
                 "operation `{KERNEL_CALL_OPERATION_NAME}` declares 1 region slots but 0 regions were attached",
             ))),
         );
-        let body = [Arc::new(stage_body(&definition).unwrap())];
-        let attached = AttachedRegions::Callees(&body);
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
+        let callees = [Arc::new(body)];
+        let attached = AttachedRegions::Callees(&callees);
         let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
         let reference = discharge_context
             .bind_discharged(ReferenceType::new(scalar.clone()), outer.input(scalar.clone().into()))
@@ -3791,7 +3792,7 @@ mod tests {
             references[1].write(&value)
         })
         .unwrap();
-        let body = stage_body(&definition).unwrap();
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
         let driver = CallBodyDriver { body: &body };
         let operation = KernelOperation::call(definition.operation().clone());
         let outer = TestContext::new();
@@ -3917,7 +3918,8 @@ mod tests {
     #[test]
     fn test_kernel_operation_batch() {
         let definition = differentiable_definition();
-        let callees = [Arc::new(stage_body(&definition).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let vector = Type::Array(ArrayType::new_static(DataType::F32, [3]));
@@ -4002,7 +4004,8 @@ mod tests {
         .unwrap();
         let copy: KernelDefinition =
             KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
-        let callees = [Arc::new(stage_body(&copy).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(&copy).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let items = DimensionType::new("n", DimensionBounds::new(1, Some(9)).unwrap());
@@ -4054,7 +4057,8 @@ mod tests {
     #[test]
     fn test_kernel_operation_batch_replicated_empty_extent() {
         let definition = differentiable_definition();
-        let callees = [Arc::new(stage_body(&definition).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let operation = KernelOperation::call(definition.operation().clone());
@@ -4084,7 +4088,8 @@ mod tests {
     #[test]
     fn test_kernel_operation_batch_invalid_region_count() {
         let definition = differentiable_definition();
-        let body = Arc::new(stage_body(&definition).unwrap());
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
+        let body = Arc::new(body);
         let callees = [body.clone(), body];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
@@ -4956,7 +4961,8 @@ mod tests {
             references[2].write(&sum[0])
         })
         .unwrap();
-        let callees = [Arc::new(stage_body(&definition).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let mapped_type = ArrayType::new_static(DataType::I32, [4, 2])
@@ -5188,7 +5194,8 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap();
-        let callees = [Arc::new(stage_body(&definition).unwrap())];
+        let (_, body) = Operation::stage_kernel_call(&definition).unwrap();
+        let callees = [Arc::new(body)];
         let regions = AttachedRegions::Callees(&callees);
         let driver = RecursiveBatchingDriver::new(&regions);
         let packed = ArrayType::new_static(DataType::I32, [4])
@@ -5310,6 +5317,98 @@ mod tests {
                 in (%2)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_operation_stage_kernel_call_body() {
+        let definition = definition();
+        let (Operation::Kernel(operation), body) = Operation::stage_kernel_call(&definition).unwrap() else {
+            panic!("expected a kernel call")
+        };
+        assert_eq!(operation, KernelOperation::call(definition.operation().clone()));
+        assert_eq!(
+            body.to_string(),
+            indoc! {"
+                lambda %0:ref<i32[]> .
+                let %1:i32[] = reference_read %0
+                    () = reference_write %0 %1
+                in ()
+            "}
+            .trim_end(),
+        );
+        assert_eq!(body.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+    }
+
+    #[test]
+    fn test_operation_stage_kernel_call_materializes_array_literals() {
+        let operation = definition().operation().clone();
+        let mut builder = KernelBuilder::new();
+        let reference = builder.add_input(operation.body_input_types()[0].clone());
+        let explicit = builder
+            .add_instruction(
+                PortableKernelOperation::from(ArrayOperation::Constant(ConstantOperation::new(
+                    CoreArray::scalar(2i32).unwrap(),
+                ))),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()[0];
+        let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(40i32).unwrap()));
+        let sum = builder
+            .add_instruction(AddOperation::<ArrayType>::new(), vec![], vec![literal, explicit], None)
+            .unwrap()[0];
+        builder
+            .add_instruction(
+                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![reference, sum],
+                None,
+            )
+            .unwrap();
+        let definition =
+            KernelDefinition::new(operation, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
+        assert_eq!(
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<i32[]> .
+                let %1:i32[] = constant [value=2]
+                    %2:i32[] = const 40
+                    %3:i32[] = add %2 %1
+                    () = reference_write %0 %3
+                in ()
+            "}
+            .trim_end(),
+        );
+        let (_, staged) = Operation::stage_kernel_call(&definition).unwrap();
+        assert_eq!(
+            staged.to_string(),
+            indoc! {"
+                lambda %0:ref<i32[]> .
+                let %1:i32[] = constant [value=2]
+                    %2:i32[] = constant [value=40]
+                    %3:i32[] = add %2 %1
+                    () = reference_write %0 %3
+                in ()
+            "}
+            .trim_end(),
+        );
+        assert_eq!(staged.instructions()[0].outputs(), &[literal]);
+        let restored = definition_from_body(definition.operation(), staged.entry_region_ref()).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        assert_eq!(restored.body().to_string(), definition.body().to_string());
+        let portable = KernelDefinition::new(
+            restored.operation().clone(),
+            restored
+                .body()
+                .map_operations(|operation| operation.clone().map_extension(NoKernelExtension::try_from))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            portable.interpret(vec![CoreArray::scalar(0i32).unwrap()], 1).unwrap(),
+            vec![CoreArray::scalar(42i32).unwrap()],
         );
     }
 
@@ -8167,95 +8266,6 @@ mod tests {
             select_kernels(&changed, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), facts)
                 .unwrap_err(),
             KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo },
-        );
-    }
-
-    #[test]
-    fn test_stage_body() {
-        let definition = definition();
-        let body = stage_body(&definition).unwrap();
-        assert_eq!(
-            body.to_string(),
-            indoc! {"
-                lambda %0:ref<i32[]> .
-                let %1:i32[] = reference_read %0
-                    () = reference_write %0 %1
-                in ()
-            "}
-            .trim_end(),
-        );
-        assert_eq!(body.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
-    }
-
-    #[test]
-    fn test_stage_body_materializes_array_literals() {
-        let operation = definition().operation().clone();
-        let mut builder = KernelBuilder::new();
-        let reference = builder.add_input(operation.body_input_types()[0].clone());
-        let explicit = builder
-            .add_instruction(
-                PortableKernelOperation::from(ArrayOperation::Constant(ConstantOperation::new(
-                    CoreArray::scalar(2i32).unwrap(),
-                ))),
-                vec![],
-                vec![],
-                None,
-            )
-            .unwrap()[0];
-        let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(40i32).unwrap()));
-        let sum = builder
-            .add_instruction(AddOperation::<ArrayType>::new(), vec![], vec![literal, explicit], None)
-            .unwrap()[0];
-        builder
-            .add_instruction(
-                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
-                vec![],
-                vec![reference, sum],
-                None,
-            )
-            .unwrap();
-        let definition =
-            KernelDefinition::new(operation, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
-        assert_eq!(
-            definition.body().to_string(),
-            indoc! {"
-                lambda %0:ref<i32[]> .
-                let %1:i32[] = constant [value=2]
-                    %2:i32[] = const 40
-                    %3:i32[] = add %2 %1
-                    () = reference_write %0 %3
-                in ()
-            "}
-            .trim_end(),
-        );
-        let staged = stage_body(&definition).unwrap();
-        assert_eq!(
-            staged.to_string(),
-            indoc! {"
-                lambda %0:ref<i32[]> .
-                let %1:i32[] = constant [value=2]
-                    %2:i32[] = constant [value=40]
-                    %3:i32[] = add %2 %1
-                    () = reference_write %0 %3
-                in ()
-            "}
-            .trim_end(),
-        );
-        assert_eq!(staged.instructions()[0].outputs(), &[literal]);
-        let restored = definition_from_body(definition.operation(), staged.entry_region_ref()).unwrap();
-        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
-        assert_eq!(restored.body().to_string(), definition.body().to_string());
-        let portable = KernelDefinition::new(
-            restored.operation().clone(),
-            restored
-                .body()
-                .map_operations(|operation| operation.clone().map_extension(NoKernelExtension::try_from))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            portable.interpret(vec![CoreArray::scalar(0i32).unwrap()], 1).unwrap(),
-            vec![CoreArray::scalar(42i32).unwrap()],
         );
     }
 
