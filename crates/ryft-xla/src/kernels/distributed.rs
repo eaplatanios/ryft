@@ -32,8 +32,6 @@ use crate::kernels::staging::KernelExecutionFacts;
 use crate::kernels::{ClientKernelExtension, KernelCallError};
 use crate::{Array, DistributedRuntime, Error};
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Represents errors produced while configuring or executing a [`DistributedKernel`]. The host drains submitted device
 /// work before returning an execution error. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants
 /// in [`Error::DistributedKernel`]. JSON errors compare by identity and are shared by clones of the error.
@@ -75,18 +73,21 @@ pub enum DistributedKernelError {
 
 impl DistributedKernelError {
     /// Constructs an exact diagnostic for a contract owned by coordination.
+    #[inline]
     fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid { message: message.into() }
     }
 }
 
 impl From<JsonError> for DistributedKernelError {
+    #[inline]
     fn from(error: JsonError) -> Self {
         Self::Serialization(Arc::new(error))
     }
 }
 
 impl From<DistributedKernelError> for Error {
+    #[inline]
     fn from(error: DistributedKernelError) -> Self {
         match error {
             DistributedKernelError::Xla(error) => error,
@@ -155,14 +156,12 @@ const MAXIMUM_METADATA_BYTES: usize = 512 * 1024;
 const MAXIMUM_TERMINAL_BYTES: usize = 16 * 1024;
 
 /// Transport limits for explicit host transfers. Device copies use PJRT, and inter-process bytes use the runtime's
-/// key-value store.
-///
-/// Deadlines and cancellation are cooperative between native operations. A native fence is always drained even when
-/// that exceeds the coordination deadline. The coordinator retains published chunks until the distributed runtime shuts
-/// down. The round limit bounds retention for this coordinator, and callers control the number of coordinators they
-/// create.
+/// key-value store. Deadlines and cancellation are cooperative between native operations. A native fence is always
+/// drained even when that exceeds the coordination deadline. The coordinator retains published chunks until the
+/// distributed runtime shuts down. The round limit bounds retention for this coordinator, and callers control the
+/// number of coordinators they create.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawDistributedKernelOptions")]
+#[serde(try_from = "UncheckedDistributedKernelOptions")]
 pub struct DistributedKernelOptions {
     /// Maximum total byte length of the input arrays of one participant, including locally routed inputs.
     maximum_transfer_bytes: usize,
@@ -250,7 +249,38 @@ impl DistributedKernelOptions {
     }
 }
 
-/// Functional distributed execution through explicit host transfers, with one ordered call at a time.
+/// Unvalidated deserialization helper for [`DistributedKernelOptions`]. A separate shadow struct is needed because
+/// [`DistributedKernelOptions::with_chunk_bytes`] requires that `chunk_bytes` never exceed `maximum_transfer_bytes`,
+/// which per-field `deserialize_with` hooks cannot check. The [`TryFrom`] implementation validates all fields through
+/// the constructor and builder functions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedDistributedKernelOptions {
+    /// Maximum total byte length of the input arrays of one participant, including locally routed inputs.
+    maximum_transfer_bytes: usize,
+
+    /// Maximum bytes in one key-value chunk before the store's hexadecimal transport encoding.
+    chunk_bytes: usize,
+
+    /// Coordination deadline checked between native operations.
+    timeout: Duration,
+
+    /// Maximum rounds whose retained input chunks this coordinator can publish.
+    maximum_rounds: u64,
+}
+
+impl TryFrom<UncheckedDistributedKernelOptions> for DistributedKernelOptions {
+    type Error = DistributedKernelError;
+
+    #[inline]
+    fn try_from(options: UncheckedDistributedKernelOptions) -> Result<Self, Self::Error> {
+        Self::new(options.maximum_transfer_bytes, options.timeout)?
+            .with_chunk_bytes(options.chunk_bytes)?
+            .with_maximum_rounds(options.maximum_rounds)
+    }
+}
+
+/// Kernel that supports distributed execution through explicit host transfers, with one ordered call at a time.
 ///
 /// Every participant constructs coordinators and calls them in the same order. For input `i`, `sources[i]` selects the
 /// process supplying that input's value, and all processes supply their complete local input vector. Source rows may
@@ -266,7 +296,7 @@ impl DistributedKernelOptions {
 ///
 /// Awaiting a round returns its outputs only after every participant advertises a successful native fence. A network
 /// failure after readiness may still prevent one process from receiving an output already visible elsewhere. After a
-/// participant publishes readiness, it waits for the other participants until the deadline, even if cancelled. The
+/// participant publishes readiness, it waits for the other participants until the deadline, even if canceled. The
 /// coordinator borrows the loaded kernel and shares ownership of the runtime with pending completions.
 pub struct DistributedKernel<'o> {
     /// Loaded kernel whose client and session lifetime is retained by the caller.
@@ -306,21 +336,28 @@ impl<'o> DistributedKernel<'o> {
         options: DistributedKernelOptions,
     ) -> Result<Self, DistributedKernelError> {
         let prefix = runtime.reserve_key_prefix(COORDINATION_PROTOCOL);
+
         kernel.validate_distributed_effects()?;
+
         let (session, inputs, mesh, identity, execution) = kernel.distributed_parts();
+
         session.client().validate_kernel_participants(mesh)?;
+
         if mesh.devices().len() != 1 || inputs.is_empty() || inputs.len() > 64 {
             return Err(DistributedKernelError::invalid(
                 "host transport requires one local device and one to 64 array inputs",
             ));
         }
+
         if identity.len() > 64 * 1024 || execution.len() > 64 * 1024 {
             return Err(DistributedKernelError::invalid("kernel identity exceeds the coordination metadata budget"));
         }
+
         let actual = KernelExecutionFacts::from_target(session.target()?, mesh)?.configuration_key()?;
         if actual != execution {
             return Err(DistributedKernelError::invalid("loaded kernel live execution identity changed"));
         }
+
         let sizes = inputs
             .iter()
             .map(|r#type| {
@@ -338,6 +375,7 @@ impl<'o> DistributedKernel<'o> {
                 Ok(bytes)
             })
             .collect::<Result<Vec<_>, _>>()?;
+
         let total = sizes
             .iter()
             .try_fold(0usize, |total, size| total.checked_add(*size))
@@ -345,15 +383,18 @@ impl<'o> DistributedKernel<'o> {
         if total > options.maximum_transfer_bytes {
             return Err(DistributedKernelError::invalid("inputs exceed the host transport byte budget"));
         }
+
         let chunks = sizes.iter().map(|size| size.div_ceil(options.chunk_bytes)).sum::<usize>();
         if chunks > 4096 {
             return Err(DistributedKernelError::invalid("input chunk count exceeds the host transport budget"));
         }
+
         let process = runtime.process_index();
         let processes = runtime.process_count();
         if processes == 0 || processes > 256 || process >= processes {
             return Err(DistributedKernelError::invalid("invalid distributed runtime participant coordinates"));
         }
+
         Ok(Self {
             kernel,
             coordination: Arc::new(KernelCoordination {
@@ -405,6 +446,7 @@ impl<'o> DistributedKernel<'o> {
     ///
     /// Returns any error produced by [`Self::execute_async`] or [`DistributedKernelError::Completion`] if awaiting
     /// the returned [`Execution`] fails.
+    #[inline]
     pub fn execute(
         &mut self,
         inputs: Vec<Array>,
@@ -414,8 +456,8 @@ impl<'o> DistributedKernel<'o> {
         self.execute_async(inputs, sources, cancelled)?.r#await()
     }
 
-    /// Starts a call after bounded host preflight and transfers, returning a pending [`Execution`]. Awaiting it returns
-    /// the outputs only after all participants complete successfully. [`Execution::into_output`] and
+    /// Starts a call after bounded host preflight and transfers, returning a pending [`Execution`]. Awaiting
+    /// it returns the outputs only after all participants complete successfully. [`Execution::into_output`] and
     /// [`Execution::and_then`] hand out the local arrays without waiting, as they do for every execution, and those
     /// arrays carry only the native fence of this process, so only awaiting reports the failure of another participant.
     /// A later call first drains the previous pending round's native fence and collective barrier so rounds cannot
@@ -425,8 +467,8 @@ impl<'o> DistributedKernel<'o> {
     /// handles drains native work and reports abandonment, while dropping only the returned [`Execution`] does not
     /// cancel work retained by the coordinator.
     ///
-    /// The timeout starts once the previous round has drained. Every attempt within the round limit consumes a
-    /// round, even if local validation fails. The host always drains submitted work before abandoning its completion.
+    /// The timeout starts once the previous round has drained. Every attempt within the round limit consumes a round,
+    /// even if local validation fails. The host always drains submitted work before abandoning its completion.
     ///
     /// # Parameters
     ///
@@ -437,8 +479,8 @@ impl<'o> DistributedKernel<'o> {
     /// # Errors
     ///
     /// Returns [`DistributedKernelError::Invalid`] if the round limit is reached, the deadline overflows, or the
-    /// inputs, routing, or peer preflight records violate the kernel contract, [`DistributedKernelError::Cancelled`] or
-    /// [`DistributedKernelError::Deadline`] if cooperative cancellation or the deadline triggers before dispatch,
+    /// inputs, routing, or peer preflight records violate the kernel contract, [`DistributedKernelError::Cancelled`]
+    /// or [`DistributedKernelError::Deadline`] if cooperative cancellation or the deadline triggers before dispatch,
     /// [`DistributedKernelError::Participant`] if another participant reported a failure,
     /// [`DistributedKernelError::Reporting`] if reporting a local failure to the key-value store also failed,
     /// [`DistributedKernelError::Pjrt`] if a PJRT device transfer or key-value store operation fails,
@@ -458,23 +500,30 @@ impl<'o> DistributedKernel<'o> {
             // rank failed before dispatch and another failed after dispatch.
             drop(previous.r#await());
         }
+
         if self.round >= self.coordination.options.maximum_rounds {
             return Err(DistributedKernelError::invalid("distributed kernel round limit exceeded"));
         }
+
         let round = self.round;
-        // The round limit is at most 1024. Reserve the round before any fallible setup so peers can observe a
-        // failure on this round and retry together.
+
+        // The round limit is at most 1024. Reserve the round before any fallible setup so peers can observe a failure
+        // on this round and retry together.
         self.round += 1;
+
         let Some(deadline) = Instant::now().checked_add(self.coordination.options.timeout) else {
             let error = DistributedKernelError::invalid("coordination deadline overflow");
             return Err(self.coordination.report_failure(round, error));
         };
+
         let execution = match self.run(round, inputs, sources, &cancelled, deadline) {
             Ok(execution) => execution,
             Err(error @ DistributedKernelError::Participant { .. }) => return Err(error),
             Err(error) => return Err(self.coordination.report_failure(round, error)),
         };
+
         let outputs = execution.output().clone();
+
         let completion = ReferenceCompletion::new(KernelCompletion {
             coordination: Arc::clone(&self.coordination),
             round,
@@ -483,7 +532,9 @@ impl<'o> DistributedKernel<'o> {
             cancelled,
             terminal: Mutex::new(None),
         });
+
         self.previous = Some(completion.clone());
+
         Ok(Execution::pending(Ok(outputs), completion, |message| DistributedKernelError::Completion { message }))
     }
 
@@ -506,10 +557,12 @@ impl<'o> DistributedKernel<'o> {
                 "input count or source process routing differs from the kernel boundary",
             ));
         }
+
         for (input, r#type) in inputs.iter().zip(types) {
             if !std::ptr::eq(input.client(), session.client()) {
                 return Err(DistributedKernelError::invalid("local input belongs to a different PJRT client"));
             }
+
             let actual_type = input.r#type();
             if validate_input_type(r#type, &actual_type).is_err()
                 || actual_type.data_type() != r#type.data_type()
@@ -525,6 +578,7 @@ impl<'o> DistributedKernel<'o> {
                 ));
             }
         }
+
         let encoded_identity = hex::encode(identity);
         let manifest = KernelPreflight {
             process: self.coordination.process,
@@ -535,11 +589,14 @@ impl<'o> DistributedKernel<'o> {
             sources: sources.to_vec(),
             options: self.coordination.options,
         };
+
         self.coordination.validate_progress(cancelled, deadline)?;
         self.coordination.put_json(round, self.coordination.process, "preflight", &manifest)?;
+
         let mut agreement = Sha256::new();
-        // Each process validates its own execution facts. Local topologies and routing rows may differ, but
-        // participants must agree on the complete ordered set of records before any input is transferred.
+
+        // Each process validates its own execution facts. Local topologies and routing rows may differ,
+        // but participants must agree on the complete ordered set of records before any input is transferred.
         let mut needed_by_remote = vec![false; types.len()];
         for process in 0..self.coordination.processes {
             let bytes =
@@ -560,6 +617,7 @@ impl<'o> DistributedKernel<'o> {
                     "participant kernel, options, or routing preflight mismatch",
                 ));
             }
+
             if process != self.coordination.process {
                 for (index, &source) in peer.sources.iter().enumerate() {
                     if source == self.coordination.process {
@@ -567,15 +625,19 @@ impl<'o> DistributedKernel<'o> {
                     }
                 }
             }
+
             agreement.update((bytes.len() as u64).to_le_bytes());
             agreement.update(bytes);
         }
+
         let agreement = agreement.finalize();
+
         self.coordination.validate_progress(cancelled, deadline)?;
         self.coordination
             .runtime
             .key_value_store()
             .put(&self.coordination.key(round, self.coordination.process, "agreement"), agreement.as_slice())?;
+
         for process in 0..self.coordination.processes {
             if self.coordination.wait(round, process, "agreement", MAXIMUM_METADATA_BYTES, cancelled, deadline)?
                 != agreement.as_slice()
@@ -583,29 +645,38 @@ impl<'o> DistributedKernel<'o> {
                 return Err(DistributedKernelError::invalid("participant topology agreement mismatch"));
             }
         }
+
         let mut local_bytes = vec![None; types.len()];
         for (index, input) in inputs.iter().enumerate() {
             let needed_locally = sources[index] == self.coordination.process;
             if !needed_by_remote[index] && !needed_locally {
                 continue;
             }
+
             self.coordination.validate_progress(cancelled, deadline)?;
+
             input.block_until_ready()?;
+
             self.coordination.validate_progress(cancelled, deadline)?;
+
             let shard = input.addressable_shards().next().unwrap();
             let buffer =
                 shard.buffer().ok_or_else(|| DistributedKernelError::invalid("input has no addressable buffer"))?;
             let mut work = session.reserve_work();
             let copy = buffer.copy_to_host(Some(Layout::dense_major_to_minor(types[index].rank())))?;
             let bytes = work.track_host_copy(copy).wait()?;
+
             // Release the session reservation before waiting for any other participant.
             drop(work);
+
             self.coordination.validate_progress(cancelled, deadline)?;
+
             if bytes.len() != self.sizes[index] {
                 return Err(DistributedKernelError::invalid(
                     "downloaded input byte count differs from its canonical type",
                 ));
             }
+
             if needed_by_remote[index] {
                 for (chunk, chunk_bytes) in bytes.chunks(self.coordination.options.chunk_bytes).enumerate() {
                     self.coordination.validate_progress(cancelled, deadline)?;
@@ -614,6 +685,7 @@ impl<'o> DistributedKernel<'o> {
                         chunk_bytes,
                     )?;
                 }
+
                 self.coordination.validate_progress(cancelled, deadline)?;
                 self.coordination.put_json(
                     round,
@@ -622,10 +694,12 @@ impl<'o> DistributedKernel<'o> {
                     &KernelTransfer { size: bytes.len(), checksum: Sha256::digest(&bytes).into() },
                 )?;
             }
+
             if needed_locally {
                 local_bytes[index] = Some(bytes);
             }
         }
+
         let mut kernel_inputs = Vec::with_capacity(types.len());
         for (index, (&process, r#type)) in sources.iter().zip(types).enumerate() {
             let bytes = if process == self.coordination.process {
@@ -633,12 +707,17 @@ impl<'o> DistributedKernel<'o> {
             } else {
                 self.coordination.receive_input(round, process, index, self.sizes[index], cancelled, deadline)?
             };
+
             self.coordination.validate_progress(cancelled, deadline)?;
+
             let value = Array::from_host_buffer(session, r#type.clone(), mesh.clone(), None, bytes)?;
             value.block_until_ready()?;
+
             kernel_inputs.push(value);
         }
+
         self.coordination.validate_progress(cancelled, deadline)?;
+
         Ok(self.kernel.execute_async(kernel_inputs)?)
     }
 }
@@ -653,33 +732,6 @@ impl Debug for DistributedKernel<'_> {
             .field("options", &self.coordination.options)
             .field("sizes", &self.sizes)
             .finish_non_exhaustive()
-    }
-}
-
-/// Unchecked serialized representation of [`DistributedKernelOptions`], validated via [`TryFrom`] on deserialization.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDistributedKernelOptions {
-    /// Maximum total byte length of the input arrays of one participant, including locally routed inputs.
-    maximum_transfer_bytes: usize,
-
-    /// Maximum bytes in one key-value chunk before the store's hexadecimal transport encoding.
-    chunk_bytes: usize,
-
-    /// Coordination deadline checked between native operations.
-    timeout: Duration,
-
-    /// Maximum rounds whose retained input chunks this coordinator can publish.
-    maximum_rounds: u64,
-}
-
-impl TryFrom<RawDistributedKernelOptions> for DistributedKernelOptions {
-    type Error = DistributedKernelError;
-
-    fn try_from(raw: RawDistributedKernelOptions) -> Result<Self, Self::Error> {
-        Self::new(raw.maximum_transfer_bytes, raw.timeout)?
-            .with_chunk_bytes(raw.chunk_bytes)?
-            .with_maximum_rounds(raw.maximum_rounds)
     }
 }
 
@@ -794,9 +846,11 @@ impl KernelCoordination {
             cancelled,
             deadline,
         )?)?;
+
         if manifest.size != size {
             return Err(DistributedKernelError::invalid("received input size differs from its canonical type"));
         }
+
         let mut bytes = Vec::with_capacity(manifest.size);
         for chunk in 0..manifest.size.div_ceil(self.options.chunk_bytes) {
             let value = self.wait(
@@ -807,15 +861,19 @@ impl KernelCoordination {
                 cancelled,
                 deadline,
             )?;
+
             let expected = (manifest.size - bytes.len()).min(self.options.chunk_bytes);
             if value.len() != expected {
                 return Err(DistributedKernelError::invalid("received input chunk has the wrong length"));
             }
+
             bytes.extend_from_slice(&value);
         }
+
         if Sha256::digest(&bytes).as_slice() != manifest.checksum {
             return Err(DistributedKernelError::invalid("received input checksum mismatch"));
         }
+
         Ok(bytes)
     }
 
@@ -827,17 +885,21 @@ impl KernelCoordination {
             Err(PjrtError::NotFound { .. }) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
+
         if bytes.len() > MAXIMUM_TERMINAL_BYTES {
             return Err(DistributedKernelError::invalid("terminal metadata exceeds its size budget"));
         }
+
         // Serde also accepts positional arrays for structs. Readiness requires a named `failure` field.
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(DistributedKernelError::invalid("terminal metadata must be a JSON object"));
         }
+
         let terminal: KernelTerminal = serde_json::from_slice(&bytes)?;
         if let Some(message) = terminal.failure {
             return Err(DistributedKernelError::Participant { process, message });
         }
+
         Ok(true)
     }
 
@@ -846,9 +908,11 @@ impl KernelCoordination {
         if cancelled.load(Ordering::Acquire) {
             return Err(DistributedKernelError::Cancelled);
         }
+
         if Instant::now() >= deadline {
             return Err(DistributedKernelError::Deadline);
         }
+
         Ok(())
     }
 }
@@ -894,8 +958,8 @@ struct KernelTransfer {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KernelTerminal {
-    /// A successful fence publishes an explicit JSON `null`. Require the field on the wire so that an empty
-    /// object cannot stand in for a participant's readiness.
+    /// A successful fence publishes an explicit JSON `null`. Require the field on the wire so that an empty object
+    /// cannot stand in for a participant's readiness.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     failure: Option<String>,
 }
@@ -927,9 +991,11 @@ impl KernelCompletion {
         if let Err(error) = self.fence.block_until_ready() {
             return Err(self.coordination.report_failure(self.round, error.into()));
         }
+
         if let Err(error) = self.coordination.validate_progress(&self.cancelled, self.deadline) {
             return Err(self.coordination.report_failure(self.round, error));
         }
+
         // A lost put acknowledgement is ambiguous, so after this attempt, never overwrite readiness with failure.
         self.coordination.put_json(
             self.round,
@@ -937,22 +1003,27 @@ impl KernelCompletion {
             "terminal",
             &KernelTerminal { failure: None },
         )?;
+
         let mut ready = vec![false; self.coordination.processes];
         ready[self.coordination.process] = true;
+
         let mut pending = self.coordination.processes - 1;
         while pending > 0 {
             for (process, is_ready) in ready.iter_mut().enumerate() {
                 if *is_ready {
                     continue;
                 }
+
                 if Instant::now() >= self.deadline {
                     return Err(DistributedKernelError::Deadline);
                 }
+
                 if self.coordination.terminal_ready(self.round, process)? {
                     *is_ready = true;
                     pending -= 1;
                 }
             }
+
             if pending > 0 {
                 let remaining = self.deadline.saturating_duration_since(Instant::now());
                 if !remaining.is_zero() {
@@ -960,6 +1031,7 @@ impl KernelCompletion {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -975,10 +1047,12 @@ impl KernelCompletion {
 }
 
 impl ReferenceCompletionBackend for KernelCompletion {
+    #[inline]
     fn r#await(&self) -> Result<(), Arc<str>> {
         self.ensure_terminal().as_ref().unwrap().clone()
     }
 
+    #[inline]
     fn is_ready(&self) -> Result<bool, Arc<str>> {
         // Never make synchronous network requests from the nonblocking completion query.
         match self.terminal.try_lock() {
