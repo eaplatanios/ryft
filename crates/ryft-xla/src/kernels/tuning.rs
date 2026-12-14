@@ -26,6 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+use serde_json::Error as JsonError;
+use sha2::{Digest, Sha256};
+
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
     ArrayType, DiskCache, Error as CoreError, Execution, FlatProgram, ProgramError, ReferenceCompletion,
@@ -36,9 +40,6 @@ use ryft_kernels::{
     KernelExtension as PortableKernelExtension, KernelSchedule, VerifiedKernel,
 };
 use ryft_pjrt::ExecutionFence;
-use serde::{Deserialize, Serialize};
-use serde_json::Error as JsonError;
-use sha2::{Digest, Sha256};
 
 use crate::compilation::options::PjrtCompilationOptionsExtension;
 use crate::execution::validate_input_type;
@@ -53,13 +54,9 @@ use crate::{
     RaggedDotLoweringStrategy, Session, Type, Value, with_input_shardings,
 };
 
-// TODO(eaplatanios): Review this module.
-
 /// Reports failures while preparing a [`KernelTuningRequest`], measuring schedules with a [`KernelTuner`],
-/// or persisting and loading measurements.
-///
-/// Converting to [`Error`] preserves the concrete error in [`Error::KernelTuning`]. Storage and JSON sources compare
-/// by identity and are shared by clones of the error.
+/// or persisting and loading measurements. Converting to [`Error`] preserves the concrete error in
+/// [`Error::KernelTuning`]. Storage and JSON sources compare by identity and are shared by clones of the error.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum KernelTuningError {
     #[error("invalid kernel tuning request: {message}")]
@@ -91,12 +88,14 @@ pub enum KernelTuningError {
 }
 
 impl From<io::Error> for KernelTuningError {
+    #[inline]
     fn from(error: io::Error) -> Self {
         Self::Storage(Arc::new(error))
     }
 }
 
 impl From<JsonError> for KernelTuningError {
+    #[inline]
     fn from(error: JsonError) -> Self {
         Self::Payload(Arc::new(error))
     }
@@ -137,16 +136,13 @@ impl Hash for KernelTuningError {
 const MAXIMUM_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum total measured samples (i.e., `maximum_candidates * repeats`) allowed in one [`KernelTuningBudget`].
-///
 /// Each serialized [`Duration`] sample requires fewer than 64 bytes of JSON, so capping total samples at 100,000
 /// ensures that every valid budget's measurement record fits within [`MAXIMUM_RECORD_BYTES`].
 const MAXIMUM_TOTAL_SAMPLES: usize = 100_000;
 
-/// Maximum encoded [`KernelTuningRequest`] identity size in bytes.
-///
-/// Persisted measurement records store the 64-character SHA-256 hexadecimal digest of the request identity rather than
-/// the raw identity bytes, while this bound keeps environment payloads and auxiliary cache keys bounded in memory and
-/// on disk.
+/// Maximum encoded [`KernelTuningRequest`] identity size in bytes. Persisted measurement records store the 64-character
+/// SHA-256 hexadecimal digest of the request identity rather than the raw identity bytes, while this bound keeps
+/// environment payloads and auxiliary cache keys bounded in memory and on disk.
 const MAXIMUM_IDENTITY_BYTES: usize = 1024 * 1024;
 
 /// Explicit limits shared by admission, execution, and validation of persisted results.
@@ -224,8 +220,8 @@ pub struct KernelTuningRequest {
     /// Finite schedules in stable caller order, with duplicates rejected.
     candidates: Vec<KernelSchedule>,
 
-    /// Compiler configuration key of each candidate, in candidate order, captured from the single set of queries in
-    /// [`Self::new`]. Together with `adapter_configuration`, it determines the exact
+    /// Compiler configuration key of each candidate, in candidate order, captured from the single
+    /// set of queries in [`Self::new`]. Together with `adapter_configuration`, it determines the exact
     /// [`KernelCompilerBinding::configuration`] that a binding for the candidate must have.
     compiler_configurations: Vec<Vec<u8>>,
 
@@ -240,8 +236,8 @@ pub struct KernelTuningRequest {
 }
 
 impl KernelTuningRequest {
-    /// Fingerprints a verified definition and finite schedules using pure configuration queries. Compiler admission is
-    /// deliberately deferred to the runner's budgeted preparation, because it may invoke external tools. Target
+    /// Fingerprints a verified definition and finite schedules using pure configuration queries. Compiler admission
+    /// is deliberately deferred to the runner's budgeted preparation, because it may invoke external tools. Target
     /// validation must inspect only the supplied immutable execution facts, and configuration queries must not launch
     /// compiler processes. Existing adapter configuration queries satisfy this contract.
     ///
@@ -290,24 +286,29 @@ impl KernelTuningRequest {
                 message: "empty search, excessive candidates, or empty environment".into(),
             });
         }
+
         if environment.len() > MAXIMUM_IDENTITY_BYTES {
             return Err(KernelTuningError::Invalid {
                 message: "request identity or sample budget exceeds size limit".into(),
             });
         }
+
         target.admit_execution(facts)?;
+
         let adapter_configuration = adapter.configuration_key()?;
         let mut compiler_configurations = Vec::with_capacity(candidates.len());
         for (index, schedule) in candidates.iter().enumerate() {
             if candidates[..index].contains(schedule) {
                 return Err(KernelTuningError::Invalid { message: "duplicate candidate schedule".into() });
             }
+
             compiler_configurations.push(
                 compiler
                     .configuration_key(target, options, schedule)
                     .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?,
             );
         }
+
         let keys = candidates
             .iter()
             .zip(&compiler_configurations)
@@ -320,10 +321,12 @@ impl KernelTuningRequest {
                 )
             })
             .collect::<Vec<_>>();
+
         let semantic = kernel
             .definition()
             .semantic_key()
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+
         let identity = serde_json::to_vec(&(
             1,
             "host-submit-completion-upper-median-v1",
@@ -334,6 +337,7 @@ impl KernelTuningRequest {
             &budget,
             keys,
         ))?;
+
         let request = Self { candidates, compiler_configurations, adapter_configuration, budget, identity };
         request.validate_identity_size()?;
         Ok(request)
@@ -377,10 +381,9 @@ impl KernelTuningRequest {
     }
 }
 
-/// Execution integration for one fixed workload. Preparation must select the supplied fingerprinted schedule.
-///
-/// Each invocation must use equivalent inputs. Mutable workloads must include deterministic reset in `execute` and
-/// its measured completion, while functional workloads can reuse immutable inputs. `prepare` must run normal compiler
+/// Execution integration for one fixed workload. Preparation must select the supplied fingerprinted schedule. Each
+/// invocation must use equivalent inputs. Mutable workloads must include deterministic reset in `execute` and its
+/// measured completion, while functional workloads can reuse immutable inputs. `prepare` must run normal compiler
 /// admission through [`VerifiedKernel::compile`] or the XLA compiler binding before artifact reuse or execution. It
 /// may compile and allocate, but must finish asynchronous setup before returning. `execute` must return the existing
 /// completion of the whole invocation, retaining all needed buffers until it completes. The tuner always awaits it,
@@ -425,6 +428,7 @@ impl KernelTuningResult {
     }
 
     /// Returns the winning [`KernelSchedule`] from `request`, or [`None`] if `request` does not match this result.
+    #[inline]
     pub fn best_schedule<'o>(&self, request: &'o KernelTuningRequest) -> Option<&'o KernelSchedule> {
         if self.record.identity_digest != request.identity_digest() {
             return None;
@@ -432,18 +436,20 @@ impl KernelTuningResult {
         request.candidates.get(self.record.best_candidate)
     }
 
+    /// Returns the upper median wall time sample of the winning candidate.
+    #[inline]
+    pub fn best_median_duration(&self) -> Duration {
+        upper_median(self.best_samples())
+    }
+
     /// Returns the upper median wall time sample for `candidate`, or [`None`] if `candidate` is out of bounds.
+    #[inline]
     pub fn median_duration(&self, candidate: usize) -> Option<Duration> {
         self.record
             .samples
             .get(candidate)
             .filter(|samples| !samples.is_empty())
             .map(|samples| upper_median(samples))
-    }
-
-    /// Returns the upper median wall time sample of the winning candidate.
-    pub fn best_median_duration(&self) -> Duration {
-        upper_median(self.best_samples())
     }
 
     /// Checks exact compatibility and all bounded record invariants before exposing persisted measurements.
@@ -479,10 +485,9 @@ impl KernelTuningResult {
     }
 }
 
-/// Serialized measurements per shared tuner instance with optional atomic, checksummed auxiliary persistence.
-///
-/// A busy tuner rejects immediately rather than waiting outside the caller's deadline. Share one [`KernelTuner`] per
-/// device to serialize measurements across callers in the same process, because each [`KernelTuner::new`] or
+/// Serialized measurements per shared tuner instance with optional atomic, checksummed auxiliary persistence. A busy
+/// tuner rejects immediately rather than waiting outside the caller's deadline. Share one [`KernelTuner`] per device
+/// to serialize measurements across callers in the same process, because each [`KernelTuner::new`] or
 /// [`KernelTuner::for_session`] call creates its own gate. Separate processes may atomically replace complete records,
 /// but they must coordinate device exclusivity themselves for meaningful timings.
 pub struct KernelTuner {
@@ -495,12 +500,14 @@ pub struct KernelTuner {
 
 impl KernelTuner {
     /// Creates a measurement owner. `None` disables persistence without changing measurement semantics.
+    #[inline]
     pub fn new(cache: Option<Arc<DiskCache>>) -> Self {
         Self { gate: Mutex::new(()), cache }
     }
 
     /// Creates a measurement owner with its own gate that shares the auxiliary [`DiskCache`] of `session`'s
     /// compilation cache, if configured. Share one tuner per device to serialize measurements across callers.
+    #[inline]
     pub fn for_session(session: &Session) -> Self {
         Self::new(session.compilation_cache().shared_disk_cache())
     }
@@ -516,12 +523,15 @@ impl KernelTuner {
         let Some(cache) = &self.cache else {
             return Ok(None);
         };
+
         let Some(bytes) = cache.get_auxiliary("kernel-tuning-v1", &request.identity)? else {
             return Ok(None);
         };
+
         if bytes.len() > MAXIMUM_RECORD_BYTES {
             return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
         }
+
         let result = KernelTuningResult { record: serde_json::from_slice(&bytes)? };
         result.validate(request)?;
         Ok(Some(result))
@@ -529,10 +539,10 @@ impl KernelTuner {
 
     /// Measures every candidate and publishes only after all invocations complete within the budget.
     ///
-    /// This function deliberately does not consult the cache, because callers explicitly choose
-    /// [`KernelTuner::load`] or a new experiment. Cancellation and timeout never interrupt submitted work. They reject
-    /// its measurement after awaiting completion. Invocation failures abort the entire experiment, and no partial
-    /// record replaces an earlier successful result.
+    /// This function deliberately does not consult the cache, because callers explicitly choose [`KernelTuner::load`]
+    /// or a new experiment. Cancellation and timeout never interrupt submitted work. They reject its measurement after
+    /// awaiting completion. Invocation failures abort the entire experiment, and no partial record replaces an earlier
+    /// successful result.
     ///
     /// # Errors
     ///
@@ -541,6 +551,7 @@ impl KernelTuner {
     /// time budget expires, any error returned by `runner`, [`KernelTuningError::Invalid`] if validation or size
     /// limits fail, [`KernelTuningError::Payload`] if serialization fails, or [`KernelTuningError::Storage`] if
     /// persisting to the disk cache fails.
+    #[inline]
     pub fn run(
         &self,
         request: &KernelTuningRequest,
@@ -559,7 +570,9 @@ impl KernelTuner {
         cancelled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
         let maximum_time = request.budget.maximum_time;
+
         validate_tuning_progress(cancelled, started, maximum_time)?;
+
         // The gate mutex protects no shared mutable state. It only enforces exclusive device measurement access while
         // held, so recovering from a poisoned lock left by an earlier panicking runner is safe.
         let _guard = match self.gate.try_lock() {
@@ -567,15 +580,19 @@ impl KernelTuner {
             Err(TryLockError::WouldBlock) => return Err(KernelTuningError::Busy),
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
         };
+
         let mut samples = Vec::with_capacity(request.candidates.len());
+
         for schedule in &request.candidates {
             validate_tuning_progress(cancelled, started, maximum_time)?;
             runner.prepare(schedule)?;
             validate_tuning_progress(cancelled, started, maximum_time)?;
+
             for _ in 0..request.budget.warmups {
                 runner.execute().r#await()?;
                 validate_tuning_progress(cancelled, started, maximum_time)?;
             }
+
             let mut candidate = Vec::with_capacity(request.budget.repeats);
             for _ in 0..request.budget.repeats {
                 validate_tuning_progress(cancelled, started, maximum_time)?;
@@ -585,8 +602,10 @@ impl KernelTuner {
                 validate_tuning_progress(cancelled, started, maximum_time)?;
                 candidate.push(elapsed);
             }
+
             samples.push(candidate);
         }
+
         let result = KernelTuningResult {
             record: MeasurementRecord {
                 version: 1,
@@ -595,8 +614,10 @@ impl KernelTuner {
                 samples,
             },
         };
+
         result.validate(request)?;
         validate_tuning_progress(cancelled, started, maximum_time)?;
+
         if let Some(cache) = &self.cache {
             let bytes = serde_json::to_vec(&result.record)?;
             if bytes.len() > MAXIMUM_RECORD_BYTES {
@@ -605,6 +626,7 @@ impl KernelTuner {
             validate_tuning_progress(cancelled, started, maximum_time)?;
             cache.put_auxiliary("kernel-tuning-v1", &request.identity, &bytes)?;
         }
+
         Ok(result)
     }
 }
@@ -703,14 +725,17 @@ impl SessionKernelTuningRunner {
                 message: "empty search, excessive candidates, or empty environment".into(),
             });
         }
+
         if compilation_options.profile_guided_optimization().is_some() {
             return Err(KernelTuningError::Invalid {
                 message: "session kernel tuning options cannot enable profile-guided optimization".into(),
             });
         }
+
         let required_effect = validate_kernel_effects(&kernel.effects())?;
-        // `KernelCustomCall` discharges the local reference state of a kernel, so a kernel that writes no element of a
-        // parameter and has no other effect becomes a custom call that nothing uses. That includes a kernel without
+
+        // `KernelCustomCall` discharges the local reference state of a kernel, so a kernel that writes no element of
+        // a parameter and has no other effect becomes a custom call that nothing uses. That includes a kernel without
         // results as well as one whose results are all empty arrays, which XLA computes without the call. Lowering or
         // XLA then removes the call, and the trials would measure an empty program.
         let writes_elements = kernel
@@ -725,17 +750,20 @@ impl SessionKernelTuningRunner {
                     .into(),
             });
         }
+
         let target_snapshot = session.target().map_err(map_execution_error)?;
         if !target_snapshot.is_fully_addressable_single_process_mesh(compilation_options.mesh()) {
             return Err(KernelTuningError::Invalid {
                 message: "session kernel tuning requires a fully addressable single-process mesh".into(),
             });
         }
+
         let facts = KernelExecutionFacts::from_target(target_snapshot, compilation_options.mesh())?;
 
         let raw_input_types = kernel.definition().operation().input_types();
         let sharded_input_types = with_input_shardings(raw_input_types, compilation_options.input_shardings())
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+
         let mut input_types = Vec::with_capacity(sharded_input_types.len());
         for input_type in &sharded_input_types {
             let Type::Array(array_type) = input_type else {
@@ -746,6 +774,7 @@ impl SessionKernelTuningRunner {
             input_types.push(array_type.clone());
         }
         validate_kernel_input_placements(&input_types, &compilation_options)?;
+
         let staged_program = kernel_program(kernel.definition(), sharded_input_types)
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
@@ -805,16 +834,16 @@ impl SessionKernelTuningRunner {
         self
     }
 
-    /// Replaces the default zero seed inputs with a lazy generator for the outer [`Array`] inputs (i.e., the
-    /// `ReadOnly` and `ReadWrite` parameters), which is evaluated and awaited on the first candidate preparation inside
+    /// Replaces the default zero seed inputs with a lazy generator for the outer [`Array`] inputs (i.e., the `ReadOnly`
+    /// and `ReadWrite` parameters), which is evaluated and awaited on the first candidate preparation inside
     /// [`KernelTuner::run`]'s gate and time budget. The generator receives a [`Session`] handle configured with this
     /// runner's compilation [`DeviceMesh`](ryft_core::DeviceMesh), matching the default zero seed generator.
     ///
     /// A closure cannot be fingerprinted, so `seed_identity` must identify the workload that `seed_inputs` produces
     /// (e.g., its data distribution and random seed). It replaces the default seed workload in the persisted
-    /// [`KernelTuningRequest`] identity, so a record measured on one seed workload is never loaded for another. Calling
-    /// this function again replaces both the generator and its identity, and discards previously materialized seed
-    /// arrays.
+    /// [`KernelTuningRequest`] identity, so a record measured on one seed workload is never loaded for another.
+    /// Calling this function again replaces both the generator and its identity, and discards previously
+    /// materialized seed arrays.
     ///
     /// # Errors
     ///
@@ -827,6 +856,7 @@ impl SessionKernelTuningRunner {
         if seed_identity.is_empty() {
             return Err(KernelTuningError::Invalid { message: "empty seed input identity".into() });
         }
+
         let Some(identity_length) = self
             .base_identity
             .len()
@@ -838,6 +868,7 @@ impl SessionKernelTuningRunner {
                 message: "request identity or sample budget exceeds size limit".into(),
             });
         };
+
         // `base_identity` is JSON text, which never contains a NUL byte, so the separator keeps every identity with
         // replaced seeds distinct from the default zero seeds and from any other replacement seed workload.
         let mut identity = Vec::with_capacity(identity_length);
@@ -849,6 +880,7 @@ impl SessionKernelTuningRunner {
         self.request.validate_identity_size()?;
         self.state.seed_generator = Some(Box::new(seed_inputs));
         self.state.seed_inputs = None;
+
         Ok(self)
     }
 
@@ -873,9 +905,11 @@ impl SessionKernelTuningRunner {
         let request = &self.request;
         let mut adapter = SessionKernelTuningRunnerAdapter { request, state: &mut self.state, started, cancelled };
         let result = tuner.run_from(started, request, &mut adapter, cancelled);
-        // Every submitted trial has completed. A later experiment compiles its own candidates, so only the seed
-        // arrays need to survive this run, including when a trial failed or the caller cancelled it.
+
+        // Every submitted trial has completed. A later experiment compiles its own candidates, so only the seed arrays
+        // need to survive this run, including when a trial failed or the caller canceled it.
         self.state.prepared_program = None;
+
         result
     }
 }
@@ -893,6 +927,8 @@ impl Debug for SessionKernelTuningRunner {
             .finish_non_exhaustive()
     }
 }
+
+// TODO(eaplatanios): Review this module.
 
 /// Private persistence record, decoded only through validation against the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
