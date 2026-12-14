@@ -203,9 +203,9 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 - The [custom derivative examples][composites] use `composite` to give a function its own derivative rule while keeping
   the original calculation. Annotate the primal input with the tracer type to select the builder. For example,
   `composite(|x: ArrayTracer| square(&x))` lets the primal and its rules work with projected XLA arrays while
-  keeping the native kernel in the enclosing operation family. See the [kernel example][kernel-example].
-- The [multilayer perceptron][mlp] differentiates a model while keeping training data fixed, then uses the gradients
-  to update its parameters.
+  keeping the native kernel in the enclosing operation family. See the [XLA kernel rules][kernel-rules].
+- The [layer example][layer] differentiates `y = wx + b` with respect to the weight and bias while holding the
+  input fixed. The gradient has the same fields as the layer.
 
 [arithmetic]: https://docs.rs/crate/ryft-core/latest/source/src/operations/arithmetic.rs
 [array]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/arrays.rs
@@ -218,8 +218,8 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 [contexts]: https://docs.rs/crate/ryft-core/latest/source/src/contexts.rs
 [differentiation]: https://docs.rs/crate/ryft-core/latest/source/src/differentiation/mod.rs
 [interpretation]: https://docs.rs/crate/ryft-core/latest/source/src/interpretation.rs
-[kernel-example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
-[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[kernel-rules]: https://crates.io/crates/ryft-xla#kernel-rules
+[layer]: https://crates.io/crates/ryft-macros#parameters
 [operation]: https://docs.rs/crate/ryft-core/latest/source/src/programs/operations.rs
 [operations]: https://docs.rs/crate/ryft-core/latest/source/src/operations/mod.rs
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs

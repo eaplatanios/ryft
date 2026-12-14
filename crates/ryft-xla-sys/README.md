@@ -207,9 +207,8 @@ python3 -m pip install --target "$PWD/nvshmem3" --no-deps nvidia-nvshmem-cu13==3
 export LD_LIBRARY_PATH="$PWD/nvshmem3/nvidia/nvshmem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-The native build jobs check compilation and linking. To verify device execution, run the Mosaic GPU and cuTile
-probes on a supported Linux NVIDIA device with driver r580 or newer and a matching toolkit. The
-[cuTile compiler][ryft-cuda] requires CUDA 13.3 or newer, including `tileiras`, `ptxas`, and `libnvvm`.
+The native build jobs check compilation and linking. To verify device execution on an NVIDIA GPU, run the
+[PJRT example][pjrt-example] with the [CUDA plugin][pjrt-plugins-example] and check the values copied back to the host.
 
 ### AMD GPUs
 
@@ -276,8 +275,7 @@ Initialize output fields to zero. Release the owned artifact, entry name, and bo
 `RYFT_XLA_Triton_Compile_Args_Destroy` after either success or failure. Native aborts propagate to the host
 process. Version queries return source revisions, compiler availability, and CUDA toolchain versions for cache
 compatibility. The revision strings have process lifetime. Release the owned assembler version with
-`RYFT_XLA_Triton_Versions_Destroy`. See [`ryft-triton`][ryft-triton] for target admission, artifact validation,
-cancellation, and hardware qualification.
+`RYFT_XLA_Triton_Versions_Destroy`.
 
 ## Contribution
 
@@ -362,10 +360,10 @@ gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref "$branch" 
 
 ## Further Examples
 
-- [StableHLO matrix multiplication][stablehlo-matmul] constructs a module with MLIR,
-  compiles it with the built-in PJRT CPU plugin, and reads back the result.
-- The [cuTile example][cutile-example] loads a separate CUDA plugin, compiles a kernel for
-  the selected GPU, and compares its output with the host result.
+- The [MLIR example][mlir-example] builds and verifies a StableHLO function that squares three samples.
+  The [PJRT example][pjrt-example] compiles it with the built-in CPU plugin and reads back the result.
+- The [XLA example][xla-example] sums the squares of each recording and checks when the session can reuse
+  a compiled program.
 
 [archive-tests]: https://docs.rs/crate/ryft-xla-sys/latest/source/tests/archive_contract_test.py
 [bazel-build]: https://docs.rs/crate/ryft-xla-sys/latest/source/BUILD.bazel
@@ -376,7 +374,6 @@ gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref "$branch" 
 [bindings]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/bindings.rs
 [build]: https://docs.rs/crate/ryft-xla-sys/latest/source/build.rs
 [build-workflow]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/.github/workflows/build_ryft_xla_sys.yaml
-[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [distributed]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/distributed.rs
 [lib]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/lib.rs
 [manifest]: https://docs.rs/crate/ryft-xla-sys/latest/source/Cargo.toml.orig
@@ -390,19 +387,18 @@ gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref "$branch" 
 [pjrt-extensions]: https://docs.rs/crate/ryft-pjrt/latest/source/src/extensions/
 [pjrt-lib]: https://docs.rs/crate/ryft-pjrt/latest/source/src/lib.rs
 [pjrt-plugins]: https://docs.rs/crate/ryft-pjrt/latest/source/src/plugins.rs
+[pjrt-plugins-example]: https://crates.io/crates/ryft-pjrt#using-another-plugin
 [pjrt-source]: https://docs.rs/crate/ryft-pjrt/latest/source/src/
 [protos]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/protos.rs
 [ryft]: https://crates.io/crates/ryft
-[ryft-cuda]: https://crates.io/crates/ryft-cuda
 [ryft-mlir]: https://crates.io/crates/ryft-mlir
 [ryft-pjrt]: https://crates.io/crates/ryft-pjrt
-[ryft-triton]: https://crates.io/crates/ryft-triton
 [ryft-xla]: https://crates.io/crates/ryft-xla
-[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
 [symbol-tests]: https://docs.rs/crate/ryft-xla-sys/latest/source/tests/symbol_contract_test.py
 [triton]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/triton.rs
 [triton-compiler]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/c%2B%2B/triton_compiler.h
 [xla-cache-keys]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/keys.rs
+[xla-example]: https://crates.io/crates/ryft-xla#example
 
 #### License
 

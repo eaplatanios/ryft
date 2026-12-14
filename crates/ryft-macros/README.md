@@ -517,12 +517,11 @@ Comments and whitespace in the production code count toward the digest.
 
 ## Further Examples
 
-- The [multilayer perceptron][mlp] nests layers in a vector and uses an optional bias.
 - The [array operation families][families] show how `ArrayIrOperation` combines array and dimension operations.
   [`Dot`][dot] uses a capability projection for matrix multiplication.
-- The [kernel example][kernels] divides `square_samples` into tiles and compiles it with a GPU compiler adapter.
-- The [Triton adapter][triton] combines a digest of its lowering sources with the digest of the scratch analysis it uses
-  when lowering a kernel.
+- The [kernel example][kernels] uses `#[kernel]` to square five samples in tiles of two and mask the final store.
+- [`PRIVATE_SCRATCH_SHA256`][scratch] uses `sources_sha256!` to track changes to the analysis that checks
+  whether a compiler can represent a scratch allocation as a local value.
 - The [macro reference][index] documents all seven macros and their supported attributes and inputs.
 
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
@@ -534,7 +533,6 @@ Comments and whitespace in the production code count toward the digest.
 [kernel-families]: https://crates.io/crates/ryft-kernels#checking-alternative-implementations
 [kernels]: https://crates.io/crates/ryft-kernels#example
 [mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
-[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
 [operation]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Operation.html
 [parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
 [parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
@@ -542,8 +540,8 @@ Comments and whitespace in the production code count toward the digest.
 [pipeline]: https://crates.io/crates/ryft-kernels#pipelining-a-few-tiles
 [rules]: https://crates.io/crates/ryft-xla#kernel-rules
 [ryft]: https://crates.io/crates/ryft
+[scratch]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
-[triton]: https://docs.rs/crate/ryft-triton/latest/source/src/kernels/mod.rs
 
 #### License
 
