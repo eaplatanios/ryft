@@ -27,11 +27,14 @@
 //!
 //! ```rust
 //! # use std::time::Duration;
+//! #
 //! # use ryft_core::{Array, ArrayType, DataType, Execution, ProgramError};
-//! # use ryft_kernels::{KernelCatalog, KernelNumerics, KernelPipeline, KernelProfile, KernelProfileTarget};
+//! # use ryft_kernels::{KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics, KernelPipeline};
 //! # use ryft_kernels::{KernelRequest, KernelVariant};
 //! # use ryft_macros::kernel;
+//! #
 //! # type Error = Box<dyn std::error::Error>;
+//! #
 //! # #[kernel(crate = "ryft_kernels", batch(input))]
 //! # fn square(
 //! #     #[input(data_type = I32, rank = 0)] input: &Array,
@@ -39,21 +42,22 @@
 //! # ) {
 //! #     result.store(input.load() * input.load());
 //! # }
+//! #
 //! # fn example() -> Result<(), Error> {
 //! # let scalar = ArrayType::scalar(DataType::I32);
 //! let (definition, binder) = square::specialize(&scalar)?;
-//! # let profile = KernelProfile::from_kernel(
-//! #     &definition.verify()?, KernelProfileTarget::Interpreter, KernelNumerics::Exact, vec![scalar],
+//! # let contract = KernelContract::from_kernel(
+//! #     &definition.verify()?, 1, KernelContractTarget::Interpreter, KernelNumerics::Exact, vec![scalar],
 //! # )?;
 //! # let mut catalog = KernelCatalog::new(1);
 //! # let variant = KernelVariant::new("square", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO)?;
-//! # catalog.publish(&profile, variant, definition)?;
+//! # catalog.publish(&contract, variant, definition)?;
 //! std::thread::scope(|scope| -> Result<(), Error> {
 //!     let mut pipeline = KernelPipeline::new(binder.batch(), 2)?;
 //!     let workers = pipeline.dispatcher(scope, 2)?;
 //!     let binder = &binder;
 //!     for key in [3i32, 5] {
-//!         let selected = catalog.select(&profile, KernelRequest::new(1, 1))?;
+//!         let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
 //!         let input = Array::scalar(key)?;
 //!         let accepted = binder.try_dispatch(&mut pipeline, &workers, key, &input, move |packet| {
 //!             let input = binder.unpack(&Array::vector(packet.to_vec())?)?;
@@ -79,9 +83,9 @@ use std::time::{Duration, Instant};
 
 use ryft_core::{Array, Execution, ProgramError};
 
+use crate::contracts::KernelSubmission;
 use crate::inputs::{KernelInputBatch, KernelInputBuffers, KernelPreparedInputs};
 use crate::pages::{KernelPageSubmission, KernelPageUpdate};
-use crate::profiles::KernelSubmission;
 
 /// A single outstanding request in a [`KernelPipeline`]. Both ordinary and paged kernel submissions cover the producer
 /// and all dependent work, including transfers queued with [`KernelSubmission::then`].
@@ -717,10 +721,10 @@ mod tests {
 
     use ryft_core::{ArrayType, DataType, ReferenceCompletion, ReferenceCompletionBackend, TypeError};
 
-    use crate::pages::{KernelPageAccess, KernelPagePool};
-    use crate::profiles::{
-        KernelCatalog, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest, KernelVariant,
+    use crate::contracts::{
+        KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics, KernelRequest, KernelVariant,
     };
+    use crate::pages::{KernelPageAccess, KernelPagePool};
 
     use super::*;
 
@@ -778,26 +782,28 @@ mod tests {
     }
 
     /// Selects the same scalar signature with or without additional page inputs.
-    fn catalog(inputs: usize) -> (KernelCatalog<()>, KernelProfile) {
+    fn catalog(inputs: usize) -> (KernelCatalog<()>, KernelContract) {
         let scalar = ArrayType::scalar(DataType::U8);
-        let profile = KernelProfile::new(
+        let contract = KernelContract::new(
             "step",
-            KernelProfileTarget::Interpreter,
+            1,
+            KernelContractTarget::Interpreter,
             KernelNumerics::Exact,
             vec![scalar.clone(); inputs],
             vec![scalar],
+            vec![],
         )
         .unwrap();
         let variant = KernelVariant::new("step", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
         let mut catalog = KernelCatalog::new(1);
-        catalog.publish(&profile, variant, ()).unwrap();
-        (catalog, profile)
+        catalog.publish(&contract, variant, ()).unwrap();
+        (catalog, contract)
     }
 
     /// Returns a real submission whose lifetime is independent of the catalog.
     fn submit(packet: Arc<[u8]>, completion: ReferenceCompletion) -> Result<Submission, ProgramError> {
-        let (catalog, profile) = catalog(1);
-        let selection = catalog.select(&profile, KernelRequest::new(1, 1)).unwrap();
+        let (catalog, contract) = catalog(1);
+        let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let input = Array::scalar(packet[0])?;
         Ok(selection
             .submit(vec![input], |_, _| Execution::pending(Ok(packet[0]), completion, |error| error))
@@ -816,12 +822,14 @@ mod tests {
         packet: Arc<[u8]>,
         completion: ReferenceCompletion,
     ) -> Result<KernelSubmission<(), u8, ProgramError>, ProgramError> {
-        let (catalog, profile) = catalog(1);
-        let selection = catalog.select(&profile, KernelRequest::new(1, 1)).unwrap();
+        let (catalog, contract) = catalog(1);
+        let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let input = Array::scalar(packet[0])?;
-        Ok(selection.submit(vec![input], |_, _| {
-            Execution::pending(Ok(packet[0]), completion, |error| ProgramError::MalformedProgram(error.to_string()))
-        })?)
+        selection
+            .submit(vec![input], |_, _| {
+                Execution::pending(Ok(packet[0]), completion, |error| ProgramError::MalformedProgram(error.to_string()))
+            })
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })
     }
 
     #[test]
@@ -1049,9 +1057,9 @@ mod tests {
     fn test_kernel_pipeline_page_reservations() {
         let (batch, input) = batch();
         let pool = KernelPagePool::new((1u8..=3).map(|value| [Array::scalar(value).unwrap()]).collect()).unwrap();
-        let (catalog, profile) = catalog(3);
+        let (catalog, contract) = catalog(3);
         let write = |page, packet: Arc<[u8]>, completion| {
-            let selection = catalog.select(&profile, KernelRequest::new(1, 1)).unwrap();
+            let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
             let accesses =
                 [KernelPageAccess::Read { page: 0, generation: 0 }, KernelPageAccess::Replace { page, generation: 0 }];
             pool.submit(selection, &accesses, [Array::scalar(packet[0])?], |_, mut inputs| {

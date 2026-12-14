@@ -24,23 +24,24 @@
 //! # use std::time::Duration;
 //! #
 //! # use ryft_core::{Add, Array, ArrayType, DataType, Execution};
-//! # use ryft_kernels::{KernelCatalog, KernelNumerics, KernelPageAccess, KernelPagePool, KernelProfile};
-//! # use ryft_kernels::{KernelProfileTarget, KernelRequest, KernelVariant};
+//! # use ryft_kernels::{KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics};
+//! # use ryft_kernels::{KernelPageAccess, KernelPagePool, KernelRequest, KernelVariant};
 //! #
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! # let scalar = ArrayType::scalar(DataType::I32);
-//! # let profile = KernelProfile::new(
-//! #     "sum", KernelProfileTarget::Interpreter, KernelNumerics::Exact, vec![scalar.clone(); 2], vec![scalar],
+//! # let contract = KernelContract::new(
+//! #     "sum", 1, KernelContractTarget::Interpreter, KernelNumerics::Exact, vec![scalar.clone(); 2], vec![scalar],
+//! #     vec![],
 //! # )?;
 //! # let mut catalog = KernelCatalog::new(1);
 //! # let variant = KernelVariant::new("add", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO)?;
-//! # catalog.publish(&profile, variant, ())?;
+//! # catalog.publish(&contract, variant, ())?;
 //! let pool = KernelPagePool::new(vec![[Array::scalar(2i32)?], [Array::scalar(3i32)?]])?;
 //! let accesses = [
 //!     KernelPageAccess::Read { page: 0, generation: 0 },
 //!     KernelPageAccess::Replace { page: 1, generation: 0 },
 //! ];
-//! let selection = catalog.select(&profile, KernelRequest::new(1, 1))?;
+//! let selection = catalog.select(&contract, KernelRequest::new(1, 1))?;
 //! let pending = pool.submit(selection, &accesses, [], |_, inputs| {
 //!     Execution::ready(inputs[0].add(&inputs[1]))
 //! })?;
@@ -60,7 +61,7 @@ use thiserror::Error;
 
 use ryft_core::{ArrayType, Execution, Typed};
 
-use crate::profiles::{KernelProfileError, KernelSelection, KernelSubmission};
+use crate::contracts::{KernelContractError, KernelSelection, KernelSubmission};
 
 /// Errors reserving pages, binding a kernel or publishing private replacements.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -84,7 +85,7 @@ pub enum KernelPageError {
     Exhausted { page: usize },
 
     #[error(transparent)]
-    Profile(#[from] KernelProfileError),
+    Contract(#[from] KernelContractError),
 
     #[error("expected {expected} replacement pages but received {actual}")]
     ReplacementCount { expected: usize, actual: usize },
@@ -431,8 +432,8 @@ mod tests {
 
     use ryft_core::{Array, DataType, ReferenceCompletion, ReferenceCompletionBackend};
 
-    use crate::profiles::{
-        KernelCatalog, KernelNumerics, KernelProfile, KernelProfileTarget, KernelRequest, KernelVariant,
+    use crate::contracts::{
+        KernelCatalog, KernelContract, KernelContractTarget, KernelNumerics, KernelRequest, KernelVariant,
     };
 
     use super::KernelPageAccess::{Read, Replace};
@@ -472,20 +473,22 @@ mod tests {
     }
 
     /// Uses a program generation independent of the page generations.
-    fn catalog(inputs: usize, outputs: usize) -> (KernelCatalog<()>, KernelProfile) {
+    fn catalog(inputs: usize, outputs: usize) -> (KernelCatalog<()>, KernelContract) {
         let scalar = ArrayType::new_static(DataType::I32, []);
-        let profile = KernelProfile::new(
+        let contract = KernelContract::new(
             "step",
-            KernelProfileTarget::Interpreter,
+            1,
+            KernelContractTarget::Interpreter,
             KernelNumerics::Exact,
             vec![scalar.clone(); inputs],
             vec![scalar; outputs],
+            vec![],
         )
         .unwrap();
         let variant = KernelVariant::new("step", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
         let mut catalog = KernelCatalog::new(7);
-        catalog.publish(&profile, variant, ()).unwrap();
-        (catalog, profile)
+        catalog.publish(&contract, variant, ()).unwrap();
+        (catalog, contract)
     }
 
     /// Submits a private replacement and keeps a completion handle to observe the wait independently.
@@ -493,8 +496,8 @@ mod tests {
         pool: &Arc<KernelPagePool<Array>>,
         result: Result<(), Arc<str>>,
     ) -> (KernelPageSubmission<'_, Array, 1, (), Array, Arc<str>>, ReferenceCompletion) {
-        let (catalog, profile) = catalog(2, 1);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(2, 1);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let completion =
             ReferenceCompletion::new(Delayed { pool: Arc::clone(pool), waited: AtomicBool::new(false), result });
         let submission = pool
@@ -524,8 +527,8 @@ mod tests {
     fn test_kernel_page_pool_submit() {
         let [prefix, tail, extra] = [1i32, 2, 3].map(|value| Array::scalar(value).unwrap());
         let pool = KernelPagePool::new(vec![[prefix.clone()], [tail.clone()]]).unwrap();
-        let (catalog, profile) = catalog(4, 1);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(4, 1);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let pending = pool
             .submit(selection, &[PREFIX, FIRST, PREFIX], vec![extra.clone()], |_, inputs| {
                 assert_eq!(inputs, [prefix.clone(), tail, prefix, extra]);
@@ -553,18 +556,18 @@ mod tests {
     #[test]
     fn test_kernel_page_pool_submit_invalid_signature() {
         let pool = pages();
-        let (catalog, profile) = catalog(2, 1);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(2, 1);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let result = pool.submit::<_, (), ()>(selection, &[FIRST], [], |_, _| panic!("missing input"));
-        let count = KernelProfileError::InputCount { expected: 2, actual: 1 };
-        assert_eq!(result.err(), Some(KernelPageError::Profile(count)));
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let count = KernelContractError::InputCount { expected: 2, actual: 1 };
+        assert_eq!(result.err(), Some(KernelPageError::Contract(count)));
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let other = Array::scalar(1u32).unwrap();
-        let expected = profile.input_types()[1].clone();
+        let expected = contract.input_types()[1].clone();
         let actual = other.r#type().into_owned();
         let result = pool.submit::<_, (), ()>(selection, &[FIRST], [other], |_, _| panic!("wrong type"));
-        let error = KernelProfileError::InputType { index: 1, expected, actual };
-        assert_eq!(result.err(), Some(KernelPageError::Profile(error)));
+        let error = KernelContractError::InputType { index: 1, expected, actual };
+        assert_eq!(result.err(), Some(KernelPageError::Contract(error)));
         drop(pool.reserve([&[FIRST]]).unwrap());
     }
 
@@ -586,10 +589,10 @@ mod tests {
     fn test_kernel_page_pool_submit_concurrent_writers() {
         let pool = pages();
         let (first, completion) = delayed(&pool, Ok(()));
-        let (catalog, profile) = catalog(2, 1);
+        let (catalog, contract) = catalog(2, 1);
         thread::scope(|scope| {
             scope.spawn(|| {
-                let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+                let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
                 let second = pool
                     .submit(selection, &[PREFIX, SECOND], [], |_, _| {
                         Execution::ready(Ok::<_, ()>(Array::scalar(5i32).unwrap()))
@@ -613,13 +616,13 @@ mod tests {
     #[test]
     fn test_kernel_page_pool_submit_array_inputs() {
         let pool = pages();
-        let (catalog, profile) = catalog(4, 1);
+        let (catalog, contract) = catalog(4, 1);
         let request = KernelRequest::new(7, 1);
         let packet = Array::scalar(7i32).unwrap();
         let weight = Array::scalar(9i32).unwrap();
         let pending = pool
             .submit(
-                catalog.select(&profile, request).unwrap(),
+                catalog.select(&contract, request).unwrap(),
                 &[PREFIX, FIRST],
                 [packet.clone(), weight.clone()],
                 |_, inputs| {
@@ -632,7 +635,7 @@ mod tests {
 
         // The prefix may be shared, but another request cannot replace the same tail even with the same signature.
         let conflict = pool.submit::<_, (), ()>(
-            catalog.select(&profile, request).unwrap(),
+            catalog.select(&contract, request).unwrap(),
             &[PREFIX, FIRST],
             [packet.clone(), weight.clone()],
             |_, _| panic!("conflicting writer"),
@@ -641,7 +644,7 @@ mod tests {
         let (value, update) = pending.r#await().unwrap();
         assert_eq!(update.commit(vec![[value]]), Ok(()));
         let stale = pool.submit::<_, (), ()>(
-            catalog.select(&profile, request).unwrap(),
+            catalog.select(&contract, request).unwrap(),
             &[PREFIX, FIRST],
             [packet, weight],
             |_, _| panic!("stale generation"),
@@ -654,8 +657,8 @@ mod tests {
     fn test_kernel_page_pool_submit_group() {
         let [prefix, first, second] = [1i32, 3, 5].map(|value| [value, value + 1].map(|v| Array::scalar(v).unwrap()));
         let pool = KernelPagePool::new(vec![prefix.clone(), first.clone(), second.clone()]).unwrap();
-        let (catalog, profile) = catalog(10, 4);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(10, 4);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let shared = [7i32, 8].map(|value| Array::scalar(value).unwrap());
         let pending = pool
             .submit_group(selection, [&[PREFIX, SECOND], &[PREFIX, FIRST]], shared.clone(), |_, inputs| {
@@ -671,30 +674,30 @@ mod tests {
     #[test]
     fn test_kernel_page_pool_submit_group_rejection() {
         let pool = pages();
-        let (catalog, profile) = catalog(4, 2);
+        let (catalog, contract) = catalog(4, 2);
         let request = KernelRequest::new(7, 1);
-        let selection = catalog.select(&profile, request).unwrap();
+        let selection = catalog.select(&contract, request).unwrap();
         let empty = pool.submit_group::<_, (), (), 0>(selection, [], [], |_, _| panic!("empty group"));
         assert_eq!(empty.err(), Some(KernelPageError::EmptyGroup));
 
         // A later conflict, stale binding or signature error must roll back the first request too.
-        let selection = catalog.select(&profile, request).unwrap();
+        let selection = catalog.select(&contract, request).unwrap();
         let conflict =
             pool.submit_group::<_, (), (), 2>(selection, [&[PREFIX, FIRST], &[PREFIX, FIRST]], [], |_, _| {
                 panic!("conflicting writers")
             });
         assert_eq!(conflict.err(), Some(KernelPageError::Conflict { page: 1 }));
-        let selection = catalog.select(&profile, request).unwrap();
+        let selection = catalog.select(&contract, request).unwrap();
         let future = Replace { page: 2, generation: 1 };
         let stale = pool.submit_group::<_, (), (), 2>(selection, [&[PREFIX, FIRST], &[PREFIX, future]], [], |_, _| {
             panic!("stale generation")
         });
         assert_eq!(stale.err(), Some(KernelPageError::Generation { page: 2, expected: 1, actual: 0 }));
-        let selection = catalog.select(&profile, request).unwrap();
+        let selection = catalog.select(&contract, request).unwrap();
         let missing = pool
             .submit_group::<_, (), (), 2>(selection, [&[PREFIX, FIRST], &[SECOND]], [], |_, _| panic!("missing input"));
-        let count = KernelProfileError::InputCount { expected: 4, actual: 3 };
-        assert_eq!(missing.err(), Some(KernelPageError::Profile(count)));
+        let count = KernelContractError::InputCount { expected: 4, actual: 3 };
+        assert_eq!(missing.err(), Some(KernelPageError::Contract(count)));
         drop(pool.reserve([&[Replace { page: 0, generation: 0 }, FIRST, SECOND]]).unwrap());
     }
 
@@ -797,8 +800,8 @@ mod tests {
     #[test]
     fn test_kernel_page_submission_await_group() {
         let pool = pages();
-        let (catalog, profile) = catalog(4, 2);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(4, 2);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let pending = pool
             .submit_group(selection, [&[PREFIX, FIRST], &[PREFIX, SECOND]], [], |_, _| {
                 Execution::ready(Ok::<_, ()>([4i32, 5].map(|value| [Array::scalar(value).unwrap()])))
@@ -819,9 +822,9 @@ mod tests {
     #[test]
     fn test_kernel_page_submission_await_group_failed_readback() {
         let pool = pages();
-        let (catalog, profile) = catalog(3, 2);
+        let (catalog, contract) = catalog(3, 2);
         for implicit in [false, true] {
-            let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+            let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
             // The delayed readback observes the prefix in one request and the first tail in another.
             let completion = ReferenceCompletion::new(Delayed {
                 pool: pool.clone(),
@@ -861,8 +864,8 @@ mod tests {
     #[test]
     fn test_kernel_page_submission_await_failures() {
         let pool = pages();
-        let (catalog, profile) = catalog(2, 1);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(2, 1);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let pending = pool
             .submit(selection, &[PREFIX, FIRST], [], |_, _| Execution::<(), _>::ready(Err("not submitted")))
             .unwrap();
@@ -894,8 +897,8 @@ mod tests {
         let [prefix, first, second, other, left, right] =
             [0i32, 2, 4, 6, 8, 10].map(|value| [Array::scalar(value).unwrap(), Array::scalar(value + 1).unwrap()]);
         let pool = KernelPagePool::new(vec![prefix.clone(), first.clone(), second.clone(), other.clone()]).unwrap();
-        let (catalog, profile) = catalog(6, 4);
-        let selection = catalog.select(&profile, KernelRequest::new(7, 1)).unwrap();
+        let (catalog, contract) = catalog(6, 4);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
         let pending = pool
             .submit(selection, &[SECOND, PREFIX, FIRST], [], |_, inputs| {
                 assert_eq!(inputs, [second, prefix.clone(), first].concat());

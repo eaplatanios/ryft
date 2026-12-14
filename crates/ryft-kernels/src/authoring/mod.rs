@@ -71,7 +71,7 @@ use ryft_core::{
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
-use crate::families::{KernelFamily, KernelFamilyError};
+use crate::contracts::{KernelContract, KernelContractError, KernelContractTarget, KernelNumerics};
 use crate::grids::{Grid, GridAxis};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::initialization::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError};
@@ -81,7 +81,6 @@ use crate::memory::{
     MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
 };
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
-use crate::profiles::{KernelNumerics, KernelProfile, KernelProfileTarget};
 use crate::validation::KernelParameterAccess;
 
 pub mod control_flow;
@@ -1927,14 +1926,14 @@ impl KernelSignature {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`KernelProfile::new`] and [`KernelFamily::new`].
-    pub fn family(
+    /// Returns the errors of [`KernelContract::new`] or a type error for a non-array input or output.
+    pub fn contract(
         &self,
         name: impl Into<String>,
         version: u64,
-        target: KernelProfileTarget,
+        target: KernelContractTarget,
         numerics: KernelNumerics,
-    ) -> Result<KernelFamily, KernelFamilyError> {
+    ) -> Result<KernelContract, KernelContractError> {
         let arrays = |types: &[ArrayIrType]| {
             types
                 .iter()
@@ -1942,8 +1941,15 @@ impl KernelSignature {
                 .map(|r#type| r#type.cloned())
                 .collect::<Result<Vec<_>, _>>()
         };
-        let profile = KernelProfile::new(name, target, numerics, arrays(&self.inputs)?, arrays(&self.outputs)?)?;
-        KernelFamily::new(profile, version, self.aliases.clone())
+        KernelContract::new(
+            name,
+            version,
+            target,
+            numerics,
+            arrays(&self.inputs)?,
+            arrays(&self.outputs)?,
+            self.aliases.clone(),
+        )
     }
 
     /// Validates the named inputs of one call and returns an independent function that checks and packs the results.
@@ -2504,7 +2510,6 @@ mod tests {
     use crate::grids::GridError;
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME};
     use crate::memory::WAIT_OPERATION_NAME;
-    use crate::profiles::KernelProfileError;
 
     use super::MappingExpression::{Constant, GridCoordinate, Prefetch};
     use super::*;
@@ -6672,17 +6677,17 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_signature_family() {
+    fn test_kernel_signature_contract() {
         let input = ArrayType::new_static(DataType::I32, [2]);
         let definition = copy_definition();
         let signature = KernelSignature::new(&definition, &[&input]).unwrap();
-        let family = signature.family("copy", 2, KernelProfileTarget::Interpreter, KernelNumerics::Exact).unwrap();
-        assert_eq!(family.profile().input_types(), std::slice::from_ref(&input));
-        assert_eq!(family.profile().output_types(), &[input]);
-        assert_eq!(family.validate_kernel(&definition.verify().unwrap()), Ok(()));
+        let contract = signature.contract("copy", 2, KernelContractTarget::Interpreter, KernelNumerics::Exact).unwrap();
+        assert_eq!(contract.input_types(), std::slice::from_ref(&input));
+        assert_eq!(contract.output_types(), &[input]);
+        assert_eq!(contract.validate_kernel(&definition.verify().unwrap()), Ok(()));
         assert_eq!(
-            signature.family("", 2, KernelProfileTarget::Interpreter, KernelNumerics::Exact),
-            Err(KernelFamilyError::Profile(KernelProfileError::Invalid { message: "empty computation name" })),
+            signature.contract("", 2, KernelContractTarget::Interpreter, KernelNumerics::Exact),
+            Err(KernelContractError::Invalid { message: "empty computation name" }),
         );
     }
 

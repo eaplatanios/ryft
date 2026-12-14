@@ -66,11 +66,11 @@ use crate::memory::ScratchOperation;
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
-/// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::counted_loop`],
-/// [`VerifiedKernel::private_scratch`], the [block mapping proofs](crate::BlockMapping) and their memory,
-/// reference and initialization contracts. Compilers relying on these analyses should include this digest in
-/// their [configuration key](KernelCompiler::configuration_key) alongside their own lowering revision.
-pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
+/// Hexadecimal SHA-256 digest of the production sources for the shared kernel analyses. It covers
+/// [`VerifiedKernel::private_scratch`], [`VerifiedKernel::counted_loop`], [block mapping proofs](crate::BlockMapping)
+/// and the memory, reference and initialization contracts they depend on. Compilers that use these analyses should
+/// record this digest and their lowering revision in the [configuration key](KernelCompiler::configuration_key).
+pub const KERNEL_ANALYSIS_SHA256: &str = sources_sha256!(
     include_str!("compilation.rs"),
     include_str!("memory.rs"),
     include_str!("validation.rs"),
@@ -522,7 +522,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// Returns [`None`] for other instructions, unproved initialization, aliases, partial accesses, or uses across
     /// regions. The analysis also declines bodies with effects beyond structured reference state. A compiler must
     /// still check the actual type, alignment, resource budget and target support before promoting the allocation.
-    /// Include [`PRIVATE_SCRATCH_SHA256`] in its configuration key when relying on this result.
+    /// Include [`KERNEL_ANALYSIS_SHA256`] in its configuration key when relying on this result.
     pub fn private_scratch(&self, instruction: InstructionId) -> Option<&'o ScratchOperation> {
         let body = self.definition.body().entry_region_ref();
         if instruction.region() != body.id() {
@@ -620,7 +620,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// at a non-negative scalar `I64` constant, the pure condition tests it against a non-negative constant with a
     /// strict less-than comparison, and the body adds one to it. The condition may only materialize its limit and
     /// perform the comparison. Returns [`None`] for other instructions or when this cannot be proved. Include
-    /// [`PRIVATE_SCRATCH_SHA256`] in the compiler's configuration key when relying on this result.
+    /// [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this result.
     pub fn counted_loop(&self, instruction: InstructionId) -> Option<(usize, Range<usize>)> {
         let program = self.definition.body();
         let parent = instruction.region();

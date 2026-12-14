@@ -88,9 +88,10 @@
 //! To reuse an executable, call `specialize` once with the placed argument types in declaration order. Keep the
 //! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again.
 //! It checks the exact input types and returns the inputs in binding order and a new result checker for each call.
-//! A [`KernelProfile`] describes the fixed signature, [`KernelProfileTarget`] and required [`KernelNumerics`] of a
-//! verified kernel or a larger region. A [`KernelCatalog`] selects a warmed implementation for the current occupancy,
-//! weight generation, scratch budget and replay mode. See [`profiles`] for selection, cancellation and retirement.
+//! A [`KernelContract`] describes a versioned computation, its [`KernelContractTarget`], placed input and output
+//! types, permitted updates and required [`KernelNumerics`]. A [`KernelCatalog`] matches the full contract and selects
+//! a warmed implementation for the current occupancy, weight generation, scratch budget and replay mode. See
+//! [`contracts`] for selection, cancellation and retirement.
 //!
 //! Use `#[kernel(batch(...))]` to declare read-only arguments that travel together. The binder's [`KernelInputBatch`]
 //! packs dense host arrays into one byte vector. Unpack that vector in the staged program to recover the original typed
@@ -411,7 +412,8 @@
 //!
 //! A compiler can use [`VerifiedKernel::private_scratch`] to identify whole scratch allocations whose values
 //! can stay local to one program. It must still check target support, alignment and the scratch budget.
-//! Include [`PRIVATE_SCRATCH_SHA256`] in the compiler's configuration key when relying on this analysis.
+//! Include [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this or other shared
+//! kernel analyses, such as [`VerifiedKernel::counted_loop`] and the [block mapping proofs](BlockMapping).
 //!
 //! A [`KernelExtension`] adds target-specific operations whose semantics a compiler owns.
 //! Select a family `E` with `#[kernel(extension = E)]` to generate only the definition module. A helper can then
@@ -481,7 +483,7 @@
 pub mod authoring;
 pub mod calls;
 pub mod compilation;
-pub mod families;
+pub mod contracts;
 pub mod grids;
 pub mod indexing;
 pub mod initialization;
@@ -492,7 +494,6 @@ pub mod memory;
 pub mod operations;
 pub mod pages;
 pub mod pipeline;
-pub mod profiles;
 pub mod readback;
 pub mod scheduling;
 pub mod serialization;
@@ -508,10 +509,13 @@ pub use calls::{
     KernelParameter, KernelTracer,
 };
 pub use compilation::{
-    KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelInstructionLocation, KernelSchedule,
-    KernelSetting, PRIVATE_SCRATCH_SHA256, VerifiedKernel,
+    KERNEL_ANALYSIS_SHA256, KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelInstructionLocation,
+    KernelSchedule, KernelSetting, VerifiedKernel,
 };
-pub use families::{KernelFamily, KernelFamilyError};
+pub use contracts::{
+    KernelCatalog, KernelContract, KernelContractError, KernelContractTarget, KernelNumerics, KernelReplay,
+    KernelRequest, KernelSelection, KernelSubmission, KernelVariant,
+};
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
@@ -519,7 +523,7 @@ pub use indexing::{
 pub use initialization::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
 };
-pub use inputs::{KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs};
+pub use inputs::{KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs, upload_kernel_inputs};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions, KernelInterpretationError, KernelTraceAccess,
     KernelTraceEntry,
@@ -538,10 +542,6 @@ pub use operations::{
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
-pub use profiles::{
-    KernelCatalog, KernelNumerics, KernelProfile, KernelProfileError, KernelProfileTarget, KernelReplay, KernelRequest,
-    KernelSelection, KernelSubmission, KernelVariant,
-};
 pub use readback::KernelReadback;
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
