@@ -1715,6 +1715,7 @@ dependencies = [
  "ryft-macros",
  "ryft-mlir",
  "ryft-pjrt",
+ "ryft-xla",
 ]
 
 [[package]]
@@ -1806,6 +1807,30 @@ dependencies = [
  "pretty_assertions",
  "prost",
  "ryft-xla-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ryft-xla"
+version = "0.0.1"
+dependencies = [
+ "half",
+ "hex",
+ "indoc",
+ "libloading 0.9.1",
+ "num-complex",
+ "pretty_assertions",
+ "prost",
+ "ryft-core",
+ "ryft-kernels",
+ "ryft-macros",
+ "ryft-mlir",
+ "ryft-pjrt",
+ "ryft-xla-sys",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

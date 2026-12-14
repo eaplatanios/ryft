@@ -4,9 +4,9 @@
 //! operations through the context of their values. Generated code, explicit builders, and ordinary program replay
 //! therefore use the same operation payloads and evaluation rules.
 //!
-//!   - [`KernelCallOperationFamily`], [`KernelCallContext`], and [`KernelCall`] invoke or stage a portable
-//!     [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend execution
-//!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
+//!   - [`KernelCall`] invokes portable kernels on arrays. [`KernelCallContext`] binds a [`KernelDefinition`] in an
+//!     explicit context for each extension family its operations support. [`KernelCallOperationFamily`] validates
+//!     the definition with [`KernelDefinition::validate_for_staging`] and stages the call and its body together.
 //!   - [`KernelCallOperation::from_windows`] constructs a call from a [`Grid`], one [`ParameterWindow`] per parameter,
 //!     and the types of its scalar prefetch values. A window is the whole array or a block whose starts are
 //!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor
@@ -51,6 +51,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
 
 use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
@@ -75,17 +76,22 @@ use crate::memory::{
     AsyncCopyOperation, KernelMemoryError, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation,
     MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
 };
-use crate::operations::{KernelExtension, KernelOperation};
+use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
-mod control_flow;
+pub mod control_flow;
 pub mod references;
 
 pub use references::{KernelRead, KernelWrite};
 
-/// Operation family over [`ArrayIrType`] that can represent a portable [`KernelDefinition`] as a call operation and
-/// an attached body program with `Constant` literals.
-pub trait KernelCallOperationFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type = ArrayIrType> {
+/// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached
+/// body program with `Constant` literals. The default [`NoKernelExtension`] covers portable kernels. A backend can
+/// implement this trait for each additional extension family that it can represent in the attached body.
+pub trait KernelCallOperationFamily<Constant, Extension: KernelExtension = NoKernelExtension>:
+    Operation<Type = ArrayIrType>
+where
+    Constant: Value<Type = ArrayIrType>,
+{
     /// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts it into this operation
     /// family's kernel call operation and attached body program. The effects of a staged [`KernelCallOperation`]
     /// rely on this validation.
@@ -95,7 +101,7 @@ pub trait KernelCallOperationFamily<Constant: Value<Type = ArrayIrType>>: Operat
     /// Returns the [`KernelInitializationError`] from [`KernelDefinition::validate_for_staging`] as
     /// [`ProgramError::Custom`], or the [`ProgramError`] from converting the body into this operation family.
     fn stage_kernel_call(
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
 }
 
@@ -146,11 +152,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
-/// Array IR [`Context`] that can bind or execute portable [`KernelDefinition`] calls. Every [`Context`] over
-/// [`ArrayIrType`] whose operation family implements [`KernelCallOperationFamily`] for its constant family implements
-/// this trait automatically, covering eager kernel interpretation, kernel tracing, `ryft-core` program transforms
-/// (i.e., nested tracing, partial evaluation, batching, and differentiation), and backend domains.
-pub trait KernelCallContext: Context<Type = ArrayIrType> {
+/// Array IR [`Context`] that can bind or execute a [`KernelDefinition`]. Every context over [`ArrayIrType`] implements
+/// this trait for each `Extension` that its operation family supports through [`KernelCallOperationFamily`]. The
+/// default [`NoKernelExtension`] covers portable calls in eager interpretation, kernel tracing, program transforms
+/// and backend domains. For a kernel with adapter-specific operations, the definition determines the extension family.
+/// Both ordinary and projected calls use the same validation and binding path.
+pub trait KernelCallContext<Extension: KernelExtension = NoKernelExtension>: Context<Type = ArrayIrType> {
     /// Binds or executes `definition` on `inputs` in this context, staging it through
     /// [`KernelCallOperationFamily::stage_kernel_call`], which validates it first.
     ///
@@ -159,7 +166,7 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
     /// Returns the [`ProgramError`] of [`KernelCallOperationFamily::stage_kernel_call`] or [`Context::bind`].
     fn call_kernel(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError>;
 
@@ -173,7 +180,7 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
     /// wrong number of outputs, or [`ProgramError::Type`] when an output is not an array.
     fn call_projected_kernel(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
         inputs: &[ProjectedValue<ArrayType, Self::Value>],
     ) -> Result<Vec<ProjectedValue<ArrayType, Self::Value>>, ProgramError> {
         let inputs = inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>();
@@ -192,14 +199,14 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
     }
 }
 
-impl<C: Context<Type = ArrayIrType>> KernelCallContext for C
+impl<C: Context<Type = ArrayIrType>, Extension: KernelExtension> KernelCallContext<Extension> for C
 where
-    C::Operation: KernelCallOperationFamily<C::Constant>,
+    C::Operation: KernelCallOperationFamily<C::Constant, Extension>,
 {
     #[inline]
     fn call_kernel(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<Extension>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError> {
         let (operation, body) = C::Operation::stage_kernel_call(definition)?;
@@ -1787,34 +1794,72 @@ impl sealed::Sealed for () {}
 
 impl<C: StagingContext<Type = ArrayIrType>> sealed::Sealed for ProjectedValue<ArrayType, Tracer<C>> {}
 
-/// Builds the result checker returned by a generated kernel's `prepare` function. It owns the placed output types,
-/// so the caller can consume the definition and the arguments before checking the results.
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] for incompatible inputs. The returned function rejects a mismatched result type or count
-/// before packing the results into the kernel's declared return type.
+/// The placed signature of a portable kernel specialization. The generated binder owns this metadata, so it can accept
+/// new values after the caller has consumed the definition. Neither the binder nor a pending result checker keeps any
+/// argument alive.
 #[doc(hidden)]
-pub fn kernel_results<V: KernelCall, const N: usize, Output>(
-    definition: &KernelDefinition,
-    inputs: &[&V],
-    pack: fn([V; N]) -> Output,
-) -> Result<impl FnOnce(Vec<V>) -> Result<Output, ProgramError> + use<V, N, Output>, ProgramError> {
-    let types = inputs.iter().map(|input| ArrayIrType::Array(input.r#type().into_owned())).collect::<Vec<_>>();
-    let expected = definition.operation().output_types_for(&types)?;
-    Ok(move |outputs: Vec<V>| {
-        for (output, expected) in outputs.iter().zip(expected) {
-            if ArrayIrType::Array(output.r#type().into_owned()) != expected {
-                return Err(
-                    TypeError::invalid("kernel callback result type does not match the kernel signature").into()
-                );
+#[derive(Clone, Debug)]
+pub struct KernelSignature {
+    /// Input and inout types in declaration order, followed by prefetch types.
+    inputs: Arc<[ArrayIrType]>,
+
+    /// Result types in declaration order, shared by all outstanding calls.
+    outputs: Arc<[ArrayIrType]>,
+}
+
+impl KernelSignature {
+    /// Checks the input placements against the physical definition and derives the corresponding result placements.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`KernelCallOperation::output_types_for`] for incompatible inputs.
+    pub fn new(definition: &KernelDefinition, inputs: &[&ArrayType]) -> Result<Self, ProgramError> {
+        let inputs = inputs.iter().map(|input| ArrayIrType::Array((*input).clone())).collect::<Arc<[_]>>();
+        let outputs = definition.operation().output_types_for(&inputs)?.into();
+        Ok(Self { inputs, outputs })
+    }
+
+    /// Validates the named inputs of one call and returns an independent function that checks and packs the results.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if an input or the result packer does not match the specialization. The returned
+    /// function rejects a mismatched result type or count before packing any results.
+    pub fn bind<V: KernelCall, const N: usize, Output>(
+        &self,
+        inputs: &[(&str, &V)],
+        pack: fn([V; N]) -> Output,
+    ) -> Result<impl FnOnce(Vec<V>) -> Result<Output, ProgramError> + use<V, N, Output>, ProgramError> {
+        check_count!("input", inputs, self.inputs.len(), ProgramError);
+        for ((name, input), expected) in inputs.iter().zip(self.inputs.iter()) {
+            let actual = input.r#type();
+            if actual.as_ref() != <&ArrayType>::try_from(expected)? {
+                return Err(TypeError::invalid(format!(
+                    "kernel argument `{name}` has type `{actual}` but the specialization requires `{expected}`",
+                ))
+                .into());
             }
         }
-        let outputs = outputs
-            .try_into()
-            .map_err(|outputs: Vec<V>| ProgramError::InvalidOutputCount { expected: N, actual: outputs.len() })?;
-        Ok(pack(outputs))
-    })
+
+        check_count!("output", self.outputs, N, ProgramError);
+
+        let expected = self.outputs.clone();
+        Ok(move |outputs: Vec<V>| {
+            for (output, expected) in outputs.iter().zip(expected.iter()) {
+                if output.r#type().as_ref() != <&ArrayType>::try_from(expected)? {
+                    return Err(
+                        TypeError::invalid("kernel callback result type does not match the kernel signature").into()
+                    );
+                }
+            }
+
+            let outputs = outputs
+                .try_into()
+                .map_err(|outputs: Vec<V>| ProgramError::InvalidOutputCount { expected: N, actual: outputs.len() })?;
+
+            Ok(pack(outputs))
+        })
+    }
 }
 
 /// Projects a live array from the current trace for a Rust function called by a kernel body.
@@ -2307,7 +2352,6 @@ mod tests {
     use crate::grids::GridError;
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME};
     use crate::memory::WAIT_OPERATION_NAME;
-    use crate::operations::NoKernelExtension;
 
     use super::MappingExpression::{Constant, GridCoordinate, Prefetch};
     use super::*;
@@ -6462,13 +6506,43 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_results() {
+    fn test_kernel_signature_new() {
+        let definition = copy_definition();
+        let input = ArrayType::new_static(DataType::I32, [2]);
+        let signature = KernelSignature::new(&definition, &[&input]).unwrap();
+        assert_eq!(signature.inputs.as_ref(), definition.operation().input_types());
+        assert_eq!(signature.outputs.as_ref(), definition.operation().output_types());
+        assert_eq!(
+            KernelSignature::new(&definition, &[]).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid("`kernel_call` input types do not match its logical signature"))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_signature_bind() {
         let input = Array::vector(vec![3i32, 7]).unwrap();
-        let check = kernel_results(&copy_definition(), &[&input], |[output]| output).unwrap();
+        let signature = KernelSignature::new(&copy_definition(), &[&input.r#type()]).unwrap();
+        let inputs = [("x", &input)];
+        let check = signature.bind(&inputs, |[output]| output).unwrap();
         assert_eq!(check(vec![input.clone()]), Ok(input.clone()));
-        let check = kernel_results(&copy_definition(), &[&input], |[output]| output).unwrap();
+        assert_eq!(
+            signature.bind::<Array, 1, _>(&[], |[output]| output).map(|_| ()),
+            Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 })
+        );
+        assert_eq!(
+            signature.bind(&[("x", &Array::scalar(3i32).unwrap())], |[output]| output).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel argument `x` has type `i32[]` but the specialization requires `i32[2]`",
+            )))
+        );
+        assert_eq!(
+            signature.bind(&inputs, |[]| ()).map(|_| ()),
+            Err(ProgramError::InvalidOutputCount { expected: 0, actual: 1 })
+        );
+        let check = signature.bind(&inputs, |[output]| output).unwrap();
         assert_eq!(check(vec![]), Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }));
-        let check = kernel_results(&copy_definition(), &[&input], |[output]| output).unwrap();
+        let check = signature.bind(&inputs, |[output]| output).unwrap();
+        drop(signature);
         assert_eq!(
             check(vec![Array::scalar(1i32).unwrap(), input]),
             Err(ProgramError::Type(TypeError::invalid(

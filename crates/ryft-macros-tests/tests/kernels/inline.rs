@@ -109,11 +109,13 @@ fn test_kernel_inline_softmax() {
             in ()"
         },
     );
-    let definition = rows::definition(&input.r#type()).unwrap();
+    let (definition, binder) = rows::specialize(&input.r#type()).unwrap();
     let instructions = definition.body().instructions();
     let (call, origin) = instructions[4].provenance().as_scope().unwrap();
     assert_eq!(call.name(), format!("{}:{NORMALIZE_LINE}:22", file!()));
     assert_eq!(origin.as_scope().unwrap().0.name(), format!("{}:{EXP_LINE}:19", file!()));
+    let (values, finish) = binder.bind(&input).unwrap();
+    assert_eq!(finish(definition.interpret(vec![values], 1).unwrap()), softmax(&input));
     check_definition(&expected, definition);
     check_definition(&expected, ordinary::definition(&input.r#type()).unwrap());
     let eager = softmax(&input);

@@ -91,4 +91,55 @@ where
 #[kernel(crate = "ryft_kernels", grid(i = 2))]
 fn generic_grid_axis<const i: usize>(#[output(data_type = I32, shape = [i])] output: &mut Array) {}
 
+#[kernel(crate = "ryft_kernels", batch())]
+fn empty_batch(#[output(data_type = I32, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", batch(x), batch(x))]
+fn duplicate_batch(#[output(data_type = I32, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", batch(unknown))]
+fn unknown_batch_argument(#[output(data_type = I32, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", batch(x, r#x))]
+fn duplicate_batch_argument(
+    #[input(data_type = I32, rank = 0)] x: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+}
+
+#[kernel(crate = "ryft_kernels", batch(output))]
+fn batch_output(#[output(data_type = I32, shape = [])] output: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", batch(state))]
+fn batch_inout(#[inout(data_type = I32, rank = 0)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", inline, batch(x))]
+fn batch_inline(x: &Array) -> Array {
+    x
+}
+
+#[kernel(crate = "ryft_kernels", batch(x), extension = Operation)]
+fn batch_extension(
+    #[input(data_type = I32, rank = 0)] x: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = symbolic(rows)), batch(x))]
+fn batch_symbolic(
+    #[input(data_type = I32, rank = 0)] x: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+}
+
+#[kernel(crate = "ryft_kernels", batch(x))]
+fn batched(#[input(data_type = I32, rank = 0)] x: &Array, #[output(data_type = I32, shape = [])] output: &mut Array) {
+    output.store(x.load());
+}
+
+fn batch_arguments(binder: &batched::Binder, x: &ryft_core::Array, buffers: &ryft_kernels::KernelInputBuffers) {
+    let _ = binder.pack_into(&mut []);
+    let _ = binder.try_pack(buffers, x);
+}
+
 fn main() {}

@@ -156,8 +156,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     grid and parameter windows, and traces the body. The resulting definition can be inspected, verified, and
 ///     compiled independently. The callable builds this definition from the argument types with sharding removed,
 ///     because each kernel program runs on one device. The call itself retains the placement of its arguments.
-///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) while keeping the same
-///     argument order and result structure.
+///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) and `name::specialize`
+///     to reuse the same definition and argument checks across calls.
 ///
 /// A [symbolic grid](#symbolic-grids) or a [target-specific operation family](#target-specific-operations) generates
 /// only the definition module. To share part of a computation across kernels, call a [Rust helper](#rust-helpers) or
@@ -239,9 +239,71 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// returns the same single value or tuple as the ordinary call. It owns the expected types and can outlive the argument
 /// borrows.
 ///
+/// To reuse a definition, call `let (definition, binder) = add::specialize(&left_type, &right_type)?;` once with the
+/// full argument types in declaration order. This traces the physical definition without sharding and checks the
+/// supplied placements. Keep the `add::Binder` alongside the definition or the executable compiled from it. For each
+/// pair of inputs, `let ((left, right), finish) = binder.bind(&left, &right)?;` checks the full types, including
+/// layout, memory and sharding, and returns the same inputs and result checker as `prepare` without retracing or
+/// dispatching. A change to the value of a prefetched scalar is allowed. Its mapping and bounds checks still apply
+/// when running the kernel. The binder checks types only. The caller must select the matching executable and validate
+/// any additional runtime requirements before submitting work.
+///
+/// Supply the kernel's type and const parameters to `specialize` exactly as for `definition`. The binder can be reused
+/// with any `KernelCall` value type. For a kernel with no inputs, call `binder.bind::<Array>()` to select concrete host
+/// arrays. Each call returns an independent `finish` that can outlive the binder.
+///
 /// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in `ryft::composite`.
 /// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family still generates only
 /// `definition`.
+///
+/// # Batching Inputs
+///
+/// To transfer several read-only arguments together, list them once in `batch(...)` on a portable kernel. For example,
+/// add `batch(right, left)` to the `add` kernel above. The order in the list determines the byte order of the arrays
+/// and the order in which the binder returns them.
+///
+/// ```rust,ignore
+/// let (definition, binder) = add::specialize(&left.r#type(), &right.r#type())?;
+/// let packed = binder.pack(&right, &left)?;
+/// let (right, left) = binder.unpack(&packed)?;
+/// let ((left, right), finish) = binder.bind(&left, &right)?;
+/// let sum = finish(definition.interpret(vec![left, right], 1)?)?;
+/// ```
+///
+/// `specialize` checks the selected argument types and computes their byte ranges once. Each must be a statically
+/// shaped integer or real floating-point array with whole-byte elements, default memory and no layout or sharding.
+/// `binder.batch()` returns the resulting `KernelInputBatch`. Use its `packed_type()` as the type of a single staged
+/// input. Pack concrete host arrays with `binder.pack`, then unpack the byte vector with `binder.unpack` on the host
+/// or in the staged program. A batch of one returns its value directly.
+///
+/// To reuse an exact-size byte slice, call `binder.pack_into(&mut bytes, &right, &left)?`. This checks the length
+/// and every input before writing. For transfers that retain the bytes, create a fixed number of buffers once with
+/// `let mut buffers = ryft::kernels::KernelInputBuffers::new(binder.batch(), 2)?;`. Each call to
+/// `binder.try_pack(&mut buffers, &right, &left)?` returns an `Option<Arc<[u8]>>`. Hand the bytes to the transport
+/// and keep them alive until it finishes reading. If all buffers are in use, the call returns `None` without
+/// waiting or allocating a replacement. Retry once a buffer is free.
+///
+/// To keep up to two independent requests in flight, use
+/// `let mut requests = ryft::kernels::KernelPipeline::new(binder.batch(), 2)?;`. Call
+/// `binder.try_submit(&mut requests, key, &right, &left, submit)?` for each request. The `submit` callback takes the
+/// packed `Arc<[u8]>` and returns a pending kernel or page submission. The transport must keep the bytes alive while
+/// reading them. If the key is pending, the pipeline is full or all buffers are in use, `try_submit` returns `false`
+/// without calling `submit`. Keep resources needed for a retry outside the closure until it runs.
+///
+/// Use `requests.try_complete()` to poll for a ready result or `requests.complete()` to wait for one. Match each result
+/// by key because completion order can differ from submission order. For a paged kernel, commit or reject each page
+/// update before submitting work that depends on it.
+///
+/// To run submission callbacks concurrently, create the pipeline inside [`std::thread::scope`]. With
+/// `let workers = requests.dispatcher(scope, 2)?;`, use
+/// `binder.try_dispatch(&mut requests, &workers, key, &right, &left, submit)?`. Packing and input validation stay on
+/// the caller. Each worker can enqueue the next call as soon as it returns a pending submission. Callbacks may borrow
+/// resources from outside the scope and can start in any order. A callback error is reported with the accepted key at
+/// completion. Rejection drops the callback without running it.
+///
+/// Keep the binder with the packed vector because the vector carries no type information. Pass all arguments to `bind`
+/// in declaration order, including the unpacked ones. The ordinary callable, `definition` and `prepare` continue to
+/// work with separate arguments and impose no batch restrictions.
 ///
 /// # Signatures
 ///
@@ -277,6 +339,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without
 ///     a grid or an output tile, the kernel runs a single program.
 ///   - `requires = ...` specifies a Boolean constraint on shape metadata.
+///   - `batch(name, ...)` selects one or more distinct `input` or `prefetch` arguments for
+///     [packing into one byte vector](#batching-inputs).
 ///   - `extension = E` selects a [target-specific operation family](#target-specific-operations). A kernel generates
 ///     only the definition module. An inline helper requires a caller with the same family.
 ///   - `inline` declares an [inline helper](#inline-helpers) without a grid, `requires` or parameter annotations.
