@@ -914,8 +914,6 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
 
 impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> KernelStagingContext for C {}
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// PJRT facts for one selected execution device, in the mesh's device order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelDeviceFacts {
@@ -928,6 +926,7 @@ pub struct KernelDeviceFacts {
 
 impl KernelDeviceFacts {
     /// Creates the facts of one execution device from its PJRT device `kind` and its typed plugin `attributes`.
+    #[inline]
     pub fn new<K: Into<String>>(kind: K, attributes: BTreeMap<String, PjrtValue>) -> Self {
         Self { kind: kind.into(), attributes }
     }
@@ -945,10 +944,9 @@ impl KernelDeviceFacts {
     }
 }
 
-/// Actual execution facts joined with the adapter target before kernel admission and compilation.
-///
-/// During lowering, [`Self::from_target`] obtains these facts from the live PJRT client and the selected mesh.
-/// They enter the selected custom call's configuration identity before the ordinary cache lookup of lowered programs.
+/// Actual execution facts joined with the adapter target before kernel admission and compilation. During lowering,
+/// [`Self::from_target`] obtains these facts from the live PJRT client and the selected mesh. They enter the selected
+/// custom call's configuration identity before the ordinary cache lookup of lowered programs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelExecutionFacts {
     /// Live PJRT platform name.
@@ -971,9 +969,9 @@ pub struct KernelExecutionFacts {
 }
 
 impl KernelExecutionFacts {
-    /// Creates execution facts from explicit values. Facts that describe a live client come from
-    /// [`Self::from_target`]. This constructor serves callers that describe an execution environment without opening
-    /// one (e.g., to check whether a kernel target admits it).
+    /// Creates execution facts from explicit values. Facts that describe a live client come from [`Self::from_target`].
+    /// This constructor serves callers that describe an execution environment without opening one (e.g., to check
+    /// whether a kernel target admins).
     ///
     /// # Parameters
     ///
@@ -983,6 +981,7 @@ impl KernelExecutionFacts {
     ///   - `has_ffi_extension`: Whether the plugin exposes the PJRT FFI extension.
     ///   - `attributes`: Client attributes.
     ///   - `devices`: Facts of the selected devices, in mesh order and with their multiplicity.
+    #[inline]
     pub fn new<N: Into<String>, V: Into<String>>(
         platform_name: N,
         platform_version: V,
@@ -1001,8 +1000,8 @@ impl KernelExecutionFacts {
         }
     }
 
-    /// Selects the facts of the devices of `mesh`, in mesh order, from the [`Target`] of the execution owner,
-    /// without loading an additional device runtime.
+    /// Selects the facts of the devices of `mesh`, in mesh order, from the [`Target`] of the execution owner, without
+    /// loading an additional device runtime.
     ///
     /// # Errors
     ///
@@ -1066,8 +1065,8 @@ impl KernelExecutionFacts {
 
     /// Encodes platform, plugin, and ordered device capabilities using exact attribute variants and floating-point
     /// bits. Profiling and tuning records can hash these same bytes to reject incompatible measurements. Logical
-    /// placement and process/device identifiers remain part of the caller's mesh contract, independently of capability
-    /// identity.
+    /// placement and process/device identifiers remain part of the caller's mesh contract, independently of
+    /// capability identity.
     ///
     /// # Errors
     ///
@@ -1091,6 +1090,7 @@ impl KernelExecutionFacts {
                     .collect(),
             )
         }
+
         Ok(serde_json::to_vec(&json!([
             1,
             self.platform_name,
@@ -1122,6 +1122,7 @@ pub trait KernelTarget {
 }
 
 impl<T: KernelTarget> KernelTarget for Arc<T> {
+    #[inline]
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
         self.as_ref().admit_execution(facts)
     }
@@ -1157,15 +1158,15 @@ pub struct KernelCompilerBinding {
 
 impl KernelCompilerBinding {
     /// Binds a [`KernelCompiler`] and [`KernelCustomCallAdapter`] with an immutable [`KernelTarget`], options, and
-    /// [`KernelSchedule`].
-    ///
-    /// The adapter supplies every integration choice through its configuration key, including handler target,
-    /// buffer mapping, payload schema, and plugin ABI requirements. `maximum_programs` bounds core verification work.
+    /// [`KernelSchedule`]. The adapter supplies every integration choice through its configuration key, including
+    /// handler target, buffer mapping, payload schema, and plugin ABI requirements. `maximum_programs` bounds core
+    /// verification work.
     ///
     /// # Errors
     ///
     /// Returns [`KernelCallError::Compiler`] if querying the compiler configuration key fails, or any
     /// [`KernelCallError`] returned by `adapter.configuration_key()`.
+    #[inline]
     pub fn new<C, A>(
         compiler: C,
         target: C::Target,
@@ -1222,6 +1223,7 @@ impl KernelCompilerBinding {
         let configuration = encode_length_prefixed_pair(&compiler_configuration, &adapter_configuration);
         let compile = Arc::new(move |definition: &KernelDefinition<KernelExtension>, facts: &KernelExecutionFacts| {
             target.admit_execution(facts)?;
+
             let current_configuration = compiler
                 .configuration_key(&target, &options, &schedule)
                 .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
@@ -1230,11 +1232,13 @@ impl KernelCompilerBinding {
                     message: "selected kernel compiler configuration changed after binding".to_owned(),
                 });
             }
+
             if adapter.configuration_key()? != adapter_configuration {
                 return Err(KernelCallError::Invalid {
                     message: "selected kernel custom call adapter configuration changed after binding".to_owned(),
                 });
             }
+
             let body = definition
                 .body()
                 .map_operations(|operation| operation.clone().map_extension(Extension::try_from))
@@ -1249,11 +1253,13 @@ impl KernelCompilerBinding {
                 &compiler_configuration,
             )?;
             let facts_configuration = facts.configuration_key()?;
+
             // The producer key includes the execution facts. Custom call construction checks the adapter key
             // again after the adapter has consumed the output and incorporates that key exactly once.
             let configuration = encode_length_prefixed_pair(&compiler_configuration, &facts_configuration);
             verified.build_custom_call(&configuration, &output, &adapter, &adapter_configuration)
         });
+
         Ok(Self { extension_type_id: TypeId::of::<Extension>(), configuration, maximum_programs, compile })
     }
 
@@ -1321,8 +1327,8 @@ impl Hash for KernelCompilerBinding {
 /// Checks the placement of previously compiled kernel calls, selects reachable kernel calls, discharges their state
 /// proven local, and extracts the remaining region closure. A program that needs no replacements returns [`None`].
 /// Dormant transform rule regions retain their unselected carriers until a transform makes them executable. A kernel
-/// operation outside a selected call is rejected only in a region that `lowering_rules` emit for `target_platforms`
-/// (refer to [`RegionLoweringExtension::emitted_regions`]). `target_platforms` must be non-empty.
+/// operation outside a selected call is rejected only in a region that `lowering_rules` emit for `target_platforms`,
+/// `target_platforms` must be non-empty.
 pub(crate) fn select_kernels(
     program: &FlatProgram<Session>,
     binding: Option<&KernelCompilerBinding>,
@@ -1339,8 +1345,8 @@ pub(crate) fn select_kernels(
         platform: &str,
         lowering_rules: &LoweringRules,
     ) -> Result<(), KernelCallError> {
-        // Only the regions that lowering emits for `platform` must be free of kernel operations (refer to
-        // `emitted_regions`), as lowering never emits the others.
+        // Only the regions that lowering emits for `platform` must be free of kernel operations,
+        // as lowering never emits the others.
         for region in program.entry_region_ref().emitted_regions(Some(platform), lowering_rules, CallTraversal::Enter) {
             if let Some(instruction) = region
                 .instructions()
@@ -1375,8 +1381,8 @@ pub(crate) fn select_kernels(
         let mut has_unselected_kernel = false;
         while let Some((id, mut bound_axes)) = pending.pop() {
             if let Some(previous) = executable_regions.get(&id) {
-                // A shared region must be safe under every executable caller, including an unbound caller or one with a
-                // different mesh topology.
+                // A shared region must be safe under every executable caller, including an unbound caller or one
+                // with a different mesh topology.
                 bound_axes = previous
                     .iter()
                     .filter(|&(name, previous_mesh)| {
@@ -1388,13 +1394,15 @@ pub(crate) fn select_kernels(
                     continue;
                 }
             }
+
             executable_regions.insert(id, bound_axes.clone());
+
             let region = program.region_ref(id).unwrap();
             for instruction in region.instructions() {
                 let operation = instruction.operation();
                 match operation {
-                    // A previously compiled kernel can be bound directly without a compiler binding. It still
-                    // consumes local shards, so check its actual inputs under every enclosing manual region.
+                    // A previously compiled kernel can be bound directly without a compiler binding. It still consumes
+                    // local shards, so check its actual inputs under every enclosing manual region.
                     Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
                         if call.has_kernel_attribute() =>
                     {
@@ -1417,16 +1425,19 @@ pub(crate) fn select_kernels(
                     }
                     _ => {}
                 }
+
                 if operation.omits_regions(Some(target_platform), lowering_rules, || {
                     region.instruction_boundary_types(instruction)
                 }) {
                     continue;
                 }
+
                 let mut child_axes = bound_axes.clone();
                 if let Operation::ShardMap(operation) = operation {
                     let map = operation.boundary();
                     child_axes.extend(map.manual_axes().iter().map(|name| (name.clone(), map.mesh().clone())));
                 }
+
                 pending.extend(
                     instruction
                         .regions()
@@ -1438,6 +1449,7 @@ pub(crate) fn select_kernels(
                 );
             }
         }
+
         Ok((executable_regions, has_kernel, has_unselected_kernel))
     }
 
@@ -1474,20 +1486,24 @@ pub(crate) fn select_kernels(
             message: "kernel selection requires at least one target platform".to_owned(),
         });
     }
+
     let (executable_regions, has_kernel, has_unselected_kernel) =
         collect_executable_regions_for_platforms(program, target_platforms, lowering_rules)?;
     if !has_kernel && !has_unselected_kernel {
         return Ok(None);
     }
+
     if !has_kernel {
         for platform in target_platforms {
             validate_no_emitted_kernels(program, platform, lowering_rules)?;
         }
         return Ok(None);
     }
+
     let binding = binding.ok_or_else(|| KernelCallError::Invalid {
         message: "kernel call has no explicitly enabled XLA compiler binding".to_owned(),
     })?;
+
     let facts = execution_facts()?;
     let regions = program
         .regions()
@@ -1510,9 +1526,11 @@ pub(crate) fn select_kernels(
                                 ),
                             });
                         };
+
                         let body = RegionRef::new(program.regions(), *body_id)
                             .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
                         let definition = definition_from_body(operation, body)?;
+
                         // Validate the logical input signature before checking sharding or compiling, so malformed
                         // calls fail directly rather than invoking the compiler or misindexing inputs.
                         let actual_input_types = instruction
@@ -1521,8 +1539,9 @@ pub(crate) fn select_kernels(
                             .map(|atom| region.atoms()[atom.index()].r#type().into_owned())
                             .collect::<Vec<_>>();
                         operation.output_types_for(&actual_input_types)?;
-                        // Kernel parameter types omit placement. Validate the placement of the
-                        // values that the call receives, preserving original input indices for diagnostics.
+
+                        // Kernel parameter types omit placement. Validate the placement of the values that the call
+                        // receives, preserving original input indices for diagnostics.
                         for (input_index, r#type) in actual_input_types.iter().enumerate() {
                             if let Type::Array(r#type) = r#type
                                 && let Some(sharding) = r#type.sharding()
@@ -1536,6 +1555,7 @@ pub(crate) fn select_kernels(
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
                         let compiled = binding.compile(&definition, &facts)?;
                         let compiled = placed_custom_call(operation, &compiled, &actual_input_types)?;
+
                         return Ok(Instruction::new(
                             compiled.into(),
                             instruction.inputs().to_vec(),
@@ -1544,9 +1564,11 @@ pub(crate) fn select_kernels(
                         )
                         .with_provenance(instruction.provenance().clone()));
                     }
+
                     Ok(instruction.clone())
                 })
                 .collect::<Result<Vec<_>, KernelCallError>>()?;
+
             Ok(Region::new(
                 region.atoms().to_vec(),
                 region.input_ids().to_vec(),
@@ -1555,14 +1577,17 @@ pub(crate) fn select_kernels(
             ))
         })
         .collect::<Result<Vec<_>, KernelCallError>>()?;
+
     let arena =
         RegionArena::from_regions(regions).map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
     let selected = RegionRef::new(&arena, program.entry())
         .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?
         .to_program();
+
     for platform in target_platforms {
         validate_no_emitted_kernels(&selected, platform, lowering_rules)?;
     }
+
     Ok(Some(selected))
 }
 
@@ -1716,24 +1741,29 @@ impl<Extension> ErasedKernelExtension for Extension
 where
     Extension: Debug + Eq + Hash + Send + Sync + PortableKernelExtension,
 {
+    #[inline]
     fn as_any(&self) -> &dyn Any {
         self
     }
 
+    #[inline]
     fn erased_eq(&self, other: &dyn Any) -> bool {
         other.downcast_ref::<Self>().is_some_and(|other| self == other)
     }
 
+    #[inline]
     fn erased_hash(&self, mut state: &mut dyn Hasher) {
         // Operations of different families may hash their payloads alike, so the family is part of the hash.
         TypeId::of::<Self>().hash(&mut state);
         self.hash(&mut state);
     }
 
+    #[inline]
     fn erased_base_input_count(&self) -> usize {
         self.base_input_count()
     }
 
+    #[inline]
     fn erased_reference_access_descriptor(
         &self,
         input_index: usize,
@@ -1741,6 +1771,7 @@ where
         self.reference_access_descriptor(input_index)
     }
 
+    #[inline]
     fn erased_with_reference_access_transforms(
         &self,
         input_index: usize,
@@ -1749,30 +1780,37 @@ where
         self.with_reference_access_transforms(input_index, transforms).map(KernelExtension::new)
     }
 
+    #[inline]
     fn erased_semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
         self.semantic_key(identity)
     }
 
+    #[inline]
     fn erased_memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         self.memory_semantics()
     }
 
+    #[inline]
     fn erased_replay_cost(&self) -> Option<usize> {
         self.replay_cost()
     }
 
+    #[inline]
     fn erased_name(&self) -> &'static str {
         self.name()
     }
 
+    #[inline]
     fn erased_defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
         self.defined_type_identities()
     }
 
+    #[inline]
     fn erased_region_slots(&self) -> &'static [RegionSlot] {
         self.region_slots()
     }
 
+    #[inline]
     fn erased_validate_region_interfaces(
         &self,
         region_interfaces: &[RegionInterface<Type>],
@@ -1780,6 +1818,7 @@ where
         self.validate_region_interfaces(region_interfaces)
     }
 
+    #[inline]
     fn erased_infer_region_input_types(
         &self,
         input_types: &[Type],
@@ -1788,6 +1827,7 @@ where
         self.infer_region_input_types(input_types, region_interfaces)
     }
 
+    #[inline]
     fn erased_infer_output_types(
         &self,
         input_types: &[Type],
@@ -1796,6 +1836,7 @@ where
         self.infer_output_types(input_types, region_interfaces)
     }
 
+    #[inline]
     fn erased_fold(
         &self,
         input_types: &[Type],
@@ -1804,18 +1845,22 @@ where
         self.fold(input_types, region_interfaces)
     }
 
+    #[inline]
     fn erased_input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
         self.input_region_provenance(region_index, input_index)
     }
 
+    #[inline]
     fn erased_output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
         self.output_region_provenance(output_index)
     }
 
+    #[inline]
     fn erased_region_data_flow(&self) -> RegionDataFlow<'_> {
         self.region_data_flow()
     }
 
+    #[inline]
     fn erased_prune_boundary(
         &self,
         input_types: &[Type],
@@ -1827,18 +1872,22 @@ where
             .map(|pruning| pruning.map_operation(KernelExtension::new)))
     }
 
+    #[inline]
     fn erased_is_zero(&self, output_index: usize) -> bool {
         self.is_zero(output_index)
     }
 
+    #[inline]
     fn erased_region_capture_input_count(&self, region_index: usize) -> Option<usize> {
         self.region_capture_input_count(region_index)
     }
 
+    #[inline]
     fn erased_reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
         self.reference_output_identity_input(output_index)
     }
 
+    #[inline]
     fn erased_allows_reference_access_through_region_input(
         &self,
         region_index: usize,
@@ -1847,22 +1896,27 @@ where
         self.allows_reference_access_through_region_input(region_index, mode)
     }
 
+    #[inline]
     fn erased_defers_reference_discharge(&self) -> bool {
         self.defers_reference_discharge()
     }
 
+    #[inline]
     fn erased_requires_fresh_storage(&self) -> bool {
         self.requires_fresh_storage()
     }
 
+    #[inline]
     fn erased_effects(&self) -> Cow<'_, Effects> {
         self.effects()
     }
 
+    #[inline]
     fn erased_render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
         self.render(formatter, indentation)
     }
 
+    #[inline]
     fn erased_rename_type_identities(
         &self,
         renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
@@ -1871,13 +1925,14 @@ where
     }
 }
 
-/// Returns `mesh` and `axes`, the mesh axes that the batch axis of a kernel call is placed on, when no enclosing
-/// manual region binds those axes, and [`None`] when the batch is already the local batch of an enclosing manual
-/// region.
+// TODO(eaplatanios): Review from here onwards.
+
+/// Returns `mesh` and `axes`, the mesh axes that the batch axis of a kernel call is placed on, when no enclosing manual
+/// region binds those axes, and [`None`] when the batch is already the local batch of an enclosing manual region.
 ///
-/// `bound_axes` are the mesh axes that the enclosing manual regions made manual (refer to
-/// [`MeshContext::manual_axes`]). A batch dimension that is placed on such axes is a local shard, whether or not the
-/// region tracks manual variation, and one that is placed on other axes is a global value.
+/// `bound_axes` are the mesh axes that the enclosing manual regions made manual. A batch dimension that is placed on
+/// such axes is a local shard, whether or not the region tracks manual variation, and one that is placed on other axes
+/// is a global value.
 ///
 /// # Errors
 ///
