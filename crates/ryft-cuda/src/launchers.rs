@@ -277,8 +277,10 @@ impl CudaKernelLauncher {
     /// When the cuTile compiler splits a whole-array map across blocks, the launcher checks the input and output
     /// address ranges. It preserves partially overlapping inputs on the launch stream, using ordered sections
     /// for large contiguous maps when possible. Each section needs a temporary copy only if its own input and
-    /// output overlap. For repeated copies within a sectioned map, the launcher can reuse a private CUDA graph
-    /// for that kernel and stream. Each submission supplies fresh arguments and temporary storage. Disjoint
+    /// output overlap. The launcher can reuse a private graph for that kernel and stream, updating the copy
+    /// and kernel arguments on each submission. The graph allocates scratch before its first copy and frees
+    /// it after its final kernel. CUDA can retain backing memory for reuse across stream waits and even after
+    /// graph destruction. The launcher leaves the application's memory pool settings unchanged. Disjoint
     /// storage and exact in-place aliases keep a single launch without a copy.
     ///
     /// # Errors

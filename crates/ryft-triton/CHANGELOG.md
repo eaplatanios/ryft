@@ -29,6 +29,8 @@
 
 ### Changed
 
+- Use the schedule from the compiler report for code generation keys. Scratch limits still distinguish tuning
+  trials even when they produce identical code.
 - Report the native kernel's dynamic shared memory requirement and the configured limit when it exceeds the budget.
 - Include the shared kernel analyses in the compiler configuration digest.
 - Updated ROCm PJRT platform admission to HIP 7.17 from TheRock 10.2.0.

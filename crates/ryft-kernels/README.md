@@ -555,7 +555,7 @@ and the native MLIR libraries described [above](#compiling-the-same-kernel).
 ```rust
 use std::num::NonZeroUsize;
 
-use ryft::kernels::KernelSchedule;
+use ryft::kernels::{KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
 use ryft::{ArrayType, DataType, kernel};
 use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
 
@@ -586,11 +586,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let verified = definition.verify()?;
     let compiler = Compiler;
     let target = Target::new(12, 1)?;
+    let options = Options::default();
+    let mut trials = std::collections::HashSet::new();
     for schedule in [ONE_STAGE, EIGHT_STAGES] {
-        let compiled = verified.compile(&compiler, &target, &Options::default(), &schedule)?;
+        let report = compiler.report(&verified, &target, &options, &schedule);
+        let code = compiler.code_generation_key(&target, &options, &report)?;
+        trials.insert(report.tuning_key(code).expect("Mosaic supports this schedule"));
+
+        let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
         assert!(!compiled.module().is_empty());
         assert!(compiled.shared_memory_bytes() <= 4096);
     }
+    assert_eq!(trials.len(), 1);
     Ok(())
 }
 ```
@@ -599,18 +606,32 @@ Mosaic GPU reported 3,104 bytes of shared memory for each schedule even though t
 The 4,096-byte budget permits both compilations. A budget of zero rejects them. The two schedules keep the kernel
 semantic key. If you change `WIDTH` from 256 to 128, the grid grows from four programs to eight, changing that key.
 
-The compiler provides two keys for different decisions:
+Generic code that accepts a [`VerifiedKernel`][compiler] or selects a [`KernelCompiler`][compiler] for an extension
+`E` must require `E: KernelExtension`. Verification uses that contract to check when extension operations read or
+write memory. Portable kernels use `NoKernelExtension` by default.
 
-- `KernelCompiler::configuration_key` identifies the compiler, target, options and schedule. The two stage counts
-  give different keys. After admission, use this key together with the kernel's semantic key and the runtime's ABI
-  and plugin requirements to check whether you can reuse a compiled artifact.
-- `KernelCompiler::code_generation_key` also takes the verified kernel. Mosaic GPU uses pipeline stages for WGMMA,
-  so neither stage count affects this addition. Both schedules give the same key and a tuner can measure just one.
-  Compilers that cannot prove two choices equivalent return the full configuration key by default.
+Mosaic GPU implements `KernelCompiler` for several extension types. The verified kernel tells Rust which
+implementation to use for `compiler.report(...)`. All extensions share one
+[`KernelCompilerConfiguration`][compiler] implementation. Import that trait to call either key method directly
+on the compiler, without choosing an extension.
 
-Call `KernelCompiler::report` to inspect the settings in a `KernelCompilerReport`. If the stage count is mandatory,
-call `report.require_applied("pipeline_stages")?` before accepting a candidate. This check rejects both schedules
-for the addition. Call `KernelCompiler::admit` separately to check target support and resource limits.
+The compilations illustrate how to compare schedules for the same verified kernel:
+
+- `compiler.configuration_key(&target, &options, &schedule)` identifies the compiler, target, options and requested
+  schedule. The two stage counts give different keys. After admission, use this key together with the kernel's
+  semantic key and the runtime's ABI and plugin requirements to check whether you can reuse a compiled artifact.
+- `compiler.code_generation_key(&target, &options, &report)` uses the existing `KernelCompilerReport`. The report
+  records which choices affect this kernel, so the compiler can compute the key without inspecting the body again.
+  Mosaic GPU ignores both stage counts for this addition and returns the same key. Compilers that cannot prove
+  two choices equivalent return the full configuration key by default.
+- `report.tuning_key(code)` combines that code generation key with the effective schedule and requested scratch
+  limit. Both stage counts give the same `KernelTuningKey`, so one timing trial suffices. If you lower the limit
+  to zero, Mosaic rejects it and `tuning_key` returns `None`. Check each request with rejected or unreported
+  settings independently, even when both keys are absent.
+
+If the stage count is mandatory, call `report.require_applied("pipeline_stages")?` before accepting a candidate.
+This check rejects both schedules for the addition. Call `KernelCompiler::admit` separately to check target support
+and resource limits before reusing a compiled artifact.
 
 Pipeline stages and buffering depth both take a `NonZeroUsize`. On Mosaic GPU, `with_buffering_depth` limits the number
 of outstanding `cp.async` groups per thread to a value from 1 to 8. The default is one. This limit has no effect on
@@ -667,6 +688,11 @@ never overlap.
   Use `KernelDefinition::interpret_with_trace` to inspect the operations and memory accesses at each grid point.
 - **For a device**, call `definition.verify()` to get a `VerifiedKernel`. Its `compile` method uses a
   [`KernelCompiler`][compiler] to check target support and compile the kernel for that device.
+
+Use `KernelEffects::from(verified.effects())` to decide what a backend must preserve. Verification confines reference
+accesses to the kernel. An ordered assertion in a window mapping or the body still has to run even if the caller
+discards all outputs. A backend that cannot preserve that ordering must reject the kernel. Unresolved transformation
+obligations, explicit ordered state and external I/O also prevent admission.
 
 Ryft can check many tiled kernels without visiting every grid point. For example, declare
 `grid(worker = 4, step = sequential(3))` in `#[kernel]`. The macro makes the grid coordinates `worker` and `step`
@@ -726,6 +752,7 @@ for one split, and `page_size`, the number of tokens on each page. Both are scal
 #[specialize]
 if table.shape()[2] > 0 {
     let mut slot = 0u32;
+
     #[bound(table.shape()[2])]
     while slot * page_size < length {
         // Look up this page and incorporate its live tokens.
@@ -778,14 +805,18 @@ use ryft::{Array, ProgramError, kernel};
 
 #[kernel]
 fn column_sums(
-    #[input(data_type = F32, rank = 2)] matrix: &Array,
-    #[output(data_type = F32, shape = [matrix.shape()[1]])] output: &mut Array,
+    #[input(data_type = F32, rank = 2)]
+    matrix: &Array,
+    #[output(data_type = F32, shape = [matrix.shape()[1]])]
+    output: &mut Array,
 ) {
     let mut sums = zeros::<f32>([matrix.shape()[1]]);
+
     #[pipeline(8)]
     for (_, row) in matrix {
         sums += row;
     }
+
     output.store(sums);
 }
 

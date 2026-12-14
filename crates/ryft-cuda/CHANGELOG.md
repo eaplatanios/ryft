@@ -17,8 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Split large whole-array elementwise kernels across CUDA blocks automatically when the grid has no axes.
   Direct launches and CUDA graphs preserve shifted inputs, using ordered sections to reduce temporary storage
   for large contiguous maps. The launcher reuses CUDA graph nodes for sections that need copies, even when
-  buffer addresses change. CUDA custom calls record `snapshot_inputs` explicitly so extracted artifacts retain
-  their input overlap policy.
+  buffer addresses change. Allocating scratch inside the graph lets CUDA reuse memory across stream waits
+  without changing the application's memory pool settings. CUDA custom calls record `snapshot_inputs` explicitly
+  so extracted artifacts retain their input overlap policy.
 - Preserved the failing instruction and its source scopes in cuTile diagnostics when available.
 - Report ignored cuTile pipeline hints, rejected scratch budgets, layout and precision choices, and copies
   implemented with private snapshots.
@@ -33,4 +34,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reject truncated compiler version output and bound diagnostics after replacing invalid UTF-8.
 - Reject unsupported one-bit integer buffers and malformed CUDA argument metadata when restoring XLA calls.
 - Retain the CUDA launcher through XLA execution and require exact agreement on ordered assertion effects.
+- Reject unresolved transformation obligations when constructing a CUDA kernel custom call.
 - Recognize legacy PTX targets in the 11.x family and exclude the optional PTX terminator from the cache budget.

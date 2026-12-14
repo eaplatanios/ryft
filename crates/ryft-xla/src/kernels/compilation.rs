@@ -362,7 +362,7 @@ impl CompiledKernel {
         let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
 
-        validate_kernel_effects(&effects)?;
+        validate_kernel_effects(effects)?;
 
         let semantic_digest = Self::digest(&definition)?;
 
@@ -456,7 +456,7 @@ impl Session {
         let verified = definition.verify_with_limit(maximum_programs)?;
         let effects = verified.effects();
 
-        validate_kernel_effects(&effects)?;
+        validate_kernel_effects(effects)?;
 
         if options.profile_guided_optimization().is_some() {
             return Err(CompiledKernelError::Invalid {
@@ -742,7 +742,7 @@ impl LoadedKernel {
     /// Rejects external effects that cannot be rolled back by discarding functional outputs.
     #[inline]
     pub(super) fn validate_distributed_effects(&self) -> Result<(), CompiledKernelError> {
-        validate_kernel_effects(&self.effects)?;
+        validate_kernel_effects(self.effects)?;
         Ok(())
     }
 }

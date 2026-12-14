@@ -3436,7 +3436,9 @@ mod triton {
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
-    use ryft_kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_kernels::{
+        KernelCallContext, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule,
+    };
     use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
     use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
@@ -3830,7 +3832,8 @@ mod compilers {
     use pretty_assertions::assert_eq;
     use ryft_cuda::kernels::cutile::{Compiler as CuTileCompiler, Options as CuTileOptions, Target as CuTileTarget};
     use ryft_kernels::{
-        KernelCompilationError, KernelCompiler, KernelInitializationError, KernelSchedule, VerifiedKernel,
+        KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelInitializationError, KernelSchedule,
+        VerifiedKernel,
     };
     use ryft_mlir::DialectHandle;
     use ryft_mosaic::kernels::gpu::{
@@ -3977,16 +3980,25 @@ mod compilers {
         // Mosaic records both the stage count and the depth used for pending copy groups.
         let target = MosaicTarget::new(12, 1).unwrap();
         let options = MosaicOptions::default();
-        let configuration = |schedule| {
-            <MosaicCompiler as KernelCompiler>::configuration_key(&MosaicCompiler, &target, &options, schedule).unwrap()
-        };
+        let configuration = |schedule| MosaicCompiler.configuration_key(&target, &options, schedule).unwrap();
         assert_ne!(configuration(&one), configuration(&eight));
         assert_ne!(configuration(&one), configuration(&buffered));
+
+        // The addition uses neither pipeline stages nor copy groups. All three requests can share one trial.
+        let tuning_key = |schedule| {
+            let report = MosaicCompiler.report(&kernel, &target, &options, schedule);
+            let code = MosaicCompiler.code_generation_key(&target, &options, &report).unwrap();
+            report.tuning_key(code)
+        };
+        let trial = tuning_key(&one).unwrap();
+        assert_eq!(trial, tuning_key(&eight).unwrap());
+        assert_eq!(trial, tuning_key(&buffered).unwrap());
         for schedule in [&one, &eight] {
             let compiled = MosaicCompiler.compile(&kernel, &target, &options, schedule).unwrap();
             assert!(compiled.shared_memory_bytes() <= schedule.maximum_scratch_bytes().unwrap());
         }
         let zero = one.with_maximum_scratch_bytes(0);
+        assert_eq!(tuning_key(&zero), None);
         assert!(matches!(
             MosaicCompiler.compile(&kernel, &target, &options, &zero),
             Err(KernelCompilationError::Compiler(MosaicError::SharedMemory { required: 16, maximum: 0 })),

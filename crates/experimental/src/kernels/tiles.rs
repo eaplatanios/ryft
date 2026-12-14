@@ -254,7 +254,7 @@ fn test_mosaic_waits() {
             let shared = compiled.shared_memory_bytes();
             let bytes = compiled.module().len();
             let element = case.samples[0].inputs[0].r#type().data_type();
-            let depth = report.effective().buffering_depth().map_or(0, NonZeroUsize::get);
+            let depth = report.effective_schedule().buffering_depth().map_or(0, NonZeroUsize::get);
             eprintln!(
                 "tiles_mlir {element} {name} bytes={bytes} shared={shared} depth={depth} copies={copies} \
                  groups={groups} waits={waits:?} pending_at_add={consumers:?}",

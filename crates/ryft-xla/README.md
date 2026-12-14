@@ -281,15 +281,28 @@ checks can fail before the compiler has selected an instruction. During compilat
 `KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the
 source to the compiler's concrete `KernelCompilationError` to inspect the request and missing capability.
 
+XLA uses the portable `KernelEffects` classification to decide when a custom call needs an ordering token.
+Confined reference accesses need no token. An ordered assertion in the body or a window mapping requires one.
+The CUDA adapter's assertion setting must match the kernel. The ROCm adapter rejects ordered assertions.
+
 `KernelCompilerBinding::report` returns a `KernelCompilerReport` describing which settings the compiler will apply.
 `KernelCompilerBinding::admit` checks the live target and compiler without emitting a custom call. After standalone
-compilation, `compiled.report().compiler_report()` retains the decisions for inspection after reload. For a region,
-`KernelCandidateReport::compiler_reports` exposes the reports for its kernels. Measuring overlap or instruction
-throughput requires a device trace.
+compilation, `compiled.report().compiler_report()` retains the decisions for inspection after reload.
 
-`KernelCompilerBinding::code_generation_key` combines the compiler's key for a particular kernel with the custom
-call adapter's configuration to identify equivalent tuning candidates. Use `KernelCompilerBinding::configuration`
-for artifact compatibility checks. It retains the full compiler and custom call adapter configurations.
+To compare candidates for one definition, obtain a report with `binding.report(&definition)?` and pass it to
+`binding.code_generation_key(&report)?`. The binding checks the requested schedule and the compiler and custom
+call adapter configurations without verifying the kernel again. Pass the returned key to `report.tuning_key(key)`
+to obtain the complete `KernelTuningKey` when available. Use `KernelCompilerBinding::configuration` for artifact
+compatibility checks. It retains the full compiler and custom call adapter configurations.
+
+During region selection, the binding verifies each portable call once and reuses the same report for diagnostics
+and code generation. `KernelCandidateReport::compiler_reports` retains the decisions in call order, including the
+report for a call that fails admission. Compilation verifies the staged body again.
+
+Both tuners can skip a trial when two requests for the same kernel have equal tuning keys. In a region this must
+hold for every corresponding call. Different scratch limits produce distinct keys. A rejected or unreported
+setting yields no key, so the tuner checks each such request independently. Measuring overlap or instruction
+throughput requires a device trace.
 
 `KernelExecutionFacts::execution_key` identifies the runtime, plugin and device capabilities in mesh order.
 When a program embeds kernels, `program.invocation().kernel_execution_key()` returns a reference to the
@@ -297,11 +310,10 @@ When a program embeds kernels, `program.invocation().kernel_execution_key()` ret
 executable and replacing a running program's executable both require a matching execution key.
 
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
-The runner keeps the first equivalent schedule. Rejected choices, unknown settings and distinct scratch limits retain
-their own checks. `KernelTuningBudget` limits the candidates, warmups, samples and elapsed time. Use `with_seed_inputs`
-to replace the default zeros with representative data. Give that workload its own identity so a cached measurement for
-different inputs cannot win. The [schedule comparison][schedules] shows how to measure execution separately from
-transfers and readback.
+The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and
+elapsed time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its
+own identity so a cached measurement for different inputs cannot win. The [schedule comparison][schedules] shows
+how to measure execution separately from transfers and readback.
 
 ### Selecting an Implementation
 
@@ -333,7 +345,7 @@ It distinguishes reuse of measurements from executable reuse through the session
 
 Share one tuner per device. The `environment` argument to `KernelSelectionOptions::new` supplements the execution
 key. Use it to identify the workload and any driver or runtime settings the session cannot infer. The tuning key
-includes the ordered lowerings and each candidate's compiler configuration, so changing a binding can require new
+includes the ordered lowerings, compiler configurations and reports, so changing a binding can require new
 measurements under the same contract. The key also covers seed contents, reference version, execution environment,
 aliases, precision, bounds and timing policy. Reuse still stages and admits the candidates and rechecks the
 ordinary and selected results.

@@ -163,8 +163,9 @@ traffic. Keep inline available when tail latency or contention outweighs the gai
 
 - [x] Emit a `KernelCompilerReport` for each requested stage count, buffering depth, memory budget, layout, precision
       and instruction choice. Distinguish applied, ignored, emulated and rejected settings. Reject unmet
-      mandatory requirements. Use `KernelCompiler::code_generation_key` to avoid ranking equivalent choices
-      for the same admitted kernel as independent wins.
+      mandatory requirements. Pass the report to `KernelCompilerConfiguration::code_generation_key`, then pass
+      the result to `KernelCompilerReport::tuning_key` to avoid ranking equivalent trials for the same kernel
+      as independent wins.
 - [x] Cover the first missing precision case with a dense F16 Triton path for the comparison tiles, including
       conversion, masked loads, reductions and F32 accumulation. Reject unqualified mixed layouts. Test
       replicated and manually sharded inputs, extension-only definitions and cross-target artifact rejection.

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use ryft_core::{
     CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory, Operation, Typed,
 };
-use ryft_kernels::{GridExecution, KernelExtension, KernelParameterAccess, VerifiedKernel};
+use ryft_kernels::{GridExecution, KernelEffects, KernelExtension, KernelParameterAccess, VerifiedKernel};
 use ryft_pjrt::Client;
 use ryft_pjrt::extensions::ffi::{
     FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
@@ -36,7 +36,7 @@ use ryft_pjrt::extensions::ffi::{
 use ryft_xla::{
     ClientKernelExtension, CustomCallOperationExtension, CustomCallOperationKernelExtension, Error as XlaError,
     ExecutionResources, FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter,
-    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, encode_bounded_metadata,
+    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, encode_bounded_metadata,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -82,8 +82,10 @@ impl From<Error> for XlaError {
 /// names select explicitly registered handlers with the same payload contract.
 ///
 /// Buffers use dense row-major layouts and canonical declaration order. Read-only parameters use operands and
-/// write-only parameters use result buffers. Read-write aliases, scalar prefetch, and device assertion transports
-/// are rejected. The session owns native modules until every submitted fence over a whole execution completes.
+/// write-only parameters use result buffers. The adapter rejects read-write aliases and scalar prefetch. Only
+/// [`KernelEffects::Local`] is supported because the handler cannot carry an assertion token for a check in the
+/// body or a window mapping. The session owns native modules until every submitted fence over a whole execution
+/// completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RocmKernelCustomCallAdapter {
     /// Explicitly selected registered handler.
@@ -153,7 +155,7 @@ impl RocmKernelCustomCallAdapter {
     }
 }
 
-impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifact, Extension>
+impl<Extension: KernelExtension> KernelCustomCallAdapter<RocmKernelArtifact, Extension>
     for RocmKernelCustomCallAdapter
 {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
@@ -166,14 +168,17 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifa
         artifact: &RocmKernelArtifact,
     ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
-        let effects = kernel.effects();
-        if effects.has_explicit_ordered_state() {
-            return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
-        }
-        for effect in effects.classes() {
-            if effect != EffectClass::OrderedState {
-                return Err(KernelCallError::UnsupportedEffect { effect });
+        match KernelEffects::from(kernel.effects()) {
+            KernelEffects::Local => {}
+            KernelEffects::OrderedAssertion => {
+                return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion });
             }
+            KernelEffects::DeferredWork => {
+                return Err(KernelCallError::Invalid {
+                    message: "kernel has unresolved transformation obligations".into(),
+                });
+            }
+            KernelEffects::Unsupported(effect) => return Err(KernelCallError::UnsupportedEffect { effect }),
         }
         if logical.grid().axes().iter().any(|axis| axis.execution() != GridExecution::Parallel) {
             return Err(KernelCallError::Invalid {
@@ -821,7 +826,13 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_effects() {
-        for effect in [EffectClass::OrderedIo, EffectClass::OrderedState, EffectClass::OrderedAssertion] {
+        for effect in [
+            EffectClass::OrderedIo,
+            EffectClass::DeviceOrderedIo,
+            EffectClass::UnorderedIo,
+            EffectClass::OrderedState,
+            EffectClass::OrderedAssertion,
+        ] {
             let logical = definition().operation().clone();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             builder.add_input(logical.parameters()[0].body_type());

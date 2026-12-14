@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, Typed};
 use ryft_kernels::{
-    KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelOperation, KernelSchedule, KernelSetting,
-    NoKernelExtension, VerifiedKernel,
+    KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelOperation,
+    KernelSchedule, KernelSetting, NoKernelExtension, VerifiedKernel,
 };
 use sha2::{Digest, Sha256};
 
@@ -97,10 +97,11 @@ impl Compiler {
     /// Restores a validated compiler configuration for ahead-of-time and tuning compatibility checks without invoking
     /// `tileiras` or a GPU runtime.
     ///
-    /// A restored compiler can produce and verify [`KernelCompiler::configuration_key`] values matching its recorded
-    /// target, code generation options, and schedule, while [`KernelCompiler::admit`] and [`KernelCompiler::compile`]
-    /// fail with [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`]. Configuration records describe
-    /// compatibility and must match the current [`lowering_sha256`](crate::kernels::cutile::lowering_sha256).
+    /// A restored compiler can reproduce and verify its
+    /// [configuration key](KernelCompilerConfiguration::configuration_key)
+    /// for its recorded target, code generation options and schedule. Both [`KernelCompiler::admit`] and
+    /// [`KernelCompiler::compile`] fail with [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`].
+    /// Configuration records must match the current [`lowering_sha256`](crate::kernels::cutile::lowering_sha256).
     /// They cannot authenticate native code or its producer.
     ///
     /// # Errors
@@ -394,11 +395,23 @@ impl Compiler {
     }
 }
 
-impl KernelCompiler for Compiler {
+impl KernelCompilerConfiguration for Compiler {
     type Target = Target;
     type Options = Options;
-    type Output = CompiledKernel;
     type Error = Error;
+
+    fn configuration_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        self.key(*target, options, schedule).map_err(KernelCompilationError::from)
+    }
+}
+
+impl KernelCompiler for Compiler {
+    type Output = CompiledKernel;
 
     fn report(
         &self,
@@ -457,15 +470,6 @@ impl KernelCompiler for Compiler {
             );
         }
         report
-    }
-
-    fn configuration_key(
-        &self,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(*target, options, schedule).map_err(KernelCompilationError::from)
     }
 
     fn admit(
@@ -1578,97 +1582,6 @@ mod tests {
         assert!(!directory.join("survived").exists());
     }
 
-    #[test]
-    fn test_compiler_report() {
-        let compiler = Compiler::new("tileiras");
-        let definition = definition(false);
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::new()
-            .with_optimization_level(2)
-            .unwrap()
-            .with_line_info(true)
-            .with_worker_warps(Some(4))
-            .unwrap()
-            .with_occupancy(Some(2))
-            .unwrap();
-        let schedule = KernelSchedule::new()
-            .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
-            .with_buffering_depth(NonZeroUsize::new(3).unwrap())
-            .with_maximum_scratch_bytes(0);
-        let report = compiler.report(&kernel, &target, &options, &schedule);
-        assert_eq!(report.requested(), schedule);
-        assert_eq!(report.effective(), KernelSchedule::new());
-        assert_eq!(report.settings()["optimization_level"], KernelSetting::Applied("2".into()));
-        assert_eq!(report.settings()["line_info"], KernelSetting::Applied("true".into()));
-        assert_eq!(report.settings()["worker_warps"], KernelSetting::Applied("4".into()));
-        assert_eq!(report.settings()["occupancy"], KernelSetting::Applied("2".into()));
-        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Ignored("2".into()));
-        assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("3".into()));
-        assert_eq!(
-            report.settings()["maximum_scratch_bytes"],
-            KernelSetting::Rejected {
-                requested: "0".into(),
-                reason: "cuTile does not expose a validated compiler scratch-memory bound".into(),
-            },
-        );
-        assert!(matches!(
-            report.require_applied("pipeline_stages"),
-            Err(ProgramError::UnsupportedOperation { message })
-                if message == "kernel requires `pipeline_stages` but the compiler ignored it",
-        ));
-        assert_eq!(report.require_applied("layout[0]"), Ok(()));
-    }
-
-    #[test]
-    fn test_compiler_report_dot_precision() {
-        let compiler = Compiler::new("tileiras");
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::new();
-        let schedule = KernelSchedule::new();
-        let definition = dot_definition(DotOperation::matmul());
-        let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
-        assert_eq!(
-            report.settings()["instruction[2]"],
-            KernelSetting::Applied("Tile IR MMA, F32 operands, F32 accumulation".into()),
-        );
-        assert_eq!(
-            report.settings()["precision[2]"],
-            KernelSetting::Applied("(lhs=default, rhs=default), accumulator default".into()),
-        );
-
-        let definition = dot_definition(DotOperation::matmul().with_precision(DotInputPrecision::Highest));
-        let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
-        let reason = "cuTile cannot lower `dot`: precision `(lhs=highest, rhs=highest)` has no qualified cuTile MMA \
-                      conversion";
-        assert_eq!(
-            report.settings()["instruction[2]"],
-            KernelSetting::Rejected { requested: "Tile IR MMA".into(), reason: reason.into() },
-        );
-        assert_eq!(
-            report.settings()["precision[2]"],
-            KernelSetting::Rejected {
-                requested: "(lhs=highest, rhs=highest), accumulator default".into(),
-                reason: reason.into(),
-            },
-        );
-    }
-
-    #[test]
-    fn test_compiler_report_private_copy() {
-        let compiler = Compiler::new("tileiras");
-        let definition = private_copy();
-        let target = Target::new(12, 1).unwrap();
-        let report = compiler.report(&definition.verify().unwrap(), &target, &Options::new(), &KernelSchedule::new());
-        assert_eq!(
-            report.settings()["instruction[1]"],
-            KernelSetting::Emulated {
-                requested: "async copy".into(),
-                effective: "private snapshot published at wait".into(),
-            },
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn test_compiler_configuration_key() {
@@ -1796,6 +1709,102 @@ mod tests {
             ));
             assert_ne!(Compiler::new(&tileiras).configuration_key(&target, &options, &schedule).unwrap(), key);
         }
+    }
+
+    #[test]
+    fn test_compiler_report() {
+        let compiler = Compiler::new("tileiras");
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::new()
+            .with_optimization_level(2)
+            .unwrap()
+            .with_line_info(true)
+            .with_worker_warps(Some(4))
+            .unwrap()
+            .with_occupancy(Some(2))
+            .unwrap();
+        let schedule = KernelSchedule::new()
+            .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(3).unwrap())
+            .with_maximum_scratch_bytes(0);
+        let report = compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.requested_schedule(), schedule);
+        assert_eq!(report.effective_schedule(), KernelSchedule::new());
+        // Hold the code generation key fixed to isolate the effect of the rejected scratch limit.
+        assert_eq!(report.tuning_key(vec![1]), None);
+        let hints = compiler.report(&kernel, &target, &options, &schedule.without_maximum_scratch_bytes());
+        let default = compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+        assert_eq!(hints.tuning_key(vec![1]).unwrap(), default.tuning_key(vec![1]).unwrap());
+        assert_eq!(report.settings()["optimization_level"], KernelSetting::Applied("2".into()));
+        assert_eq!(report.settings()["line_info"], KernelSetting::Applied("true".into()));
+        assert_eq!(report.settings()["worker_warps"], KernelSetting::Applied("4".into()));
+        assert_eq!(report.settings()["occupancy"], KernelSetting::Applied("2".into()));
+        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Ignored("2".into()));
+        assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("3".into()));
+        assert_eq!(
+            report.settings()["maximum_scratch_bytes"],
+            KernelSetting::Rejected {
+                requested: "0".into(),
+                reason: "cuTile does not expose a validated compiler scratch-memory bound".into(),
+            },
+        );
+        assert!(matches!(
+            report.require_applied("pipeline_stages"),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "kernel requires `pipeline_stages` but the compiler ignored it",
+        ));
+        assert_eq!(report.require_applied("layout[0]"), Ok(()));
+    }
+
+    #[test]
+    fn test_compiler_report_dot_precision() {
+        let compiler = Compiler::new("tileiras");
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::new();
+        let schedule = KernelSchedule::new();
+        let definition = dot_definition(DotOperation::matmul());
+        let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+        assert_eq!(
+            report.settings()["instruction[2]"],
+            KernelSetting::Applied("Tile IR MMA, F32 operands, F32 accumulation".into()),
+        );
+        assert_eq!(
+            report.settings()["precision[2]"],
+            KernelSetting::Applied("(lhs=default, rhs=default), accumulator default".into()),
+        );
+
+        let definition = dot_definition(DotOperation::matmul().with_precision(DotInputPrecision::Highest));
+        let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+        let reason = "cuTile cannot lower `dot`: precision `(lhs=highest, rhs=highest)` has no qualified cuTile MMA \
+                      conversion";
+        assert_eq!(
+            report.settings()["instruction[2]"],
+            KernelSetting::Rejected { requested: "Tile IR MMA".into(), reason: reason.into() },
+        );
+        assert_eq!(
+            report.settings()["precision[2]"],
+            KernelSetting::Rejected {
+                requested: "(lhs=highest, rhs=highest), accumulator default".into(),
+                reason: reason.into(),
+            },
+        );
+    }
+
+    #[test]
+    fn test_compiler_report_private_copy() {
+        let compiler = Compiler::new("tileiras");
+        let definition = private_copy();
+        let target = Target::new(12, 1).unwrap();
+        let report = compiler.report(&definition.verify().unwrap(), &target, &Options::new(), &KernelSchedule::new());
+        assert_eq!(
+            report.settings()["instruction[1]"],
+            KernelSetting::Emulated {
+                requested: "async copy".into(),
+                effective: "private snapshot published at wait".into(),
+            },
+        );
     }
 
     #[cfg(unix)]

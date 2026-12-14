@@ -7,6 +7,9 @@
 //! of the same inputs before measuring a candidate. Agreement on one case does not establish equivalence on other
 //! inputs. Qualify batched or differentiated computations separately.
 //!
+//! [`KernelEffects`] classifies the observable effects at the kernel boundary. The contract permits confined
+//! reference accesses and ordered assertions. A compiler must preserve those assertions or reject the kernel.
+//!
 //! A [`KernelCatalog`] holds warmed implementations for one weight generation. It matches the complete contract,
 //! including the reference version and permitted updates. A [`KernelVariant`] records the conditions under which
 //! its publisher qualified it and the measured cost. The publisher verifies numerical agreement, qualifies the
@@ -95,6 +98,50 @@ pub enum KernelContractError {
 
     #[error("output {index} differs from the reference at logical element {element}")]
     Mismatch { index: usize, element: usize },
+}
+
+/// Effects visible at the boundary of a verified kernel or a region whose reference state is confined to its
+/// public array updates. Classify its [`EffectsSummary`] after verification so that checks discharged by the
+/// verifier no longer contribute assertions. The caller must establish reference confinement independently.
+///
+/// Deferred work takes precedence over runtime effects. Explicit state and other unsupported effects take
+/// precedence over assertions. Each backend decides how to preserve an ordered assertion or reject the call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KernelEffects {
+    /// The computation has no observable effects beyond its array results and confined reference accesses.
+    Local,
+
+    /// The computation also requires ordered runtime checks, even when all array results are unused.
+    OrderedAssertion,
+
+    /// A transformation obligation remains unresolved.
+    DeferredWork,
+
+    /// An effect escapes the kernel's array state and assertion contract.
+    Unsupported(EffectClass),
+}
+
+impl From<EffectsSummary> for KernelEffects {
+    fn from(effects: EffectsSummary) -> Self {
+        if effects.has_deferred_work() {
+            return Self::DeferredWork;
+        }
+
+        if effects.has_explicit_ordered_state() {
+            return Self::Unsupported(EffectClass::OrderedState);
+        }
+
+        let mut result = Self::Local;
+        for effect in effects.classes() {
+            match effect {
+                EffectClass::OrderedState => {}
+                EffectClass::OrderedAssertion => result = Self::OrderedAssertion,
+                _ => return Self::Unsupported(effect),
+            }
+        }
+
+        result
+    }
 }
 
 /// Identifies the runtime capabilities of the devices in a [`KernelEnvironment`]. The backend encodes the platform,
@@ -619,19 +666,12 @@ fn logical_bytes(array: &Array) -> Result<Cow<'_, [u8]>, ProgramError> {
     }
 }
 
-/// Verified reference accesses are confined to the kernel, while ordered checks remain observable at the call.
+/// Maps the portable effect classification to the diagnostic shared by a kernel and its offending instruction.
 fn unsupported_effect(effects: EffectsSummary) -> Option<&'static str> {
-    if effects.has_deferred_work() {
-        Some("kernel has unresolved transformation obligations")
-    } else if effects.has_explicit_ordered_state()
-        || effects
-            .classes()
-            .into_iter()
-            .any(|class| !matches!(class, EffectClass::OrderedState | EffectClass::OrderedAssertion))
-    {
-        Some("kernel has effects outside its public array state")
-    } else {
-        None
+    match KernelEffects::from(effects) {
+        KernelEffects::Local | KernelEffects::OrderedAssertion => None,
+        KernelEffects::DeferredWork => Some("kernel has unresolved transformation obligations"),
+        KernelEffects::Unsupported(_) => Some("kernel has effects outside its public array state"),
     }
 }
 
@@ -1219,10 +1259,10 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, ArrayType, Context, DataType, Device, DeviceMesh, DimensionBounds, DimensionVariable, EffectsSummary,
-        Execution, InstructionId, Layout, LogicalMesh, MeshAxis, MeshAxisType, PrintOperation, ReferenceCompletion,
-        ReferenceCompletionBackend, ReferenceRead, ReferenceWrite, Shape, Sharding, ShardingDimension, ShardingError,
-        StridedLayout, TiledLayout, Tolerance, TypeError, Typed, bf16, f16,
+        Array, ArrayType, Context, DataType, Device, DeviceMesh, DimensionBounds, DimensionVariable, EffectClass,
+        EffectClasses, Effects, EffectsSummary, Execution, InstructionId, Layout, LogicalMesh, MeshAxis, MeshAxisType,
+        PrintOperation, ReferenceCompletion, ReferenceCompletionBackend, ReferenceRead, ReferenceWrite, Shape,
+        Sharding, ShardingDimension, ShardingError, StridedLayout, TiledLayout, Tolerance, TypeError, Typed, bf16, f16,
     };
     use ryft_macros::kernel;
 
@@ -1233,7 +1273,7 @@ mod tests {
     use super::KernelEnvironment::Interpreter;
     use super::KernelNumerics::{Approximate, Custom, Exact, PerOutput};
     use super::{
-        KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelExecutionKey,
+        KernelCatalog, KernelContract, KernelContractError, KernelEffects, KernelEnvironment, KernelExecutionKey,
         KernelInstructionLocation, KernelNumerics, KernelReplay, KernelRequest, KernelVariant, unsupported_effect,
     };
 
@@ -1302,6 +1342,29 @@ mod tests {
         fn is_ready(&self) -> Result<bool, Arc<str>> {
             Ok(self.waited.load(Ordering::SeqCst))
         }
+    }
+
+    #[test]
+    fn test_kernel_effects_from() {
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let (definition, _) = double::specialize(&vector).unwrap();
+        let local = definition.verify().unwrap().effects();
+        assert_eq!(local.classes(), EffectClasses::single(EffectClass::OrderedState));
+        assert_eq!(KernelEffects::from(EffectsSummary::PURE), KernelEffects::Local);
+        assert_eq!(KernelEffects::from(local), KernelEffects::Local);
+
+        let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)).summary();
+        let explicit = Effects::explicit(EffectClasses::single(EffectClass::OrderedState)).summary();
+        assert_eq!(KernelEffects::from(local.union(assertion)), KernelEffects::OrderedAssertion);
+        for effect in [EffectClass::OrderedIo, EffectClass::DeviceOrderedIo, EffectClass::UnorderedIo] {
+            let effects = assertion.union(Effects::explicit(EffectClasses::single(effect)).summary());
+            assert_eq!(KernelEffects::from(effects), KernelEffects::Unsupported(effect));
+            assert_eq!(
+                KernelEffects::from(effects.union(explicit)),
+                KernelEffects::Unsupported(EffectClass::OrderedState)
+            );
+        }
+        assert_eq!(KernelEffects::from(explicit.union(EffectsSummary::DEFERRED_WORK)), KernelEffects::DeferredWork);
     }
 
     #[test]

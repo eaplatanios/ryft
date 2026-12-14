@@ -9,8 +9,8 @@ use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
 };
 use ryft_kernels::{
-    KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelOperation,
-    KernelSchedule, KernelSetting, VerifiedKernel,
+    KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
+    KernelCompilerReport, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
 use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
@@ -266,11 +266,35 @@ impl Compiler {
     }
 }
 
-impl KernelCompiler for Compiler {
+impl KernelCompilerConfiguration for Compiler {
     type Target = Target;
     type Options = Options;
-    type Output = CompiledKernel;
     type Error = Error;
+
+    fn configuration_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        self.key(target, options, schedule).map_err(KernelCompilationError::from)
+    }
+
+    fn code_generation_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        report: &KernelCompilerReport,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        // Both the lowering and the artifact check enforce the budget, but the compiler receives no such option.
+        let mut configuration = self.configuration(target, options, &report.requested_schedule())?;
+        configuration["maximum_scratch_bytes"] = Value::Null;
+        serde_json::to_vec(&configuration).map_err(Error::from).map_err(KernelCompilationError::from)
+    }
+}
+
+impl KernelCompiler for Compiler {
+    type Output = CompiledKernel;
 
     fn report(
         &self,
@@ -332,28 +356,6 @@ impl KernelCompiler for Compiler {
             );
         }
         report
-    }
-
-    fn code_generation_key(
-        &self,
-        _kernel: &VerifiedKernel<'_>,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        // Both the lowering and the artifact check enforce the budget, but the compiler receives no such option.
-        let mut configuration = self.configuration(target, options, schedule)?;
-        configuration["maximum_scratch_bytes"] = Value::Null;
-        serde_json::to_vec(&configuration).map_err(Error::from).map_err(KernelCompilationError::from)
-    }
-
-    fn configuration_key(
-        &self,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(target, options, schedule).map_err(KernelCompilationError::from)
     }
 
     fn admit(
@@ -948,14 +950,18 @@ mod tests {
             let schedule = KernelSchedule::new()
                 .with_pipeline_stages(NonZeroUsize::new(stages).unwrap())
                 .with_maximum_scratch_bytes(maximum);
-            let key = compiler.code_generation_key(&kernel, &target, &Options::default(), &schedule).unwrap();
-            (bytes, key)
+            let options = Options::default();
+            let report = compiler.report(&kernel, &target, &options, &schedule);
+            let key = compiler.code_generation_key(&target, &options, &report).unwrap();
+            let tuning = report.tuning_key(key.clone()).unwrap();
+            (bytes, key, tuning)
         };
-        let (artifact, tuning) = configuration(2, 1024);
-        let (larger, equivalent) = configuration(2, 2048);
+        let (artifact, code, tuning) = configuration(2, 1024);
+        let (larger, equivalent, constrained) = configuration(2, 2048);
         assert_ne!(artifact, larger);
-        assert_eq!(tuning, equivalent);
-        assert_ne!(tuning, configuration(3, 1024).1);
+        assert_eq!(code, equivalent);
+        assert_ne!(tuning, constrained);
+        assert_ne!(code, configuration(3, 1024).1);
     }
 
     #[test]
@@ -968,7 +974,7 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::new().with_maximum_scratch_bytes(4096);
         let report = compiler.report(&kernel, &target, &options, &schedule);
-        assert_eq!(report.effective(), schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()));
+        assert_eq!(report.effective_schedule(), schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()));
         assert_eq!(report.settings()["warp_count"], KernelSetting::Applied("4".into()));
         assert_eq!(report.settings()["layout[0]"], KernelSetting::Applied("row-major".into()));
         assert!(report.settings().values().any(|choice| choice == &KernelSetting::Applied("tt.dot".into())));
@@ -979,7 +985,7 @@ mod tests {
         let report = compiler.report(&kernel, &target, &options, &schedule);
         assert!(matches!(report.settings()["pipeline_stages"], KernelSetting::Rejected { .. }));
         assert!(matches!(report.settings()["buffering_depth"], KernelSetting::Rejected { .. }));
-        assert_eq!(report.effective(), KernelSchedule::new().with_maximum_scratch_bytes(4096));
+        assert_eq!(report.effective_schedule(), KernelSchedule::new().with_maximum_scratch_bytes(4096));
     }
 
     #[test]

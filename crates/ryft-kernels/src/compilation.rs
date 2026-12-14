@@ -1,8 +1,9 @@
 //! Verifies kernel definitions and defines how compilers admit and compile them.
 //!
-//! A kernel compiler (e.g., Mosaic GPU, Triton, or cuTile) implements [`KernelCompiler`] and owns its target, options,
-//! errors, and output representations. Execution integrations load the resulting artifacts and manage executables and
-//! caches through their compilation domains.
+//! A kernel compiler (e.g., Mosaic GPU, Triton, or cuTile) defines its target, options, errors and keys once in
+//! [`KernelCompilerConfiguration`]. It implements [`KernelCompiler`] for each supported extension to check and compile
+//! verified kernels. Execution integrations load the resulting artifacts and manage executables and caches through
+//! their compilation domains.
 //!
 //! # Verification
 //!
@@ -23,9 +24,10 @@
 //! the innermost failing instruction when unwinding through control flow, since its enclosing operation and other
 //! instructions with the same name may have different source locations.
 //!
-//! Execution integrations combine [`KernelDefinition::semantic_key`] with [`KernelCompiler::configuration_key`] and
-//! their own execution requirements to identify reusable artifacts. A compiler can include the digest computed by
-//! [`sources_sha256!`] in its configuration key to invalidate cached artifacts when its lowering changes.
+//! To identify reusable artifacts, execution integrations combine [`KernelDefinition::semantic_key`],
+//! [`KernelCompilerConfiguration::configuration_key`] and their own execution requirements. A compiler can include the
+//! digest computed by [`sources_sha256!`] in its configuration key to invalidate cached artifacts when its lowering
+//! changes.
 //!
 //! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::compile`], which checks admission as part of compilation.
 //! This lets a compiler reuse the plan it builds during admission. Callers that bypass the cache can compile directly
@@ -51,9 +53,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex,
-    Atom, ComparisonDirection, Concretizable, DataType, EffectClass, EffectClasses, Effects, EffectsSummary,
-    InstructionId, Operation, ProgramError, Provenance, Typed, ValueId,
+    ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, Atom,
+    ComparisonDirection, Concretizable, DataType, EffectClass, EffectClasses, Effects, EffectsSummary, InstructionId,
+    ProgramError, Provenance, Typed, ValueId,
 };
 use ryft_macros::sources_sha256;
 
@@ -69,7 +71,8 @@ use crate::validation::KernelParameterAccess;
 /// Hexadecimal SHA-256 digest of the production sources for the shared kernel analyses. It covers
 /// [`VerifiedKernel::private_scratch`], [`VerifiedKernel::counted_loop`], [block mapping proofs](crate::BlockMapping)
 /// and the memory, reference and initialization contracts they depend on. Compilers that use these analyses should
-/// record this digest and their lowering revision in the [configuration key](KernelCompiler::configuration_key).
+/// record this digest and their lowering revision in the
+/// [configuration key](KernelCompilerConfiguration::configuration_key).
 pub const KERNEL_ANALYSIS_SHA256: &str = sources_sha256!(
     include_str!("compilation.rs"),
     include_str!("memory.rs"),
@@ -281,6 +284,22 @@ pub enum KernelSetting {
     Unreported(String),
 }
 
+/// Identity of a tuning trial for one verified kernel. Obtain it from [`KernelCompilerReport::tuning_key`]. Equal keys
+/// allow the tuner to measure just one request for the same kernel and execution environment. Artifact reuse still
+/// requires [admission](KernelCompiler::admit) and the full
+/// [configuration key](KernelCompilerConfiguration::configuration_key).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelTuningKey {
+    /// Compiler choices that can affect the generated code for this kernel.
+    code_generation_key: Vec<u8>,
+
+    /// Schedule the compiler will use, including defaults and substitutions.
+    schedule: KernelSchedule,
+
+    /// Requested scratch budget, including any limit omitted from the effective schedule.
+    maximum_scratch_bytes: Option<usize>,
+}
+
 /// Decisions from [`KernelCompiler::report`] for one verified kernel, target, set of options and schedule.
 /// Check [admission](KernelCompiler::admit) separately for target availability, resource limits and support for
 /// the full body. A report alone never authorizes compilation or artifact reuse.
@@ -392,14 +411,37 @@ impl KernelCompilerReport {
 
     /// Returns the original schedule.
     #[inline]
-    pub fn requested(&self) -> KernelSchedule {
+    pub fn requested_schedule(&self) -> KernelSchedule {
         self.requested
     }
 
     /// Returns the effective schedule, omitting ignored, rejected or unreported hints.
     #[inline]
-    pub fn effective(&self) -> KernelSchedule {
+    pub fn effective_schedule(&self) -> KernelSchedule {
         self.effective
+    }
+
+    /// Combines this report with its [code generation key](KernelCompilerConfiguration::code_generation_key).
+    /// For the same verified kernel and execution environment, requests with equal [`KernelTuningKey`] values can
+    /// share one trial. Ignored hints can produce equal keys, but an explicit scratch limit of zero always differs
+    /// from an unspecified limit.
+    ///
+    /// Returns [`None`] if the compiler rejected a setting or left its treatment unreported. Check each such request
+    /// independently, even when both reports return [`None`].
+    pub fn tuning_key(&self, code_generation_key: Vec<u8>) -> Option<KernelTuningKey> {
+        if self
+            .settings
+            .values()
+            .any(|setting| matches!(setting, KernelSetting::Rejected { .. } | KernelSetting::Unreported(_)))
+        {
+            return None;
+        }
+
+        Some(KernelTuningKey {
+            code_generation_key,
+            schedule: self.effective,
+            maximum_scratch_bytes: self.requested.maximum_scratch_bytes(),
+        })
     }
 
     /// Returns decisions by name. Schedule names match the [`KernelSchedule`] accessors. Other names belong to
@@ -476,13 +518,32 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 /// The borrow prevents replacing its body or call metadata while a compiler holds this proof. Semantic rewrites require
 /// a new definition and a new validation. This is a core proof only, so compiler admission must still check the exact
 /// target and options before artifact lookup or compilation. No hardware capability is implied.
+///
+/// Verification uses [`KernelExtension::memory_semantics`] to check when extension operations read or write memory.
+/// Generic code can inspect a [`KernelDefinition`] with the [`Operation`](ryft_core::Operation) bound alone.
+///
+/// ```
+/// # use ryft_core::{ArrayIrType, Operation};
+/// # use ryft_kernels::{KernelCallOperation, KernelDefinition};
+/// fn signature<E: Operation<Type = ArrayIrType>>(definition: &KernelDefinition<E>) -> &KernelCallOperation {
+///     definition.operation()
+/// }
+/// ```
+///
+/// A caller that accepts a verified kernel must require [`KernelExtension`] even if it only borrows the proof.
+///
+/// ```compile_fail,E0277
+/// # use ryft_core::{ArrayIrType, Operation};
+/// # use ryft_kernels::VerifiedKernel;
+/// fn inspect<E: Operation<Type = ArrayIrType>>(kernel: &VerifiedKernel<'_, E>) {}
+/// ```
 #[derive(Debug)]
-pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
+pub struct VerifiedKernel<'o, Extension: KernelExtension = NoKernelExtension> {
     /// Underlying [`KernelDefinition`].
     definition: &'o KernelDefinition<Extension>,
 }
 
-impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension> {
+impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// Returns the exact immutable definition covered by this [`VerifiedKernel`].
     pub const fn definition(&self) -> &'o KernelDefinition<Extension> {
         self.definition
@@ -504,9 +565,10 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// returned by [`Self::call_effect_classes`] with all effects of the body, including its assertions, and
     /// distinguishes local reference state from explicitly declared state.
     ///
-    /// Use this summary in place of [`KernelDefinition::effects`] when deciding whether to eliminate, replace, or
-    /// reorder a verified kernel call. Verification removes only the assertion that the call declares when
-    /// qualification might exceed the staging budget.
+    /// Use this summary in place of [`KernelDefinition::effects`] when deciding whether to eliminate, replace,
+    /// or reorder a verified kernel call. Verification removes only the assertion that the call declares when
+    /// qualification might exceed the staging budget. Use [`KernelEffects::from`](crate::KernelEffects::from)
+    /// to classify the remaining effects at the call boundary.
     #[inline]
     pub fn effects(&self) -> EffectsSummary {
         Effects::explicit(self.call_effect_classes()).summary().union(self.definition.body().effects())
@@ -717,36 +779,113 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
 }
 
 // Copying the proof copies only a reference. Deriving `Copy` would unnecessarily require `Extension: Copy`.
-impl<Extension: Operation<Type = ArrayIrType>> Copy for VerifiedKernel<'_, Extension> {}
+impl<Extension: KernelExtension> Copy for VerifiedKernel<'_, Extension> {}
 
-impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Extension> {
+impl<Extension: KernelExtension> Clone for VerifiedKernel<'_, Extension> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-/// A compiler that checks support for a [`VerifiedKernel`] and compiles it for a specific target.
+/// The target, options, error type and keys a [compiler](KernelCompiler) shares across supported
+/// [kernel extensions](KernelExtension). Implement this trait once per compiler. Call [`Self::configuration_key`] to
+/// identify a request before compilation. To compare tuning candidates, obtain a [report](KernelCompiler::report) for
+/// each kernel and schedule and pass it to [`Self::code_generation_key`].
 ///
-/// Implementations are trusted compiler code. Before looking up a cached artifact, callers must invoke
-/// [`Self::admit`] to check that the compiler supports every operation in the kernel, including the exact semantics
-/// of any extensions. Compilation never falls back to another compiler implicitly.
-///
-/// Each compiler defines its own [`Self::Output`] format. It can return a platform artifact ready to load or versioned
-/// input for a later compilation step. The execution integration manages runtime buffers, pointers, streams, and
-/// synchronization with other work.
-pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
+/// Both queries can fail while validating options or probing a tool version. Since callers can query
+/// either key without selecting an extension, the [error type](Self::Error) must be independent of the extension.
+/// [Admission](KernelCompiler::admit) and [compilation](KernelCompiler::compile) use the same type so callers can
+/// propagate [`KernelCompilationError`] from any of these steps without converting compiler errors.
+pub trait KernelCompilerConfiguration {
     /// Normalized target facts that the compiler owns, including required architecture and compiler compatibility.
     type Target;
 
     /// Typed compiler options, independent of the portable semantic definition.
     type Options;
 
-    /// Ready artifact or deferred compiler input, along with its physical argument mapping.
-    type Output;
-
     /// Concrete error of a tool, a compiler, or artifact validation.
     type Error: std::error::Error;
+
+    /// Returns the deterministic compiler configuration key used to check artifact compatibility. It covers the
+    /// compiler, target, options and schedule independently of any kernel body. Record the lowering and schema
+    /// versions, native compiler versions even when selected by default, and every setting that can affect
+    /// admission or compilation.
+    ///
+    /// After [admission](KernelCompiler::admit), combine this key with the kernel's
+    /// [semantic key](KernelDefinition::semantic_key) and the execution environment's ABI and plugin requirements
+    /// when looking up a compiled artifact. Different configurations can generate equivalent code for a particular
+    /// body. To compare tuning candidates, pass the result of [`Self::code_generation_key`] to
+    /// [`KernelCompilerReport::tuning_key`] for the same request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCompilationError`] when the compiler, target, options, or schedule cannot produce a valid
+    /// configuration identity (e.g., when a required tool version probe fails or an option is invalid).
+    fn configuration_key(
+        &self,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>>;
+
+    /// Identifies the compiler choices that affect generated code for the kernel described by `report`. Supply the
+    /// [report](KernelCompiler::report) from this compiler for the same target and options. Record decisions that
+    /// depend on the body in that report so this query can omit inactive settings without inspecting the body again.
+    /// For example, a kernel without asynchronous copies can ignore the copy depth. The default implementation uses
+    /// [`Self::configuration_key`] with the [original schedule](KernelCompilerReport::requested_schedule).
+    ///
+    /// Equal keys alone do not establish that two requests can share a trial. For example, two scratch budgets may
+    /// lead to the same code while only one permits it. Pass the result to [`KernelCompilerReport::tuning_key`] on
+    /// the same report to compare candidates. Use [`Self::configuration_key`] for artifact compatibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCompilationError`] if the compiler cannot identify its code generation choices, including
+    /// errors from [`Self::configuration_key`].
+    #[inline]
+    fn code_generation_key(
+        &self,
+        target: &Self::Target,
+        options: &Self::Options,
+        report: &KernelCompilerReport,
+    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+        self.configuration_key(target, options, &report.requested_schedule())
+    }
+}
+
+/// A compiler that checks support for a [`VerifiedKernel`] and compiles it for a specific target.
+///
+/// The [`KernelExtension`] bound matches the contract that verification requires. Making `Extension`
+/// a trait parameter lets each compiler choose which extensions it accepts. For example, Mosaic GPU implements
+/// `KernelCompiler<Extension>` for `Extension: KernelExtension + Into<GpuOperation>`. This covers both portable
+/// kernels using [`NoKernelExtension`] and kernels using `ryft_mosaic::kernels::gpu::GpuOperation`. If each method
+/// were generic over `Extension`, every implementation would have to accept all extensions allowed by the method's
+/// bounds. Mosaic GPU could then no longer add its own `Into<GpuOperation>` bound.
+///
+/// Implementations are trusted compiler code. Before looking up a cached artifact, callers must invoke [`Self::admit`]
+/// to check that the compiler supports every operation in the kernel, including the exact semantics of any extensions.
+/// Compilation never falls back to another compiler implicitly.
+///
+/// A compiler shares its [configuration](KernelCompilerConfiguration), including its
+/// [error type](KernelCompilerConfiguration::Error), across all supported extensions. Only [`Self::compile`]
+/// produces an [output](Self::Output). The verified kernel's `Extension` selects the compiler implementation, so each
+/// implementation can choose its output type. For example, a compiler can return the same ready-to-load artifact type
+/// for every extension or preserve extension-specific operations in versioned input for a later compilation step.
+///
+/// The execution integration manages runtime buffers, pointers, streams, and synchronization with other work.
+///
+/// A generic caller must require `E: KernelExtension` when selecting a compiler for `E`. The
+/// [`Operation`](ryft_core::Operation) bound alone cannot establish that the kernel can be verified.
+///
+/// ```compile_fail,E0277
+/// # use ryft_core::{ArrayIrType, Operation};
+/// # use ryft_kernels::KernelCompiler;
+/// fn register<E: Operation<Type = ArrayIrType>, C: KernelCompiler<E>>(compiler: C) {}
+/// ```
+pub trait KernelCompiler<Extension: KernelExtension = NoKernelExtension>: KernelCompilerConfiguration {
+    /// Ready artifact or deferred compiler input, along with its physical argument mapping.
+    type Output;
 
     /// Describes how this compiler handles requested settings without emitting code. The default reports no guarantees.
     /// Call [`KernelCompilerReport::require_applied`] for mandatory settings and [`Self::admit`] for semantic, target
@@ -766,53 +905,6 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
             }
         }
         report
-    }
-
-    /// Returns the deterministic compiler configuration key used to check artifact compatibility. It covers the
-    /// compiler, target, options and schedule independently of any kernel body. Record the lowering and schema
-    /// versions, native compiler versions even when selected by default, and every setting that can affect
-    /// admission or compilation.
-    ///
-    /// After [admission](Self::admit), combine this key with the [semantic key](KernelDefinition::semantic_key)
-    /// and the execution environment's ABI and plugin requirements when looking up a compiled artifact. Different
-    /// configurations can generate equivalent code for a particular body. Use [`Self::code_generation_key`] to
-    /// avoid measuring those choices twice during tuning.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`KernelCompilationError`] when the compiler, target, options, or schedule cannot produce a valid
-    /// configuration identity (e.g., when a required tool version probe fails or an option is invalid).
-    fn configuration_key(
-        &self,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>>;
-
-    /// Returns a deterministic key for deduplicating code generation choices when tuning the same verified kernel.
-    /// The default returns [`Self::configuration_key`]. An implementation may omit settings it can prove have no
-    /// effect on the generated code for this body, such as the copy depth for a kernel without asynchronous copies.
-    /// The key need not identify the kernel itself. Compare keys only for the same verified body.
-    ///
-    /// Equal keys do not establish that both requests are admissible. For example, two scratch budgets may lead
-    /// to the same code while only one permits it. Before [admission](Self::admit), compare only requests with
-    /// identical mandatory constraints and known, supported [settings](Self::report). Always use
-    /// [`Self::configuration_key`] for artifact compatibility.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`KernelCompilationError`] if the compiler cannot identify its code generation choices, including
-    /// errors from [`Self::configuration_key`].
-    #[inline]
-    fn code_generation_key(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-        let _ = kernel;
-        self.configuration_key(target, options, schedule)
     }
 
     /// Checks semantic support, target compatibility, installation, and the requested options and schedule.
@@ -862,8 +954,8 @@ mod tests {
     use serde_json::error::Category;
 
     use ryft_core::{
-        AddOperation, Array, ArrayType, AssertOperation, CompareOperation, Context, PrintOperation, ProgramError,
-        ProvenanceScope, ReferenceRead, ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
+        AddOperation, Array, ArrayIrType, ArrayType, AssertOperation, CompareOperation, Context, PrintOperation,
+        ProgramError, ProvenanceScope, ReferenceRead, ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
     };
 
     use crate::authoring::{KernelContextExtension, KernelReferenceTarget, MappingExpression, ParameterWindow};
@@ -891,10 +983,9 @@ mod tests {
         events: RefCell<Vec<&'static str>>,
     }
 
-    impl KernelCompiler for Compiler {
+    impl KernelCompilerConfiguration for Compiler {
         type Target = bool;
         type Options = u32;
-        type Output = (u32, KernelSchedule, Vec<ArrayIrType>);
         type Error = ToolError;
 
         fn configuration_key(
@@ -905,6 +996,10 @@ mod tests {
         ) -> Result<Vec<u8>, KernelCompilationError<ToolError>> {
             Ok(format!("test_compiler schema 1 target {target} options {options} schedule {schedule:?}").into_bytes())
         }
+    }
+
+    impl KernelCompiler for Compiler {
+        type Output = (u32, KernelSchedule, Vec<ArrayIrType>);
 
         fn admit(
             &self,
@@ -1185,8 +1280,8 @@ mod tests {
     fn test_kernel_compiler_report_new() {
         let effective = SCHEDULE.without_buffering_depth();
         let report = KernelCompilerReport::new(SCHEDULE, effective);
-        assert_eq!(report.requested(), SCHEDULE);
-        assert_eq!(report.effective(), effective);
+        assert_eq!(report.requested_schedule(), SCHEDULE);
+        assert_eq!(report.effective_schedule(), effective);
         assert_eq!(
             report.settings(),
             &BTreeMap::from([
@@ -1204,6 +1299,32 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_compiler_report_tuning_key() {
+        let effective = SCHEDULE.without_buffering_depth();
+        let ignored = KernelCompilerReport::new(SCHEDULE, effective);
+        let key = ignored.tuning_key(vec![1]).unwrap();
+        assert_eq!(KernelCompilerReport::new(effective, effective).tuning_key(vec![1]).unwrap(), key);
+        assert_ne!(KernelCompilerReport::new(SCHEDULE, SCHEDULE).tuning_key(vec![1]).unwrap(), key);
+        assert_ne!(ignored.tuning_key(vec![2]).unwrap(), key);
+
+        // Both requests produce the same code and effective schedule. The original scratch budgets still differ.
+        let unlimited = effective.without_maximum_scratch_bytes();
+        let zero = KernelCompilerReport::new(effective, unlimited);
+        assert_ne!(
+            zero.tuning_key(vec![1]).unwrap(),
+            KernelCompilerReport::new(unlimited, unlimited).tuning_key(vec![1]).unwrap()
+        );
+
+        let unknown = ignored.clone().with_setting("layout", KernelSetting::Unreported("packed".into()));
+        assert_eq!(unknown.tuning_key(vec![1]), None);
+        let rejected = ignored.with_setting(
+            "precision",
+            KernelSetting::Rejected { requested: "fast".into(), reason: "requires exact arithmetic".into() },
+        );
+        assert_eq!(rejected.tuning_key(vec![1]), None);
+    }
+
+    #[test]
     fn test_kernel_compiler_report_require_applied() {
         let report = KernelCompilerReport::new(SCHEDULE, SCHEDULE.without_buffering_depth())
             .with_setting("copy", KernelSetting::Emulated { requested: "async".into(), effective: "snapshot".into() })
@@ -1214,23 +1335,6 @@ mod tests {
             assert!(matches!(report.require_applied(name),
                 Err(ProgramError::UnsupportedOperation { message }) if message.contains(name)));
         }
-    }
-
-    #[test]
-    fn test_kernel_compiler_report() {
-        let definition = copy_definition();
-        let kernel = definition.verify().unwrap();
-        let compiler = Compiler::default();
-        let report = compiler.report(&kernel, &true, &1, &SCHEDULE);
-        assert_eq!(report.requested(), SCHEDULE);
-        assert_eq!(report.effective(), KernelSchedule::new());
-        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));
-        assert!(report.require_applied("pipeline_stages").is_err());
-        assert_eq!(
-            compiler.code_generation_key(&kernel, &true, &1, &SCHEDULE),
-            compiler.configuration_key(&true, &1, &SCHEDULE),
-        );
-        assert!(compiler.events.borrow().is_empty());
     }
 
     #[test]
@@ -1728,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_compiler_configuration_key() {
+    fn test_kernel_compiler_configuration_configuration_key() {
         let compiler = Compiler::default();
         let key = compiler.configuration_key(&true, &1, &SCHEDULE).unwrap();
         assert_eq!(compiler.configuration_key(&true, &1, &SCHEDULE).unwrap(), key);
@@ -1738,6 +1842,28 @@ mod tests {
         assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_buffering_depth()).unwrap(), key);
         assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_maximum_scratch_bytes()).unwrap(), key);
         assert!(compiler.events.into_inner().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_compiler_configuration_code_generation_key() {
+        let compiler = Compiler::default();
+        let report = KernelCompilerReport::new(SCHEDULE, KernelSchedule::new());
+        let requested = compiler.configuration_key(&true, &1, &SCHEDULE).unwrap();
+        assert_eq!(compiler.code_generation_key(&true, &1, &report), Ok(requested));
+        assert!(compiler.events.into_inner().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_compiler_report() {
+        let definition = copy_definition();
+        let kernel = definition.verify().unwrap();
+        let compiler = Compiler::default();
+        let report = compiler.report(&kernel, &true, &1, &SCHEDULE);
+        assert_eq!(report.requested_schedule(), SCHEDULE);
+        assert_eq!(report.effective_schedule(), KernelSchedule::new());
+        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));
+        assert!(report.require_applied("pipeline_stages").is_err());
+        assert!(compiler.events.borrow().is_empty());
     }
 
     #[test]

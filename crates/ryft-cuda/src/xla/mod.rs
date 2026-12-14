@@ -37,7 +37,7 @@ use ryft_core::{
     ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, CustomCallOperation, DataType, DeviceMesh, EffectClass,
     Memory, Operation, Permutation, Typed,
 };
-use ryft_kernels::{KernelExtension, VerifiedKernel};
+use ryft_kernels::{KernelEffects, KernelExtension, VerifiedKernel};
 use ryft_pjrt::extensions::ffi::{
     FfiBufferType, FfiCallFrame, FfiError, FfiExecutionContext, FfiExecutionStage, FfiHandler, FfiHandlerTraits,
     FfiInput, FfiOutput, FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
@@ -47,7 +47,7 @@ use ryft_pjrt::{Client, Error as PjrtError};
 use ryft_xla::{
     ClientKernelExtension, CustomCallOperationExtension, CustomCallOperationKernelExtension, Error as XlaError,
     ExecutionResources, FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter,
-    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, custom_call_layout,
+    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, custom_call_layout,
     encode_bounded_metadata,
 };
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,10 @@ impl From<Error> for XlaError {
 /// custom call operands, write-only arrays use results, and read-write arrays retain their canonical in-place alias
 /// between an operand and a result. Static [`CudaScalarValue`](crate::CudaScalarValue) bindings expand an ABI owned by
 /// the compiler without adding logical array parameters or a second launch path.
+///
+/// Enable [`Self::with_assertions`] exactly when the verified kernel requires [`KernelEffects::OrderedAssertion`],
+/// including checks in window mappings. Kernels with [`KernelEffects::Local`] need no token. The adapter rejects
+/// unresolved transformation obligations and unsupported effects before constructing the call.
 ///
 /// Custom call construction and payload validation are available on CPU hosts. Select
 /// [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] and add [`runtime_provider`] or [`runtime_provider_with_cache_limits`] to the
@@ -300,7 +304,7 @@ impl CudaKernelCustomCallAdapter {
 
     /// Resolves each logical array, in declaration order, to its custom call operand and result buffer slots.
     /// Read-write parameters record both slots so the handler can verify in-place aliasing at execution time.
-    fn argument_bindings<Extension: Operation<Type = Type>>(
+    fn argument_bindings<Extension: KernelExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
     ) -> Result<Vec<CudaKernelBufferBinding>, KernelCallError> {
@@ -319,7 +323,7 @@ impl CudaKernelCustomCallAdapter {
     }
 
     /// Builds the declared call boundary and its wire metadata without copying or hashing the image.
-    fn signature<Extension: Operation<Type = Type>>(
+    fn signature<Extension: KernelExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         output: &CudaKernelArtifact,
@@ -329,24 +333,27 @@ impl CudaKernelCustomCallAdapter {
                 message: "CUDA custom call target name must be non-empty and must not contain a NUL byte".to_owned(),
             });
         }
-        let effects = kernel.effects();
-        if effects.has_explicit_ordered_state() {
-            return Err(KernelCallError::Invalid {
-                message: "CUDA custom call adapter does not support explicit ordered state".to_owned(),
-            });
-        }
-        if self.assertions != effects.classes().contains(EffectClass::OrderedAssertion) {
-            return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion });
-        }
-        for effect in effects.classes() {
-            match effect {
-                EffectClass::OrderedAssertion | EffectClass::OrderedState => {}
-                EffectClass::OrderedIo | EffectClass::DeviceOrderedIo | EffectClass::UnorderedIo => {
-                    return Err(KernelCallError::Invalid {
-                        message: format!("CUDA custom call adapter does not support `{effect}` effects"),
-                    });
-                }
+        let assertions = match KernelEffects::from(kernel.effects()) {
+            KernelEffects::Local => false,
+            KernelEffects::OrderedAssertion => true,
+            KernelEffects::DeferredWork => {
+                return Err(KernelCallError::Invalid {
+                    message: "kernel has unresolved transformation obligations".into(),
+                });
             }
+            KernelEffects::Unsupported(EffectClass::OrderedState) => {
+                return Err(KernelCallError::Invalid {
+                    message: "CUDA custom call adapter does not support explicit ordered state".to_owned(),
+                });
+            }
+            KernelEffects::Unsupported(effect) => {
+                return Err(KernelCallError::Invalid {
+                    message: format!("CUDA custom call adapter does not support `{effect}` effects"),
+                });
+            }
+        };
+        if self.assertions != assertions {
+            return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion });
         }
         let logical = kernel.definition().operation();
         let argument_bindings = self.argument_bindings(kernel)?;
@@ -433,7 +440,7 @@ impl CudaKernelCustomCallAdapter {
     }
 }
 
-impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<CudaKernelArtifact, Extension>
+impl<Extension: KernelExtension> KernelCustomCallAdapter<CudaKernelArtifact, Extension>
     for CudaKernelCustomCallAdapter
 {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
@@ -1265,7 +1272,9 @@ mod tests {
         KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_kernels::{
+        KernelCallContext, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule,
+    };
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_Api, XLA_FFI_ArgType_BUFFER, XLA_FFI_AttrType_STRING, XLA_FFI_Buffer, XLA_FFI_ByteSpan,
         XLA_FFI_DataType, XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_RetType_BUFFER, XLA_FFI_State_Get_Args,
@@ -1280,7 +1289,7 @@ mod tests {
     use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, VERSION as PJRT_VERSION, Value as PjrtValue};
     use ryft_xla::{
         Array, CompilationOptions, Constant, FromPjrt, KernelCustomCall, LoweringOptions, Operation as XlaOperation,
-        Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Value,
+        Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Type, Value,
     };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelTarget};
@@ -2638,10 +2647,9 @@ mod tests {
             }
         }
 
-        impl KernelCompiler for IncrementCompiler {
+        impl KernelCompilerConfiguration for IncrementCompiler {
             type Target = IncrementTarget;
             type Options = ();
-            type Output = CudaKernelArtifact;
             type Error = Infallible;
 
             fn configuration_key(
@@ -2655,6 +2663,10 @@ mod tests {
                 key.extend_from_slice(self.artifact.bytes());
                 Ok(key)
             }
+        }
+
+        impl KernelCompiler for IncrementCompiler {
+            type Output = CudaKernelArtifact;
 
             fn admit(
                 &self,

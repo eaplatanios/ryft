@@ -37,8 +37,8 @@ use ryft_core::{
     ReferenceCompletionBackend, Typed, Zero,
 };
 use ryft_kernels::{
-    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelCompilationError, KernelCompiler, KernelCompilerReport,
-    KernelExtension as PortableKernelExtension, KernelSchedule, KernelSetting, VerifiedKernel,
+    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
+    KernelCompilerReport, KernelExtension as PortableKernelExtension, KernelSchedule, VerifiedKernel,
 };
 use ryft_pjrt::ExecutionFence;
 
@@ -319,10 +319,9 @@ impl KernelTuningRequest {
     /// validation must inspect only the supplied immutable execution facts, and configuration queries must not launch
     /// compiler processes. Existing adapter configuration queries satisfy this contract.
     ///
-    /// The search keeps the first schedule for each combination of [`KernelCompiler::code_generation_key`] and
-    /// effective schedule with the same mandatory constraints. Each request counts against the budget before
-    /// deduplication. Different scratch limits require independent admission. Rejected or unreported choices
-    /// also remain separate, even if they share a compiler key.
+    /// The search keeps the first schedule for each [tuning key](KernelCompilerReport::tuning_key). Each request counts
+    /// against the budget before deduplication. Different scratch limits require independent admission. Rejected or
+    /// unreported choices have no tuning key and remain separate.
     ///
     /// # Parameters
     ///
@@ -394,17 +393,13 @@ impl KernelTuningRequest {
 
             if requested.len() > 1 {
                 let report = compiler.report(kernel, target, options, schedule);
-                let known = report
-                    .settings()
-                    .values()
-                    .all(|decision| !matches!(decision, KernelSetting::Rejected { .. } | KernelSetting::Unreported(_)));
-                if known {
-                    let key = compiler
-                        .code_generation_key(kernel, target, options, schedule)
-                        .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-                    if !seen.insert((key, report.effective(), schedule.maximum_scratch_bytes())) {
-                        continue;
-                    }
+                let key = compiler
+                    .code_generation_key(target, options, &report)
+                    .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+                if let Some(key) = report.tuning_key(key)
+                    && !seen.insert(key)
+                {
+                    continue;
                 }
             }
 
@@ -828,7 +823,7 @@ impl SessionKernelTuningRunner {
             });
         }
 
-        let required_effect = validate_kernel_effects(&kernel.effects())?;
+        let required_effect = validate_kernel_effects(kernel.effects())?;
 
         // `KernelCustomCall` discharges the local reference state of a kernel, so a kernel that writes no element of
         // a parameter and has no other effect becomes a custom call that nothing uses. That includes a kernel without
@@ -1356,29 +1351,14 @@ impl ReferenceCompletionBackend for TrialCompletion {
     }
 }
 
-/// Shared [`Arc`] wrapper forwarding [`KernelCompiler`] across multiple candidate bindings without requiring `Clone`.
+/// Shares a compiler, its target and its options across candidate bindings without requiring `Clone`. Forwards both
+/// [configuration keys](KernelCompilerConfiguration) so tuning preserves the compiler's treatment of ignored settings.
 struct SharedKernelCompiler<Compiler>(Arc<Compiler>);
 
-impl<Extension, Compiler> KernelCompiler<Extension> for SharedKernelCompiler<Compiler>
-where
-    Extension: PortableKernelExtension,
-    Compiler: KernelCompiler<Extension>,
-{
+impl<Compiler: KernelCompilerConfiguration> KernelCompilerConfiguration for SharedKernelCompiler<Compiler> {
     type Target = Arc<Compiler::Target>;
     type Options = Arc<Compiler::Options>;
-    type Output = Compiler::Output;
     type Error = Compiler::Error;
-
-    #[inline]
-    fn report(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> KernelCompilerReport {
-        self.0.report(kernel, target, options, schedule)
-    }
 
     #[inline]
     fn configuration_key(
@@ -1393,12 +1373,30 @@ where
     #[inline]
     fn code_generation_key(
         &self,
+        target: &Self::Target,
+        options: &Self::Options,
+        report: &KernelCompilerReport,
+    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+        self.0.code_generation_key(target, options, report)
+    }
+}
+
+impl<Extension, Compiler> KernelCompiler<Extension> for SharedKernelCompiler<Compiler>
+where
+    Extension: PortableKernelExtension,
+    Compiler: KernelCompiler<Extension>,
+{
+    type Output = Compiler::Output;
+
+    #[inline]
+    fn report(
+        &self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Self::Target,
         options: &Self::Options,
         schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-        self.0.code_generation_key(kernel, target, options, schedule)
+    ) -> KernelCompilerReport {
+        self.0.report(kernel, target, options, schedule)
     }
 
     #[inline]
@@ -1432,8 +1430,9 @@ pub(super) fn upper_median(samples: &[Duration]) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
+    use std::convert::Infallible;
     use std::error::Error as StandardError;
     use std::sync::atomic::{AtomicU8, AtomicUsize};
     use std::sync::{OnceLock, mpsc};
@@ -1448,7 +1447,7 @@ mod tests {
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelOperation as PortableKernelOperation, KernelParameter,
-        KernelParameterAccess,
+        KernelParameterAccess, KernelSetting,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiCallFrame, FfiHandler, FfiHandlerTraits, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
@@ -1456,6 +1455,7 @@ mod tests {
     use ryft_pjrt::protos::OptionValue;
     use ryft_pjrt::{Client, Error as PjrtError, Version};
 
+    use crate::kernels::tests::FixtureAdapter;
     use crate::kernels::unbound_kernel_axis_message;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, hash_of, other_cpu_client, session_with_remote_devices};
@@ -1470,10 +1470,9 @@ mod tests {
         configuration_error: Option<&'static str>,
     }
 
-    impl KernelCompiler for Compiler {
+    impl KernelCompilerConfiguration for Compiler {
         type Target = Target;
         type Options = u8;
-        type Output = ();
         type Error = io::Error;
 
         fn configuration_key(
@@ -1488,6 +1487,10 @@ mod tests {
             }
             Ok(vec![*options])
         }
+    }
+
+    impl KernelCompiler for Compiler {
+        type Output = ();
 
         fn admit(
             &self,
@@ -1697,7 +1700,11 @@ mod tests {
 
     /// Records the schedules that it compiles, with a configuration key that `dynamic_tag` can change after a request
     /// was built.
+    #[derive(Default)]
     struct CountingCompiler {
+        /// Number of calls to [`KernelCompiler::report`] while inspecting and preparing candidates.
+        reports: Arc<AtomicUsize>,
+
         /// Schedules compiled through the binding, in compilation order.
         compiled_schedules: Arc<Mutex<Vec<KernelSchedule>>>,
 
@@ -1705,30 +1712,10 @@ mod tests {
         dynamic_tag: Arc<AtomicU8>,
     }
 
-    impl KernelCompiler for CountingCompiler {
+    impl KernelCompilerConfiguration for CountingCompiler {
         type Target = Target;
         type Options = u8;
-        type Output = ();
         type Error = io::Error;
-
-        fn report(
-            &self,
-            _kernel: &VerifiedKernel<'_>,
-            _target: &Target,
-            _options: &u8,
-            schedule: &KernelSchedule,
-        ) -> KernelCompilerReport {
-            let report = KernelCompilerReport::new(*schedule, schedule.without_buffering_depth());
-            if let Some(depth) = schedule.buffering_depth()
-                && depth.get() > 8
-            {
-                return report.with_setting(
-                    "buffering_depth",
-                    KernelSetting::Rejected { requested: depth.to_string(), reason: "fixture depth limit".into() },
-                );
-            }
-            report
-        }
 
         fn configuration_key(
             &self,
@@ -1742,6 +1729,33 @@ mod tests {
                 self.dynamic_tag.load(Ordering::SeqCst),
                 schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8),
             ])
+        }
+    }
+
+    impl KernelCompiler for CountingCompiler {
+        type Output = ();
+
+        fn report(
+            &self,
+            _kernel: &VerifiedKernel<'_>,
+            _target: &Target,
+            _options: &u8,
+            schedule: &KernelSchedule,
+        ) -> KernelCompilerReport {
+            self.reports.fetch_add(1, Ordering::Relaxed);
+            // The fixture needs no scratch. An explicit limit still constrains admission even when the compiler
+            // omits it from both the effective schedule and its code generation key.
+            let effective = schedule.without_buffering_depth().without_maximum_scratch_bytes();
+            let report = KernelCompilerReport::new(*schedule, effective);
+            if let Some(depth) = schedule.buffering_depth()
+                && depth.get() > 8
+            {
+                return report.with_setting(
+                    "buffering_depth",
+                    KernelSetting::Rejected { requested: depth.to_string(), reason: "fixture depth limit".into() },
+                );
+            }
+            report
         }
 
         fn admit(
@@ -1766,6 +1780,16 @@ mod tests {
             self.compiled_schedules.lock().unwrap().push(*schedule);
             Ok(())
         }
+    }
+
+    /// Uses the schedule tuner's compiler decisions with a registered CPU handler in region selection tests.
+    pub(in crate::kernels) fn schedule_binding(
+        schedule: KernelSchedule,
+        handler: &'static str,
+        reports: Arc<AtomicUsize>,
+    ) -> KernelCompilerBinding {
+        let compiler = CountingCompiler { reports, dynamic_tag: Arc::new(AtomicU8::new(1)), ..Default::default() };
+        KernelCompilerBinding::new(compiler, Target::Accepted, 1, schedule, FixtureAdapter::new(handler), 1024).unwrap()
     }
 
     /// Builds a kernel custom call to [`NOOP_TARGET_NAME`], with a configuration key that `tag` can change after a
@@ -1842,7 +1866,7 @@ mod tests {
             session,
             compilation_options,
             kernel,
-            CountingCompiler { compiled_schedules, dynamic_tag: Arc::new(AtomicU8::new(1)) },
+            CountingCompiler { compiled_schedules, dynamic_tag: Arc::new(AtomicU8::new(1)), ..Default::default() },
             Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
@@ -2085,13 +2109,10 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_tuning_request_new_code_generation_keys() {
+    fn test_kernel_tuning_request_new_tuning_keys() {
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(Grid::empty(), vec![]).unwrap(), |_| Ok(())).unwrap();
-        let compiler = CountingCompiler {
-            dynamic_tag: Arc::new(AtomicU8::new(1)),
-            compiled_schedules: Arc::new(Mutex::new(Vec::new())),
-        };
+        let compiler = CountingCompiler { dynamic_tag: Arc::new(AtomicU8::new(1)), ..Default::default() };
         let facts = KernelExecutionFacts::new(
             "fixture",
             "1",
@@ -2116,6 +2137,7 @@ mod tests {
             KernelTuningBudget::new(5, 1, 2, Duration::from_secs(10)).unwrap(),
         )
         .unwrap();
+        assert_eq!(compiler.reports.load(Ordering::Relaxed), 5);
         assert_eq!(request.candidates(), &[alias, rejected, second, limited]);
         assert_eq!(request.compiler_configurations.len(), 4);
         assert!(compiler.compiled_schedules.lock().unwrap().is_empty());
@@ -3104,10 +3126,9 @@ mod tests {
             calls: Arc<AtomicUsize>,
         }
 
-        impl KernelCompiler for SinglePassCompiler {
+        impl KernelCompilerConfiguration for SinglePassCompiler {
             type Target = Target;
             type Options = u8;
-            type Output = ();
             type Error = io::Error;
 
             fn configuration_key(
@@ -3119,6 +3140,10 @@ mod tests {
                 let _ = target;
                 Ok(vec![*options, schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8)])
             }
+        }
+
+        impl KernelCompiler for SinglePassCompiler {
+            type Output = ();
 
             fn admit(
                 &self,
@@ -3195,6 +3220,7 @@ mod tests {
                 CountingCompiler {
                     compiled_schedules: Arc::clone(&compiled_schedules),
                     dynamic_tag: Arc::clone(&compiler_drift),
+                    ..Default::default()
                 },
                 Target::Accepted,
                 7,
@@ -3257,10 +3283,9 @@ mod tests {
             cancelled: Arc<AtomicBool>,
         }
 
-        impl KernelCompiler for CancellingCompiler {
+        impl KernelCompilerConfiguration for CancellingCompiler {
             type Target = Target;
             type Options = u8;
-            type Output = ();
             type Error = io::Error;
 
             fn configuration_key(
@@ -3272,6 +3297,10 @@ mod tests {
                 let _ = (target, schedule);
                 Ok(vec![*options])
             }
+        }
+
+        impl KernelCompiler for CancellingCompiler {
+            type Output = ();
 
             fn admit(
                 &self,
@@ -3334,10 +3363,9 @@ mod tests {
         /// Succeeds for the first schedule and fails compilation for subsequent schedules.
         struct SecondCandidateFailingCompiler;
 
-        impl KernelCompiler for SecondCandidateFailingCompiler {
+        impl KernelCompilerConfiguration for SecondCandidateFailingCompiler {
             type Target = Target;
             type Options = u8;
-            type Output = ();
             type Error = io::Error;
 
             fn configuration_key(
@@ -3349,6 +3377,10 @@ mod tests {
                 let _ = target;
                 Ok(vec![*options, schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8)])
             }
+        }
+
+        impl KernelCompiler for SecondCandidateFailingCompiler {
+            type Output = ();
 
             fn admit(
                 &self,
@@ -3646,5 +3678,43 @@ mod tests {
         assert_eq!(completion.is_ready(), Ok(true));
         assert_eq!(completion.r#await(), Ok(()));
         assert_eq!(completion.is_ready(), Ok(true));
+    }
+
+    #[test]
+    fn test_shared_kernel_compiler_code_generation_key() {
+        /// Ignores the stage count for code generation without implementing [`KernelCompiler`] for any extension.
+        struct Configuration;
+
+        impl KernelCompilerConfiguration for Configuration {
+            type Target = u8;
+            type Options = u8;
+            type Error = Infallible;
+
+            fn configuration_key(
+                &self,
+                target: &u8,
+                options: &u8,
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+                Ok(vec![*target, *options, u8::from(schedule.pipeline_stages().is_some())])
+            }
+
+            fn code_generation_key(
+                &self,
+                target: &u8,
+                options: &u8,
+                report: &KernelCompilerReport,
+            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+                self.configuration_key(target, options, &report.effective_schedule())
+            }
+        }
+
+        let compiler = SharedKernelCompiler(Arc::new(Configuration));
+        let target = Arc::new(1);
+        let options = Arc::new(2);
+        let requested = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN);
+        let report = KernelCompilerReport::new(requested, KernelSchedule::new());
+        assert_eq!(compiler.configuration_key(&target, &options, &requested), Ok(vec![1, 2, 1]));
+        assert_eq!(compiler.code_generation_key(&target, &options, &report), Ok(vec![1, 2, 0]));
     }
 }

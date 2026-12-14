@@ -27,6 +27,8 @@
 
 ### Changed
 
+- Reuse the existing compiler report when computing a GPU code generation key. Tuning no longer repeats the
+  analysis of active instructions, memory limits and ignored hints for that key.
 - Reduced shared memory and copies in bounded loops by reserving snapshots only for arrays forwarded to a different
   carry position.
 - Included the ordinary copy depth in compiler configuration keys. The synchronization checker now tracks

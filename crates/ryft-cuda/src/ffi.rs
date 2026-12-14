@@ -112,6 +112,12 @@ pub(crate) const STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
 /// CUDA device memory, excluding host and array storage.
 pub(crate) const MEMORY_TYPE_DEVICE: u32 = 2;
 
+/// `CU_MEM_ALLOCATION_TYPE_PINNED` for physical memory local to the specified location.
+pub(crate) const MEMORY_ALLOCATION_TYPE_PINNED: u32 = 1;
+
+/// `CU_MEM_LOCATION_TYPE_DEVICE` identifies a device by its ordinal.
+pub(crate) const MEMORY_LOCATION_TYPE_DEVICE: u32 = 1;
+
 /// Context that allocated a device address.
 pub(crate) const POINTER_ATTRIBUTE_CONTEXT: i32 = 1;
 
@@ -132,6 +138,9 @@ pub(crate) const EVENT_DISABLE_TIMING: u32 = 2;
 
 /// `CUDA_ERROR_NOT_READY` from a non-blocking event query.
 pub(crate) const NOT_READY: i32 = 600;
+
+/// `CUDA_ERROR_NOT_SUPPORTED` when a device cannot provide an optional operation.
+pub(crate) const NOT_SUPPORTED: i32 = 801;
 
 /// Signature of `cuDeviceGetAttribute` at the selected CUDA ABI version.
 pub(crate) type CuDeviceGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, device: i32) -> i32;
@@ -231,6 +240,23 @@ pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstrea
 /// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
 pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
 
+/// `CUDA_MEM_ALLOC_NODE_PARAMS_v1` with the fields of `CUmemPoolProps_v1` and its location inlined.
+/// CUDA 12.0 reserves 64 bytes after the Windows security attributes. Later drivers use part of that space
+/// for additional pool properties, all of which must be zero for this ABI.
+#[repr(C)]
+pub(crate) struct CudaMemoryAllocationNodeParameters {
+    pub(crate) allocation_type: u32,
+    pub(crate) handle_types: u32,
+    pub(crate) location_type: u32,
+    pub(crate) device: i32,
+    pub(crate) windows_security_attributes: *mut c_void,
+    pub(crate) reserved: [u8; 64],
+    pub(crate) access_descriptors: *const c_void,
+    pub(crate) access_descriptor_count: usize,
+    pub(crate) bytes: usize,
+    pub(crate) pointer: u64,
+}
+
 /// `CUDA_MEMCPY3D_v2`. Each endpoint starts with the byte offset, row, slice and mip level.
 /// A linear device copy leaves the offsets, pitches, array handles and host pointers zeroed.
 #[repr(C)]
@@ -274,6 +300,15 @@ pub(crate) struct CudaKernelNodeParameters {
 /// Signature of `cuGraphCreate` at the selected CUDA ABI version.
 pub(crate) type CuGraphCreate = unsafe extern "C" fn(graph: *mut *mut CUgraph_st, flags: u32) -> i32;
 
+/// Signature of `cuGraphAddMemAllocNode` at the selected CUDA ABI version.
+pub(crate) type CuGraphAddMemAllocNode = unsafe extern "C" fn(
+    node: *mut *mut CUgraphNode_st,
+    graph: *mut CUgraph_st,
+    dependencies: *const *mut CUgraphNode_st,
+    count: usize,
+    parameters: *mut CudaMemoryAllocationNodeParameters,
+) -> i32;
+
 /// Signature of `cuGraphAddMemcpyNode` at the selected CUDA ABI version.
 pub(crate) type CuGraphAddMemcpyNode = unsafe extern "C" fn(
     node: *mut *mut CUgraphNode_st,
@@ -291,6 +326,15 @@ pub(crate) type CuGraphAddKernelNode = unsafe extern "C" fn(
     dependencies: *const *mut CUgraphNode_st,
     count: usize,
     parameters: *const CudaKernelNodeParameters,
+) -> i32;
+
+/// Signature of `cuGraphAddMemFreeNode` at the selected CUDA ABI version.
+pub(crate) type CuGraphAddMemFreeNode = unsafe extern "C" fn(
+    node: *mut *mut CUgraphNode_st,
+    graph: *mut CUgraph_st,
+    dependencies: *const *mut CUgraphNode_st,
+    count: usize,
+    pointer: u64,
 ) -> i32;
 
 /// Signature of `cuGraphExecMemcpyNodeSetParams` at the selected CUDA ABI version.
@@ -559,11 +603,17 @@ driver_api! {
     /// Creates an empty source graph.
     graph_create: CuGraphCreate = "cuGraphCreate",
 
+    /// Adds an allocation and returns its stable device address.
+    graph_add_allocation: CuGraphAddMemAllocNode = "cuGraphAddMemAllocNode",
+
     /// Adds a device copy and its dependencies.
     graph_add_copy: CuGraphAddMemcpyNode = "cuGraphAddMemcpyNode",
 
     /// Adds a kernel and its dependencies.
     graph_add_kernel: CuGraphAddKernelNode = "cuGraphAddKernelNode",
+
+    /// Releases a graph allocation after its final use.
+    graph_add_free: CuGraphAddMemFreeNode = "cuGraphAddMemFreeNode",
 
     /// Rebinds a copy for subsequent launches.
     graph_update_copy: CuGraphExecMemcpyNodeSetParams = "cuGraphExecMemcpyNodeSetParams",

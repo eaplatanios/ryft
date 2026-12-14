@@ -64,8 +64,8 @@ use ryft_core::{
     ProgramError, Provenance, TypeError, Typed,
 };
 use ryft_kernels::{
-    KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelExtension, KernelInstructionLocation,
-    KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
+    KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelExtension,
+    KernelInstructionLocation, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
 use ryft_mlir::{Context, Module};
@@ -408,11 +408,56 @@ impl Compiler {
     }
 }
 
-impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> for Compiler {
+impl KernelCompilerConfiguration for Compiler {
     type Target = Target;
     type Options = Options;
-    type Output = CompiledKernel;
     type Error = Error;
+
+    fn configuration_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        // The lowering digest identifies the Rust lowering and admission policy, so that ahead-of-time bundles and
+        // tuning records of a different lowering never match this key. TMA has its own completion barriers.
+        Ok(format!(
+            "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
+             {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; maximum_scratch_bytes={:?}",
+            LOWERING_SHA256,
+            ryft_kernels::KERNEL_ANALYSIS_SHA256,
+            ryft_xla_sys::XLA_COMMIT,
+            ryft_xla_sys::JAX_COMMIT,
+            ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
+            ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
+            schedule.pipeline_stages(),
+            if options.tma() { 1 } else { lowering::copy_depth(schedule) },
+            schedule.maximum_scratch_bytes(),
+        )
+        .into_bytes())
+    }
+
+    fn code_generation_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        report: &KernelCompilerReport,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        let mut options = options.clone();
+        if matches!(report.settings().get("mma"), Some(KernelSetting::Ignored(_))) {
+            options.mma = None;
+        }
+        if matches!(report.settings().get("tma"), Some(KernelSetting::Ignored(_))) {
+            options.tma = false;
+        }
+        // These limits constrain admission only and cannot change the generated code of a successful candidate.
+        options.maximum_instructions = Options::default().maximum_instructions;
+        self.configuration_key(target, &options, &report.effective_schedule().without_maximum_scratch_bytes())
+    }
+}
+
+impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> for Compiler {
+    type Output = CompiledKernel;
 
     fn report(
         &self,
@@ -542,55 +587,6 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             report = report.with_setting("tma", choice);
         }
         report
-    }
-
-    fn code_generation_key(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        let report = self.report(kernel, target, options, schedule);
-        let mut options = options.clone();
-        if matches!(report.settings().get("mma"), Some(KernelSetting::Ignored(_))) {
-            options.mma = None;
-        }
-        if matches!(report.settings().get("tma"), Some(KernelSetting::Ignored(_))) {
-            options.tma = false;
-        }
-        // These limits constrain admission only and cannot change the generated code of a successful candidate.
-        options.maximum_instructions = Options::default().maximum_instructions;
-        <Self as KernelCompiler<Extension>>::configuration_key(
-            self,
-            target,
-            &options,
-            &report.effective().without_maximum_scratch_bytes(),
-        )
-    }
-
-    fn configuration_key(
-        &self,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        // The lowering digest identifies the Rust lowering and admission policy, so that ahead-of-time bundles and
-        // tuning records of a different lowering never match this key. TMA has its own completion barriers.
-        Ok(format!(
-            "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
-             {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; maximum_scratch_bytes={:?}",
-            LOWERING_SHA256,
-            ryft_kernels::KERNEL_ANALYSIS_SHA256,
-            ryft_xla_sys::XLA_COMMIT,
-            ryft_xla_sys::JAX_COMMIT,
-            ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
-            ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
-            schedule.pipeline_stages(),
-            if options.tma() { 1 } else { lowering::copy_depth(schedule) },
-            schedule.maximum_scratch_bytes(),
-        )
-        .into_bytes())
     }
 
     fn admit(
@@ -863,101 +859,45 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default();
-        let key = <Compiler as KernelCompiler>::configuration_key(&Compiler, &target, &options, &schedule).unwrap();
-        assert_eq!(
-            key,
-            <Compiler as KernelCompiler>::configuration_key(&Compiler, &target, &options, &schedule).unwrap()
-        );
+        let key = Compiler.configuration_key(&target, &options, &schedule).unwrap();
+        assert_eq!(key, Compiler.configuration_key(&target, &options, &schedule).unwrap());
+        assert_ne!(key, Compiler.configuration_key(&Target::new(12, 1).unwrap(), &options, &schedule).unwrap());
         assert_ne!(
             key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &Target::new(12, 1).unwrap(),
-                &options,
-                &schedule
-            )
-            .unwrap()
+            Compiler
+                .configuration_key(&target.clone().with_blocks_per_cluster(2).unwrap(), &options, &schedule)
+                .unwrap(),
         );
+        assert_ne!(key, Compiler.configuration_key(&target, &options.clone().with_tma(true), &schedule).unwrap());
+        assert_ne!(key, Compiler.configuration_key(&target, &options.clone().with_mma(Mma::Wgmma), &schedule).unwrap());
         assert_ne!(
             key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target.clone().with_blocks_per_cluster(2).unwrap(),
-                &options,
-                &schedule,
-            )
-            .unwrap(),
-        );
-        assert_ne!(
-            key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options.clone().with_tma(true),
-                &schedule
-            )
-            .unwrap()
-        );
-        assert_ne!(
-            key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options.clone().with_mma(Mma::Wgmma),
-                &schedule
-            )
-            .unwrap()
-        );
-        assert_ne!(
-            key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options.clone().with_maximum_instructions(1),
-                &schedule
-            )
-            .unwrap()
+            Compiler
+                .configuration_key(&target, &options.clone().with_maximum_instructions(1), &schedule)
+                .unwrap()
         );
         // The default serial depth and an explicit depth of one share a key. Partial waits change native code.
         assert_eq!(
             key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options,
-                &schedule.with_buffering_depth(NonZeroUsize::new(1).unwrap()),
-            )
-            .unwrap(),
+            Compiler
+                .configuration_key(&target, &options, &schedule.with_buffering_depth(NonZeroUsize::new(1).unwrap()))
+                .unwrap(),
         );
         assert_ne!(
             key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options,
-                &schedule.with_buffering_depth(NonZeroUsize::new(2).unwrap()),
-            )
-            .unwrap(),
+            Compiler
+                .configuration_key(&target, &options, &schedule.with_buffering_depth(NonZeroUsize::new(2).unwrap()))
+                .unwrap(),
         );
         assert_ne!(
             key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options,
-                &schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()),
-            )
-            .unwrap(),
+            Compiler
+                .configuration_key(&target, &options, &schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()))
+                .unwrap(),
         );
         assert_ne!(
             key,
-            <Compiler as KernelCompiler>::configuration_key(
-                &Compiler,
-                &target,
-                &options,
-                &schedule.with_maximum_scratch_bytes(1024),
-            )
-            .unwrap(),
+            Compiler.configuration_key(&target, &options, &schedule.with_maximum_scratch_bytes(1024)).unwrap(),
         );
     }
 
@@ -993,7 +933,7 @@ mod tests {
         let fingerprint: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(LOWERING_SHA256, fingerprint);
         let (target, options, schedule) = (Target::new(9, 0).unwrap(), Options::default(), KernelSchedule::default());
-        let key = <Compiler as KernelCompiler>::configuration_key(&Compiler, &target, &options, &schedule).unwrap();
+        let key = Compiler.configuration_key(&target, &options, &schedule).unwrap();
         assert_eq!(
             String::from_utf8(key).unwrap(),
             format!(
@@ -1012,6 +952,31 @@ mod tests {
     }
 
     #[test]
+    fn test_compiler_code_generation_key() {
+        let definition = scalar_definition();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let schedule = KernelSchedule::new()
+            .with_pipeline_stages(NonZeroUsize::new(3).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
+            .with_maximum_scratch_bytes(16);
+        let options = Options::default();
+        let default = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+        let key = Compiler.code_generation_key(&target, &options, &default).unwrap();
+        let limited = Compiler.report(&kernel, &target, &options, &schedule);
+        let limited_key = Compiler.code_generation_key(&target, &options, &limited).unwrap();
+        assert_eq!(limited_key, key);
+        assert_ne!(limited.tuning_key(limited_key).unwrap(), default.tuning_key(key.clone()).unwrap());
+
+        // The scalar kernel uses neither the requested pipeline nor TMA. The reports identify both as inactive.
+        let tma = options.with_tma(true);
+        let hints = Compiler.report(&kernel, &target, &tma, &schedule.without_maximum_scratch_bytes());
+        let hints_key = Compiler.code_generation_key(&target, &tma, &hints).unwrap();
+        assert_eq!(hints_key, key);
+        assert_eq!(hints.tuning_key(hints_key).unwrap(), default.tuning_key(key).unwrap());
+    }
+
+    #[test]
     fn test_compiler_report() {
         let definition = scalar_definition();
         let kernel = definition.verify().unwrap();
@@ -1022,7 +987,7 @@ mod tests {
             .with_maximum_scratch_bytes(16);
         let options = Options::default();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
-        assert_eq!(report.effective(), KernelSchedule::new().with_maximum_scratch_bytes(16));
+        assert_eq!(report.effective_schedule(), KernelSchedule::new().with_maximum_scratch_bytes(16));
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Ignored("3".into()));
         assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("2".into()));
         assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
@@ -1057,34 +1022,18 @@ mod tests {
         let options = Options::default();
         Compiler.admit(&kernel, &target, &options, &schedule).unwrap();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
-        assert_eq!(report.effective(), schedule);
+        assert_eq!(report.effective_schedule(), schedule);
         assert_eq!(report.settings()["instruction[1]"], KernelSetting::Applied("cp.async".into()));
+        let default = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
         assert_ne!(
-            Compiler.code_generation_key(&kernel, &target, &options, &schedule).unwrap(),
-            Compiler.code_generation_key(&kernel, &target, &options, &KernelSchedule::new()).unwrap(),
+            Compiler.code_generation_key(&target, &options, &report).unwrap(),
+            Compiler.code_generation_key(&target, &options, &default).unwrap(),
         );
         let tma = options.with_tma(true);
         Compiler.admit(&kernel, &target, &tma, &schedule).unwrap();
         let report = Compiler.report(&kernel, &target, &tma, &schedule);
         assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("2".into()));
         assert_eq!(report.settings()["instruction[1]"], KernelSetting::Applied("TMA".into()));
-    }
-
-    #[test]
-    fn test_compiler_code_generation_key() {
-        let definition = scalar_definition();
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(12, 1).unwrap();
-        let schedule = KernelSchedule::new()
-            .with_pipeline_stages(NonZeroUsize::new(3).unwrap())
-            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
-            .with_maximum_scratch_bytes(16);
-        let options = Options::default();
-        let default = KernelSchedule::new();
-        let key = Compiler.code_generation_key(&kernel, &target, &options, &default).unwrap();
-        assert_eq!(Compiler.code_generation_key(&kernel, &target, &options, &schedule).unwrap(), key);
-        let tma = options.with_tma(true);
-        assert_eq!(Compiler.code_generation_key(&kernel, &target, &tma, &schedule).unwrap(), key);
     }
 
     #[test]

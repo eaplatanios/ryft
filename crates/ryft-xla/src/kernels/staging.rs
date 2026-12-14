@@ -43,7 +43,7 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KernelBatch, KernelCall, KernelCallContext, KernelCallOperation, KernelCallOperationFamily, KernelCompiler,
-    KernelCompilerReport, KernelDefinition, KernelError, KernelExecutionKey,
+    KernelCompilerReport, KernelDefinition, KernelEffects, KernelError, KernelExecutionKey,
     KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
     KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
     NoKernelExtension,
@@ -1136,9 +1136,7 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
             }
         }
 
-        if effects.has_explicit_ordered_state()
-            || effects.classes().into_iter().any(|effect| effect != EffectClass::OrderedState)
-        {
+        if KernelEffects::from(effects) != KernelEffects::Local {
             return Err(ProgramError::UnsupportedOperation {
                 message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
             });
@@ -1453,6 +1451,9 @@ pub struct KernelCompilerBinding {
     /// Checks a portable definition without producing a custom call. The same captured components serve compilation.
     inspect: Arc<InspectKernel>,
 
+    /// Computes the compiler and adapter key from a report without inspecting a kernel body.
+    code_generation_key: Arc<ComputeCodeGenerationKey>,
+
     /// Typed compiler and adapter retained behind the selection boundary owned by XLA.
     compile: Arc<CompileKernel>,
 }
@@ -1544,30 +1545,54 @@ impl KernelCompilerBinding {
             Ok(Arc::clone(&components))
         };
 
-        let inspect = {
+        let code_generation_key = {
             let checked = checked.clone();
-            Arc::new(move |definition: &KernelDefinition, action: Inspection<'_>| {
+            Arc::new(move |report: &KernelCompilerReport| {
                 let components = checked()?;
                 let (compiler, target, options, _, _, adapter_configuration) = components.as_ref();
+                if report.requested_schedule() != schedule {
+                    return Err(KernelCallError::Invalid {
+                        message: "compiler report does not match the bound schedule".into(),
+                    });
+                }
+                let key = compiler
+                    .code_generation_key(target, options, report)
+                    .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+                checked()?;
+                Ok(encode_length_prefixed_pair(&key, adapter_configuration))
+            })
+        };
+
+        let inspect = {
+            let checked = checked.clone();
+            let code_generation_key = Arc::clone(&code_generation_key);
+            Arc::new(move |definition: &KernelDefinition, action: Inspection<'_>| {
+                let components = checked()?;
+                let (compiler, target, options, ..) = components.as_ref();
                 let body = definition
                     .body()
                     .map_operations(|operation| Ok(operation.clone().with_extension::<Extension>()))
                     .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
                 let definition = KernelDefinition::new(definition.operation().clone(), body)?;
                 let verified = definition.verify_with_limit(maximum_programs)?;
+                let report = || compiler.report(&verified, target, options, &schedule);
+                let admit = |facts: &KernelExecutionFacts| {
+                    target.admit_execution(facts)?;
+                    compiler
+                        .admit(&verified, target, options, &schedule)
+                        .map_err(|error| KernelCallError::Compiler(Arc::new(error)))
+                };
                 match action {
-                    Inspection::Admit(facts) => {
-                        target.admit_execution(facts)?;
-                        compiler
-                            .admit(&verified, target, options, &schedule)
-                            .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-                    }
-                    Inspection::Report(report) => *report = compiler.report(&verified, target, options, &schedule),
-                    Inspection::CodeGenerationKey(key) => {
-                        let code_generation = compiler
-                            .code_generation_key(&verified, target, options, &schedule)
-                            .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-                        *key = encode_length_prefixed_pair(&code_generation, adapter_configuration);
+                    Inspection::Admit(facts) => admit(facts)?,
+                    Inspection::Report(output) => *output = report(),
+                    Inspection::Candidate { facts, reports, key } => {
+                        let decisions = report();
+                        checked()?;
+                        // Key construction checks the binding both after admission and before returning the key.
+                        let result = admit(facts).and_then(|()| code_generation_key(&decisions));
+                        reports.push(decisions);
+                        *key = result?;
+                        return Ok(());
                     }
                 }
                 checked()?;
@@ -1601,12 +1626,19 @@ impl KernelCompilerBinding {
             verified.build_custom_call(&configuration, &output, adapter, adapter_configuration)
         });
 
-        Ok(Self { extension_type_id: TypeId::of::<Extension>(), configuration, maximum_programs, inspect, compile })
+        Ok(Self {
+            extension_type_id: TypeId::of::<Extension>(),
+            configuration,
+            maximum_programs,
+            inspect,
+            code_generation_key,
+            compile,
+        })
     }
 
     /// Returns the full compiler and custom call adapter configurations for artifact compatibility checks.
-    /// This identity is independent of the kernel body. Use [`Self::code_generation_key`] to compare tuning
-    /// candidates for a particular definition.
+    /// This identity is independent of the kernel body. For tuning, combine [`Self::code_generation_key`] with
+    /// the [compiler report](Self::report) for the same definition using [`KernelCompilerReport::tuning_key`].
     #[inline]
     pub fn configuration(&self) -> &[u8] {
         &self.configuration
@@ -1618,17 +1650,19 @@ impl KernelCompilerBinding {
         self.maximum_programs
     }
 
-    /// Combines [`KernelCompiler::code_generation_key`] with the custom call adapter's configuration key to
-    /// deduplicate tuning candidates for the same admitted definition. Use [`Self::configuration`] for deployment
-    /// and artifact compatibility checks.
+    /// Combines the compiler's [code generation key](ryft_kernels::KernelCompilerConfiguration::code_generation_key)
+    /// with the custom call adapter's configuration key. Supply a [report](Self::report) obtained from this binding.
+    /// The query uses the recorded compiler decisions without reconstructing or verifying the kernel. Pass the result
+    /// to the same report's [`tuning_key`](KernelCompilerReport::tuning_key) to compare candidates for that kernel.
+    /// Use [`Self::configuration`] for deployment and artifact compatibility checks.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelCallError`] if verification, key construction or a configuration check fails.
-    pub fn code_generation_key(&self, definition: &KernelDefinition) -> Result<Vec<u8>, KernelCallError> {
-        let mut key = Vec::new();
-        (self.inspect)(definition, Inspection::CodeGenerationKey(&mut key))?;
-        Ok(key)
+    /// Returns [`KernelCallError`] if the report requests a different schedule, key construction fails or the
+    /// compiler or adapter configuration has changed.
+    #[inline]
+    pub fn code_generation_key(&self, report: &KernelCompilerReport) -> Result<Vec<u8>, KernelCallError> {
+        (self.code_generation_key)(report)
     }
 
     /// Checks the live target, compiler and portable body without emitting a custom call or executing the kernel.
@@ -1651,6 +1685,25 @@ impl KernelCompilerBinding {
         let mut report = KernelCompilerReport::default();
         (self.inspect)(definition, Inspection::Report(&mut report))?;
         Ok(report)
+    }
+
+    /// Verifies the portable body once and uses the same report for diagnostics and the code generation key. The report
+    /// is retained even if admission or key construction fails. Compilation independently verifies the body attached to
+    /// the staged call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError`] if verification, admission or key construction fails, or if the compiler or custom
+    /// call adapter configuration changes during inspection.
+    pub(super) fn inspect_candidate(
+        &self,
+        definition: &KernelDefinition,
+        facts: &KernelExecutionFacts,
+        reports: &mut Vec<KernelCompilerReport>,
+    ) -> Result<Vec<u8>, KernelCallError> {
+        let mut key = Vec::new();
+        (self.inspect)(definition, Inspection::Candidate { facts, reports, key: &mut key })?;
+        Ok(key)
     }
 
     /// Returns whether this binding's captured configuration matches the given compiler and adapter key components.
@@ -1705,6 +1758,9 @@ impl Hash for KernelCompilerBinding {
 /// Inspects a portable kernel using the same compiler and adapter as the bound compilation callback.
 type InspectKernel = dyn Fn(&KernelDefinition, Inspection<'_>) -> Result<(), KernelCallError> + Send + Sync;
 
+/// Derives the combined code generation key from the binding and an existing compiler report.
+type ComputeCodeGenerationKey = dyn Fn(&KernelCompilerReport) -> Result<Vec<u8>, KernelCallError> + Send + Sync;
+
 /// Compiles a kernel with the binding's explicitly selected extension family.
 type CompileKernel = dyn Send
     + Sync
@@ -1718,8 +1774,17 @@ enum Inspection<'a> {
     /// Records the compiler's handling of the requested settings.
     Report(&'a mut KernelCompilerReport),
 
-    /// Records the body-specific tuning identity.
-    CodeGenerationKey(&'a mut Vec<u8>),
+    /// Performs the three queries for a single call in a candidate region.
+    Candidate {
+        /// Runtime and device capabilities used for live admission.
+        facts: &'a KernelExecutionFacts,
+
+        /// Compiler reports collected in program order, including the first rejected call.
+        reports: &'a mut Vec<KernelCompilerReport>,
+
+        /// Code generation key written only after successful admission.
+        key: &'a mut Vec<u8>,
+    },
 }
 
 /// Checks the placement of previously compiled kernel calls, selects reachable kernel calls, discharges their state
@@ -2438,8 +2503,9 @@ mod tests {
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
-        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelContextExtension, KernelInitializationError,
-        KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
+        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompilerConfiguration, KernelContextExtension,
+        KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation,
+        VerifiedKernel,
     };
     use ryft_macros::kernel;
 
@@ -2466,6 +2532,18 @@ mod tests {
 
     /// Builds portable kernel bodies before staging into the XLA operation family.
     type KernelBuilder = ProgramBuilder<ArrayIrValue<CoreArray>, PortableKernelOperation>;
+
+    impl KernelCompilerBinding {
+        /// Counts entries into the binding's portable body verifier, independently of the compilation callback.
+        pub(in crate::kernels) fn with_inspection_count(mut self, count: Arc<AtomicUsize>) -> Self {
+            let inspect = self.inspect;
+            self.inspect = Arc::new(move |definition, action| {
+                count.fetch_add(1, Ordering::Relaxed);
+                inspect(definition, action)
+            });
+            self
+        }
+    }
 
     /// Traces XLA programs without an execution session.
     type TestContext = TracingContext<Constant, Operation>;
@@ -7134,13 +7212,8 @@ mod tests {
             select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), facts)
                 .unwrap()
                 .unwrap();
-        let compiler_configuration = <Compiler as KernelCompiler<FixtureExtension<0>>>::configuration_key(
-            &Compiler,
-            &FixtureTarget::Available,
-            &1,
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let compiler_configuration =
+            Compiler.configuration_key(&FixtureTarget::Available, &1, &KernelSchedule::default()).unwrap();
         let producer =
             encode_length_prefixed_pair(&compiler_configuration, facts().unwrap().execution_key().unwrap().as_bytes());
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
@@ -7208,13 +7281,8 @@ mod tests {
     #[test]
     fn test_kernel_compiler_binding_matches_configuration_components() {
         let binding = binding(1);
-        let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
-            &Compiler,
-            &FixtureTarget::Available,
-            &1,
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let compiler_configuration =
+            Compiler.configuration_key(&FixtureTarget::Available, &1, &KernelSchedule::default()).unwrap();
         let adapter_configuration = b"ryft.test.aot";
         assert!(binding.matches_configuration_components(&compiler_configuration, adapter_configuration));
         assert!(!binding.matches_configuration_components(&[0, 1, 0, 0, 0], adapter_configuration));
@@ -7263,17 +7331,52 @@ mod tests {
         )
         .unwrap();
         let report = binding.report(&definition).unwrap();
-        assert_eq!(report.requested(), schedule);
+        assert_eq!(report.requested_schedule(), schedule);
         assert!(report.require_applied("maximum_scratch_bytes").is_err());
     }
 
     #[test]
     fn test_kernel_compiler_binding_code_generation_key() {
         let definition = definition();
-        let first = binding(1);
+        let inspections = Arc::new(AtomicUsize::new(0));
+        let first = binding(1).with_inspection_count(inspections.clone());
         let second = binding(2);
-        assert_eq!(first.code_generation_key(&definition).unwrap(), first.configuration());
-        assert_ne!(first.code_generation_key(&definition).unwrap(), second.code_generation_key(&definition).unwrap());
+        let report = first.report(&definition).unwrap();
+        let other_report = second.report(&definition).unwrap();
+        drop(definition);
+
+        let key = first.code_generation_key(&report).unwrap();
+        assert_eq!(key, first.configuration());
+        assert_ne!(key, second.code_generation_key(&other_report).unwrap());
+        assert_eq!(inspections.load(Ordering::Relaxed), 1);
+
+        let other = KernelSchedule::new().with_maximum_scratch_bytes(0);
+        assert_eq!(
+            first.code_generation_key(&KernelCompilerReport::new(other, other)),
+            Err(KernelCallError::Invalid { message: "compiler report does not match the bound schedule".into() }),
+        );
+    }
+
+    #[test]
+    fn test_kernel_compiler_binding_inspect_candidate() {
+        let definition = definition();
+        let facts = facts().unwrap();
+        let compiler = binding(u32::MAX);
+        let mut reports = Vec::new();
+        let report = compiler.report(&definition).unwrap();
+        assert_eq!(
+            compiler.inspect_candidate(&definition, &facts, &mut reports),
+            compiler.code_generation_key(&report),
+        );
+        assert_eq!(reports, vec![report]);
+
+        let changed = KernelExecutionFacts { platform_name: "other".into(), ..facts };
+        assert_eq!(
+            compiler.inspect_candidate(&definition, &changed, &mut reports),
+            Err(KernelCallError::Invalid { message: "fixture execution platform mismatch".into() }),
+        );
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1], reports[0]);
     }
 
     #[test]
@@ -7297,13 +7400,8 @@ mod tests {
             .trim_end(),
         );
         let verified = portable.verify().unwrap();
-        let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
-            &Compiler,
-            &FixtureTarget::Available,
-            &1,
-            &KernelSchedule::default(),
-        )
-        .unwrap();
+        let compiler_configuration =
+            Compiler.configuration_key(&FixtureTarget::Available, &1, &KernelSchedule::default()).unwrap();
         let producer =
             encode_length_prefixed_pair(&compiler_configuration, first_facts.execution_key().unwrap().as_bytes());
         assert_eq!(first.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))), Ok(()));
@@ -7366,6 +7464,7 @@ mod tests {
             }
         }
 
+        let portable = definition();
         let definition = restored_definition();
         let facts = facts().unwrap();
         let configuration = Arc::new(AtomicUsize::new(0));
@@ -7381,14 +7480,14 @@ mod tests {
             .unwrap()
         };
         let binding = bind(false);
+        let report = binding.report(&portable).unwrap();
         assert_eq!(binding.compile(&definition, &facts).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
-        assert_eq!(
-            binding.compile(&definition, &facts).unwrap_err(),
-            KernelCallError::Invalid {
-                message: "selected kernel custom call adapter configuration changed after binding".into(),
-            },
-        );
+        let error = KernelCallError::Invalid {
+            message: "selected kernel custom call adapter configuration changed after binding".into(),
+        };
+        assert_eq!(binding.code_generation_key(&report).unwrap_err(), error);
+        assert_eq!(binding.compile(&definition, &facts).unwrap_err(), error);
 
         configuration.store(0, Ordering::SeqCst);
         assert_eq!(
@@ -7409,10 +7508,9 @@ mod tests {
             change_during_compilation: bool,
         }
 
-        impl KernelCompiler for MutableCompiler {
+        impl KernelCompilerConfiguration for MutableCompiler {
             type Target = FixtureTarget;
             type Options = u32;
-            type Output = ();
             type Error = io::Error;
 
             fn configuration_key(
@@ -7424,6 +7522,10 @@ mod tests {
                 let _ = (target, options, schedule);
                 Ok(self.configuration.load(Ordering::SeqCst).to_le_bytes().to_vec())
             }
+        }
+
+        impl KernelCompiler for MutableCompiler {
+            type Output = ();
 
             fn admit(
                 &self,
@@ -7451,6 +7553,7 @@ mod tests {
             }
         }
 
+        let portable = definition();
         let definition = restored_definition();
         let facts = facts().unwrap();
         let configuration = Arc::new(AtomicUsize::new(0));
@@ -7466,12 +7569,13 @@ mod tests {
             .unwrap()
         };
         let binding = bind(false);
+        let report = binding.report(&portable).unwrap();
         assert_eq!(binding.compile(&definition, &facts).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
-        assert_eq!(
-            binding.compile(&definition, &facts).unwrap_err(),
-            KernelCallError::Invalid { message: "selected kernel compiler configuration changed after binding".into() },
-        );
+        let error =
+            KernelCallError::Invalid { message: "selected kernel compiler configuration changed after binding".into() };
+        assert_eq!(binding.code_generation_key(&report).unwrap_err(), error);
+        assert_eq!(binding.compile(&definition, &facts).unwrap_err(), error);
 
         configuration.store(0, Ordering::SeqCst);
         assert_eq!(

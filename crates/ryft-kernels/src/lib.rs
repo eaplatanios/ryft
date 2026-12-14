@@ -233,9 +233,10 @@
 //! Both [schedules](KernelSchedule) allow up to 4,096 bytes of scratch and request different pipeline stage counts.
 //! Pass either to [`VerifiedKernel::compile`] for the same definition. A compiler can require shared memory even
 //! without an explicit `scratch` allocation. Changing the schedule leaves the semantic key unchanged. The compiler's
-//! [configuration key](KernelCompiler::configuration_key) identifies the configuration for artifact reuse.
+//! [configuration key](KernelCompilerConfiguration::configuration_key) identifies the configuration for artifact reuse.
 //! For this addition, Mosaic GPU ignores the stage count and returns the same
-//! [code generation key](KernelCompiler::code_generation_key) for both schedules.
+//! [code generation key](KernelCompilerConfiguration::code_generation_key) for both schedules. Passing that key to each
+//! report's [`tuning_key`](KernelCompilerReport::tuning_key) gives the same identity, so one measurement suffices.
 //! Changing `WIDTH` above changes the grid and the semantic key.
 //!
 //! ## Declaring a Grid
@@ -509,12 +510,12 @@ pub use calls::{
     KernelParameter, KernelTracer,
 };
 pub use compilation::{
-    KERNEL_ANALYSIS_SHA256, KernelCompilationError, KernelCompiler, KernelCompilerReport, KernelInstructionLocation,
-    KernelSchedule, KernelSetting, VerifiedKernel,
+    KERNEL_ANALYSIS_SHA256, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport,
+    KernelInstructionLocation, KernelSchedule, KernelSetting, KernelTuningKey, VerifiedKernel,
 };
 pub use contracts::{
-    KernelCatalog, KernelContract, KernelContractError, KernelEnvironment, KernelExecutionKey, KernelNumerics,
-    KernelReplay, KernelRequest, KernelSelection, KernelSubmission, KernelVariant,
+    KernelCatalog, KernelContract, KernelContractError, KernelEffects, KernelEnvironment, KernelExecutionKey,
+    KernelNumerics, KernelReplay, KernelRequest, KernelSelection, KernelSubmission, KernelVariant,
 };
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{

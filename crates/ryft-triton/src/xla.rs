@@ -126,7 +126,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, DataType, DiskCache, Execution};
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
     use ryft_macros::kernel;
     use ryft_xla::{
         KernelCompilerBinding, KernelDeviceFacts, KernelTuner, KernelTuningBudget, KernelTuningError,
@@ -284,10 +284,9 @@ mod tests {
     /// Stands in for the producer of a recorded configuration that cannot be restored, by reporting it as its key.
     struct RecordedProducer(Vec<u8>);
 
-    impl KernelCompiler for RecordedProducer {
+    impl KernelCompilerConfiguration for RecordedProducer {
         type Target = Target;
         type Options = Options;
-        type Output = CompiledKernel;
         type Error = Error;
 
         fn configuration_key(
@@ -299,6 +298,10 @@ mod tests {
             let _ = (target, options, schedule);
             Ok(self.0.clone())
         }
+    }
+
+    impl KernelCompiler for RecordedProducer {
+        type Output = CompiledKernel;
 
         fn admit(
             &self,

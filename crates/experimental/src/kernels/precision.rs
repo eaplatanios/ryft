@@ -4,7 +4,7 @@ use std::env;
 
 use pretty_assertions::assert_eq;
 use ryft_core::f16;
-use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
 use ryft_triton::kernels::{Artifact, Compiler, Error as TritonError, Options, Target};
 use ryft_triton::xla::TritonCustomCallAdapter;
 use ryft_xla::CompiledKernelError;

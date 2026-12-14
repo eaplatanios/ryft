@@ -296,8 +296,13 @@ When the shift is at least one section wide, each section can read its input dir
 For shorter shifts in device memory owned by the current context, the launcher can submit all four copies
 and kernels in one CUDA graph launch. It creates the graph on first use and updates the nodes for each new
 set of arguments, including a change in shift direction. The graph belongs to the kernel and stream until
-its completion event retires. Device buffers only need to outlive their own asynchronous work. Drivers without
-node update support use the same ordered copies and launches directly.
+its completion event retires. Device buffers only need to outlive their own asynchronous work.
+
+The graph allocates temporary storage before the first copy and frees it after the last kernel. CUDA can
+reuse the backing memory across stream waits without changing the application's memory pool settings.
+The separate [CUDA graph memory pool][graph-memory] can retain memory after graph destruction. If the
+required graph operations are unavailable or a launch needs more storage than the graph provides, the
+launcher issues the ordered copies and kernels directly.
 
 Temporary copies require stream-ordered allocation. Keep conflicting submissions off the stream until the
 launcher has enqueued all copies and sections. Use the artifact from `CompiledKernel` so the
@@ -404,6 +409,8 @@ The physical ABI and indexing follow NVIDIA's [compilation and export documentat
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
 [example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[graph-memory]:
+  https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#physical-memory-footprint
 [launch]: https://github.com/NVIDIA/cuda-tile
 [schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#choosing-a-schedule
 [targets]: https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#ptx-module-directives-target
@@ -444,6 +451,12 @@ graph cleanup with work outstanding.
 timeout 600 cargo test --locked -p ryft-cuda --features cutile-compiler --lib \
   graphs::tests::test_cuda_kernel_graph_launch_gpu -- --exact --ignored --nocapture --test-threads=1
 ```
+
+Two [graphs](#direct-cuda-graphs) that snapshot the same overlapping inputs can replay at different speeds
+because each capture reserves its own scratch storage. To compare builds, capture fresh pairs in both orders
+across several processes. Vary replay order independently, warm up each graph and give each capture's median
+equal weight. Use pairs from the same build to gauge placement effects. Measure ordinary launches with and
+without live graphs separately, since a graph can keep the application's memory pool warm across stream waits.
 
 On the CUDA 13 DGX Spark, select the plugin before running XLA and cuTile execution tests. Set `CUDA_NVCC` to
 the pinned compiler for the real driver cubin test above.

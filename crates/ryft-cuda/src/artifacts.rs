@@ -12,9 +12,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
-use ryft_core::{ArrayAddressing, ArrayIrType, DataType, Operation, Typed};
+use ryft_core::{ArrayAddressing, DataType, Typed};
 #[cfg(any(feature = "cutile", feature = "xla"))]
-use ryft_kernels::{KernelParameterAccess, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelParameterAccess, VerifiedKernel};
 #[cfg(any(feature = "cutile", feature = "xla"))]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -619,7 +619,7 @@ impl CudaKernelArtifact {
     /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single
     /// final write can read its own parameter in place. Only reads through other parameters can need snapshots.
     #[cfg(any(feature = "cutile", feature = "xla"))]
-    pub(crate) fn with_input_snapshots<Extension: Operation<Type = ArrayIrType>>(
+    pub(crate) fn with_input_snapshots<Extension: KernelExtension>(
         mut self,
         kernel: &VerifiedKernel<'_, Extension>,
         bindings: &[CudaKernelParameterBinding],

@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
   CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
 - Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.
-- Added `KernelCompiler::code_generation_key` to identify equivalent choices when tuning the same verified kernel.
-  `KernelCompiler::configuration_key` still identifies the full configuration for artifact compatibility checks.
+- Added `KernelCompilerConfiguration::code_generation_key` to identify code generation choices from the target,
+  options and compiler report. The query needs no kernel body or extension type.
+- Added `KernelCompilerReport::tuning_key` to combine the code generation key, effective schedule and requested
+  scratch limit into one `KernelTuningKey`. A rejected or unreported decision yields no key.
+- Added `KernelEffects` in `contracts` to distinguish confined reference accesses, ordered assertions, unresolved
+  transformation obligations and unsupported effects at a kernel boundary.
 - Added `VerifiedKernel::counted_loop` so compilers can lower a proven unit-step range directly. A one-tile pipeline
   window now uses the loop index without extra multiplication or addition.
 - Added `KernelContract` for qualification, tuning and catalog selection. The contract includes the reference version,
@@ -34,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `VerifiedKernel` and `KernelCompiler` now require `Extension: KernelExtension`, matching the bound on
+  `KernelDefinition::verify`. The default remains `NoKernelExtension`. Generic code that only inspects a
+  `KernelDefinition` can still use `Extension: Operation<Type = ArrayIrType>`.
+- Moved `Target`, `Options`, `Error` and `configuration_key` to `KernelCompilerConfiguration`. Implement this
+  supertrait once per compiler and import it to call either key method on a concrete compiler.
+  `KernelCompiler<Extension>` retains `Output`, `report`, `admit` and `compile` for each supported extension.
 - The `execution` field of `KernelEnvironment::Device` now takes a `KernelExecutionKey`. Its constructor rejects
   empty encodings before a contract is built.
 - Removed `compiler` from `KernelEnvironment::Device`. Programs built by different compilers can now share a

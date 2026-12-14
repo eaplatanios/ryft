@@ -187,7 +187,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool, budget: Opt
                 result => result.unwrap(),
             };
             let report = Compiler.report(&kernel, &target, &Options::default(), schedule);
-            let depth = report.effective().buffering_depth().map_or(0, NonZeroUsize::get);
+            let depth = report.effective_schedule().buffering_depth().map_or(0, NonZeroUsize::get);
             let binding = runner.binding(case, *schedule, false).unwrap();
             let program = runner.compile(case, binding).unwrap();
             let inputs = program.upload(&case.samples[0]);
