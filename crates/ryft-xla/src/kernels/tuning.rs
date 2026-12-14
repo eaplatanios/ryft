@@ -87,6 +87,28 @@ pub enum KernelTuningError {
     Payload(Arc<JsonError>),
 }
 
+impl KernelTuningError {
+    /// Preserves the [`KernelCallError`] from lowering or candidate compilation. Other failures at this stage are
+    /// reported as [`Self::Compiler`].
+    #[inline]
+    fn from_compilation_error(error: Error) -> Self {
+        match error.kernel_call_error() {
+            Some(error) => Self::KernelCall(error.clone()),
+            None => Self::Compiler { message: error.to_string() },
+        }
+    }
+
+    /// Classifies failures during target queries, seed preparation and trial execution. A compiler error reported
+    /// at this stage counts as an execution failure. Other kernel call errors retain their identity.
+    #[inline]
+    fn from_execution_error(error: Error) -> Self {
+        match error.kernel_call_error() {
+            Some(KernelCallError::Compiler(_)) | None => Self::Execution { message: error.to_string() },
+            Some(error) => Self::KernelCall(error.clone()),
+        }
+    }
+}
+
 impl From<io::Error> for KernelTuningError {
     #[inline]
     fn from(error: io::Error) -> Self {
@@ -127,6 +149,26 @@ impl Hash for KernelTuningError {
             Self::KernelCall(error) => error.hash(state),
             Self::Storage(error) => Arc::as_ptr(error).hash(state),
             Self::Payload(error) => Arc::as_ptr(error).hash(state),
+        }
+    }
+}
+
+impl Error {
+    /// Returns the [`KernelCallError`] carried directly by [`Self::KernelCall`] or wrapped in [`Self::Custom`]
+    /// or [`CoreError::Program`]. Both wrappers can also carry another XLA [`Error`].
+    fn kernel_call_error(&self) -> Option<&KernelCallError> {
+        match self {
+            Self::KernelCall(error) => Some(error),
+            Self::Core(error) => match error.as_ref() {
+                CoreError::Program(error) => error
+                    .downcast_custom::<KernelCallError>()
+                    .or_else(|| error.downcast_custom::<Self>().and_then(Self::kernel_call_error)),
+                _ => None,
+            },
+            Self::Custom(_) => self
+                .downcast_custom::<KernelCallError>()
+                .or_else(|| self.downcast_custom::<Self>().and_then(Self::kernel_call_error)),
+            _ => None,
         }
     }
 }
@@ -211,6 +253,18 @@ impl KernelTuningBudget {
     #[inline]
     pub fn maximum_time(&self) -> Duration {
         self.maximum_time
+    }
+
+    /// Returns [`KernelTuningError::Cancelled`] if `cancelled` is set. Otherwise, returns
+    /// [`KernelTuningError::Timeout`] if [`Self::maximum_time`] has elapsed since `started`.
+    fn validate_progress(&self, cancelled: &AtomicBool, started: Instant) -> Result<(), KernelTuningError> {
+        if cancelled.load(Ordering::Acquire) {
+            Err(KernelTuningError::Cancelled)
+        } else if started.elapsed() >= self.maximum_time {
+            Err(KernelTuningError::Timeout)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -569,9 +623,7 @@ impl KernelTuner {
         runner: &mut impl KernelTuningRunner,
         cancelled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
-        let maximum_time = request.budget.maximum_time;
-
-        validate_tuning_progress(cancelled, started, maximum_time)?;
+        request.budget.validate_progress(cancelled, started)?;
 
         // The gate mutex protects no shared mutable state. It only enforces exclusive device measurement access while
         // held, so recovering from a poisoned lock left by an earlier panicking runner is safe.
@@ -584,22 +636,22 @@ impl KernelTuner {
         let mut samples = Vec::with_capacity(request.candidates.len());
 
         for schedule in &request.candidates {
-            validate_tuning_progress(cancelled, started, maximum_time)?;
+            request.budget.validate_progress(cancelled, started)?;
             runner.prepare(schedule)?;
-            validate_tuning_progress(cancelled, started, maximum_time)?;
+            request.budget.validate_progress(cancelled, started)?;
 
             for _ in 0..request.budget.warmups {
                 runner.execute().r#await()?;
-                validate_tuning_progress(cancelled, started, maximum_time)?;
+                request.budget.validate_progress(cancelled, started)?;
             }
 
             let mut candidate = Vec::with_capacity(request.budget.repeats);
             for _ in 0..request.budget.repeats {
-                validate_tuning_progress(cancelled, started, maximum_time)?;
+                request.budget.validate_progress(cancelled, started)?;
                 let submitted = Instant::now();
                 runner.execute().r#await()?;
                 let elapsed = submitted.elapsed();
-                validate_tuning_progress(cancelled, started, maximum_time)?;
+                request.budget.validate_progress(cancelled, started)?;
                 candidate.push(elapsed);
             }
 
@@ -616,14 +668,14 @@ impl KernelTuner {
         };
 
         result.validate(request)?;
-        validate_tuning_progress(cancelled, started, maximum_time)?;
+        request.budget.validate_progress(cancelled, started)?;
 
         if let Some(cache) = &self.cache {
             let bytes = serde_json::to_vec(&result.record)?;
             if bytes.len() > MAXIMUM_RECORD_BYTES {
                 return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
             }
-            validate_tuning_progress(cancelled, started, maximum_time)?;
+            request.budget.validate_progress(cancelled, started)?;
             cache.put_auxiliary("kernel-tuning-v1", &request.identity, &bytes)?;
         }
 
@@ -751,7 +803,7 @@ impl SessionKernelTuningRunner {
             });
         }
 
-        let target_snapshot = session.target().map_err(map_execution_error)?;
+        let target_snapshot = session.target().map_err(KernelTuningError::from_execution_error)?;
         if !target_snapshot.is_fully_addressable_single_process_mesh(compilation_options.mesh()) {
             return Err(KernelTuningError::Invalid {
                 message: "session kernel tuning requires a fully addressable single-process mesh".into(),
@@ -779,7 +831,7 @@ impl SessionKernelTuningRunner {
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
         let effective_environment =
-            compute_session_tuning_environment(session, &compilation_options, &input_types, environment)?;
+            session.compute_kernel_tuning_environment(&compilation_options, &input_types, environment)?;
         let request = KernelTuningRequest::new(
             kernel,
             &compiler,
@@ -928,6 +980,95 @@ impl Debug for SessionKernelTuningRunner {
     }
 }
 
+impl Session {
+    /// Combines this session's defaults with `compilation_options` and encodes the effective options and
+    /// `sharded_input_types` alongside `environment`. Changes to XLA flags, sharding overrides, layout directives,
+    /// the ragged dot lowering strategy, or a feedback directed profile change the persistent [`KernelTuningRequest`]
+    /// identity.
+    ///
+    /// The encoding uses serialized wire representations, JSON, and length-prefixed fields fed to SHA-256.
+    /// Using [`std::hash::Hash`] could silently invalidate persisted measurements across compiler versions.
+    fn compute_kernel_tuning_environment(
+        &self,
+        compilation_options: &CompilationOptions,
+        sharded_input_types: &[ArrayType],
+        environment: &[u8],
+    ) -> Result<Vec<u8>, KernelTuningError> {
+        let merged_session = self.compilation_options().merge(compilation_options.session_compilation_options());
+        let pjrt_bytes = merged_session.pjrt_compilation_options_with_overrides().encode_persistent(false);
+
+        let mesh = compilation_options.mesh();
+        let mut encoder = SerializationEncoder::new();
+        let input_types = sharded_input_types
+            .iter()
+            .map(|input_type| input_type.encode(&mut encoder))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+        let extent_bucketing = |bucketing: &ExtentBucketing| match bucketing {
+            ExtentBucketing::PowerOfTwo => serde_json::json!(["power_of_two"]),
+            ExtentBucketing::MultipleOf(multiple) => serde_json::json!(["multiple_of", multiple.get()]),
+            ExtentBucketing::Boundaries(boundaries) => serde_json::json!(["boundaries", boundaries.as_ref()]),
+        };
+
+        let options = serde_json::to_vec(&(
+            mesh.logical_mesh(),
+            mesh.devices().iter().map(|device| (device.id(), device.process_index())).collect::<Vec<_>>(),
+            input_types,
+            compilation_options.input_shardings(),
+            compilation_options.output_shardings(),
+            compilation_options.automatic_input_layouts(),
+            compilation_options.automatic_output_layouts(),
+            compilation_options.keep_unused(),
+            compilation_options.unread_inputs(),
+            compilation_options.input_extent_bucketing().map(|bucketing| {
+                (
+                    bucketing.default_bucketing().map(extent_bucketing),
+                    bucketing
+                        .dimensions()
+                        .iter()
+                        .map(|(axes, bucketing)| (axes, extent_bucketing(bucketing)))
+                        .collect::<Vec<_>>(),
+                )
+            }),
+            compilation_options.feedback_directed_profile().map(FeedbackDirectedProfile::version),
+            merged_session.ragged_dot_lowering_strategy().map(|strategy| match strategy {
+                RaggedDotLoweringStrategy::Decomposition => "decomposition",
+                RaggedDotLoweringStrategy::Instruction => "instruction",
+            }),
+        ))?;
+
+        let profile = compilation_options.feedback_directed_profile().map_or(&[][..], FeedbackDirectedProfile::bytes);
+
+        let mut hasher = Sha256::new();
+        for field in [options.as_slice(), profile] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        let options_digest: [u8; 32] = hasher.finalize().into();
+
+        let prefix = b"RYFT-SESSION-TUNING-ENV\0";
+        let fixed_length = prefix.len() + 2 * size_of::<u64>() + options_digest.len();
+        let Some(encoded_length) = fixed_length
+            .checked_add(environment.len())
+            .and_then(|length| length.checked_add(pjrt_bytes.len()))
+            .filter(|&length| length <= MAXIMUM_IDENTITY_BYTES)
+        else {
+            return Err(KernelTuningError::Invalid {
+                message: "request identity or sample budget exceeds size limit".into(),
+            });
+        };
+
+        let mut encoded = Vec::with_capacity(encoded_length);
+        encoded.extend_from_slice(prefix);
+        encoded.extend_from_slice(&(environment.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(environment);
+        encoded.extend_from_slice(&(pjrt_bytes.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(&pjrt_bytes);
+        encoded.extend_from_slice(&options_digest);
+        Ok(encoded)
+    }
+}
+
 /// Private persistence record, decoded only through validation against the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -992,13 +1133,13 @@ impl SessionKernelTuningRunnerState {
         let placed = self.session.with_device_mesh(self.compilation_options.mesh().clone());
 
         let seeds = match self.seed_generator.as_mut() {
-            Some(generator) => generator(&placed).map_err(map_execution_error)?,
+            Some(generator) => generator(&placed).map_err(KernelTuningError::from_execution_error)?,
             None => {
                 let mut defaults = Vec::with_capacity(self.input_types.len());
                 for input_type in &self.input_types {
                     let Value::Array(seed) = placed
                         .zero(&Type::Array(input_type.clone()))
-                        .map_err(|error| map_execution_error(error.into()))?
+                        .map_err(|error| KernelTuningError::from_execution_error(error.into()))?
                     else {
                         unreachable!("zero on an array type produces an array value");
                     };
@@ -1030,7 +1171,7 @@ impl SessionKernelTuningRunnerState {
             validate_input_type(declared, &actual.r#type())
                 .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
-            actual.block_until_ready().map_err(map_execution_error)?;
+            actual.block_until_ready().map_err(KernelTuningError::from_execution_error)?;
         }
 
         self.seed_inputs = Some(seeds);
@@ -1056,10 +1197,8 @@ impl SessionKernelTuningRunnerState {
             return Err(KernelTuningError::Invalid { message: "schedule is not part of this tuning request".into() });
         };
 
-        let maximum_time = request.budget.maximum_time;
-
         self.ensure_seed_inputs()?;
-        validate_tuning_progress(cancelled, started, maximum_time)?;
+        request.budget.validate_progress(cancelled, started)?;
 
         let binding = (self.binding_factory)(schedule, self.maximum_programs)?;
         if !binding.matches_configuration_components(
@@ -1073,17 +1212,23 @@ impl SessionKernelTuningRunnerState {
             }
             .into());
         }
+
         // Constructing the binding queries the compiler and adapter again. Check the budget before starting lowering,
         // which can invoke external compiler processes.
-        validate_tuning_progress(cancelled, started, maximum_time)?;
+        request.budget.validate_progress(cancelled, started)?;
+
         let candidate_options = self
             .compilation_options
             .clone()
             .with_donation_flags(vec![false; self.input_types.len()])
             .with_kernel_compiler_binding(binding);
-        let lowered = self.session.lower_program(&self.staged_program, 0, &candidate_options).map_err(map_xla_error)?;
-        validate_tuning_progress(cancelled, started, maximum_time)?;
-        self.prepared_program = Some(self.session.compile_program(&lowered).map_err(map_xla_error)?);
+        let lowered = self
+            .session
+            .lower_program(&self.staged_program, 0, &candidate_options)
+            .map_err(KernelTuningError::from_compilation_error)?;
+        request.budget.validate_progress(cancelled, started)?;
+        self.prepared_program =
+            Some(self.session.compile_program(&lowered).map_err(KernelTuningError::from_compilation_error)?);
 
         Ok(())
     }
@@ -1112,7 +1257,7 @@ impl SessionKernelTuningRunnerState {
                     |message| KernelTuningError::Execution { message: message.to_string() },
                 )
             }
-            Err(error) => Execution::ready(Err(map_execution_error(error))),
+            Err(error) => Execution::ready(Err(KernelTuningError::from_execution_error(error))),
         }
     }
 }
@@ -1213,147 +1358,11 @@ where
     }
 }
 
-// TODO(eaplatanios): Review this module.
-
 /// Returns the upper median of a non-empty wall time sample slice.
 fn upper_median(samples: &[Duration]) -> Duration {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
-}
-
-/// Returns [`KernelTuningError::Cancelled`] once `cancelled` is set, and [`KernelTuningError::Timeout`] once
-/// `maximum_time` has elapsed since `started`.
-fn validate_tuning_progress(
-    cancelled: &AtomicBool,
-    started: Instant,
-    maximum_time: Duration,
-) -> Result<(), KernelTuningError> {
-    if cancelled.load(Ordering::Acquire) {
-        Err(KernelTuningError::Cancelled)
-    } else if started.elapsed() >= maximum_time {
-        Err(KernelTuningError::Timeout)
-    } else {
-        Ok(())
-    }
-}
-
-/// Folds `session` and `compilation_options` into `environment` so changing XLA flags, sharding overrides, layout
-/// directives, the ragged dot lowering strategy, or an attached feedback directed profile changes the persistent
-/// [`KernelTuningRequest`] identity.
-///
-/// Every option is encoded explicitly (i.e., with serialized wire representations, JSON, and length prefixed fields
-/// fed to SHA-256) rather than through [`std::hash::Hash`], whose output may change across compiler versions and would
-/// then silently invalidate persisted measurements.
-fn compute_session_tuning_environment(
-    session: &Session,
-    compilation_options: &CompilationOptions,
-    sharded_input_types: &[ArrayType],
-    environment: &[u8],
-) -> Result<Vec<u8>, KernelTuningError> {
-    let merged_session = session.compilation_options().merge(compilation_options.session_compilation_options());
-    let pjrt_bytes = merged_session.pjrt_compilation_options_with_overrides().encode_persistent(false);
-
-    let mesh = compilation_options.mesh();
-    let mut encoder = SerializationEncoder::new();
-    let input_types = sharded_input_types
-        .iter()
-        .map(|input_type| input_type.encode(&mut encoder))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
-    let extent_bucketing = |bucketing: &ExtentBucketing| match bucketing {
-        ExtentBucketing::PowerOfTwo => serde_json::json!(["power_of_two"]),
-        ExtentBucketing::MultipleOf(multiple) => serde_json::json!(["multiple_of", multiple.get()]),
-        ExtentBucketing::Boundaries(boundaries) => serde_json::json!(["boundaries", boundaries.as_ref()]),
-    };
-    let options = serde_json::to_vec(&(
-        mesh.logical_mesh(),
-        mesh.devices().iter().map(|device| (device.id(), device.process_index())).collect::<Vec<_>>(),
-        input_types,
-        compilation_options.input_shardings(),
-        compilation_options.output_shardings(),
-        compilation_options.automatic_input_layouts(),
-        compilation_options.automatic_output_layouts(),
-        compilation_options.keep_unused(),
-        compilation_options.unread_inputs(),
-        compilation_options.input_extent_bucketing().map(|bucketing| {
-            (
-                bucketing.default_bucketing().map(extent_bucketing),
-                bucketing
-                    .dimensions()
-                    .iter()
-                    .map(|(axes, bucketing)| (axes, extent_bucketing(bucketing)))
-                    .collect::<Vec<_>>(),
-            )
-        }),
-        compilation_options.feedback_directed_profile().map(FeedbackDirectedProfile::version),
-        merged_session.ragged_dot_lowering_strategy().map(|strategy| match strategy {
-            RaggedDotLoweringStrategy::Decomposition => "decomposition",
-            RaggedDotLoweringStrategy::Instruction => "instruction",
-        }),
-    ))?;
-    let profile = compilation_options.feedback_directed_profile().map_or(&[][..], FeedbackDirectedProfile::bytes);
-    let mut hasher = Sha256::new();
-    for field in [options.as_slice(), profile] {
-        hasher.update((field.len() as u64).to_le_bytes());
-        hasher.update(field);
-    }
-    let options_digest: [u8; 32] = hasher.finalize().into();
-
-    let prefix = b"RYFT-SESSION-TUNING-ENV\0";
-    let fixed_length = prefix.len() + 2 * size_of::<u64>() + options_digest.len();
-    let Some(encoded_length) = fixed_length
-        .checked_add(environment.len())
-        .and_then(|length| length.checked_add(pjrt_bytes.len()))
-        .filter(|&length| length <= MAXIMUM_IDENTITY_BYTES)
-    else {
-        return Err(KernelTuningError::Invalid {
-            message: "request identity or sample budget exceeds size limit".into(),
-        });
-    };
-    let mut encoded = Vec::with_capacity(encoded_length);
-    encoded.extend_from_slice(prefix);
-    encoded.extend_from_slice(&(environment.len() as u64).to_le_bytes());
-    encoded.extend_from_slice(environment);
-    encoded.extend_from_slice(&(pjrt_bytes.len() as u64).to_le_bytes());
-    encoded.extend_from_slice(&pjrt_bytes);
-    encoded.extend_from_slice(&options_digest);
-    Ok(encoded)
-}
-
-/// Returns the [`KernelCallError`] that `error` carries, whether directly in [`Error::KernelCall`], wrapped in
-/// [`Error::Custom`], or carried through [`CoreError::Program`].
-fn kernel_call_error(error: &Error) -> Option<&KernelCallError> {
-    match error {
-        Error::KernelCall(error) => Some(error),
-        Error::Core(core_error) => match core_error.as_ref() {
-            CoreError::Program(program_error) => program_error
-                .downcast_custom::<KernelCallError>()
-                .or_else(|| program_error.downcast_custom::<Error>().and_then(kernel_call_error)),
-            _ => None,
-        },
-        error => error
-            .downcast_custom::<KernelCallError>()
-            .or_else(|| error.downcast_custom::<Error>().and_then(kernel_call_error)),
-    }
-}
-
-/// Maps an XLA [`Error`] from lowering or candidate compilation into [`KernelTuningError`].
-fn map_xla_error(error: Error) -> KernelTuningError {
-    match kernel_call_error(&error) {
-        Some(error) => KernelTuningError::KernelCall(error.clone()),
-        None => KernelTuningError::Compiler { message: error.to_string() },
-    }
-}
-
-/// Maps an XLA [`Error`] from target queries, seed preparation, or trial execution into [`KernelTuningError`],
-/// classifying runtime failures as [`KernelTuningError::Execution`] rather than as compiler failures or invalid
-/// requests.
-fn map_execution_error(error: Error) -> KernelTuningError {
-    match kernel_call_error(&error) {
-        Some(KernelCallError::Compiler(_)) | None => KernelTuningError::Execution { message: error.to_string() },
-        Some(error) => KernelTuningError::KernelCall(error.clone()),
-    }
 }
 
 #[cfg(test)]
@@ -1365,6 +1374,7 @@ mod tests {
     use std::thread;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array as CoreArray, ArrayIrValue, ArrayOperation, CustomCallOperation, DataType, Device, DeviceMesh,
         EffectClass, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder as CoreProgramBuilder,
@@ -1860,6 +1870,26 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_tuning_error_from_compilation_error() {
+        check_kernel_call_errors(KernelTuningError::from_compilation_error, KernelTuningError::KernelCall);
+        assert_eq!(
+            KernelTuningError::from_compilation_error(Error::custom(io::Error::other("extension failure"))),
+            KernelTuningError::Compiler { message: "extension failure".into() },
+        );
+    }
+
+    #[test]
+    fn test_kernel_tuning_error_from_execution_error() {
+        check_kernel_call_errors(KernelTuningError::from_execution_error, |_| KernelTuningError::Execution {
+            message: "kernel compilation failed: compiler failure".into(),
+        });
+        assert_eq!(
+            KernelTuningError::from_execution_error(Error::custom(io::Error::other("extension failure"))),
+            KernelTuningError::Execution { message: "extension failure".into() },
+        );
+    }
+
+    #[test]
     fn test_error_from_kernel_tuning_error() {
         let error = Error::from(KernelTuningError::Busy);
         assert_eq!(error.to_string(), "kernel tuner is busy");
@@ -1871,6 +1901,14 @@ mod tests {
         ))));
         assert_eq!(with_source.to_string(), "kernel compilation failed: compiler failure");
         assert_eq!(StandardError::source(&with_source).unwrap().to_string(), "compiler failure");
+    }
+
+    #[test]
+    fn test_error_kernel_call_error() {
+        let cause = KernelCallError::Invalid { message: "invalid launch payload".into() };
+        let error = Error::custom(Error::from(ProgramError::custom(Error::from(cause.clone()))));
+        assert_eq!(error.kernel_call_error(), Some(&cause));
+        assert_eq!(Error::custom(io::Error::other("extension failure")).kernel_call_error(), None);
     }
 
     #[test]
@@ -3453,49 +3491,31 @@ mod tests {
     }
 
     #[test]
+    fn test_session_compute_kernel_tuning_environment_size_limit() {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let options = CompilationOptions::new(domain_mesh(client, "x", 1));
+
+        // The encoded environment must also accommodate the session options and framing before it is copied.
+        let overhead = session.compute_kernel_tuning_environment(&options, &[], &[]).unwrap().len();
+        let mut environment = vec![0; MAXIMUM_IDENTITY_BYTES - overhead];
+        assert_eq!(
+            session.compute_kernel_tuning_environment(&options, &[], &environment).unwrap().len(),
+            MAXIMUM_IDENTITY_BYTES,
+        );
+        environment.push(0);
+        assert_eq!(
+            session.compute_kernel_tuning_environment(&options, &[], &environment),
+            Err(KernelTuningError::Invalid { message: "request identity or sample budget exceeds size limit".into() }),
+        );
+    }
+
+    #[test]
     fn test_trial_completion_is_ready() {
         // Successful CPU submissions may already have completed when the fence is constructed.
         let completion = TrialCompletion { fence: ExecutionFence::new(vec![]), _outputs: vec![] };
         assert_eq!(completion.is_ready(), Ok(true));
         assert_eq!(completion.r#await(), Ok(()));
         assert_eq!(completion.is_ready(), Ok(true));
-    }
-
-    #[test]
-    fn test_compute_session_tuning_environment_size_limit() {
-        let client = cpu_client(1);
-        let session = Session::builder().client(client).build().unwrap();
-        let options = CompilationOptions::new(domain_mesh(client, "x", 1));
-        let encode = |environment: &[u8]| compute_session_tuning_environment(&session, &options, &[], environment);
-
-        // The encoded environment must also accommodate the session options and framing before it is copied.
-        let overhead = encode(&[]).unwrap().len();
-        let mut environment = vec![0; MAXIMUM_IDENTITY_BYTES - overhead];
-        assert_eq!(encode(&environment).unwrap().len(), MAXIMUM_IDENTITY_BYTES);
-        environment.push(0);
-        assert_eq!(
-            encode(&environment),
-            Err(KernelTuningError::Invalid { message: "request identity or sample budget exceeds size limit".into() }),
-        );
-    }
-
-    #[test]
-    fn test_map_xla_error() {
-        check_kernel_call_errors(map_xla_error, KernelTuningError::KernelCall);
-        assert_eq!(
-            map_xla_error(Error::custom(io::Error::other("extension failure"))),
-            KernelTuningError::Compiler { message: "extension failure".into() },
-        );
-    }
-
-    #[test]
-    fn test_map_execution_error() {
-        check_kernel_call_errors(map_execution_error, |_| KernelTuningError::Execution {
-            message: "kernel compilation failed: compiler failure".into(),
-        });
-        assert_eq!(
-            map_execution_error(Error::custom(io::Error::other("extension failure"))),
-            KernelTuningError::Execution { message: "extension failure".into() },
-        );
     }
 }
