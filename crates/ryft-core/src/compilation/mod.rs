@@ -10,7 +10,7 @@
 //! # Retained JIT Lifecycle
 //!
 //! A warm call follows the cache-hit edge directly to execution. A cold call stages and lowers once in the producing
-//! thread, delegates backend artifact reuse to the shared compilation context, publishes the executable, and then
+//! thread, delegates backend artifact reuse to the shared compilation cache, publishes the executable, and then
 //! executes it. Refer to [`CompiledFunctionDispatcher`] for a rendered diagram of this dispatch loop.
 //!
 //! Two transitions exist outside this dispatch loop. A staged function can be embedded as a nested call boundary in
@@ -49,32 +49,31 @@
 //!     directly to the retained executable. [`CompiledFunctionDispatcher::call`] and
 //!     [`CompiledFunctionDispatcher::call_in_context`] instead invoke a staged specialization in the active context,
 //!     which composes the dispatcher with enclosing transforms and compilations.
-//!   - Execute an [`ExecutableFunction`] through [`ExecutableFunction::execute`]. Domains with transactional
-//!     external state implement [`StatefulCompilationDomain`], and their executable functions are invoked through
-//!     [`ExecutableFunction::execute_statefully`] or [`ExecutableFunction::execute_statefully_and_wait`]. Retained
-//!     dispatchers expose corresponding invocation functions (e.g.,
-//!     [`CompiledFunctionDispatcher::execute_statefully_and_wait`]).
+//!   - Execute an [`ExecutableFunction`] through [`ExecutableFunction::execute`], or submit it without waiting through
+//!     [`ExecutableFunction::execute_async`], which returns an [`Execution`] that carries the completion of the whole
+//!     invocation. Both run any function, including one that binds transactional external state. Retained dispatchers
+//!     expose corresponding invocation functions (e.g., [`CompiledFunctionDispatcher::execute_async`]).
 //!
 //! Backend-facing crates normally wrap these generic entry points with value- and option-specific APIs.
 //! New backend-neutral code can call them directly.
 //!
 //! # Transactional External State
 //!
-//! [`StatefulCompilationDomain`] is an opt-in execution capability, not a relaxation of the ordinary pure call
-//! contract. A stateful backend snapshots each external reference, chains that reference's cumulative predecessor
-//! dependency into the new invocation's joined completion instead of blocking on it, publishes read leases and
-//! submitted mutations atomically after successful submission, and installs hidden final state without exposing it as
-//! a public function result. Calls involving the same mutated reference allocation therefore serialize by generation
-//! without any host wait, read-only calls may overlap, and calls involving independent allocations do not acquire a
-//! global lock.
+//! A program that binds external mutable references is executed as a transaction, which adds to the ordinary pure call
+//! contract and does not relax it. Programs without such references keep that contract unchanged, and a backend that
+//! does not support references rejects the programs that bind them. A backend that does support them snapshots each
+//! external reference, chains that reference's cumulative predecessor dependency into the new invocation's joined
+//! completion instead of blocking on it, publishes read leases and submitted mutations atomically after successful
+//! submission, and installs hidden final state without exposing it as a public function result. Calls involving the
+//! same mutated reference allocation therefore serialize by generation without any host wait, read-only calls may
+//! overlap, and calls involving independent allocations do not acquire a global lock.
 //!
-//! [`StatefulExecution`] owns whole-invocation completion. Its blocking `r#await` observes execution failure before
-//! returning the reconstructed public output, while dropping it never cancels submitted work. A failure before
-//! submission leaves every reference unchanged. After submission, a failure that makes the final state ambiguous
-//! poisons the complete affected mutation group; later reference access reports that stored cause. Read-only
-//! references are leased rather than donated and remain usable after a failed reader. Concrete backends may support
-//! only a subset of shapes, memory placements, shardings, and process topologies and must reject the rest before
-//! launch.
+//! [`Execution`] owns whole-invocation completion. Its blocking `r#await` observes execution failure before returning
+//! the reconstructed public output, while dropping it never cancels submitted work. A failure before submission leaves
+//! every reference unchanged. After submission, a failure that makes the final state ambiguous poisons the complete
+//! affected mutation group; later reference access reports that stored cause. Read-only references are leased rather
+//! than donated and remain usable after a failed reader. Concrete backends may support only a subset of shapes, memory
+//! placements, shardings, and process topologies and must reject the rest before launch.
 //!
 //! # Lifecycle Handles
 //!
@@ -84,10 +83,10 @@
 //!      immediately under an eager parent, records it under a staging parent, and transforms it under a transform
 //!      parent.
 //!   2. [`LoweredFunction`] owns the backend's [`CompilationDomain::LoweredProgram`], the source handle, and the
-//!      options used to lower it. Compilation computes the domain's exact key and consults its [`CompilationContext`].
+//!      options used to lower it. Compilation computes the domain's exact key and consults its [`CompilationCache`].
 //!   3. [`CompiledFunction`] combines the executable with the staged and lowered metadata required for inspection and
-//!      transformations. Pure runtime execution uses [`ExecutableFunction::execute`]; transactional external state uses
-//!      [`ExecutableFunction::execute_statefully`].
+//!      transformations. [`ExecutableFunction::execute`] and [`ExecutableFunction::execute_async`] run it, with or
+//!      without transactional external state.
 //!   4. [`ExecutableFunction`] retains only the executable, captures, signatures, and output structure. Use
 //!      [`CompiledFunction::into_executable`] when transform metadata is no longer needed. This runtime-only
 //!      handle gains [`Send`] and [`Sync`] structurally whenever its backend fields do.
@@ -103,9 +102,12 @@
 //! [`CapturingContext`](crate::CapturingContext) lets ordinary and transform contexts register captures
 //! through their parent. A nested call brings the captures of its callee into the calling context through
 //! [`ImportingContext`](crate::ImportingContext), so an eager context uses them as they are, a trace captures them,
-//! and a transform context imports them through its parent and wraps them like constants. To embed a staged function
-//! in a larger trace, an operation family implements [`StagedCallOperation`], and that operation then owns how the
-//! nested call behaves under lowering, batching, differentiation, partial evaluation, and interpretation.
+//! and a transform context imports them through its parent and wraps them like constants. A staged function embeds in
+//! a larger trace as a [`CallOperation`](crate::CallOperation), which the operation family converts from, and that
+//! operation owns how the nested call behaves under lowering, batching, differentiation, partial evaluation, and
+//! interpretation. Core constructs that operation from the signature of the callee alone and passes it through
+//! [`CompilationDomain::call_operation`] with the options of the staged function, which lets a backend
+//! record facts about the boundary of the callee that its options hold but that its program does not show.
 //!
 //! # Specialization and Caching
 //!
@@ -115,7 +117,7 @@
 //! miss stages the Rust closure, lowers the staged source, requests compilation, and inserts the resulting executable.
 //! Staging and lowering are cheap relative to backend compilation, so execution has no intermediate staging or
 //! lowering caches. After an eviction or failure, the miss path simply reruns those phases, and the shared
-//! [`CompilationContext`] below still deduplicates the expensive backend compilation.
+//! [`CompilationCache`] below still deduplicates the expensive backend compilation.
 //!
 //! Calls (i.e., [`CompiledFunctionDispatcher::call_in_context`]) keep their staged functions in a second cache
 //! of the same kind, keyed by the static parameters, the input parameter structure, the staged input types, and the
@@ -137,11 +139,11 @@
 //! different threads deliberately duplicate the cheap frontend work with idempotent inserts and leave the coordination
 //! of backend compilation to the shared context.
 //!
-//! [`CompilationContext`] is the backend-artifact cache shared by every compilation using the same domain handle, and
+//! [`CompilationCache`] is the backend-artifact cache shared by every compilation using the same domain handle, and
 //! it resolves the domain's [`CompilationCacheDomain::CacheKey`] through memory, waiting on in-flight compilations,
 //! optional persistent storage, optional distributed exchange, and finally backend compilation. Backends own their
 //! contexts, so users configure caching and exchange when they construct a backend handle. Refer to
-//! [`CompilationContext`] for the resolution diagram and a configuration example.
+//! [`CompilationCache`] for the resolution diagram and a configuration example.
 //!
 //! Misses for the same key are deduplicated, while different keys may compile concurrently. [`DiskCache`] provides
 //! optional checksummed persistent storage, and [`CompilationArtifactExchange`] optionally shares serialized artifacts
@@ -156,14 +158,14 @@
 //! signatures, and flat execution. Lowering must fold every compile-relevant option, compiler, target, and topology
 //! property into the lowered artifact, which keeps that artifact self-describing for caching and persistence.
 //!
-//! Implement [`CompilationCacheDomain`] to opt into the shared [`CompilationContext`]: it derives cache identity
+//! Implement [`CompilationCacheDomain`] to opt into the shared [`CompilationCache`]: it derives cache identity
 //! from the lowered program alone, and key equality must mean that compiled artifacts are interchangeable.
 //! It also supplies the uncached backend compilation, and its [`CompilationDomain::compile`] delegates to
-//! [`CompilationContext::compile`], so that every compilation resolves through the cache and every reused program
+//! [`CompilationCache::compile`], so that every compilation resolves through the cache and every reused program
 //! is validated against the requesting lowered program. Optional hooks add that validation, persistent keying,
 //! and executable codecs. Implement [`AnalyzableCompilationDomain`] to expose cost or memory
-//! analysis without recompilation, and implement [`StagedCallOperation`] on the operation
-//! family when staged functions must compose inside other traces.
+//! analysis without recompilation, and convert [`CallOperation`](crate::CallOperation) into
+//! the operation family when staged functions must compose inside other traces.
 //!
 //! Core owns flat staging through the inherent [`StagedProgram::stage`] constructor. It traces exactly the input types
 //! that it receives and invokes the closure exactly once on success. Backends apply options that change input types
@@ -178,23 +180,25 @@ pub mod caching;
 pub mod domains;
 pub mod exchange;
 pub mod functions;
-pub mod operations;
 
 pub use caching::{
-    CompilationCacheStatistics, CompilationCacheTier, CompilationContext, CompilationEvent, CompilationLookupOutcome,
+    CompilationCache, CompilationCacheStatistics, CompilationCacheTier, CompilationEvent, CompilationLookupOutcome,
     CompilationMissReason, CompilationSkipReason, CompilationStep, CompilationStepError, CompilationStepOutcome,
     DiskCache,
 };
 pub use domains::{
     AnalyzableCompilationDomain, CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs,
-    StatefulCompilationDomain, jit, jit_with_options, jit_with_options_and_capacity, stage,
+    DispatchKeyDifference, jit, jit_with_options, jit_with_options_and_capacity, stage,
 };
-pub use exchange::{CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy};
+pub use exchange::{
+    CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
+    CompilationArtifactExchangeRequirementError,
+};
 pub use functions::{
-    CompilationTracer, CompiledFunction, CompiledFunctionDispatcher, DispatcherStatistics, ExecutableFunction,
-    LoweredFunction, StagedFunction, StagedProgram, StatefulExecution,
+    CompilationTracer, CompiledFunction, CompiledFunctionDispatcher, DispatchCacheKind, DispatchMissExplanation,
+    DispatchMissReason, DispatcherStatistics, ExecutableFunction, Execution, LoweredFunction, StagedFunction,
+    StagedProgram,
 };
-pub use operations::StagedCallOperation;
 
 #[cfg(test)]
 mod tests {
@@ -205,11 +209,11 @@ mod tests {
 
     use crate::arrays::{Array, ArrayOperation, ArrayType, DataType};
     use crate::captures::CaptureReference;
-    use crate::compilation::caching::CompilationContext;
+    use crate::compilation::caching::CompilationCache;
     use crate::compilation::domains::{
-        CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs, StatefulCompilationDomain,
+        CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs, DispatchKeyDifference,
     };
-    use crate::compilation::functions::{CompiledFunction, StagedProgram, StatefulExecution};
+    use crate::compilation::functions::{CompiledFunction, StagedProgram};
     use crate::contexts::Domain;
     use crate::macros::check_count;
     use crate::operations::NegOperation;
@@ -299,13 +303,14 @@ mod tests {
         pub(super) compiled_output_types: Option<Vec<ArrayType>>,
     }
 
-    /// Compilation domain over [`Array`] values. It compiles through a [`CompilationContext`], so equivalent lowered
+    /// Compilation domain over [`Array`] values. It compiles through a [`CompilationCache`], so equivalent lowered
     /// programs compile once, and it executes programs by interpreting every instruction as a negation after checking
-    /// that the runtime inputs refine the declared input types. Clones share their cache and compilation counter.
+    /// that the runtime inputs refine the declared input types. Its dispatch keys are the input types, whose
+    /// differences it describes per input. Clones share their cache and compilation counter.
     #[derive(Clone)]
     pub(super) struct TestDomain {
         /// Compilation cache shared by every clone of this domain.
-        pub(super) cache: Arc<CompilationContext<'static, Self>>,
+        pub(super) cache: Arc<CompilationCache<'static, Self>>,
 
         /// Number of backend compilations, shared by every clone of this domain.
         compilations: Arc<AtomicUsize>,
@@ -314,7 +319,7 @@ mod tests {
     impl TestDomain {
         /// Creates a domain with an empty compilation cache.
         pub(super) fn new() -> Self {
-            Self { cache: Arc::new(CompilationContext::new()), compilations: Arc::new(AtomicUsize::new(0)) }
+            Self { cache: Arc::new(CompilationCache::new()), compilations: Arc::new(AtomicUsize::new(0)) }
         }
 
         /// Returns the number of backend compilations performed so far, excluding compilation cache hits.
@@ -338,15 +343,31 @@ mod tests {
         type Error = ProgramError;
 
         fn dispatch_signature(
-            inputs: DispatchInputs<'_, '_, Self::Value>,
+            inputs: DispatchInputs<'_, Self::Value>,
             options: &Self::Options,
         ) -> Result<(Self::DispatchKey, Arc<[ArrayType]>, Option<Self::Options>), Self::Error> {
-            let input_types = inputs.into_types();
-            let input_types: Arc<[ArrayType]> = match &options.staged_input_type {
-                Some(input_type) => input_types.iter().map(|_| input_type.clone()).collect(),
-                None => input_types.into(),
-            };
-            Ok((input_types.clone(), input_types, None))
+            let mut input_types = inputs.into_types();
+            if let Some(input_type) = &options.staged_input_type {
+                Arc::make_mut(&mut input_types).fill(input_type.clone());
+            }
+            Ok((Arc::clone(&input_types), input_types, None))
+        }
+
+        fn dispatch_key_differences(
+            key: &Self::DispatchKey,
+            retained: &Self::DispatchKey,
+        ) -> Vec<DispatchKeyDifference> {
+            key.iter()
+                .zip(retained.iter())
+                .enumerate()
+                .filter(|(_, (requested, retained))| requested != retained)
+                .map(|(index, (requested, retained))| {
+                    DispatchKeyDifference::new(
+                        Some(index),
+                        format!("the type is `{requested}` now and `{retained}` before"),
+                    )
+                })
+                .collect()
         }
 
         fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, Self::Error> {
@@ -476,12 +497,11 @@ mod tests {
         type Error = ProgramError;
 
         fn dispatch_signature(
-            inputs: DispatchInputs<'_, '_, Self::Value>,
+            inputs: DispatchInputs<'_, Self::Value>,
             _options: &CarriedOptions,
         ) -> Result<(Self::DispatchKey, Arc<[ArrayType]>, Option<Self::Options>), ProgramError> {
             let input_types = inputs.into_types();
-            let input_types: Arc<[ArrayType]> = input_types.into();
-            Ok((input_types.clone(), input_types, None))
+            Ok((Arc::clone(&input_types), input_types, None))
         }
 
         fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, ProgramError> {
@@ -507,16 +527,6 @@ mod tests {
                 |_, inputs: &[Array]| Ok(vec![-inputs[0].clone()]),
             )?;
             Ok(outputs.into_iter().map(|array| CarriedArray { array, domain: self.clone() }).collect())
-        }
-    }
-
-    impl StatefulCompilationDomain for CarriedDomain {
-        fn execute_statefully(
-            &self,
-            program: &Self::CompiledProgram,
-            inputs: Vec<CarriedArray>,
-        ) -> StatefulExecution<Vec<CarriedArray>, ProgramError> {
-            StatefulExecution::ready(self.execute(program, inputs))
         }
     }
 

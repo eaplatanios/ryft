@@ -6,11 +6,12 @@ use half::{bf16, f16};
 use crate::extensions::ffi::buffers::ffi::{
     XLA_FFI_DataType, XLA_FFI_DataType_BF16, XLA_FFI_DataType_C64, XLA_FFI_DataType_C128, XLA_FFI_DataType_F4E2M1FN,
     XLA_FFI_DataType_F8E3M4, XLA_FFI_DataType_F8E4M3, XLA_FFI_DataType_F8E4M3B11FNUZ, XLA_FFI_DataType_F8E4M3FN,
-    XLA_FFI_DataType_F8E4M3FNUZ, XLA_FFI_DataType_F8E5M2, XLA_FFI_DataType_F8E5M2FNUZ, XLA_FFI_DataType_F8E8M0FNU,
-    XLA_FFI_DataType_F16, XLA_FFI_DataType_F32, XLA_FFI_DataType_F64, XLA_FFI_DataType_PRED, XLA_FFI_DataType_S1,
-    XLA_FFI_DataType_S2, XLA_FFI_DataType_S4, XLA_FFI_DataType_S8, XLA_FFI_DataType_S16, XLA_FFI_DataType_S32,
-    XLA_FFI_DataType_S64, XLA_FFI_DataType_TOKEN, XLA_FFI_DataType_U1, XLA_FFI_DataType_U2, XLA_FFI_DataType_U4,
-    XLA_FFI_DataType_U8, XLA_FFI_DataType_U16, XLA_FFI_DataType_U32, XLA_FFI_DataType_U64,
+    XLA_FFI_DataType_F8E4M3FNUZ, XLA_FFI_DataType_F8E5M2, XLA_FFI_DataType_F8E5M2FNUZ, XLA_FFI_DataType_F8E5M3FNU,
+    XLA_FFI_DataType_F8E8M0FNU, XLA_FFI_DataType_F16, XLA_FFI_DataType_F32, XLA_FFI_DataType_F64,
+    XLA_FFI_DataType_PRED, XLA_FFI_DataType_S1, XLA_FFI_DataType_S2, XLA_FFI_DataType_S4, XLA_FFI_DataType_S8,
+    XLA_FFI_DataType_S16, XLA_FFI_DataType_S32, XLA_FFI_DataType_S64, XLA_FFI_DataType_TOKEN, XLA_FFI_DataType_U1,
+    XLA_FFI_DataType_U2, XLA_FFI_DataType_U4, XLA_FFI_DataType_U8, XLA_FFI_DataType_U16, XLA_FFI_DataType_U32,
+    XLA_FFI_DataType_U64,
 };
 use crate::extensions::ffi::errors::FfiError;
 use crate::extensions::ffi::handlers::FfiCallFrame;
@@ -43,6 +44,7 @@ pub enum FfiScalar {
     F8E4M3B11FNUZ(u8),
     F8E5M2(u8),
     F8E5M2FNUZ(u8),
+    F8E5M3FNU(u8),
     F8E8M0FNU(u8),
     BF16(bf16),
     F16(f16),
@@ -88,6 +90,7 @@ impl FfiScalar {
                 XLA_FFI_DataType_F8E4M3B11FNUZ => Ok(Self::F8E4M3B11FNUZ(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_F8E5M2 => Ok(Self::F8E5M2(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_F8E5M2FNUZ => Ok(Self::F8E5M2FNUZ(Self::parse_value::<u8>(value, r#type)?)),
+                XLA_FFI_DataType_F8E5M3FNU => Ok(Self::F8E5M3FNU(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_F8E8M0FNU => Ok(Self::F8E8M0FNU(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_BF16 => Ok(Self::BF16(bf16::from_bits(Self::parse_value::<u16>(value, r#type)?))),
                 XLA_FFI_DataType_F16 => Ok(Self::F16(f16::from_bits(Self::parse_value::<u16>(value, r#type)?))),
@@ -212,6 +215,7 @@ impl<'o> FfiArray<'o> {
             | XLA_FFI_DataType_F8E4M3B11FNUZ
             | XLA_FFI_DataType_F8E5M2
             | XLA_FFI_DataType_F8E5M2FNUZ
+            | XLA_FFI_DataType_F8E5M3FNU
             | XLA_FFI_DataType_F8E8M0FNU => size_of::<u8>(),
             XLA_FFI_DataType_BF16 | XLA_FFI_DataType_F16 => size_of::<u16>(),
             XLA_FFI_DataType_F32 => size_of::<f32>(),
@@ -244,7 +248,7 @@ impl<'o> FfiAttributes<'o> {
             if handle.is_null() {
                 return Err(FfiError::invalid_argument("the provided XLA FFI attributes handle is a null pointer"));
             }
-            let size = (*handle).size as usize;
+            let size = usize::try_from((*handle).size).unwrap_or(0);
             if size > 0 {
                 if (*handle).types.is_null() {
                     return Err(FfiError::invalid_argument("encountered null XLA FFI attribute types pointer"));
@@ -262,7 +266,7 @@ impl<'o> FfiAttributes<'o> {
 
     /// Returns length of this [`FfiAttributes`] dictionary (i.e., the number of attribute values that it contains).
     pub fn len(&self) -> usize {
-        unsafe { (*self.handle).size as usize }
+        unsafe { usize::try_from((*self.handle).size).unwrap_or(0) }
     }
 
     /// Returns `true` if and only if this [`FfiAttributes`] dictionary has no elements
@@ -414,13 +418,10 @@ pub enum FfiAttribute<'o> {
     /// Scalar attribute value.
     Scalar { scalar: FfiScalar },
 
-    /// String attribute value whose payload is valid UTF-8.
-    String { string: &'o str },
-
-    /// String attribute value whose payload is not necessarily valid UTF-8. XLA FFI has a single string attribute type
-    /// whose payload is an arbitrary byte sequence (e.g., an MLIR `StringAttr` holding raw bytes, as produced for byte
-    /// attributes of custom calls), so payloads that do not decode as UTF-8 are exposed as raw bytes instead of being
-    /// rejected. Use [`FfiAttribute::bytes`] to read the payload of either string variant as bytes.
+    /// Byte sequence attribute value, which is how a native string attribute arrives. XLA FFI has a single string
+    /// attribute type whose payload is an arbitrary byte sequence (e.g., an MLIR `StringAttr` holding raw bytes,
+    /// as produced for byte attributes of custom calls), so the payload is not necessarily valid UTF-8. Use
+    /// [`FfiAttribute::string`] to read it as text.
     Bytes { bytes: &'o [u8] },
 
     /// Array attribute value that contains [`FfiScalar`]s.
@@ -431,9 +432,9 @@ pub enum FfiAttribute<'o> {
 }
 
 impl<'o> FfiAttribute<'o> {
-    /// Constructs a new [`FfiAttribute`] from the provided [`XLA_FFI_AttrType`](ffi::XLA_FFI_AttrType)
-    /// and raw attribute value pointer that came from a function in the XLA FFI API. String attributes whose payload
-    /// is valid UTF-8 become [`FfiAttribute::String`], and all other string attributes become [`FfiAttribute::Bytes`].
+    /// Constructs a new [`FfiAttribute`] from the provided [`XLA_FFI_AttrType`](ffi::XLA_FFI_AttrType) and raw
+    /// attribute value pointer that came from a function in the XLA FFI API. The payload of a string attribute
+    /// is borrowed without being read.
     pub unsafe fn from_c_api(r#type: ffi::XLA_FFI_AttrType, value: *mut std::ffi::c_void) -> Result<Self, FfiError> {
         unsafe {
             match r#type {
@@ -446,22 +447,7 @@ impl<'o> FfiAttribute<'o> {
                     }
                     Ok(Self::Scalar { scalar: FfiScalar::from_c_api(scalar)? })
                 }
-                ffi::XLA_FFI_AttrType_STRING => {
-                    let span = value as *const ffi::XLA_FFI_ByteSpan;
-                    if span.is_null() {
-                        return Err(FfiError::invalid_argument(
-                            "encountered null string span pointer for XLA FFI attribute",
-                        ));
-                    }
-                    if (*span).ptr.is_null() {
-                        return Err(FfiError::invalid_argument("encountered null string pointer for attribute"));
-                    }
-                    let bytes = std::slice::from_raw_parts((*span).ptr as *const u8, (*span).len);
-                    match std::str::from_utf8(bytes) {
-                        Ok(string) => Ok(Self::String { string }),
-                        Err(_) => Ok(Self::Bytes { bytes }),
-                    }
-                }
+                ffi::XLA_FFI_AttrType_STRING => Ok(Self::Bytes { bytes: Self::string_bytes_from_c_api(value)? }),
                 ffi::XLA_FFI_AttrType_ARRAY => {
                     Ok(Self::Array { array: FfiArray::from_c_api(value as *const ffi::XLA_FFI_Array)? })
                 }
@@ -473,23 +459,46 @@ impl<'o> FfiAttribute<'o> {
         }
     }
 
-    /// Returns the raw payload bytes of a string attribute, which is either an [`FfiAttribute::String`] (whose payload
-    /// is valid UTF-8) or an [`FfiAttribute::Bytes`], and [`None`] for every other attribute. Handlers that accept
-    /// arbitrary byte payloads should read them through this function, because whether a given payload decodes as
-    /// UTF-8 depends on its contents rather than on the attribute declaration.
+    /// Returns the payload of a string attribute as text, and [`None`] for every other attribute and for a string
+    /// attribute whose payload is not valid UTF-8. Each call validates the whole payload.
+    pub fn string(&self) -> Option<&'o str> {
+        self.bytes().and_then(|bytes| std::str::from_utf8(bytes).ok())
+    }
+
+    /// Returns the raw payload bytes of a string attribute, and [`None`] for every other attribute.
     pub fn bytes(&self) -> Option<&'o [u8]> {
         match *self {
-            Self::String { string } => Some(string.as_bytes()),
             Self::Bytes { bytes } => Some(bytes),
             Self::Scalar { .. } | Self::Array { .. } | Self::Dictionary { .. } => None,
         }
+    }
+
+    /// Borrows a native string's byte span without decoding its contents.
+    ///
+    /// # Safety
+    ///
+    /// A non-null value must be an XLA string attribute whose span and bytes remain valid throughout the borrow.
+    unsafe fn string_bytes_from_c_api(value: *mut std::ffi::c_void) -> Result<&'o [u8], FfiError> {
+        let span = unsafe { value.cast::<ffi::XLA_FFI_ByteSpan>().as_ref() }
+            .ok_or_else(|| FfiError::invalid_argument("encountered null string span pointer for XLA FFI attribute"))?;
+
+        if span.len == 0 {
+            return Ok(&[]);
+        }
+
+        if span.ptr.is_null() {
+            return Err(FfiError::invalid_argument("encountered null string pointer for attribute"));
+        }
+
+        // SAFETY: The caller supplies a live XLA string span with this byte length.
+        Ok(unsafe { std::slice::from_raw_parts(span.ptr.cast(), span.len) })
     }
 }
 
 impl<'o> FfiCallFrame<'o> {
     /// Returns the number of [`FfiAttribute`]s of this [`FfiCallFrame`].
     pub fn attribute_count(&self) -> usize {
-        unsafe { (*self.to_c_api()).attributes.size as usize }
+        unsafe { usize::try_from((*self.to_c_api()).attributes.size).unwrap_or(0) }
     }
 
     /// Returns the name of the `index`-th [`FfiAttribute`] of this [`FfiCallFrame`], and an [`FfiError`] if the
@@ -534,7 +543,7 @@ impl<'o> FfiCallFrame<'o> {
     pub fn attribute(&self, index: usize) -> Result<FfiAttribute<'o>, FfiError> {
         unsafe {
             let attributes = &(*self.to_c_api()).attributes;
-            let count = attributes.size as usize;
+            let count = usize::try_from(attributes.size).unwrap_or(0);
             if index >= count {
                 return Err(FfiError::invalid_argument(format!(
                     "attribute index {index} is out of bounds for an XLA FFI call frame with {count} attributes",
@@ -635,8 +644,26 @@ mod tests {
     use crate::extensions::ffi::errors::FfiError;
     use crate::extensions::ffi::tests::with_test_ffi_call_frame;
 
-    use super::ffi::{XLA_FFI_AttrType_SCALAR, XLA_FFI_AttrType_STRING, XLA_FFI_ByteSpan, XLA_FFI_Scalar};
-    use super::{FfiAttribute, FfiScalar};
+    use super::ffi::{
+        XLA_FFI_AttrType_SCALAR, XLA_FFI_AttrType_STRING, XLA_FFI_Attrs, XLA_FFI_ByteSpan, XLA_FFI_Scalar,
+    };
+    use super::{FfiAttribute, FfiAttributes, FfiScalar};
+
+    #[test]
+    fn test_ffi_attributes_from_c_api() {
+        assert!(matches!(
+            unsafe { FfiAttributes::from_c_api(std::ptr::null()) },
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "the provided XLA FFI attributes handle is a null pointer",
+        ));
+
+        // A negative native size is an empty dictionary, and it is never converted to a large unsigned length.
+        let handle = XLA_FFI_Attrs::new(-1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let attributes = unsafe { FfiAttributes::from_c_api(&handle) }.unwrap();
+        assert_eq!(attributes.len(), 0);
+        assert!(attributes.is_empty());
+        assert_eq!(attributes.contains_key("key"), Ok(false));
+    }
 
     #[test]
     fn test_ffi_attribute() {
@@ -684,7 +711,7 @@ mod tests {
                         ));
                         assert!(matches!(
                             nested_dictionary.get("nested_inner_string_attr"),
-                            Ok(FfiAttribute::String { string }) if string == "inner",
+                            Ok(FfiAttribute::Bytes { bytes }) if bytes == b"inner",
                         ));
                         assert!(matches!(
                             dictionary.get("nested_scalar_attr"),
@@ -692,7 +719,7 @@ mod tests {
                         ));
                         assert!(matches!(
                             dictionary.get("nested_string_attr"),
-                            Ok(FfiAttribute::String { string }) if string == "nested_value",
+                            Ok(FfiAttribute::Bytes { bytes }) if bytes == b"nested_value",
                         ));
                         assert!(matches!(dictionary.get("missing"), Err(FfiError::NotFound { .. })));
                         let keys = dictionary.keys().collect::<Result<Vec<_>, _>>().unwrap();
@@ -711,7 +738,7 @@ mod tests {
                                 .any(|value| matches!(value, FfiAttribute::Scalar { scalar: FfiScalar::I32(9) }))
                         );
                         assert!(values.iter().any(|value| {
-                            matches!(value, FfiAttribute::String { string } if *string == "nested_value")
+                            matches!(value, FfiAttribute::Bytes { bytes } if *bytes == b"nested_value")
                         }));
                         let entries = dictionary.iter().collect::<Result<Vec<_>, _>>().unwrap();
                         assert_eq!(entries.len(), 4);
@@ -727,12 +754,12 @@ mod tests {
                         }));
                         assert!(entries.iter().any(|(key, value)| {
                             *key == "nested_string_attr"
-                                && matches!(value, FfiAttribute::String { string } if *string == "nested_value")
+                                && matches!(value, FfiAttribute::Bytes { bytes } if *bytes == b"nested_value")
                         }));
                     }
                     ("scalar_attr", FfiAttribute::Scalar { scalar }) => assert_eq!(scalar, FfiScalar::I32(7)),
-                    ("string_attr", FfiAttribute::String { string }) => assert_eq!(string, "value"),
-                    // String payloads that are not valid UTF-8 decode as raw bytes instead of being rejected.
+                    ("string_attr", FfiAttribute::Bytes { bytes }) => assert_eq!(bytes, b"value"),
+                    // String payloads that are not valid UTF-8 are accepted, since the native type carries any bytes.
                     ("bytes_attr", FfiAttribute::Bytes { bytes }) => assert_eq!(bytes, &[0x00, 0xff, 0x80]),
                     ("api_version", FfiAttribute::Scalar { scalar }) => assert_eq!(scalar, FfiScalar::I32(4)),
                     _ => panic!("encountered unexpected XLA FFI attribute"),
@@ -742,16 +769,26 @@ mod tests {
     }
 
     #[test]
+    fn test_ffi_attribute_string() {
+        // Text is decoded on request, and a payload that is not valid UTF-8 has no text.
+        assert_eq!(FfiAttribute::Bytes { bytes: b"value" }.string(), Some("value"));
+        assert_eq!(FfiAttribute::Bytes { bytes: &[] }.string(), Some(""));
+        assert_eq!(FfiAttribute::Bytes { bytes: &[0x00, 0xff, 0x80] }.string(), None);
+
+        // Non-string attributes have no text.
+        assert_eq!(FfiAttribute::Scalar { scalar: FfiScalar::I32(7) }.string(), None);
+    }
+
+    #[test]
     fn test_ffi_attribute_bytes() {
-        // Valid UTF-8 string payloads decode as strings and invalid ones as raw bytes, while both expose their payload
-        // through `FfiAttribute::bytes`.
+        // String payloads are exposed unchanged, whether or not they are valid UTF-8.
         let string = "value";
         let mut string_span = XLA_FFI_ByteSpan::from(string);
         let string_attribute = unsafe {
             FfiAttribute::from_c_api(XLA_FFI_AttrType_STRING, (&mut string_span as *mut XLA_FFI_ByteSpan).cast())
         }
         .unwrap();
-        assert!(matches!(string_attribute, FfiAttribute::String { string } if string == "value"));
+        assert!(matches!(string_attribute, FfiAttribute::Bytes { bytes } if bytes == b"value"));
         assert_eq!(string_attribute.bytes(), Some(b"value".as_slice()));
 
         let bytes = [0x00u8, 0xff, 0x80];
@@ -762,6 +799,27 @@ mod tests {
         .unwrap();
         assert!(matches!(bytes_attribute, FfiAttribute::Bytes { bytes } if bytes == [0x00, 0xff, 0x80]));
         assert_eq!(bytes_attribute.bytes(), Some([0x00u8, 0xff, 0x80].as_slice()));
+
+        // Zero-length spans need not supply a non-null data pointer, whereas non-empty null spans are rejected.
+        let mut empty_null_span = XLA_FFI_ByteSpan { ptr: std::ptr::null(), len: 0 };
+        let empty_attribute = unsafe {
+            FfiAttribute::from_c_api(XLA_FFI_AttrType_STRING, (&mut empty_null_span as *mut XLA_FFI_ByteSpan).cast())
+        }
+        .unwrap();
+        assert!(matches!(empty_attribute, FfiAttribute::Bytes { bytes: [] }));
+        assert_eq!(empty_attribute.bytes(), Some([].as_slice()));
+
+        let mut non_empty_null_span = XLA_FFI_ByteSpan { ptr: std::ptr::null(), len: 1 };
+        assert!(matches!(
+            unsafe {
+                FfiAttribute::from_c_api(
+                    XLA_FFI_AttrType_STRING,
+                    (&mut non_empty_null_span as *mut XLA_FFI_ByteSpan).cast(),
+                )
+            },
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "encountered null string pointer for attribute",
+        ));
 
         // Non-string attributes have no byte payload.
         let mut value = 7i32;

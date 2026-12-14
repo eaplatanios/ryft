@@ -41,6 +41,8 @@ use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, DataType, MAX_DIMENSION_EXTENT,
@@ -50,7 +52,7 @@ use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy,
     BatchingTracer, ProgramBatchingOutputAxesPolicy,
 };
-use crate::captures::CaptureReference;
+use crate::captures::{CapturePlacement, CapturePlacementContext, CaptureReference};
 use crate::contexts::{Context, Domain, ProjectedContext, StagingContext};
 use crate::differentiation::{
     CotangentAccumulator, DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver,
@@ -70,9 +72,10 @@ use crate::operations::control_flow::condition::ConditionOperation;
 use crate::operations::control_flow::scan::ScanOperation;
 use crate::operations::control_flow::select::Select;
 use crate::operations::control_flow::{
-    ResidualStorageOperation, canonicalize_loop_carry_batch_axes, loop_carry_passthrough_mask,
-    refine_control_flow_output_types, stabilize_loop_carry_batch_axes, validate_control_flow_output_identity_scope,
-    validate_control_flow_region_input_refinement, validate_loop_reference_carry_roots,
+    ControlFlowType, ResidualStorageOperation, canonicalize_loop_carry_batch_axes, common_control_flow_signature,
+    loop_carry_passthrough_mask, refine_control_flow_output_types, stabilize_loop_carry_batch_axes,
+    validate_control_flow_output_identity_scope, validate_control_flow_region_input_refinement,
+    validate_loop_reference_carry_roots,
 };
 use crate::operations::manipulation::broadcasting::Broadcast;
 use crate::operations::manipulation::slicing::DynamicUpdateSlice;
@@ -132,7 +135,7 @@ use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 /// its manual mesh axes run different numbers of iterations, so every array state element (and, for [`ArrayIrType`],
 /// every reference referent) must vary over each manual mesh axis that the predicate varies over (refer to
 /// [`Sharding::varying_manual_axes`]). A first-class dimension carries no manual variation and is not checked.
-pub trait WhileType: Type + ArrayMemberType + From<ArrayType> {
+pub trait WhileType: ControlFlowType + ArrayMemberType + From<ArrayType> {
     /// Validates the type family's restrictions on using a value of this type as the predicate of a loop over state
     /// of types `state_types`. [`WhileOperation`] validates the predicate count and the state signatures separately.
     /// For example, [`ArrayType`] requires a Boolean predicate whose shape is a prefix of every state shape, and state
@@ -275,13 +278,13 @@ pub trait WhilePredicate: Concretizable<bool> + Clone + Sized {
     /// Selects between `on_true` and `on_false` per element under this Boolean predicate, broadcasting the predicate
     /// against their shape along its leading (i.e., prefix) axes.
     ///
-    /// The candidates must have the same type. [`Select::select`] instead uses ordinary elementwise broadcasting
-    /// and promotion.
+    /// The types of the candidates must join (refer to [`ControlFlowType::join_for_control_flow`]). The selection
+    /// has their joined type. [`Select::select`] instead uses ordinary elementwise broadcasting and promotion.
     ///
     /// # Errors
     ///
     /// Returns a [`ProgramError`] when this value is not a Boolean predicate whose shape is a prefix of the shape of
-    /// `on_true` and `on_false`, when the two candidates have different types or (under a batched predicate) do not
+    /// `on_true` and `on_false`, when the types of the two candidates do not join or (under a batched predicate) do not
     /// vary over every manual mesh axis that the predicate varies over, or when this value does not have a concrete
     /// value.
     #[inline]
@@ -314,7 +317,10 @@ impl WhilePredicate for Array {
     fn select(&self, on_true: &Self, on_false: &Self) -> Result<Self, ProgramError> {
         let predicate_addressing = ArrayAddressing::new(self.r#type().into_owned())?;
         let true_addressing = ArrayAddressing::new(on_true.r#type().into_owned())?;
-        if on_true.r#type() != on_false.r#type() {
+
+        // The candidate is an output of the body and the carried value is the state, whose types may differ in
+        // untracked placement only, so the selection has their joined type.
+        let Some(output_type) = on_true.r#type().join_for_control_flow(&on_false.r#type()) else {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!(
                     "`select` requires congruent inputs, but got `{}` and `{}`",
@@ -322,7 +328,7 @@ impl WhilePredicate for Array {
                     on_false.r#type(),
                 ),
             });
-        }
+        };
 
         validate_while_predicate_type_and_shape(self.r#type().as_ref(), [on_true.r#type().as_ref()])?;
 
@@ -365,7 +371,7 @@ impl WhilePredicate for Array {
             output_bytes[source_range.clone()].copy_from_slice(&source[source_range]);
         }
 
-        Ok(Self::new_unchecked(on_true.r#type().into_owned(), Arc::new(output_bytes)))
+        Ok(Self::new_unchecked(output_type, Arc::new(output_bytes)))
     }
 }
 
@@ -506,12 +512,15 @@ pub const WHILE_OPERATION_NAME: &str = "while";
 /// The `T` parameter fixes the type universe of the loop in the payload itself. Consequently, one concrete
 /// [`WhileOperation<T>`](WhileOperation) has exactly one [`Operation<Type = T>`](Operation) contract even
 /// though the shared implementation supports homogeneous array and array IR loops.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct WhileOperation<T: Type> {
     /// Optional bound for the number of iterations of the loop.
+    #[serde(deserialize_with = "deserialize_iteration_bound")]
     iteration_bound: Option<usize>,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -571,19 +580,23 @@ impl<T: WhileType> WhileOperation<T> {
     /// Validates the application of this loop to inputs of the types `input_types` with the `condition` and `body`
     /// regions, and returns its output types. Every rule validates this complete contract before it executes, rewrites,
     /// discharges, or stages the regions, so that whether an application is accepted does not depend on the transform
-    /// that reaches it. The contract consists of the boundary that [`Operation::infer_output_types`] validates, of the
-    /// reference contract that only the body reveals (refer to [`validate_loop_reference_carry_roots`]), and of the
-    /// loop invariance of the state that [`WhileType::is_loop_invariant_state`] requires under a batched predicate:
-    /// such state has no per-item value that masking could select, so the body must pass it through unchanged, which
-    /// makes masking it the identity on every path (i.e., eager interpretation, the masked form of differentiation, and
-    /// the lowering all forward it unmasked).
+    /// that reaches it. Call this before projecting a traced loop onto a subset of its state. Note that, in addition
+    /// to the boundary checks of [`Operation::infer_output_types`], this function checks that the body returns every
+    /// reference as the same allocation that entered at that position. Under a batched predicate the body must also
+    /// pass through each value that [`WhileType::is_loop_invariant_state`] identifies. Such state has no per-item
+    /// value that masking could select, so eager interpretation, differentiation and lowering all forward it unmasked.
     ///
     /// # Parameters
     ///
     ///   - `input_types`: Types of the operation inputs (i.e., the initial state).
     ///   - `condition`: Condition region of the loop.
     ///   - `body`: Body region of the loop.
-    fn validate_application<V: Value<Type = T>, O: Operation<Type = T>>(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] for incompatible signatures, changed reference identities or a failure to
+    /// preserve invariant state under a batched predicate. Propagates failures of the body's reference analysis.
+    pub fn validate_application<V: Value<Type = T>, O: Operation<Type = T>>(
         &self,
         input_types: &[T],
         condition: RegionRef<'_, V, O>,
@@ -643,10 +656,24 @@ impl<T: WhileType> WhileOperation<T> {
             )));
         }
         condition_output_types[0].validate_while_predicate(state_types)?;
-        check_types!(@same, format!("`{WHILE_OPERATION_NAME}` body output"), [
+
+        // Every iteration after the first enters both regions with the outputs of the body, so the body outputs must
+        // join with the state into the state itself. They may then differ from it only in placement that it does not
+        // track (e.g., a sharded body output for a state without a sharding), which every region entry admits. A state
+        // that tracks such placement is not the join of a body output that differs from it, and is rejected with the
+        // mismatch of the two signatures. The `While` capability traces its regions at the joined state instead.
+        let state_and_body_output_types = common_control_flow_signature(
+            format_args!("`{WHILE_OPERATION_NAME}` body output"),
             state_types,
             body_interface.output_types(),
-        ]);
+        )?;
+        if state_and_body_output_types != state_types {
+            check_types!(@same, format!("`{WHILE_OPERATION_NAME}` body output"), [
+                state_types,
+                body_interface.output_types(),
+            ]);
+        }
+
         if condition_output_types[0].is_batched_while_predicate()
             && (!condition_interface.effects().is_empty() || !body_interface.effects().is_empty())
         {
@@ -655,6 +682,7 @@ impl<T: WhileType> WhileOperation<T> {
                  cannot be masked for finished batch items",
             )));
         }
+
         if condition_output_types[0].is_batched_while_predicate()
             && (condition_interface.has_deferred_work() || body_interface.has_deferred_work())
         {
@@ -663,6 +691,7 @@ impl<T: WhileType> WhileOperation<T> {
                  batch items would repeat its transformation obligation",
             )));
         }
+
         Ok((condition_interface, body_interface))
     }
 
@@ -834,6 +863,7 @@ impl<T: WhileType> WhileOperation<T> {
             O::from(known_while),
             vec![known_condition, known_body],
             known_inputs.as_slice(),
+            None,
         )?;
         check_count!("output", known_outputs, known_count, ProgramError);
         let residual_outputs =
@@ -1428,9 +1458,9 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
         let condition = driver.region(0)?;
         let body = driver.region(1)?;
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        self.validate_application(&input_types, condition, body)?;
+        let output_types = self.validate_application(&input_types, condition, body)?;
         if inputs.iter().all(PartialEvaluationValue::is_known) {
-            return context.fold_or_residualize(*self, driver.region_programs(), inputs);
+            return context.fold_or_residualize(*self, driver.region_programs(), inputs, Some(&output_types));
         }
 
         let state_types = body.input_types();
@@ -1452,7 +1482,7 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
             || condition.effects().has_deferred_work()
             || body.effects().has_deferred_work()
         {
-            return context.fold_or_residualize(*self, driver.region_programs(), inputs);
+            return context.fold_or_residualize(*self, driver.region_programs(), inputs, Some(&output_types));
         }
 
         // The rewrites below replace the loop's boundary. The closed-knownness split binds a known loop over the known
@@ -1462,6 +1492,12 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
         // the input types leave unproven are checked by an entry guard first, which survives simplification. The fold,
         // the split, and every residualized loop use the guarded inputs, whose types prove them.
         let inputs = context.guard_inputs(&state_types, inputs.to_vec(), false)?;
+        let guarded_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+        let output_types = if guarded_types == input_types {
+            output_types
+        } else {
+            self.infer_output_types(&guarded_types, &[condition.interface().clone(), body.interface().clone()])?
+        };
         let inputs = inputs.as_slice();
 
         // Every pure fallback below first attempts the closed-knownness split (a known state subset whose next values
@@ -1471,9 +1507,9 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
             if inputs.iter().any(PartialEvaluationValue::is_known)
                 && let Some(outputs) = self.split_by_closed_knownness(context, condition, body, inputs, driver)?
             {
-                return Ok(outputs);
+                return PartialEvaluationValue::with_declared_output_types(outputs, &output_types);
             }
-            context.fold_or_residualize(*self, driver.region_programs(), inputs)
+            context.fold_or_residualize(*self, driver.region_programs(), inputs, Some(&output_types))
         };
 
         // A state element can only fold if its type is not a reference and mentions no type identity (see the overview
@@ -1577,10 +1613,12 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
             inputs,
             driver,
         )? {
-            return Ok(outputs);
+            return PartialEvaluationValue::with_declared_output_types(outputs, &output_types);
         }
 
-        context.fold_or_residualize(while_operation, vec![residual_condition, residual_body], inputs)
+        let outputs =
+            context.fold_or_residualize(while_operation, vec![residual_condition, residual_body], inputs, None)?;
+        PartialEvaluationValue::with_declared_output_types(outputs, &output_types)
     }
 }
 
@@ -1660,7 +1698,9 @@ where
         // The rule requests all nested-computation work through its driver (region `0` is the condition and region `1`
         // the body), which keeps its bounds free of the operation family's own semantic traits.
         let input_types = inputs.iter().map(|input| input.primal().r#type().into_owned()).collect::<Vec<_>>();
+
         self.validate_application(&input_types, driver.region(0)?, driver.region(1)?)?;
+
         let condition = driver.region(0)?.to_program();
         let body = driver.region(1)?.to_program();
         if context.primal().is_eager() {
@@ -1690,13 +1730,7 @@ where
             let condition = &condition;
             let body = &body;
             let state_count = inputs.len();
-            let mut primal_carries = Vec::with_capacity(state_count);
-            let mut tangent_carries = Vec::with_capacity(state_count);
-            for input in inputs {
-                primal_carries.push(input.primal().clone());
-                tangent_carries.push(input.tangent().clone());
-            }
-
+            let mut carries = inputs.to_vec();
             let mut completed_iterations = 0;
             loop {
                 if self.iteration_bound().is_some_and(|bound| completed_iterations >= bound) {
@@ -1705,7 +1739,8 @@ where
 
                 // Concretize the condition on the current concrete primal carries to decide whether
                 // another iteration runs.
-                let mut condition_outputs = condition.interpret_in_context(context.primal(), primal_carries.clone())?;
+                let primals = carries.iter().map(|carry| carry.primal().clone()).collect::<Vec<_>>();
+                let mut condition_outputs = condition.interpret_in_context(context.primal(), primals)?;
                 check_count!("output", condition_outputs, 1, ProgramError);
                 let predicate = match condition_outputs.remove(0).concretize() {
                     Ok(predicate) => predicate,
@@ -1723,13 +1758,8 @@ where
                         }
                         let remaining = WhileOperation::new()
                             .with_iteration_bound(self.iteration_bound().map(|bound| bound - completed_iterations))?;
-                        let duals = primal_carries
-                            .into_iter()
-                            .zip(tangent_carries)
-                            .map(|(primal, tangent)| DifferentiationDual::new(primal, tangent))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        return WhileJvp::new(driver, &remaining, &duals)?
-                            .bind(condition, body, context, driver, &duals);
+                        return WhileJvp::new(driver, &remaining, &carries)?
+                            .bind(condition, body, context, driver, &carries);
                     }
                 };
 
@@ -1742,14 +1772,9 @@ where
                 // concrete nested-loop iteration counts, after which replaying its fused JVP would execute primal
                 // effects a second time. Direct dual interpretation lets a nested while recurse through this eager
                 // rule and executes every primal operation once.
-                let input_duals = primal_carries
-                    .drain(..)
-                    .zip(tangent_carries.drain(..))
-                    .map(|(primal, tangent)| DifferentiationDual::new(primal, tangent))
-                    .collect::<Result<Vec<_>, _>>()?;
                 let body_region = body.entry_region_ref();
-                let output_duals = body_region.interpret_with::<_, ProgramError, _, _>(
-                    input_duals,
+                carries = body_region.interpret_with::<_, ProgramError, _, _>(
+                    carries,
                     |_, constant| {
                         Ok(DifferentiationDual::new_with_zero_tangent(context.primal().lift(constant.clone())?)?)
                     },
@@ -1765,20 +1790,11 @@ where
                         Ok(output_duals)
                     },
                 )?;
-                check_count!("output", output_duals, state_count, ProgramError);
-                for dual in output_duals {
-                    let (primal, tangent) = dual.into_parts();
-                    primal_carries.push(primal);
-                    tangent_carries.push(tangent);
-                }
+                check_count!("output", carries, state_count, ProgramError);
                 completed_iterations += 1;
             }
 
-            return primal_carries
-                .into_iter()
-                .zip(tangent_carries)
-                .map(|(primal, tangent)| DifferentiationDual::new(primal, tangent))
-                .collect::<Result<Vec<_>, _>>();
+            return Ok(carries);
         }
 
         WhileJvp::new(driver, self, inputs)?.bind(&condition, &body, context, driver, inputs)
@@ -1975,7 +1991,7 @@ pub trait While: Context {
     ) -> Result<State, ProgramError>;
 }
 
-impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> While for C
+impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>> + CapturePlacementContext> While for C
 where
     Tracer<NestedTracingContext<C>>: ManualVariationAlignment,
 {
@@ -2003,12 +2019,24 @@ where
         let state_structure = state.parameter_structure();
         let state_values = state.into_parameters().collect::<Vec<_>>();
         let state_count = state_values.len();
-        let initial_state_types = state_values.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
 
-        // Trace both functions over the current state types until those types reach a manual-variation fixed point.
-        // Both are traced on every pass so that their input signatures agree with the final state types. Variation
-        // only grows, and each pass that does not converge adds at least one manual axis to one state element, which
-        // bounds the number of passes.
+        // A context whose values follow the computation (refer to `CapturePlacementContext::capture_placement`) moves
+        // a state element that is free to move onto the devices where the loop runs, so both functions are traced at
+        // the type that the element declares without the placement that it only happens to have.
+        let follows_computation = self.capture_placement() == CapturePlacement::FollowCall;
+        let initial_state_types = state_values
+            .iter()
+            .map(|value| match follows_computation.then(|| value.relocatable_type()).flatten() {
+                Some(r#type) => r#type,
+                None => value.r#type().into_owned(),
+            })
+            .collect::<Vec<_>>();
+
+        // Trace both functions over the current state types until those types reach a fixed point of their manual
+        // variation and of their joins with the returned types. Both are traced on every pass so that their input
+        // signatures agree with the final state types. Variation only grows and a join only removes a sharding that
+        // records no variation, so each pass that does not converge either adds at least one manual axis to one state
+        // element or removes the sharding of one, which bounds the number of passes.
         let mut state_types = initial_state_types.clone();
         let mut remaining_widenings = None;
         let (condition_program, body_program) = loop {
@@ -2033,8 +2061,13 @@ where
                 .and_then(ArrayType::sharding)
                 .cloned();
 
-            // Align every state element with its next value and with the predicate. The incoming value's aligned type
-            // is the state type of the next pass, and the returned value's alignment is staged at the end of the body.
+            // Align every state element with its next value and with the predicate. The join of the aligned incoming
+            // and returned types, or the incoming type when they do not join, is the state type of the next pass.
+            // The returned value's alignment is staged at the end of the body. Every later iteration enters both
+            // functions with the returned values, so a state element whose body returns a value that differs from it in
+            // untracked placement only (e.g., the output of a compiled function for a state that records the placement
+            // of an eager array) is traced again at the joined type, which records no sharding. A value traced at the
+            // joined type may be placed anywhere that its type does not constrain.
             let mut next_state_types = Vec::with_capacity(state_count);
             let (_, body_program) = NestedTracingContext::trace(
                 self.clone(),
@@ -2058,7 +2091,11 @@ where
                         if let Some(sharding) = &predicate_sharding {
                             pair = Tracer::align_manual_variation_to(&pair, sharding)?;
                         }
-                        next_state_types.push(pair[0].r#type().into_owned());
+                        let incoming_type = pair[0].r#type();
+                        let next_type = incoming_type
+                            .join_for_control_flow(&pair[1].r#type())
+                            .unwrap_or_else(|| incoming_type.into_owned());
+                        next_state_types.push(next_type);
                         next_values.push(pair.pop().unwrap());
                     }
                     Ok(next_values)
@@ -2074,7 +2111,7 @@ where
                     .map(|sharding| sharding.mesh().axes().len())
                     .max()
                     .unwrap_or(0);
-                state_count.saturating_mul(axes.max(1))
+                state_count.saturating_mul(axes.max(1) + 1)
             });
             if next_state_types == state_types {
                 break (condition_program, body_program);
@@ -3236,6 +3273,7 @@ where
         for &index in activity.input_indices() {
             fused_inputs.push(context.materialize_dual_tangent(&inputs[index])?);
         }
+
         let fused_regions = [Arc::new(fused_condition), fused_body];
         let (primal_outputs, tangent_outputs) = if std::ptr::eq(context.primal(), context.tangent()) {
             let mut outputs =
@@ -3271,6 +3309,7 @@ where
                 outputs.into_iter().map(|output| context.tangent_to_primal(output)).collect::<Result<Vec<_>, _>>()?;
             (primal_outputs, tangent_outputs)
         };
+
         DifferentiationDual::from_live_tangents(primal_outputs, tangent_outputs, activity.output_tangent_liveness())
     }
 }
@@ -3416,6 +3455,15 @@ fn bounded_while_scalar_type(data_type: DataType, predicate_type: &ArrayType) ->
         .with_varying_manual_axes(sharding.varying_manual_axes().iter().cloned())
         .map_err(|error| TypeError::invalid(error.to_string()))?;
     scalar_type.with_sharding(scalar_sharding).map_err(|error| TypeError::invalid(error.to_string()))
+}
+
+/// Deserializes an optional loop iteration bound while enforcing [`WhileOperation::with_iteration_bound`] invariants.
+fn deserialize_iteration_bound<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    let iteration_bound = Option::<usize>::deserialize(deserializer)?;
+    WhileOperation::<ArrayType>::new()
+        .with_iteration_bound(iteration_bound)
+        .map(|operation| operation.iteration_bound())
+        .map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]
@@ -4669,6 +4717,69 @@ mod tests {
     }
 
     #[test]
+    fn test_while_operation_serialization() {
+        // Unbounded loops encode a null `iteration_bound`, which is required on decode, and bounded loops preserve
+        // valid bounds across type families.
+        let unbounded_array = WhileOperation::<ArrayType>::new();
+        assert_eq!(serde_json::to_value(unbounded_array).unwrap(), serde_json::json!({ "iteration_bound": null }));
+        assert!(serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({})).is_err());
+        assert_eq!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({ "iteration_bound": null }))
+                .unwrap(),
+            unbounded_array,
+        );
+
+        let unbounded_ir = WhileOperation::<ArrayIrType>::new();
+        assert_eq!(serde_json::to_value(unbounded_ir).unwrap(), serde_json::json!({ "iteration_bound": null }));
+        assert_eq!(
+            serde_json::from_value::<WhileOperation<ArrayIrType>>(serde_json::json!({ "iteration_bound": null }))
+                .unwrap(),
+            unbounded_ir,
+        );
+
+        for bound in [1, 5, MAX_DIMENSION_EXTENT] {
+            let bounded = WhileOperation::<ArrayType>::new().with_iteration_bound(bound).unwrap();
+            let encoded = serde_json::to_value(bounded).unwrap();
+            assert_eq!(encoded, serde_json::json!({ "iteration_bound": bound }));
+            assert_eq!(serde_json::from_value::<WhileOperation<ArrayType>>(encoded).unwrap(), bounded);
+
+            let bounded_ir = WhileOperation::<ArrayIrType>::new().with_iteration_bound(bound).unwrap();
+            let encoded_ir = serde_json::to_value(bounded_ir).unwrap();
+            assert_eq!(encoded_ir, serde_json::json!({ "iteration_bound": bound }));
+            assert_eq!(serde_json::from_value::<WhileOperation<ArrayIrType>>(encoded_ir).unwrap(), bounded_ir);
+        }
+
+        // Zero and out-of-range bounds are rejected during deserialization with the messages of
+        // `with_iteration_bound`, and unknown fields are rejected by serde.
+        assert_eq!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({ "iteration_bound": 0 }))
+                .unwrap_err()
+                .to_string(),
+            format!("`{WHILE_OPERATION_NAME}` iteration bound must be at least 1"),
+        );
+
+        if let Some(bound) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({ "iteration_bound": bound }))
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "`{WHILE_OPERATION_NAME}` iteration bound {bound} exceeds the maximum supported extent \
+                     {MAX_DIMENSION_EXTENT}",
+                ),
+            );
+        }
+
+        assert!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({
+                "iteration_bound": 2,
+                "extra": true,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_while_validate_application() {
         // A valid application returns the output types that type inference infers for it, and the boundary that type
         // inference validates (e.g., the input count) is part of the validated contract.
@@ -5406,6 +5517,91 @@ mod tests {
                 ]
                 in (%1)"},
         );
+    }
+
+    #[test]
+    fn test_while_type_inference_joins_body_outputs_that_differ_in_untracked_placement() {
+        // The body scales the state by a constant replicated on a mesh without explicit axes, which places its output,
+        // while the state records no sharding. The output joins with the state into the state itself, so the loop keeps
+        // the state type, evaluates eagerly, and differentiates in forward and reverse mode. The loop runs two iterations
+        // from `3`, so `f(x) = 4 x`.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let state_type = ArrayType::scalar(DataType::F64);
+        let placed_type = state_type.clone().with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let mut builder = ProgramBuilder::<Array, TestOperation>::new();
+        let state = builder.add_input(state_type.clone());
+        let factor = builder.add_constant(Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap());
+        let scaled = builder.add_instruction(MulOperation::new(), Vec::new(), vec![state, factor], None).unwrap()[0];
+        let body: TestProgram = builder.build(vec![scaled], vec![Placeholder], vec![Placeholder]).unwrap();
+        assert_eq!(body.output_types(), vec![placed_type.clone()]);
+        let operation = WhileOperation::new().with_iteration_bound(2).unwrap();
+        let regions = vec![scalar_threshold_condition(100.0), body];
+        let interfaces = regions.iter().map(|region| region.interface().clone()).collect::<Vec<_>>();
+        assert_eq!(operation.infer_output_types(std::slice::from_ref(&state_type), &interfaces), Ok(vec![state_type]));
+        // Eager interpretation masks each update with the predicate, which gives the state the joined type, while the
+        // eager dual loop of forward mode carries the outputs of the body, which keep their placement.
+        assert_eq!(
+            bind_while(operation, regions.clone(), &[Array::scalar(3.0).unwrap()]),
+            Ok(vec![Array::scalar(12.0).unwrap()]),
+        );
+        assert_eq!(
+            differentiate_at(Array::scalar(3.0).unwrap()).jvp(Array::scalar(1.0).unwrap(), |x| {
+                bind_while(operation, regions.clone(), &[x]).map(|mut outputs| outputs.remove(0))
+            }),
+            Ok((
+                Array::from_elements::<f64>(placed_type.clone(), &[12.0]).unwrap(),
+                Array::from_elements::<f64>(placed_type.clone(), &[4.0]).unwrap(),
+            )),
+        );
+        check_gradient!(
+            |x| bind_while(operation, regions.clone(), &[x]).map(|mut outputs| outputs.remove(0)),
+            at = Array::scalar(3.0).unwrap(),
+            step = 1e-4,
+            tolerance = 1e-3,
+        );
+        let program = trace_while_value_and_gradient(operation, regions, ArrayType::scalar(DataType::F64));
+        assert_eq!(
+            program.interpret(Array::scalar(3.0).unwrap()),
+            Ok((Array::scalar(12.0).unwrap(), Array::scalar(4.0).unwrap())),
+        );
+
+        // A state that records the placement is not the join of a body output that records none, and neither is one
+        // whose explicit split the body output does not record, so both loops are rejected with today's mismatch.
+        let constant_body = |state_type: &ArrayType, output: Array| {
+            let mut builder = ProgramBuilder::<Array, TestOperation>::new();
+            builder.add_input(state_type.clone());
+            let output = builder.add_constant(output);
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        let false_condition = |state_type: &ArrayType| {
+            let mut builder = ProgramBuilder::<Array, TestOperation>::new();
+            builder.add_input(state_type.clone());
+            let predicate = builder.add_constant(Array::scalar(false).unwrap());
+            builder
+                .build::<Vec<Array>, Vec<Array>>(vec![predicate], vec![Placeholder], vec![Placeholder])
+                .unwrap()
+        };
+        let explicit = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let vector_type = ArrayType::new_static(DataType::F64, [2]);
+        let replicated_type = vector_type.clone().with_sharding(Sharding::replicated(explicit.clone(), 1)).unwrap();
+        let split_type = vector_type
+            .with_sharding(Sharding::new(explicit, vec![ShardingDimension::sharded(["x"])]).unwrap())
+            .unwrap();
+        for (state_type, output) in [
+            (placed_type.clone(), Array::scalar(1.0f64).unwrap()),
+            (replicated_type.clone(), Array::from_elements::<f64>(split_type.clone(), &[1.0, 2.0]).unwrap()),
+            (split_type.clone(), Array::from_elements::<f64>(replicated_type.clone(), &[1.0, 2.0]).unwrap()),
+        ] {
+            let output_type = output.r#type().into_owned();
+            let interfaces = [false_condition(&state_type), constant_body(&state_type, output)]
+                .map(|region| region.interface().clone());
+            assert_eq!(
+                WhileOperation::new().infer_output_types(std::slice::from_ref(&state_type), &interfaces),
+                Err(TypeError::invalid(format!(
+                    "`while` body output type signature mismatch: expected [{state_type}] but got [{output_type}]",
+                ))),
+            );
+        }
     }
 
     #[test]
@@ -8493,9 +8689,9 @@ mod tests {
                 let %2:f64[], %3:f64[] = while %0 %1 [
                     condition={
                         lambda %0:f64[], %1:f64[] .
-                        let %2:f64[] = const 4.0
-                            %3:f64[] = sin %1
-                            %4:f64[] = add %2 %3
+                        let %2:f64[] = sin %1
+                            %3:f64[] = const 4.0
+                            %4:f64[] = add %3 %2
                             %5:bool[] = compare [direction=LessThan] %0 %4
                         in (%5)
                     },
@@ -9202,10 +9398,10 @@ mod tests {
                         lambda %0:f64[], %1:f64[], %2:f64[] .
                         let %3:f64[] = const 1.0
                             %4:f64[] = add %0 %3
-                            %5:f64[] = const 5.0
-                            %6:f64[] = const 2.0
-                            %7:f64[] = mul %6 %2
-                        in (%4, %5, %7)
+                            %5:f64[] = const 2.0
+                            %6:f64[] = mul %5 %2
+                            %7:f64[] = const 5.0
+                        in (%4, %7, %6)
                     },
                 ]
                 in (%5)"},
@@ -9911,10 +10107,10 @@ mod tests {
                     },
                     body={
                         lambda %0:dimension<2>, %1:f32[], %2:f32[2] .
-                        let %3:f32[] = const -1.0
-                            %4:f32[] = add %1 %3
-                            %5:f32[2] = add %2 %2
-                        in (%0, %4, %5)
+                        let %3:f32[2] = add %2 %2
+                            %4:f32[] = const -1.0
+                            %5:f32[] = add %1 %4
+                        in (%0, %5, %3)
                     },
                 ]
                 in (%0, %5)"},
@@ -10303,6 +10499,8 @@ mod tests {
                 Ok(&self.0)
             }
         }
+
+        impl ControlFlowType for CustomType {}
 
         impl WhileType for CustomType {
             fn validate_while_predicate(&self, state_types: &[Self]) -> Result<(), TypeError> {
@@ -11018,14 +11216,14 @@ mod tests {
                         body={
                             lambda %0:f64[], %1:f64[], %2:i64[], %3:f64[3], %4:bool[3] .
                             let %5:f64[] = mul %0 %0
-                                %6:i64[] = one [type=i64[]]
-                                %7:i64[] = add %2 %6
-                                %8:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
-                                %9:f64[3] = dynamic_update_slice %3 %8 %2
-                                %10:bool[] = one [type=bool[]]
-                                %11:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %10
-                                %12:bool[3] = dynamic_update_slice %4 %11 %2
-                            in (%5, %1, %7, %9, %12)
+                                %6:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
+                                %7:f64[3] = dynamic_update_slice %3 %6 %2
+                                %8:bool[] = one [type=bool[]]
+                                %9:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %8
+                                %10:bool[3] = dynamic_update_slice %4 %9 %2
+                                %11:i64[] = one [type=i64[]]
+                                %12:i64[] = add %2 %11
+                            in (%5, %1, %12, %7, %10)
                         },
                     ]
                 in (%5, %6, %9, %8)"},
@@ -11226,12 +11424,12 @@ mod tests {
                             lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[], %4:i64[], %5:bool[4] .
                             let %6:f64[] = const 1.0
                                 %7:f64[] = sub %0 %6
-                                %8:i64[] = one [type=i64[]]
-                                %9:i64[] = add %4 %8
-                                %10:bool[] = one [type=bool[]]
-                                %11:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %10
-                                %12:bool[4] = dynamic_update_slice %5 %11 %4
-                            in (%7, %2, %3, %3, %9, %12)
+                                %8:bool[] = one [type=bool[]]
+                                %9:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %8
+                                %10:bool[4] = dynamic_update_slice %5 %9 %4
+                                %11:i64[] = one [type=i64[]]
+                                %12:i64[] = add %4 %11
+                            in (%7, %2, %3, %3, %12, %10)
                         },
                     ]
                 in (%6, %7, %8, %9, %11)"},
@@ -11242,8 +11440,7 @@ mod tests {
                 lambda %0:f64[], %1:bool[4] .
                 let %2:f64[] = zero [type=f64[]]
                     %3:f64[] = zero [type=f64[]]
-                    %4:f64[] = zero [type=f64[]]
-                    %5:f64[], %6:f64[], %7:f64[] = scan [carry_count=3, iteration_count=4, reverse=false] %3 %4 %0 %1 [
+                    %4:f64[], %5:f64[], %6:f64[] = scan [carry_count=3, iteration_count=4, reverse=false] %2 %3 %0 %1 [
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:bool[] .
                             let %5:f64[], %6:f64[], %7:f64[] = condition %4 %1 %2 %3 [
@@ -11259,7 +11456,8 @@ mod tests {
                             in (%5, %6, %7)
                         },
                     ]
-                in (%2, %5, %6, %7)"},
+                    %7:f64[] = zero [type=f64[]]
+                in (%7, %4, %5, %6)"},
         );
         let mut primal_outputs = linearization
             .primal()
@@ -11356,9 +11554,8 @@ mod tests {
                 lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[] .
                 let %5:f64[] = zero [type=f64[]]
                     %6:f64[] = zero [type=f64[]]
-                    %7:f64[] = zero [type=f64[]]
-                    %8:f64[], %9:f64[], %10:f64[], %11:f64[], %12:f64[], %13:f64[], %14:f64[] = while %1 %2 %3 %4 %6 \
-                    %7 %0 [
+                    %7:f64[], %8:f64[], %9:f64[], %10:f64[], %11:f64[], %12:f64[], %13:f64[] = while %1 %2 %3 %4 %5 \
+                    %6 %0 [
                         condition={
                             lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[] .
                             let %7:f64[] = const 0.0
@@ -11372,7 +11569,8 @@ mod tests {
                             in (%8, %2, %3, %3, %5, %6, %6)
                         },
                     ]
-                in (%5, %12, %13, %14)"},
+                    %14:f64[] = zero [type=f64[]]
+                in (%14, %11, %12, %13)"},
         );
         let mut primal_outputs = linearization
             .primal()
@@ -11960,14 +12158,14 @@ mod tests {
                         body={
                             lambda %0:f64[], %1:i64[], %2:f64[4], %3:bool[4] .
                             let %4:f64[] = mul %0 %0
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[] = add %1 %5
-                                %7:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
-                                %8:f64[4] = dynamic_update_slice %2 %7 %1
-                                %9:bool[] = one [type=bool[]]
-                                %10:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %9
-                                %11:bool[4] = dynamic_update_slice %3 %10 %1
-                            in (%4, %6, %8, %11)
+                                %5:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
+                                %6:f64[4] = dynamic_update_slice %2 %5 %1
+                                %7:bool[] = one [type=bool[]]
+                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
+                                %9:bool[4] = dynamic_update_slice %3 %8 %1
+                                %10:i64[] = one [type=i64[]]
+                                %11:i64[] = add %1 %10
+                            in (%4, %11, %6, %9)
                         },
                     ]
                 in (%4, %7, %6)"},
@@ -12215,17 +12413,17 @@ mod tests {
                                 %6:bool[2] = compare [direction=LessThan] %0 %5
                                 %7:f64[2] = mul %0 %0
                                 %8:f64[2] = select %6 %7 %0
-                                %9:i64[] = one [type=i64[]]
-                                %10:i64[] = add %1 %9
-                                %11:f64[1, 2] = broadcast [output_type=f64[1, 2], output_axes=[1]] %0
-                                %12:i64[] = zero [type=i64[]]
-                                %13:f64[2, 2] = dynamic_update_slice %2 %11 %1 %12
-                                %14:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %6
-                                %15:bool[2, 2] = dynamic_update_slice %3 %14 %1 %12
-                                %16:bool[] = one [type=bool[]]
-                                %17:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %16
-                                %18:bool[2] = dynamic_update_slice %4 %17 %1
-                            in (%8, %10, %13, %15, %18)
+                                %9:i64[] = zero [type=i64[]]
+                                %10:f64[1, 2] = broadcast [output_type=f64[1, 2], output_axes=[1]] %0
+                                %11:f64[2, 2] = dynamic_update_slice %2 %10 %1 %9
+                                %12:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %6
+                                %13:bool[2, 2] = dynamic_update_slice %3 %12 %1 %9
+                                %14:bool[] = one [type=bool[]]
+                                %15:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %14
+                                %16:bool[2] = dynamic_update_slice %4 %15 %1
+                                %17:i64[] = one [type=i64[]]
+                                %18:i64[] = add %1 %17
+                            in (%8, %18, %11, %13, %16)
                         },
                     ]
                 in (%5, %9, %7, %8)"},
@@ -12592,12 +12790,12 @@ mod tests {
                                 %6:f64[2] = const [3.0, 3.0]
                                 %7:f64[2] = const [1.5, 1.5]
                                 %8:f64[2] = const [1.0, 1.0]
-                                %9:bool[2] = compare [direction=LessThan] %0 %4
-                                %10:f64[2] = reverse [axes=[0]] %0
-                                %11:bool[2] = compare [direction=GreaterThanOrEqual] %10 %5
-                                %12:bool[2] = compare [direction=LessThan] %10 %6
+                                %9:f64[2] = reverse [axes=[0]] %0
+                                %10:bool[2] = compare [direction=LessThan] %0 %4
+                                %11:bool[2] = compare [direction=GreaterThanOrEqual] %9 %5
+                                %12:bool[2] = compare [direction=LessThan] %9 %6
                                 %13:bool[2] = and %11 %12
-                                %14:bool[2] = or %9 %13
+                                %14:bool[2] = or %10 %13
                                 %15:f64[2] = mul %0 %7
                                 %16:f64[2] = add %15 %8
                                 %17:f64[2] = select %14 %16 %0
@@ -12650,43 +12848,43 @@ mod tests {
                     %4:f64[2], %5:i64[], %6:bool[5, 2], %7:bool[5] = while [iteration_bound=5] %0 %1 %2 %3 [
                         condition={
                             lambda %0:f64[2], %1:i64[], %2:bool[5, 2], %3:bool[5] .
-                            let %4:f64[2] = const [1.0, 3.0]
-                                %5:bool[2] = compare [direction=LessThan] %0 %4
-                                %6:f64[2] = reverse [axes=[0]] %0
+                            let %4:f64[2] = reverse [axes=[0]] %0
+                                %5:f64[2] = const [1.0, 3.0]
+                                %6:bool[2] = compare [direction=LessThan] %0 %5
                                 %7:f64[2] = const [2.0, 10.0]
-                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %6 %7
+                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %4 %7
                                 %9:f64[2] = const [3.0, 3.0]
-                                %10:bool[2] = compare [direction=LessThan] %6 %9
+                                %10:bool[2] = compare [direction=LessThan] %4 %9
                                 %11:bool[2] = and %8 %10
-                                %12:bool[2] = or %5 %11
+                                %12:bool[2] = or %6 %11
                                 %13:bool[] = reduce [kind=any, axes=[0]] %12
                             in (%13)
                         },
                         body={
                             lambda %0:f64[2], %1:i64[], %2:bool[5, 2], %3:bool[5] .
-                            let %4:f64[2] = const [1.0, 3.0]
-                                %5:bool[2] = compare [direction=LessThan] %0 %4
-                                %6:f64[2] = reverse [axes=[0]] %0
+                            let %4:f64[2] = reverse [axes=[0]] %0
+                                %5:f64[2] = const [1.0, 3.0]
+                                %6:bool[2] = compare [direction=LessThan] %0 %5
                                 %7:f64[2] = const [2.0, 10.0]
-                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %6 %7
+                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %4 %7
                                 %9:f64[2] = const [3.0, 3.0]
-                                %10:bool[2] = compare [direction=LessThan] %6 %9
+                                %10:bool[2] = compare [direction=LessThan] %4 %9
                                 %11:bool[2] = and %8 %10
-                                %12:bool[2] = or %5 %11
+                                %12:bool[2] = or %6 %11
                                 %13:f64[2] = const [1.5, 1.5]
                                 %14:f64[2] = mul %0 %13
                                 %15:f64[2] = const [1.0, 1.0]
                                 %16:f64[2] = add %14 %15
                                 %17:f64[2] = select %12 %16 %0
-                                %18:i64[] = one [type=i64[]]
-                                %19:i64[] = add %1 %18
-                                %20:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %12
-                                %21:i64[] = zero [type=i64[]]
-                                %22:bool[5, 2] = dynamic_update_slice %2 %20 %1 %21
-                                %23:bool[] = one [type=bool[]]
-                                %24:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %23
-                                %25:bool[5] = dynamic_update_slice %3 %24 %1
-                            in (%17, %19, %22, %25)
+                                %18:i64[] = zero [type=i64[]]
+                                %19:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %12
+                                %20:bool[5, 2] = dynamic_update_slice %2 %19 %1 %18
+                                %21:bool[] = one [type=bool[]]
+                                %22:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %21
+                                %23:bool[5] = dynamic_update_slice %3 %22 %1
+                                %24:i64[] = one [type=i64[]]
+                                %25:i64[] = add %1 %24
+                            in (%17, %25, %20, %23)
                         },
                     ]
                 in (%4, %7, %6)"},
@@ -12875,15 +13073,15 @@ mod tests {
                                 %6:bool[3] = compare [direction=LessThan] %1 %5
                                 %7:f64[3] = add %1 %1
                                 %8:f64[3] = select %6 %7 %1
-                                %9:i64[] = one [type=i64[]]
-                                %10:i64[] = add %2 %9
-                                %11:bool[1, 3] = broadcast [output_type=bool[1, 3], output_axes=[1]] %6
-                                %12:i64[] = zero [type=i64[]]
-                                %13:bool[4, 3] = dynamic_update_slice %3 %11 %2 %12
-                                %14:bool[] = one [type=bool[]]
-                                %15:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %14
-                                %16:bool[4] = dynamic_update_slice %4 %15 %2
-                            in (%0, %8, %10, %13, %16)
+                                %9:i64[] = zero [type=i64[]]
+                                %10:bool[1, 3] = broadcast [output_type=bool[1, 3], output_axes=[1]] %6
+                                %11:bool[4, 3] = dynamic_update_slice %3 %10 %2 %9
+                                %12:bool[] = one [type=bool[]]
+                                %13:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %12
+                                %14:bool[4] = dynamic_update_slice %4 %13 %2
+                                %15:i64[] = one [type=i64[]]
+                                %16:i64[] = add %2 %15
+                            in (%0, %8, %16, %11, %14)
                         },
                     ]
                 in (%5, %6, %9, %8)"},
@@ -13017,21 +13215,21 @@ mod tests {
                                 %7:i64[2] = const [1, 1]
                                 %8:bool[2] = compare [direction=LessThan] %0 %6
                                 %9:i64[2] = add %0 %7
-                                %10:i64[2] = select %8 %9 %0
-                                %11:{invariant_predicate} = broadcast [output_type={invariant_predicate}, \
+                                %10:{varying_state} = sin %1
+                                %11:{varying_state} = cos %1
+                                %12:i64[2] = select %8 %9 %0
+                                %13:{invariant_predicate} = broadcast [output_type={invariant_predicate}, \
                                 output_axes=[0]] %8
-                                %12:{varying_predicate} = parallel_vary [axis_name=\"x\"] %11
-                                %13:{varying_mask} = broadcast [
+                                %14:{varying_predicate} = parallel_vary [axis_name=\"x\"] %13
+                                %15:{varying_mask} = broadcast [
                                     output_type={varying_mask},
                                     output_axes=[0],
-                                ] %12
-                                %14:{varying_state} = sin %1
-                                %15:{varying_state} = select %13 %14 %1
-                                %16:{varying_state} = cos %1
+                                ] %14
+                                %16:{varying_state} = select %15 %10 %1
                                 %17:{varying_slice} = broadcast [
                                     output_type={varying_slice},
                                     output_axes=[1, 2],
-                                ] %16
+                                ] %11
                                 %18:{invariant_index} = broadcast [output_type={invariant_index}, output_axes=[]] %2
                                 %19:{varying_index} = parallel_vary [axis_name=\"x\"] %18
                                 %20:{varying_index} = zero [type={varying_index}]
@@ -13039,14 +13237,14 @@ mod tests {
                                 %22:{varying_mask_slice} = broadcast [
                                     output_type={varying_mask_slice},
                                     output_axes=[1, 2],
-                                ] %13
+                                ] %15
                                 %23:{varying_mask_stack} = dynamic_update_slice %4 %22 %19 %20 %20
                                 %24:bool[] = one [type=bool[]]
                                 %25:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %24
                                 %26:bool[3] = dynamic_update_slice %5 %25 %2
                                 %27:i64[] = one [type=i64[]]
                                 %28:i64[] = add %2 %27
-                            in (%10, %15, %28, %21, %23, %26)
+                            in (%12, %16, %28, %21, %23, %26)
                         }},
                     ]
                     %13:{varying_state} = scan [carry_count=1, iteration_count=3, reverse=false] %2 %10 %11 %12 [
@@ -13184,12 +13382,12 @@ mod tests {
                         body={
                             lambda %0:dimension<extent ∈ [1, 8)>, %1:f64[], %2:i64[], %3:bool[4] .
                             let %4:f64[] = add %1 %1
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[] = add %2 %5
-                                %7:bool[] = one [type=bool[]]
-                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
-                                %9:bool[4] = dynamic_update_slice %3 %8 %2
-                            in (%0, %4, %6, %9)
+                                %5:bool[] = one [type=bool[]]
+                                %6:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %5
+                                %7:bool[4] = dynamic_update_slice %3 %6 %2
+                                %8:i64[] = one [type=i64[]]
+                                %9:i64[] = add %2 %8
+                            in (%0, %4, %9, %7)
                         },
                     ]
                 in (%4, %5, %7)"},
@@ -13293,12 +13491,12 @@ mod tests {
                             let %5:f64[extent] = reshape [requires_runtime_assertion=false] %1 %0
                                 %6:i64[] = const 1
                                 %7:i64[] = add %2 %6
-                                %8:i64[] = one [type=i64[]]
-                                %9:i64[] = add %3 %8
-                                %10:bool[] = one [type=bool[]]
-                                %11:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %10
-                                %12:bool[4] = dynamic_update_slice %4 %11 %3
-                            in (%0, %5, %7, %9, %12)
+                                %8:bool[] = one [type=bool[]]
+                                %9:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %8
+                                %10:bool[4] = dynamic_update_slice %4 %9 %3
+                                %11:i64[] = one [type=i64[]]
+                                %12:i64[] = add %3 %11
+                            in (%0, %5, %7, %12, %10)
                         },
                     ]
                 in (%5, %6, %7, %0, %9)"},
@@ -13495,15 +13693,15 @@ mod tests {
                                 %7:f64[] = reduce [kind=sum, axes=[0]] %6
                                 %8:u64[] = const 1
                                 %9:u64[] = add %1 %8
-                                %10:i64[] = one [type=i64[]]
-                                %11:i64[] = add %2 %10
-                                %12:i64[] = dimension_to_scalar %5
-                                %13:i64[1] = broadcast [output_type=i64[1], output_axes=[]] %12
-                                %14:i64[4] = dynamic_update_slice %3 %13 %2
-                                %15:bool[] = one [type=bool[]]
-                                %16:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %15
-                                %17:bool[4] = dynamic_update_slice %4 %16 %2
-                            in (%7, %9, %11, %14, %17)
+                                %10:i64[] = dimension_to_scalar %5
+                                %11:i64[1] = broadcast [output_type=i64[1], output_axes=[]] %10
+                                %12:i64[4] = dynamic_update_slice %3 %11 %2
+                                %13:bool[] = one [type=bool[]]
+                                %14:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %13
+                                %15:bool[4] = dynamic_update_slice %4 %14 %2
+                                %16:i64[] = one [type=i64[]]
+                                %17:i64[] = add %2 %16
+                            in (%7, %9, %17, %12, %15)
                         },
                     ]
                 in (%5, %6, %9, %8)"},
@@ -13874,20 +14072,20 @@ mod tests {
                         body={{
                             lambda %0:{varying_scalar}, %1:{varying_counter}, %2:{varying_stack}, %3:{varying_mask} .
                             let %4:{varying_scalar} = mul %0 %0
-                                %5:{varying_counter} = one [type={varying_counter}]
-                                %6:{varying_counter} = add %1 %5
-                                %7:{varying_slice} = broadcast [
+                                %5:{varying_slice} = broadcast [
                                     output_type={varying_slice},
                                     output_axes=[],
                                 ] %0
-                                %8:{varying_stack} = dynamic_update_slice %2 %7 %1
-                                %9:{varying_predicate} = one [type={varying_predicate}]
-                                %10:{varying_mask_slice} = broadcast [
+                                %6:{varying_stack} = dynamic_update_slice %2 %5 %1
+                                %7:{varying_predicate} = one [type={varying_predicate}]
+                                %8:{varying_mask_slice} = broadcast [
                                     output_type={varying_mask_slice},
                                     output_axes=[],
-                                ] %9
-                                %11:{varying_mask} = dynamic_update_slice %3 %10 %1
-                            in (%4, %6, %8, %11)
+                                ] %7
+                                %9:{varying_mask} = dynamic_update_slice %3 %8 %1
+                                %10:{varying_counter} = one [type={varying_counter}]
+                                %11:{varying_counter} = add %1 %10
+                            in (%4, %11, %6, %9)
                         }},
                     ]
                 in (%4, %7, %6)"},
@@ -15033,12 +15231,12 @@ mod tests {
                             lambda %0:f32[], %1:i64[], %2:bool[2] .
                             let %3:f32[] = const 1.0
                                 %4:f32[] = add %0 %3
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[] = add %1 %5
-                                %7:bool[] = one [type=bool[]]
-                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
-                                %9:bool[2] = dynamic_update_slice %2 %8 %1
-                            in (%4, %6, %9)
+                                %5:bool[] = one [type=bool[]]
+                                %6:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %5
+                                %7:bool[2] = dynamic_update_slice %2 %6 %1
+                                %8:i64[] = one [type=i64[]]
+                                %9:i64[] = add %1 %8
+                            in (%4, %9, %7)
                         },
                     ]
                 in (%3, %5)"},
@@ -15231,12 +15429,12 @@ mod tests {
                             let %4:f64[] = const 1.0
                                 %5:f64[] = sub %0 %4
                                 %6:f64[3] = add %1 %1
-                                %7:i64[] = one [type=i64[]]
-                                %8:i64[] = add %2 %7
-                                %9:bool[] = one [type=bool[]]
-                                %10:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %9
-                                %11:bool[4] = dynamic_update_slice %3 %10 %2
-                            in (%5, %6, %8, %11)
+                                %7:bool[] = one [type=bool[]]
+                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
+                                %9:bool[4] = dynamic_update_slice %3 %8 %2
+                                %10:i64[] = one [type=i64[]]
+                                %11:i64[] = add %2 %10
+                            in (%5, %6, %11, %9)
                         },
                     ]
                 in (%4, %5, %7)"},
@@ -15528,12 +15726,12 @@ mod tests {
             indoc! {"
                 lambda %0:f64[3], %1:f64[3] .
                 let %2:i64[] = zero [type=i64[]]
-                    %3:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %2
-                    %4:f64[4] = zero [type=f64[4]]
-                    %5:f64[3, 4] = broadcast [output_type=f64[3, 4], output_axes=[1]] %4
-                    %6:bool[4] = zero [type=bool[4]]
-                    %7:bool[3, 4] = broadcast [output_type=bool[3, 4], output_axes=[1]] %6
-                    %8:f64[3], %9:i64[3], %10:f64[3, 4], %11:bool[3, 4] = while [iteration_bound=4] %0 %3 %5 %7 [
+                    %3:f64[4] = zero [type=f64[4]]
+                    %4:bool[4] = zero [type=bool[4]]
+                    %5:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %2
+                    %6:f64[3, 4] = broadcast [output_type=f64[3, 4], output_axes=[1]] %3
+                    %7:bool[3, 4] = broadcast [output_type=bool[3, 4], output_axes=[1]] %4
+                    %8:f64[3], %9:i64[3], %10:f64[3, 4], %11:bool[3, 4] = while [iteration_bound=4] %0 %5 %6 %7 [
                         condition={
                             lambda %0:f64[3], %1:i64[3], %2:f64[3, 4], %3:bool[3, 4] .
                             let %4:f64[] = const 10.0
@@ -15544,57 +15742,57 @@ mod tests {
                         body={
                             lambda %0:f64[3], %1:i64[3], %2:f64[3, 4], %3:bool[3, 4] .
                             let %4:f64[3] = mul %0 %0
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %5
-                                %7:i64[3] = add %1 %6
-                                %8:f64[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %2
-                                %9:f64[4] = reshape [shape=[4]] %8
-                                %10:f64[3, 1] = broadcast [output_type=f64[3, 1], output_axes=[0]] %0
-                                %11:f64[1, 1] = slice [start_indices=[0, 0], limits=[1, 1]] %10
-                                %12:f64[1] = reshape [shape=[1]] %11
-                                %13:i64[1] = slice [start_indices=[0], limits=[1]] %1
-                                %14:i64[] = reshape [shape=[]] %13
-                                %15:f64[4] = dynamic_update_slice %9 %12 %14
-                                %16:f64[1, 4] = reshape [shape=[1, 4]] %15
-                                %17:f64[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %2
-                                %18:f64[4] = reshape [shape=[4]] %17
-                                %19:f64[1, 1] = slice [start_indices=[1, 0], limits=[2, 1]] %10
-                                %20:f64[1] = reshape [shape=[1]] %19
-                                %21:i64[1] = slice [start_indices=[1], limits=[2]] %1
-                                %22:i64[] = reshape [shape=[]] %21
-                                %23:f64[4] = dynamic_update_slice %18 %20 %22
-                                %24:f64[1, 4] = reshape [shape=[1, 4]] %23
-                                %25:f64[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %2
-                                %26:f64[4] = reshape [shape=[4]] %25
-                                %27:f64[1, 1] = slice [start_indices=[2, 0], limits=[3, 1]] %10
-                                %28:f64[1] = reshape [shape=[1]] %27
-                                %29:i64[1] = slice [start_indices=[2], limits=[3]] %1
-                                %30:i64[] = reshape [shape=[]] %29
-                                %31:f64[4] = dynamic_update_slice %26 %28 %30
-                                %32:f64[1, 4] = reshape [shape=[1, 4]] %31
-                                %33:f64[3, 4] = concatenate [axis=0] %16 %24 %32
-                                %34:bool[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %3
-                                %35:bool[4] = reshape [shape=[4]] %34
-                                %36:bool[] = one [type=bool[]]
-                                %37:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %36
-                                %38:i64[1] = slice [start_indices=[0], limits=[1]] %1
-                                %39:i64[] = reshape [shape=[]] %38
-                                %40:bool[4] = dynamic_update_slice %35 %37 %39
-                                %41:bool[1, 4] = reshape [shape=[1, 4]] %40
-                                %42:bool[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %3
-                                %43:bool[4] = reshape [shape=[4]] %42
-                                %44:i64[1] = slice [start_indices=[1], limits=[2]] %1
-                                %45:i64[] = reshape [shape=[]] %44
-                                %46:bool[4] = dynamic_update_slice %43 %37 %45
-                                %47:bool[1, 4] = reshape [shape=[1, 4]] %46
-                                %48:bool[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %3
-                                %49:bool[4] = reshape [shape=[4]] %48
-                                %50:i64[1] = slice [start_indices=[2], limits=[3]] %1
-                                %51:i64[] = reshape [shape=[]] %50
-                                %52:bool[4] = dynamic_update_slice %49 %37 %51
-                                %53:bool[1, 4] = reshape [shape=[1, 4]] %52
-                                %54:bool[3, 4] = concatenate [axis=0] %41 %47 %53
-                            in (%4, %7, %33, %54)
+                                %5:f64[3, 1] = broadcast [output_type=f64[3, 1], output_axes=[0]] %0
+                                %6:f64[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %2
+                                %7:f64[4] = reshape [shape=[4]] %6
+                                %8:f64[1, 1] = slice [start_indices=[0, 0], limits=[1, 1]] %5
+                                %9:f64[1] = reshape [shape=[1]] %8
+                                %10:i64[1] = slice [start_indices=[0], limits=[1]] %1
+                                %11:i64[] = reshape [shape=[]] %10
+                                %12:f64[4] = dynamic_update_slice %7 %9 %11
+                                %13:f64[1, 4] = reshape [shape=[1, 4]] %12
+                                %14:f64[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %2
+                                %15:f64[4] = reshape [shape=[4]] %14
+                                %16:f64[1, 1] = slice [start_indices=[1, 0], limits=[2, 1]] %5
+                                %17:f64[1] = reshape [shape=[1]] %16
+                                %18:i64[1] = slice [start_indices=[1], limits=[2]] %1
+                                %19:i64[] = reshape [shape=[]] %18
+                                %20:f64[4] = dynamic_update_slice %15 %17 %19
+                                %21:f64[1, 4] = reshape [shape=[1, 4]] %20
+                                %22:f64[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %2
+                                %23:f64[4] = reshape [shape=[4]] %22
+                                %24:f64[1, 1] = slice [start_indices=[2, 0], limits=[3, 1]] %5
+                                %25:f64[1] = reshape [shape=[1]] %24
+                                %26:i64[1] = slice [start_indices=[2], limits=[3]] %1
+                                %27:i64[] = reshape [shape=[]] %26
+                                %28:f64[4] = dynamic_update_slice %23 %25 %27
+                                %29:f64[1, 4] = reshape [shape=[1, 4]] %28
+                                %30:f64[3, 4] = concatenate [axis=0] %13 %21 %29
+                                %31:bool[] = one [type=bool[]]
+                                %32:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %31
+                                %33:bool[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %3
+                                %34:bool[4] = reshape [shape=[4]] %33
+                                %35:i64[1] = slice [start_indices=[0], limits=[1]] %1
+                                %36:i64[] = reshape [shape=[]] %35
+                                %37:bool[4] = dynamic_update_slice %34 %32 %36
+                                %38:bool[1, 4] = reshape [shape=[1, 4]] %37
+                                %39:bool[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %3
+                                %40:bool[4] = reshape [shape=[4]] %39
+                                %41:i64[1] = slice [start_indices=[1], limits=[2]] %1
+                                %42:i64[] = reshape [shape=[]] %41
+                                %43:bool[4] = dynamic_update_slice %40 %32 %42
+                                %44:bool[1, 4] = reshape [shape=[1, 4]] %43
+                                %45:bool[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %3
+                                %46:bool[4] = reshape [shape=[4]] %45
+                                %47:i64[1] = slice [start_indices=[2], limits=[3]] %1
+                                %48:i64[] = reshape [shape=[]] %47
+                                %49:bool[4] = dynamic_update_slice %46 %32 %48
+                                %50:bool[1, 4] = reshape [shape=[1, 4]] %49
+                                %51:bool[3, 4] = concatenate [axis=0] %38 %44 %50
+                                %52:i64[] = one [type=i64[]]
+                                %53:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %52
+                                %54:i64[3] = add %1 %53
+                            in (%4, %54, %30, %51)
                         },
                     ]
                     %12:f64[4, 3] = transpose [permutation=[1, 0]] %10
@@ -15602,14 +15800,14 @@ mod tests {
                     %14:f64[3] = scan [carry_count=1, iteration_count=4, reverse=false] %1 %12 %13 [
                         body={
                             lambda %0:i64[], %1:f64[3], %2:f64[3], %3:bool[3] .
-                            let %4:f64[3] = stop_gradient %2
-                                %5:f64[3] = select %3 %2 %4
-                                %6:f64[3] = stop_gradient %1
-                                %7:f64[3] = select %3 %1 %6
-                                %8:f64[3] = mul %5 %7
-                                %9:f64[3] = mul %5 %7
+                            let %4:f64[3] = stop_gradient %1
+                                %5:f64[3] = stop_gradient %2
+                                %6:f64[3] = select %3 %1 %4
+                                %7:f64[3] = select %3 %2 %5
+                                %8:f64[3] = mul %7 %6
+                                %9:f64[3] = mul %7 %6
                                 %10:f64[3] = add %8 %9
-                                %11:f64[3] = select %3 %6 %1
+                                %11:f64[3] = select %3 %4 %1
                                 %12:f64[3] = select %3 %10 %11
                             in (%12)
                         },
@@ -16281,6 +16479,63 @@ mod tests {
     }
 
     #[test]
+    fn test_while_while_joins_state_with_body_outputs_that_differ_in_untracked_placement() {
+        // The state enters the loop replicated on a mesh without explicit axes, and the body returns an unplaced
+        // value. Every later iteration carries that value, so both functions are traced again at the joined state type,
+        // which records no sharding, and the placed initial state refines it.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let placed_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let (_, program) = TestTracingContext::trace(
+            |(count, value)| {
+                r#while(
+                    |(count, _)| {
+                        count.less_than(&StagingContext::constant(count.context(), Array::scalar(2i64).unwrap()))
+                    },
+                    |(count, _)| {
+                        let one = StagingContext::constant(count.context(), Array::scalar(1i64).unwrap());
+                        let three = StagingContext::constant(count.context(), Array::scalar(3f32).unwrap());
+                        Ok((count + one, three))
+                    },
+                    (count, value),
+                    WhileOptions::new(),
+                )
+            },
+            (ArrayType::scalar(DataType::I64), placed_type.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i64[], %1:f32[][sharding={mesh<['devices'=2:auto]>, []}] .
+                let %2:i64[], %3:f32[] = while %0 %1 [
+                    condition={
+                        lambda %0:i64[], %1:f32[] .
+                        let %2:i64[] = const 2
+                            %3:bool[] = compare [direction=LessThan] %0 %2
+                        in (%3)
+                    },
+                    body={
+                        lambda %0:i64[], %1:f32[] .
+                        let %2:i64[] = const 1
+                            %3:f32[] = const 3.0
+                            %4:i64[] = add %0 %2
+                        in (%4, %3)
+                    },
+                ]
+                in (%2, %3)"},
+        );
+        let placed_value = Array::from_elements::<f32>(placed_type, &[1.0]).unwrap();
+        assert_eq!(
+            program.interpret((Array::scalar(0i64).unwrap(), placed_value.clone())),
+            Ok((Array::scalar(2i64).unwrap(), Array::scalar(3f32).unwrap())),
+        );
+        assert_eq!(
+            program.interpret((Array::scalar(5i64).unwrap(), placed_value.clone())),
+            Ok((Array::scalar(5i64).unwrap(), placed_value.clone())),
+        );
+    }
+
+    #[test]
     fn test_while_while_structure() {
         /// A state whose static tag must survive tracing, without requiring `Clone` on runtime structures.
         #[derive(ryft_macros::Parameterized)]
@@ -16766,6 +17021,8 @@ mod tests {
                 self.named_axis("m").and_then(|axis| axis.mesh().cloned())
             }
         }
+
+        impl CapturePlacementContext for RecordingContext {}
 
         // The varying counter makes the predicate vary, so the invariant value is widened once, before the loop,
         // through the explicit context rather than through the domain of the values.

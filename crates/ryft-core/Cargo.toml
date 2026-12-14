@@ -3,22 +3,14 @@ name = "ryft-core"
 version = "0.0.3"
 readme = "README.md"
 description = "Core abstractions of the Ryft library."
-keywords = ["ryft", "tracing", "autodiff", "compiler", "machine-learning"]
-include = [
-    "src/**/*",
-    "Cargo.toml",
-    "CHANGELOG.md",
-    "README.md",
-    "../../LICENSE-APACHE",
-    "../../LICENSE-MIT",
-    "../../NOTICE",
-]
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+keywords.workspace = true
 categories.workspace = true
 license.workspace = true
+include.workspace = true
 
 [package.metadata.release]
 pre-release-replacements = [
@@ -39,13 +31,13 @@ num-complex.workspace = true
 lru.workspace = true
 paste.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
 pretty_assertions.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [features]

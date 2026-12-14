@@ -176,7 +176,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RecursivePartialEvaluationDriver<'_
     ///   - `region`: Source region containing the instruction and its reference identities.
     ///   - `instruction_index`: Instruction index within the source region.
     ///   - `operation`: Operation of the instruction with its type identities renamed for this replay (refer to
-    ///     [`ReplayTypeIdentities::instruction_renaming`](crate::ReplayTypeIdentities::instruction_renaming)).
+    ///     [`instruction_renaming`](crate::interpretation::ReplayTypeIdentities::instruction_renaming)).
     ///     The source instruction at `instruction_index` still drives the effect and reference analysis.
     ///   - `inputs`: Partially evaluated instruction inputs in source input order.
     ///   - `deferred_instructions`: Source instructions explicitly required to remain residual, including allocations
@@ -186,7 +186,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RecursivePartialEvaluationDriver<'_
     ///   - `reference_analysis`: Canonical source-reference analysis for repeated residual calls. Omitting it retains
     ///     the active context's ordering rules without performing source-reference analysis.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn partially_evaluate_instruction<C: Context<Constant = V, Operation = O>>(
+    pub(super) fn partially_evaluate_instruction<C: Context<Type = V::Type, Constant = V, Operation = O>>(
         &self,
         context: &PartialEvaluationContext<C>,
         region: RegionRef<'_, C::Constant, C::Operation>,
@@ -207,7 +207,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RecursivePartialEvaluationDriver<'_
         let mut shared_reference_boundary = false;
         let effect_ordering = if let Some(analysis) = reference_analysis {
             let effects = region.instruction_effects(instruction_index)?;
-            if effects.classes().is_ordered() {
+            if effects.classes().contains_ordered_class() {
                 // Resolve input roots once for both ordering and alias detection. Allocation identity includes views,
                 // even when the views select different elements of the allocation.
                 let mut roots = HashSet::new();
@@ -249,7 +249,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RecursivePartialEvaluationDriver<'_
             if must_defer {
                 context.residualize(operation.clone(), programs, inputs)
             } else {
-                context.fold_or_residualize(operation.clone(), programs, inputs)
+                context.fold_or_residualize(operation.clone(), programs, inputs, None)
             }
         } else {
             operation.partially_evaluate(context, self, inputs)
@@ -311,7 +311,8 @@ where
         // Analyze a staged copy using only input knownness to discover allocations that must be fresh on each
         // residual invocation. Discard the staged programs as the replay below must use the caller's actual values.
         let knowledge = inputs.iter().map(PartialEvaluationValue::is_known).collect::<Vec<_>>();
-        let (_, deferred_instructions) = region.partition_with_configuration(&knowledge, true, true, None, None)?;
+        let (_, deferred_instructions) =
+            region.partition_with_configuration(&knowledge, true, context.allow_copy_folding(), true, None, None)?;
 
         // Replay into the active context, explicitly deferring the discovered allocations. Source reference roots
         // let replay distinguish independent accesses while keeping accesses to the same state in order.
@@ -333,19 +334,26 @@ where
         // Unlike inlining a region, constructing a separate residual program needs fresh builder and ordering
         // state. Ordinary specialization still inherits the caller's permission to fold effectful work.
         if !self.repeated_residual {
-            return region.partially_evaluate_in_context(context.parent(), knowledge, context.allow_effect_folding());
+            return region.partially_evaluate_in_context(
+                context.parent(),
+                knowledge,
+                context.allow_effect_folding(),
+                context.allow_copy_folding(),
+            );
         }
 
         // Give the nested evaluation its own residual program while folding through the same known-side parent.
         // Stage placement keeps live reference operations residual when that parent is eager.
         let nested = PartialEvaluationContext::new(context.parent().clone())
             .with_reference_placement(ReferencePlacement::Stage)
+            .with_allow_copy_folding(context.allow_copy_folding())
             .with_residual_placement(context.residual_placement());
 
         // Repeated residual calls use their own allocation placement and reference-ordering analysis. Keep the
         // fresh context's effect folding enabled so that this analysis determines which effects must be deferred.
         let known = knowledge.iter().map(PartialValue::is_known).collect::<Vec<_>>();
-        let (_, deferred_instructions) = region.partition_with_configuration(&known, true, true, None, None)?;
+        let (_, deferred_instructions) =
+            region.partition_with_configuration(&known, true, context.allow_copy_folding(), true, None, None)?;
 
         // Retain actual known values and create residual inputs for unknowns. Their indices refer to the original
         // region inputs so the returned evaluation can reconstruct its residual arguments in the correct order.
@@ -380,16 +388,26 @@ where
         let residual_placement = context.residual_placement();
         if self.repeated_residual {
             // Let repeated-call allocation and reference-ordering analysis decide which effects can remain known,
-            // rather than inheriting a restriction intended for the caller's current residual program.
+            // rather than inheriting a restriction intended for the caller's current residual program. Copy folding
+            // still follows the caller, which decides whether a copy that is made once may be shared.
             region
-                .partition_with_configuration(input_known, true, true, None, residual_placement)
+                .partition_with_configuration(
+                    input_known,
+                    true,
+                    context.allow_copy_folding(),
+                    true,
+                    None,
+                    residual_placement,
+                )
                 .map(|(partition, _)| partition)
         } else {
-            // Ordinary specialization preserves the caller's effect-folding policy and uses a single partition pass.
+            // Ordinary specialization preserves the caller's effect and copy folding policies and uses a single
+            // partition pass.
             region
                 .partition_with_configuration(
                     input_known,
                     context.allow_effect_folding(),
+                    context.allow_copy_folding(),
                     false,
                     None,
                     residual_placement,
@@ -406,9 +424,12 @@ where
         demanded_outputs: &[bool],
     ) -> Result<Option<PartitionedProgram<C::Constant, C::Operation>>, ProgramError> {
         match context.residual_placement() {
-            Some(residual_placement) => {
-                region.split_on_residual_demand(instruction_index, demanded_outputs, residual_placement)
-            }
+            Some(residual_placement) => region.split_on_residual_demand(
+                instruction_index,
+                demanded_outputs,
+                context.allow_copy_folding(),
+                residual_placement,
+            ),
             None => Ok(None),
         }
     }
@@ -440,13 +461,17 @@ where
 ///
 /// # Deriving Partially Evaluatable Operation Enums
 ///
-/// The `#[derive(Operation)]` macro generates a [`PartiallyEvaluatableOperation`] implementation for operation enums.
-/// Native variants forward to their payload's own rule, and the generated per-payload predicates transport that rule's
-/// value and context requirements to the enum's use site. Declared member variants instead use the enclosing enum's
-/// canonical fold-or-residualize path because member-side partial values cannot represent values belonging to other
-/// members of the heterogeneous universe. This preserves correct folding and residualization without a second projected
-/// partial-value protocol. Refer to the documentation of [`Operation`] for the full derive contract. Partial evaluation
-/// is always generated and does not require a `dispatch(...)` selection.
+/// The `#[derive(Operation)]` macro generates a [`PartiallyEvaluatableOperation`] implementation for operation enums
+/// that select `#[ryft(dispatch(partial_evaluation))]`. Ordinary native variants forward both functions to the payload,
+/// and the generated predicates carry the payload's value and context requirements to the enum's use site. Member
+/// variants, nested families, and bare generic extensions default to [`PartialEvaluationContext::fold_or_residualize`]
+/// on the enclosing operation and keep it whole on residual demand. This respects [`Operation::requires_fresh_storage`]
+/// without requiring the payload to handle partial values or regions from another family.
+///
+/// A projected member, nested family, or bare generic extension can select a rule over the enclosing family with
+/// `#[ryft(partial_evaluation = path)]`. A nested family with such a rule can also provide a separate rule for
+/// [`Self::split_on_residual_demand`] with `#[ryft(split_on_residual_demand = path)]`. Refer to the documentation
+/// of [`Operation`] for the function signatures and the full derive contract.
 pub trait PartiallyEvaluatableOperation<C: Context>: Clone + Into<C::Operation> {
     /// Partially evaluates this [`PartiallyEvaluatableOperation`] for the provided [`PartialEvaluationValue`]s. Unless
     /// overridden, this function will default to calling [`PartialEvaluationContext::fold_or_residualize`] which uses
@@ -462,11 +487,11 @@ pub trait PartiallyEvaluatableOperation<C: Context>: Clone + Into<C::Operation> 
     ///     residual program over its inputs' residual program [`Atom`](crate::Atom)s, materializing each known input as
     ///     a residual input for a known variable or as an inlined residual program constant for a literal, so that the
     ///     operation runs at residual program execution time.
-    ///   - An operation with an ordered effect (i.e., [`EffectClasses::is_ordered`](crate::EffectClasses::is_ordered)
-    ///     over the operation and its executable computation regions) also follows the ordering rules on
-    ///     [`PartialEvaluationContext`] where once an ordered operation has been staged, every later ordered operation
-    ///     is staged too, even when all of its inputs are known, and reference operations under an eager known side
-    ///     follow the context's [`ReferencePlacement`].
+    ///   - When the operation or its executable computation regions contain an
+    ///     [ordered effect class](crate::EffectClasses::contains_ordered_class), the operation follows
+    ///     [`PartialEvaluationContext`]'s ordering rules. Once an ordered operation has been staged, every later
+    ///     ordered operation is staged too, even when all its inputs are known. Reference operations under an eager
+    ///     known side follow the context's [`ReferencePlacement`].
     ///   - An operation that carries deferred work over the same scope is always residualized, even when all of its
     ///     inputs are known. Refer to [`PartialEvaluationContext::fold_or_residualize`] for more information.
     ///
@@ -479,7 +504,8 @@ pub trait PartiallyEvaluatableOperation<C: Context>: Clone + Into<C::Operation> 
     /// staging known-side context may be a [`Tracer`](crate::Tracer) into the outer program rather than a program
     /// constant, and partial evaluation should fall back to a conservative rewrite otherwise. Resolving to a constant
     /// alone does not guarantee that the payload is host-inspectable; rules that inspect it require the corresponding
-    /// capability separately.
+    /// capability separately. Rules that assemble known outputs directly must retain the staged declarations that their
+    /// rewrite establishes.
     ///
     /// # Parameters
     ///
@@ -494,7 +520,7 @@ pub trait PartiallyEvaluatableOperation<C: Context>: Clone + Into<C::Operation> 
         driver: &D,
         inputs: &[PartialEvaluationValue<C::Value>],
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
-        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs)
+        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
     }
 
     /// Splits this [`PartiallyEvaluatableOperation`]'s application, whose inputs are all known, on residual demand for

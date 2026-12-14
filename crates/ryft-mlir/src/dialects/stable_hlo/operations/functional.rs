@@ -7,7 +7,7 @@ use crate::{
 
 use super::{HasPadding, PADDING_ATTRIBUTE};
 
-/// Name of the [`Attribute`] that is used to store [`MapOperation::dimensions`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`MapOperation::dimensions`].
 pub const MAP_DIMENSIONS_ATTRIBUTE: &str = "dimensions";
 
 /// StableHLO [`Operation`] that applies a computation (i.e., a function) elementwise to input tensors "zipped"
@@ -98,7 +98,7 @@ pub fn map<'v, 'c: 'v, 't: 'c, V: Value<'v, 'c, 't>, L: Location<'c, 't>>(
         })
 }
 
-/// Name of the [`Attribute`] that is used to store [`ReduceOperation::dimensions`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`ReduceOperation::dimensions`].
 pub const REDUCE_DIMENSIONS_ATTRIBUTE: &str = "dimensions";
 
 /// StableHLO [`Operation`] that applies a reduction computation (i.e., function) along the specified
@@ -208,16 +208,16 @@ pub fn reduce<
         })
 }
 
-/// Name of the [`Attribute`] that is used to store [`ReduceWindowOperation::window_dimensions`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`ReduceWindowOperation::window_dimensions`].
 pub const REDUCE_WINDOW_DIMENSIONS_ATTRIBUTE: &str = "window_dimensions";
 
-/// Name of the [`Attribute`] that is used to store [`ReduceWindowOperation::window_strides`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`ReduceWindowOperation::window_strides`].
 pub const REDUCE_WINDOW_STRIDES_ATTRIBUTE: &str = "window_strides";
 
-/// Name of the [`Attribute`] that is used to store [`ReduceWindowOperation::base_dilations`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`ReduceWindowOperation::base_dilations`].
 pub const REDUCE_WINDOW_BASE_DILATIONS_ATTRIBUTE: &str = "base_dilations";
 
-/// Name of the [`Attribute`] that is used to store [`ReduceWindowOperation::window_dilations`].
+/// Name of the [`Attribute`](crate::Attribute) that stores [`ReduceWindowOperation::window_dilations`].
 pub const REDUCE_WINDOW_DILATIONS_ATTRIBUTE: &str = "window_dilations";
 
 /// StableHLO [`Operation`] that applies a reduction computation (i.e., function) to window that slide over its input

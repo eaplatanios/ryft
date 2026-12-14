@@ -44,15 +44,19 @@ use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, DataType, Dimension,
-    DimensionMemberType, DimensionType, DimensionVariable, MAX_DIMENSION_EXTENT, Shape, Sharding, ShardingDimension,
+    DimensionMemberType, DimensionType, DimensionVariable, MAX_DIMENSION_EXTENT, SerializedDimension, Shape, Sharding,
+    ShardingDimension,
 };
 use crate::axes::Axis;
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy,
 };
+use crate::captures::{CapturePlacement, CapturePlacementContext};
 use crate::contexts::{Context, Domain, EagerContext, StagingContext};
 use crate::differentiation::{
     CotangentAccumulator, CotangentDestinationKind, DifferentiableOperation, DifferentiableType,
@@ -68,10 +72,12 @@ use crate::operations::collectives::parallel_vary::{
     ManualVariationAlignment, ParallelVaryOperation, manual_variation_axes, vary_over_missing_manual_axes,
 };
 use crate::operations::constants::fill::Fill;
+use crate::operations::constants::one::DynamicOne;
 use crate::operations::constants::zero::{DynamicZero, Zero};
 use crate::operations::control_flow::{
-    ResidualStorageOperation, canonicalize_loop_carry_batch_axes, loop_carry_passthrough_mask,
-    refine_control_flow_output_types, stabilize_loop_carry_batch_axes, validate_control_flow_output_identity_scope,
+    ControlFlowType, ResidualStorageOperation, canonicalize_loop_carry_batch_axes, common_control_flow_signature,
+    loop_carry_passthrough_mask, refine_control_flow_output_types, retrace_control_flow_region,
+    stabilize_loop_carry_batch_axes, validate_control_flow_output_identity_scope,
     validate_control_flow_region_input_refinement, validate_loop_reference_carry_roots,
 };
 use crate::operations::dimensions::dimension_size::DimensionSizeOperation;
@@ -85,6 +91,9 @@ use crate::partial::residuals::ResidualRecomputation;
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationOutput, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation, PartitionedProgram, ResidualDemandSplit, ResidualInputSource,
+};
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use crate::programs::{
     AtomId, AttachedRegions, InputRegionProvenance, MaybeZero, Operation, OperationBoundaryPruning, OperationFormatter,
@@ -121,6 +130,7 @@ use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 pub trait ScanType:
     Type<Identity = DimensionVariable>
     + ArrayMemberType
+    + ControlFlowType
     + ReferenceMemberType<Referent: ArrayMemberType>
     + From<ArrayType>
     + Into<ArrayIrType>
@@ -189,10 +199,25 @@ pub trait ScanType:
         scan.declared_input_types(body_input_types)?;
         scan.declared_output_types(body_output_types)?;
         let body_input_types = &body_input_types[1..];
-        check_types!(@same, format!("`{SCAN_OPERATION_NAME}` body carry"), [
+
+        // Every iteration after the first enters the body with its carry outputs, so they must join with the carry
+        // inputs into the carry inputs themselves. They may then differ from them only in placement that the carry
+        // inputs do not track (e.g., a sharded carry output for a carry input without a sharding), which every body
+        // entry admits. A carry input that tracks such placement is not the join of a carry output that differs from
+        // it, and is rejected with the mismatch of the two signatures. The `Scan` capability traces its body at the
+        // joined carries instead.
+        let carry_types = common_control_flow_signature(
+            format_args!("`{SCAN_OPERATION_NAME}` body carry"),
             &body_input_types[..carry_count],
             &body_output_types[..carry_count],
-        ]);
+        )?;
+        if carry_types != &body_input_types[..carry_count] {
+            check_types!(@same, format!("`{SCAN_OPERATION_NAME}` body carry"), [
+                &body_input_types[..carry_count],
+                &body_output_types[..carry_count],
+            ]);
+        }
+
         Self::validate_scan_body_members(body_input_types, body_output_types)
     }
 
@@ -392,12 +417,16 @@ pub trait ScanType:
             Some(extent) => Dimension::Static(extent),
             None => iteration_count.clone(),
         };
-        let output_types = ScanOperation {
+        let mut output_types = ScanOperation {
             iteration_count: effective_iteration_count,
             stacked_axis_shardings: stacked_axis_shardings.to_vec(),
             ..scan
         }
         .declared_output_types(body_output_types)?;
+
+        // A scan that runs no iterations returns its initial carries, so the carries have the types of the carry
+        // inputs, which are the joins of the carry inputs and outputs (refer to `validate_scan_body_type_signature`).
+        output_types[..carry_count].clone_from_slice(&body_input_types[1..=carry_count]);
 
         // The facts that the inputs establish then refine the outputs (refer to `refine_control_flow_output_types`).
         // This is a separate step from the iteration count refinement above: the stacked outputs' leading axis
@@ -595,7 +624,12 @@ where
         _body_input_types: &[Self::Type],
         _inputs: &[Self::Value],
     ) -> Result<Self::Value, ProgramError> {
-        self.zero(output_type)
+        if output_type.data_type() == DataType::F8E8M0FNU {
+            // This format has no zero. No element of an empty stack observes the fill value.
+            self.fill(output_type, 1i64)
+        } else {
+            self.zero(output_type)
+        }
     }
 
     fn read_iteration(stack: &Self::Value, iteration: usize) -> Result<Self::Value, ProgramError> {
@@ -729,7 +763,8 @@ impl<O: Operation<Type = ArrayIrType>> ScanInterpretationDomain for EagerContext
             })
             .collect::<Result<Vec<_>, _>>()?;
         let output_type = output_type.clone().with_shape(Shape::new(dimensions));
-        Ok(ArrayIrValue::Array(EagerContext::<Array, ArrayOperation<Array>>::new().zero(&output_type)?))
+        let context = EagerContext::<Array, ArrayOperation<Array>>::new();
+        Ok(ArrayIrValue::Array(context.empty_stack(&output_type, &[], &[])?))
     }
 
     #[inline]
@@ -1012,6 +1047,13 @@ impl<T: Type> ScanOperation<T> {
         &self.iteration_count
     }
 
+    /// Returns whether the declared iteration count proves that this [`ScanOperation`] never runs its body.
+    /// This holds for a static count of zero and for a dynamic count whose bounds are `[0, 1)`.
+    #[inline]
+    pub fn has_zero_iterations(&self) -> bool {
+        self.iteration_count().bounds().extent() == Some(0)
+    }
+
     /// Returns `true` when iterations of this [`ScanOperation`] visit the stacked slices in reverse order.
     #[inline]
     pub fn reverse(&self) -> bool {
@@ -1086,6 +1128,43 @@ impl<T: Type> ScanOperation<T> {
                 return Ok((kept_carries, used_body_inputs));
             }
         }
+    }
+
+    /// Encodes this [`ScanOperation`] into its [`SerializedScanOperation`] wire representation using `encoder`.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedScanOperation, SerializationError> {
+        encoder.reserve_records(self.stacked_axis_shardings.len())?;
+        for sharding in &self.stacked_axis_shardings {
+            if let ShardingDimension::Sharded(axis_names) = sharding {
+                encoder.reserve_records(axis_names.len())?;
+                for axis_name in axis_names {
+                    encoder.validate_string(axis_name)?;
+                }
+            }
+        }
+
+        Ok(SerializedScanOperation {
+            carry_count: self.carry_count,
+            iteration_count: self.iteration_count.encode(encoder)?,
+            reverse: self.reverse,
+            unroll: self.unroll,
+            stacked_axis_shardings: self.stacked_axis_shardings.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`ScanOperation`] from its [`SerializedScanOperation`] wire representation using
+    /// `decoder`.
+    pub fn decode(wire: SerializedScanOperation, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.stacked_axis_shardings.len())?;
+        for sharding in &wire.stacked_axis_shardings {
+            if let ShardingDimension::Sharded(axis_names) = sharding {
+                decoder.reserve_records(axis_names.len())?;
+            }
+        }
+
+        Ok(Self::new(wire.carry_count, Dimension::decode(wire.iteration_count, decoder)?)
+            .with_reverse(wire.reverse)
+            .with_unroll(wire.unroll)?
+            .with_stacked_axis_shardings(wire.stacked_axis_shardings))
     }
 }
 
@@ -1666,7 +1745,8 @@ impl<T: ScanType> RegionDataFlowRule for ScanOperation<T> {
 
 impl<
     C: Context<Type = ArrayIrType, Operation: From<DimensionSizeOperation> + From<ScanOperation<ArrayIrType>>>
-        + DynamicZero<C::Value>,
+        + DynamicZero<C::Value>
+        + DynamicOne<C::Value>,
     P: ReferenceDischargePolicy<C, Referent = ArrayType>,
 > ReferenceDischargeableOperation<C, P> for ScanOperation<ArrayIrType>
 {
@@ -1729,29 +1809,36 @@ impl<
                 carried_inputs.push(position);
             }
         }
-        let summary = context.region_summary(self, 0, source_body, &body_allocations)?;
+
         let iteration_count = match validate_scan_iteration_count(&self.iteration_count, &input_types, carry_count)? {
             Some(extent) => Dimension::Static(extent),
             None => self.iteration_count.clone(),
         };
 
         // No reference access executes for zero iterations, including accesses through declared carries or captures.
-        // Elide bodies whose whole-root states would otherwise lower an unreachable index into an empty axis.
-        let mut has_empty_root = false;
-        for allocation in summary.reached_allocations() {
-            let reference = context.allocation_reference(allocation)?;
-            has_empty_root |= context.is_allocation_discharged(allocation)?
-                && reference
-                    .r#type()
-                    .referent()
-                    .shape()
-                    .dimensions()
-                    .iter()
-                    .any(|dimension| dimension.bounds().extent() == Some(0));
+        // Elide bodies whose whole-root states would otherwise lower an unreachable index into an empty axis, as well
+        // as zero-iteration bodies that the caller explicitly marked as skipped (e.g., omitted by backend lowering).
+        let is_zero_iterations = iteration_count.bounds().extent() == Some(0);
+        let mut summary = None;
+        let mut should_elide = is_zero_iterations && context.skips_region(source_body.id());
+        if is_zero_iterations && !should_elide {
+            let computed = context.region_summary(self, 0, source_body, &body_allocations)?;
+            for allocation in computed.reached_allocations() {
+                let reference = context.allocation_reference(allocation)?;
+                should_elide |= context.is_allocation_discharged(allocation)?
+                    && reference
+                        .r#type()
+                        .referent()
+                        .shape()
+                        .dimensions()
+                        .iter()
+                        .any(|dimension| dimension.bounds().extent() == Some(0));
+            }
+            summary = Some(computed);
         }
 
-        if iteration_count.bounds().extent() == Some(0) && has_empty_root {
-            // Keep the inferred dimension identities even when their bounds pin zero. Dynamic zeros consume the
+        if should_elide {
+            // Keep the inferred dimension identities even when their bounds pin zero. The constructors consume the
             // corresponding runtime extents, so this shortcut preserves the public region signature.
             let boundary_values =
                 inputs.iter().map(|input| context.boundary_value(input)).collect::<Result<Vec<_>, _>>()?;
@@ -1846,12 +1933,24 @@ impl<
                             Ok(dimensions.remove(0))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    outputs
-                        .push(ReferenceDischargeValue::Value(context.parent().dynamic_zero(output_type, &dimensions)?));
+
+                    // The stack has no elements, so its fill only needs to be representable in the output format.
+                    let empty = if output_type.data_type() == DataType::F8E8M0FNU {
+                        context.parent().dynamic_one(output_type, &dimensions)?
+                    } else {
+                        context.parent().dynamic_zero(output_type, &dimensions)?
+                    };
+
+                    outputs.push(ReferenceDischargeValue::Value(empty));
                 }
                 return Ok(outputs);
             }
         }
+
+        let summary = match summary {
+            Some(summary) => summary,
+            None => context.region_summary(self, 0, source_body, &body_allocations)?,
+        };
 
         let carried_allocations =
             carried_inputs.iter().map(|&position| body_allocations[position].unwrap()).collect::<Vec<_>>();
@@ -2063,12 +2162,18 @@ impl<
         let carry_count = self.carry_count;
         let body_input_types = body.input_types();
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        self.validate_application(&input_types, body)?;
+        let output_types = self.validate_application(&input_types, body)?;
 
-        // When every input is known the whole scan folds by binding it in the known-side context so we
-        // defer to that default behavior.
+        // When every input is known the whole scan folds by binding it in the known-side context so we defer to that
+        // default behavior, which keeps the whole scan residual when its body holds work that must not fold under this
+        // context (e.g., a copy that every execution of a specialized program must make).
         if inputs.iter().all(PartialEvaluationValue::is_known) {
-            return context.fold_or_residualize(O::from(self.clone()), vec![body.to_program()], inputs);
+            return context.fold_or_residualize(
+                O::from(self.clone()),
+                vec![body.to_program()],
+                inputs,
+                Some(&output_types),
+            );
         }
 
         // Splitting the scan replaces its boundary with the boundaries of the rebuilt scans, and forwarding a carry can
@@ -2076,6 +2181,14 @@ impl<
         // guard first. The rebuilt scans and the forwarded carries use the guarded inputs, whose types prove them.
         let inputs =
             context.guard_inputs(&self.entry_input_types(&body_input_types, &input_types)?, inputs.to_vec(), false)?;
+
+        // The guard may retain a shared symbolic identity in the inputs that both rebuilt scans consume.
+        let guarded_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+        let output_types = if guarded_types == input_types {
+            output_types
+        } else {
+            self.infer_output_types(&guarded_types, std::slice::from_ref(body.interface()))?
+        };
 
         // The trailing iteration count input of a scan with a dynamic iteration count is neither a carry nor a stacked
         // input, so it does not make any per-iteration work known. A split forwards the carries that the body passes
@@ -2121,21 +2234,27 @@ impl<
                     &[],
                     |constant| Ok(context.known_value(context.parent().lift(constant)?)),
                     |value| value.as_known().and_then(|value| context.parent().resolve(value).into_constant()),
-                    |operation, programs, inputs| context.fold_or_residualize(operation, programs, inputs),
+                    |operation, programs, inputs| context.fold_or_residualize(operation, programs, inputs, None),
                     |operation, programs, inputs| context.residualize(operation, programs, inputs),
                 )?
             {
                 // The split forwards the known passed-through carries itself; the unknown ones are forwarded here,
                 // exactly as for a scan that stays whole.
                 self.forward_carries(body, &inputs, &mut outputs);
-                return Ok(outputs);
+                return PartialEvaluationValue::with_declared_output_types(outputs, &output_types);
             }
         }
-        let mut outputs = context.fold_or_residualize(O::from(self.clone()), vec![body.to_program()], &inputs)?;
+
+        let mut outputs = context.fold_or_residualize(
+            O::from(self.clone()),
+            vec![body.to_program()],
+            &inputs,
+            Some(&output_types),
+        )?;
 
         // Forwarding keeps a known initial value of a passed-through carry known.
         self.forward_carries(body, &inputs, &mut outputs);
-        Ok(outputs)
+        PartialEvaluationValue::with_declared_output_types(outputs, &output_types)
     }
 
     fn split_on_residual_demand<D: PartialEvaluationDriver<C>>(
@@ -2198,7 +2317,7 @@ impl<
             demanded_carries,
             |constant| Ok(context.known_value(context.parent().lift(constant)?)),
             |value| value.as_known().and_then(|value| context.parent().resolve(value).into_constant()),
-            |operation, programs, inputs| context.fold_or_residualize(operation, programs, inputs),
+            |operation, programs, inputs| context.fold_or_residualize(operation, programs, inputs, None),
             |operation, programs, inputs| context.residualize(operation, programs, inputs),
         )?
         else {
@@ -2315,13 +2434,14 @@ where
 }
 
 impl<
-    T: ScanType + DifferentiableType,
+    T: ScanType + DifferentiableType + CastType,
     V: Value<Type = T>,
     O: Operation<Type = T>
         + ResidualZeroProvider<T, Operation = O>
         + OperationProvider<T, AddOperation<T>, Operation = O>
         + OperationProvider<T, ReferenceNewOperation<T::Referent, T>, Operation = O>
-        + From<ScanOperation<T>>,
+        + From<ScanOperation<T>>
+        + From<CastOperation<T>>,
 > TransposableOperation<V, O> for ScanOperation<T>
 where
     TracingContext<V, O>: StagingContext<Type = T, Constant = V, Operation = O>,
@@ -2692,6 +2812,29 @@ where
             }
             let retained_carry_count = retained_carries.len();
 
+            // The carry seeds have the cotangent types of the carries of this scan, which are the joins of the carry
+            // inputs and outputs of its body (refer to `ScanType::validate_scan_body_type_signature`), while the
+            // transposition of the body declares the cotangents of its carry outputs, which may record a placement
+            // that those joins do not. Such a reversed body is traced again at the types of the carry seeds (refer
+            // to `retrace_control_flow_region`), so that its carry outputs join with its carry inputs into them.
+            let reversed_body = {
+                let mut input_types = reversed_body.input_types().to_vec();
+                let mut retrace = false;
+                for (declared, actual) in input_types[1..=retained_carry_count].iter_mut().zip(&reversed_inputs) {
+                    let actual = actual.r#type();
+                    if !declared.is_refined_by(&actual) && declared.join_for_control_flow(&actual).is_some() {
+                        *declared = actual.into_owned();
+                        retrace = true;
+                    }
+                }
+
+                if retrace {
+                    Arc::new(retrace_control_flow_region(&reversed_body, input_types)?)
+                } else {
+                    reversed_body
+                }
+            };
+
             // The reversed scan stacks the cotangents of the stacked inputs, so each of its stacked axes takes the
             // placement of that input's scan axis (replicated for an unsharded stack), not the placement that this
             // scan declares for its own stacked outputs.
@@ -2763,10 +2906,21 @@ where
                     } else {
                         None
                     };
-                    Ok(match returned {
-                        Some(cotangent) => MaybeZero::Value(cotangent),
-                        None => MaybeZero::Zero(input.r#type().cotangent()?),
-                    })
+
+                    let expected_type = input.r#type().cotangent()?;
+                    let Some(mut cotangent) = returned else { return Ok(MaybeZero::Zero(expected_type)) };
+                    let actual_type = cotangent.r#type().into_owned();
+
+                    // The reversed scan returns cotangents at its body boundary. Restore sharding omitted by that
+                    // boundary before accumulating against the original input.
+                    if !expected_type.is_interchangeable_with(&actual_type)
+                        && actual_type.join_for_control_flow(&expected_type).as_ref() == Some(&actual_type)
+                    {
+                        let cast = CastOperation::checked(expected_type, vec![actual_type])?;
+                        cotangent = context.bind(O::from(cast), Vec::new(), &[cotangent])?.remove(0);
+                    }
+
+                    Ok(MaybeZero::Value(cotangent))
                 })
                 .collect::<Result<Vec<_>, DifferentiationError>>()?
         };
@@ -2791,6 +2945,29 @@ impl From<ScanOperation<ArrayType>> for ScanOperation<ArrayIrType> {
             marker: PhantomData,
         }
     }
+}
+
+/// Wire representation of a [`ScanOperation`]. [`ScanOperation`] uses [`SerializedScanOperation`] instead of deriving
+/// [`Serialize`] and [`Deserialize`] directly because its iteration count may be a symbolic [`DimensionVariable`] that
+/// resolves through the shared [`SerializationEncoder`] and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedScanOperation {
+    /// Number of loop-carried values.
+    carry_count: usize,
+
+    /// Serialized number of iterations.
+    iteration_count: SerializedDimension,
+
+    /// Whether the iterations visit the stacked slices from last to first.
+    reverse: bool,
+
+    /// Number of iterations that lowering unrolls into each step of the lowered loop.
+    unroll: usize,
+
+    /// Shardings of the stacked axis of the stacked outputs, without trailing replicated entries.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    stacked_axis_shardings: Vec<ShardingDimension>,
 }
 
 /// Selection of the iteration count for a structured scan operation.
@@ -3052,7 +3229,7 @@ pub trait Scan: Context {
         Carry::ParameterStructure: PartialEq;
 }
 
-impl<C: Context<Type: ScanType, Operation: From<ScanOperation<C::Type>>>> Scan for C
+impl<C: Context<Type: ScanType, Operation: From<ScanOperation<C::Type>>> + CapturePlacementContext> Scan for C
 where
     Tracer<NestedTracingContext<C>>: ManualVariationAlignment,
 {
@@ -3081,7 +3258,18 @@ where
         let carry_count = carry_values.len();
         let mut operation_inputs = carry_values.clone();
         operation_inputs.extend(inputs.into_parameters());
-        let mut input_types = operation_inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+
+        // A context whose values follow the computation (refer to `CapturePlacementContext::capture_placement`) moves
+        // an operand that is free to move onto the devices where the operation runs, so the body is traced at the type
+        // that the operand declares without the placement that it only happens to have.
+        let follows_computation = self.capture_placement() == CapturePlacement::FollowCall;
+        let mut input_types = operation_inputs
+            .iter()
+            .map(|value| match follows_computation.then(|| value.relocatable_type()).flatten() {
+                Some(r#type) => r#type,
+                None => value.r#type().into_owned(),
+            })
+            .collect::<Vec<_>>();
         let operation = options.operation(carry_count, &input_types[carry_count..])?;
         if let ScanIterationCount::Value(value) = options.iteration_count {
             input_types.push(value.r#type().into_owned());
@@ -3130,12 +3318,23 @@ where
                             ),
                         });
                     }
+
+                    // The join of the aligned incoming and returned carry types, or the incoming type when they do
+                    // not join, is the carry type of the next pass. Every later iteration enters the body with the
+                    // returned carries, so a carry that the body returns with a type that differs from it in untracked
+                    // placement only is traced again at the joined type, which records no sharding. A value traced at
+                    // the joined type may be placed anywhere that its type does not constrain.
                     let mut next_carries = Vec::with_capacity(carry_count);
                     for (incoming, returned) in state_values.into_iter().zip(next_carry.into_parameters()) {
                         let mut pair = Tracer::align_manual_variation(&[incoming, returned])?;
-                        next_input_types.push(pair.remove(0).r#type().into_owned());
+                        let incoming_type = pair[0].r#type();
+                        let next_type = incoming_type
+                            .join_for_control_flow(&pair[1].r#type())
+                            .unwrap_or_else(|| incoming_type.into_owned());
+                        next_input_types.push(next_type);
                         next_carries.push(pair.pop().unwrap());
                     }
+
                     output_structure = Some(output.parameter_structure());
                     next_carries.extend(output.into_parameters());
                     Ok(next_carries)
@@ -3150,7 +3349,7 @@ where
                     .map(|sharding| sharding.mesh().axes().len())
                     .max()
                     .unwrap_or(0);
-                carry_count.saturating_mul(axes.max(1))
+                carry_count.saturating_mul(axes.max(1) + 1)
             });
             if next_input_types == body_input_types[1..1 + carry_count] {
                 break (program, output_structure.unwrap());
@@ -4226,7 +4425,7 @@ fn reconstruct_partitioned_scan<
         for instruction in known_region.instructions() {
             let effects = instruction.operation().effects();
             if instruction.regions().is_empty()
-                && effects.is_pure()
+                && !effects.has_execution_effects()
                 && !effects.summary().has_deferred_work()
                 && instruction.inputs().iter().all(|input| invariant_atoms[input.index()])
             {
@@ -4923,8 +5122,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceTransform, ArrayReferenceTransformIndex,
-        DataType, DimensionBounds, DimensionError, DimensionType, DimensionValue, DimensionVariable, LogicalMesh,
-        Memory, MeshAxis, MeshAxisType, Sharding, ShardingDimension, ShardingError,
+        DataType, DimensionBounds, DimensionError, DimensionType, DimensionValue, DimensionVariable, Layout,
+        LogicalMesh, Memory, MeshAxis, MeshAxisType, Sharding, ShardingDimension, ShardingError, TiledLayout,
     };
     use crate::axes::{MeshContext, NamedAxes, NamedAxis};
     use crate::batching::{BatchingTracer, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, batch};
@@ -6009,6 +6208,17 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_interpretation_domain_empty_stack() {
+        let stack_type = ArrayType::new_static(DataType::F8E8M0FNU, [0, 3]);
+        let expected = Array::new(stack_type.clone(), Vec::new()).unwrap();
+        assert_eq!(TestEagerContext::new().empty_stack(&stack_type, &[], &[]), Ok(expected.clone()));
+        assert_eq!(
+            TestIrEagerContext::new().empty_stack(&stack_type.into(), &[], &[]),
+            Ok(TestIrValue::Array(expected))
+        );
+    }
+
+    #[test]
     fn test_scan_interpretation_domain_read_iteration() {
         // Reading an iteration selects the slice at that index along the leading axis and drops that axis.
         let stack = Array::matrix(3, 2, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
@@ -6217,6 +6427,55 @@ mod tests {
                 "`{SCAN_OPERATION_NAME}` cannot place the stacked axis of an output with slice type \
                  `f32[3][sharding={{mesh<['n'=2:manual]>, [{{}}]}}]` on `{{'m'}}` (unknown mesh axis name: `m`)",
             ),)),
+        );
+    }
+
+    #[test]
+    fn test_scan_encode() {
+        // The iteration count resolves through the identity table of the encoder. The lowering options and the
+        // placements of the stacked outputs are stored as they are.
+        let count = DimensionVariable::new("count", DimensionBounds::unbounded());
+        let operation = ScanOperation::<ArrayIrType>::new(1, Dimension::Dynamic(count))
+            .with_reverse(true)
+            .with_unroll(4)
+            .unwrap()
+            .with_stacked_axis_shardings(vec![ShardingDimension::sharded(["m"])]);
+        assert_eq!(
+            operation.encode(&mut SerializationEncoder::new()),
+            Ok(SerializedScanOperation {
+                carry_count: 1,
+                iteration_count: SerializedDimension::Dynamic(0),
+                reverse: true,
+                unroll: 4,
+                stacked_axis_shardings: vec![ShardingDimension::sharded(["m"])],
+            }),
+        );
+    }
+
+    #[test]
+    fn test_scan_decode() {
+        let count = DimensionVariable::new("count", DimensionBounds::unbounded());
+        let operation = ScanOperation::<ArrayIrType>::new(1, Dimension::Dynamic(count.clone()))
+            .with_reverse(true)
+            .with_unroll(4)
+            .unwrap()
+            .with_stacked_axis_shardings(vec![ShardingDimension::sharded(["m"])]);
+        let wire = SerializedScanOperation {
+            carry_count: 1,
+            iteration_count: SerializedDimension::Dynamic(0),
+            reverse: true,
+            unroll: 4,
+            stacked_axis_shardings: vec![ShardingDimension::sharded(["m"])],
+        };
+        let decoder = SerializationDecoder::new(vec![count]);
+        assert_eq!(ScanOperation::decode(wire.clone(), &decoder), Ok(operation));
+
+        // Decoding rejects the unroll factor that `with_unroll` rejects.
+        assert_eq!(
+            ScanOperation::<ArrayIrType>::decode(SerializedScanOperation { unroll: 0, ..wire }, &decoder),
+            Err(SerializationError::Program(ProgramError::from(TypeError::invalid(
+                "`scan` unroll factor must be at least 1",
+            )))),
         );
     }
 
@@ -6833,6 +7092,99 @@ mod tests {
         assert_eq!(
             program.interpret(array(Array::from_elements::<f32>(sharded_type, &[7.0]).unwrap())),
             Ok(array(Array::scalar(1f32).unwrap())),
+        );
+    }
+
+    #[test]
+    fn test_scan_type_inference_joins_carry_outputs_that_differ_in_untracked_placement() {
+        // The body scales its carry by a constant replicated on a mesh without explicit axes, which places its carry
+        // output, while its carry input records no sharding. The carry output joins with the carry input into the carry
+        // input itself, so the scan keeps the carry input type, evaluates, and differentiates in forward and reverse
+        // mode. Over `[2, 3, 4]` the carry is `c · 2 · 3 · 4 · 2³ = 192 c` and the stacked outputs are the products
+        // before scaling.
+        /// Returns the type of the constant `2` replicated on a mesh without explicit axes.
+        fn placed_type() -> ArrayType {
+            let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+            ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh, 0)).unwrap()
+        }
+
+        /// Builds the body that maps `[carry, x]` to `[carry · x · 2, carry · x]` with a placed factor `2`.
+        fn placed_scaling_body() -> TestProgram {
+            scalar_body(2, |builder, inputs| {
+                let factor = builder.add_constant(Array::from_elements::<f64>(placed_type(), &[2.0]).unwrap());
+                let product = builder
+                    .add_instruction(MulOperation::new(), Vec::new(), vec![inputs[1], inputs[2]], None)
+                    .unwrap()[0];
+                let scaled =
+                    builder.add_instruction(MulOperation::new(), Vec::new(), vec![product, factor], None).unwrap()[0];
+                vec![scaled, product]
+            })
+        }
+
+        /// Returns the final carry of the scan of [`placed_scaling_body`] over `[2, 3, 4]` from `initial`.
+        fn scaled_product<V: Value<Type = ArrayType>>(initial: V) -> Result<V, ProgramError>
+        where
+            V::Domain: Context<Type = ArrayType, Constant = Array, Operation = TestOperation>,
+        {
+            let values = initial.domain().lift(Array::vector(vec![2.0, 3.0, 4.0]).unwrap())?;
+            let operation = TestOperation::Scan(TestScanOperation::new(1, 3));
+            Ok(initial.domain().bind(operation, vec![placed_scaling_body()], &[initial, values])?.remove(0))
+        }
+
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let placed_type = placed_type();
+        let body = placed_scaling_body();
+        assert_eq!(body.output_types(), vec![placed_type.clone(), scalar_type.clone()]);
+        let stacked_type = ArrayType::new_static(DataType::F64, [3]);
+        let program =
+            scan_program(TestScanOperation::new(1, 3), body.clone(), vec![scalar_type.clone(), stacked_type.clone()]);
+        assert_eq!(program.output_types(), vec![scalar_type.clone(), stacked_type]);
+        let values = Array::vector(vec![2.0, 3.0, 4.0]).unwrap();
+        assert_eq!(
+            program.interpret(vec![Array::scalar(1.0).unwrap(), values.clone()]),
+            Ok(vec![
+                Array::from_elements::<f64>(placed_type.clone(), &[192.0]).unwrap(),
+                Array::vector(vec![2.0, 12.0, 96.0]).unwrap(),
+            ]),
+        );
+        assert_eq!(
+            differentiate_at(Array::scalar(1.0).unwrap()).jvp(Array::scalar(1.0).unwrap(), scaled_product),
+            Ok((
+                Array::from_elements::<f64>(placed_type.clone(), &[192.0]).unwrap(),
+                Array::from_elements::<f64>(placed_type.clone(), &[192.0]).unwrap(),
+            )),
+        );
+        // The reverse Jacobian replays a transposed seed slot typed at the joined carry, using a basis at the
+        // concrete primal output's placement.
+        let at = Array::scalar(1.0f64).unwrap();
+        let (primal, pushforward) = differentiate_at(at.clone()).linearize(scaled_product).unwrap();
+        assert_eq!(primal.r#type().as_ref(), &placed_type);
+        assert_eq!(pushforward.program().output_types(), vec![scalar_type.clone()]);
+        let jacobian = differentiate_at(at).jacobian_reverse(scaled_product).unwrap();
+        assert_eq!(jacobian.into_values(), vec![Array::scalar(192.0f64).unwrap()]);
+        check_gradient!(scaled_product, at = Array::scalar(1.0).unwrap(), step = 1e-4, tolerance = 1e-3);
+        let transposed = program.transpose_with_respect_to(&[0], &[]).unwrap();
+        assert_eq!(
+            transposed.interpret(vec![
+                Array::scalar(1.0).unwrap(),
+                Array::vector(vec![0.0, 0.0, 0.0]).unwrap(),
+                values.clone(),
+            ]),
+            Ok(vec![Array::scalar(192.0).unwrap()]),
+        );
+
+        // A carry input that records the placement is not the join of a carry output that records none, so the body
+        // is rejected with the mismatch of the two carry signatures.
+        let mut builder = ProgramBuilder::<Array, TestOperation>::new();
+        builder.add_input(ArrayType::scalar(DataType::I64));
+        builder.add_input(placed_type.clone());
+        let replacement = builder.add_constant(Array::scalar(1.0f64).unwrap());
+        let body: TestProgram = builder.build(vec![replacement], vec![Placeholder; 2], vec![Placeholder]).unwrap();
+        assert_eq!(
+            TestScanOperation::new(1, 3).infer_output_types(&[placed_type.clone()], &[body.interface().clone()]),
+            Err(TypeError::invalid(format!(
+                "`scan` body carry type signature mismatch: expected [{placed_type}] but got [f64[]]",
+            ))),
         );
     }
 
@@ -11927,7 +12279,14 @@ mod tests {
             builder.add_instruction(PrintOperation::new("x"), Vec::new(), vec![inputs[2]], None).unwrap();
             vec![inputs[1]]
         });
-        assert!(body.partition(&[true, true, false]).unwrap().residual_program().effects().classes().is_ordered());
+        assert!(
+            body.partition(&[true, true, false])
+                .unwrap()
+                .residual_program()
+                .effects()
+                .classes()
+                .contains_ordered_class()
+        );
         let program = scan_program(TestScanOperation::new(1, 3), body, vec![scalar_type.clone(), stacked_type.clone()]);
         let outer = TracingContext::<Array, TestOperation>::new();
         let carry = outer.input(scalar_type);
@@ -11938,7 +12297,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(evaluation.outputs, vec![PartialEvaluationOutput::Known(carry)]);
-        assert!(evaluation.program.effects().classes().is_ordered());
+        assert!(evaluation.program.effects().classes().contains_ordered_class());
         assert_eq!(
             evaluation.program.to_string(),
             indoc! {"
@@ -12429,8 +12788,8 @@ mod tests {
         // no guard, and the scan rule guards the relationship between the two carries before it splits the scan: the
         // residual guard precedes the residual scan, which then receives the unknown carry at the checked type.
         let n_type = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
-        let vector_type: ArrayIrType =
-            ArrayType::new(DataType::F32, Shape::new(vec![n_type.dimension().clone()])).into();
+        let array_type = ArrayType::new(DataType::F32, Shape::new(vec![n_type.dimension().clone()]));
+        let vector_type = ArrayIrType::from(array_type.clone());
         let mut builder = ProgramBuilder::<TestIrValue, TestIrOperation>::new();
         builder.add_input(ArrayType::scalar(DataType::I64).into());
         let known = builder.add_input(vector_type.clone());
@@ -12486,12 +12845,13 @@ mod tests {
         // retains the known identity, so the unknown carry enters the residual scan as an `f32[n]`, which the known
         // stack of the residual edge shares.
         let three_type: ArrayIrType = ArrayType::new_static(DataType::F32, [3]).into();
-        let program = scan_program(ScanOperation::new(2, 2), body, vec![vector_type.clone(), three_type.clone()]);
+        let program =
+            scan_program(ScanOperation::new(2, 2), body.clone(), vec![vector_type.clone(), three_type.clone()]);
         let outer = TestIrTracingContext::new();
         let evaluation = program
             .partially_evaluate_in_context(
                 &outer,
-                &[PartialValue::Known(outer.input(vector_type)), PartialValue::Unknown(three_type)],
+                &[PartialValue::Known(outer.input(vector_type.clone())), PartialValue::Unknown(three_type.clone())],
             )
             .unwrap();
         assert_eq!(
@@ -12512,6 +12872,19 @@ mod tests {
                     ]
                 in (%5)"#},
         );
+
+        // The known carry also admits a staged declaration without its storage layout. With this declaration, the
+        // driver must accept the split's guarded `n` instead of applying the static type inferred before the guard.
+        let outer = TestIrTracingContext::new();
+        let context = PartialEvaluationContext::new(outer.clone());
+        let layout = Layout::Tiled(TiledLayout::new(vec![0], Vec::new()));
+        let mut known = context.known_value(outer.input(array_type.with_layout(layout).into()));
+        known.set_declared_type(&vector_type).unwrap();
+        let known = PartialTracer::new(context.clone(), known);
+        let unknown = PartialTracer::new(context.clone(), context.unknown_input(three_type, 0));
+        let outputs = context.bind(ScanOperation::new(2, 2), vec![body], &[known, unknown]).unwrap();
+        assert_eq!(outputs[0].r#type().as_ref(), &vector_type);
+        assert_eq!(outputs[1].r#type().as_ref(), &vector_type);
     }
 
     #[test]
@@ -13597,9 +13970,9 @@ mod tests {
                 let %3:f64[], %4:f64[] = scan [carry_count=2, iteration_count=3, reverse=false] %2 %0 %1 [
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[] .
-                        let %4:f64[] = add %2 %1
-                            %5:f64[] = mul %1 %3
-                            %6:f64[] = add %4 %5
+                        let %4:f64[] = mul %1 %3
+                            %5:f64[] = add %2 %1
+                            %6:f64[] = add %5 %4
                         in (%1, %6)
                     },
                 ]
@@ -16222,12 +16595,12 @@ mod tests {
             batched.to_string(),
             formatdoc! {"
                 lambda %0:{scalar}, %1:{matrix} .
-                let %2:{vector} = broadcast [
-                    output_type={vector},
-                    output_axes=[],
-                ] %0
-                    %3:{transposed} = transpose [permutation=[1, 0]] %1
-                    %4:{vector}, %5:{transposed} = scan [carry_count=1, iteration_count=3, reverse=false] %2 %3 [
+                let %2:{transposed} = transpose [permutation=[1, 0]] %1
+                    %3:{vector} = broadcast [
+                        output_type={vector},
+                        output_axes=[],
+                    ] %0
+                    %4:{vector}, %5:{transposed} = scan [carry_count=1, iteration_count=3, reverse=false] %3 %2 [
                         body={{
                             lambda %0:i64[], %1:{vector}, %2:{vector} .
                             let %3:{vector} = add %1 %2
@@ -16373,12 +16746,12 @@ mod tests {
                     body={{
                         lambda %0:{invariant}, %1:{local_stacks} .
                         let %2:dimension<2> = constant [value=2]
-                            %3:dimension<2> = constant [value=2]
-                            %4:{invariant_matrix} = broadcast [output_axes=[1], output_sharding={replicated_matrix}] \
-                            %0 %2 %3
-                            %5:{slices} = transpose [permutation=[1, 0, 2]] %1
+                            %3:{slices} = transpose [permutation=[1, 0, 2]] %1
+                            %4:dimension<2> = constant [value=2]
+                            %5:{invariant_matrix} = broadcast [output_axes=[1], output_sharding={replicated_matrix}] \
+                            %0 %2 %4
                             %6:dimension<2>, %7:{invariant_matrix}, %8:{slices} = scan [carry_count=2, \
-                            iteration_count=3, reverse=false] %2 %4 %5 [
+                            iteration_count=3, reverse=false] %2 %5 %3 [
                                 body={{
                                     lambda %0:i64[], %1:dimension<2>, %2:{invariant_matrix}, %3:{varying_matrix} .
                                     let %4:{invariant_matrix} = parallel_reduce [kind=sum, axis_name=\"devices\", \
@@ -17359,15 +17732,15 @@ mod tests {
                 lambda %0:f32[], %1:f32[length], %2:dimension<3> .
                 let %3:f32[3], %4:dimension<3> = guard [boundary=\"scan\", declared_types=[f32[length], \
                 dimension<length ∈ [1, 8)>]] %1 %2
-                    %5:f32[], %6:f32[3] = scan [carry_count=1, iteration_count=length, reverse=false] %0 %3 %4 [
+                    %5:dimension<length ∈ [1, 8)> = dimension_size [axis=0] %1
+                    %6:f32[], %7:f32[3] = scan [carry_count=1, iteration_count=length, reverse=false] %0 %3 %4 [
                         body={
                             lambda %0:i64[], %1:f32[], %2:f32[] .
                             let %3:f32[] = mul %1 %2
                             in (%3, %1)
                         },
                     ]
-                    %7:dimension<length ∈ [1, 8)> = dimension_size [axis=0] %1
-                in (%5, %7, %3, %6, %4)"},
+                in (%6, %5, %3, %7, %4)"},
         );
         assert_eq!(
             linearization.tangent().to_string(),
@@ -17506,7 +17879,8 @@ mod tests {
                     declared_types=[ref<f32[length]>, f32[length], dimension<length ∈ [1, 8)>],
                     retained_identities=[length],
                 ] %1 %2 %3
-                    %6:f32[], %7:ref<f32[length]>, %8:f32[length] = scan [carry_count=2, iteration_count=length, \
+                    %6:dimension<length ∈ [1, 8)> = dimension_size [axis=0] %4
+                    %7:f32[], %8:ref<f32[length]>, %9:f32[length] = scan [carry_count=2, iteration_count=length, \
                     reverse=false] %0 %1 %4 %5 [
                         body={
                             lambda %0:i64[], %1:f32[], %2:ref<f32[length]>, %3:f32[] .
@@ -17514,8 +17888,7 @@ mod tests {
                             in (%4, %2, %1)
                         },
                     ]
-                    %9:dimension<length ∈ [1, 8)> = dimension_size [axis=0] %4
-                in (%6, %9, %4, %8, %5)"},
+                in (%7, %6, %4, %9, %5)"},
         );
         let dimension_type = "dimension<length ∈ [1, 8)>";
         assert_eq!(
@@ -17775,14 +18148,14 @@ mod tests {
                         folded_primal_rendering,
                         indoc! {"
                             lambda %0:ref<f32[n]>, %1:dimension<n ∈ [1, 8)> .
-                            let %2:f32[n] = zero [type=f32[n]] %1
-                                %3:ref<f32[n]> = scan [carry_count=1, iteration_count=0, reverse=false] %0 [
-                                    body={
-                                        lambda %0:i64[], %1:ref<f32[n]> .
-                                        in (%1)
-                                    },
-                                ]
-                            in (%2, %3)"},
+                            let %2:ref<f32[n]> = scan [carry_count=1, iteration_count=0, reverse=false] %0 [
+                                body={
+                                    lambda %0:i64[], %1:ref<f32[n]> .
+                                    in (%1)
+                                },
+                            ]
+                                %3:f32[n] = zero [type=f32[n]] %1
+                            in (%3, %2)"},
                     ),
                 ]
             } else {
@@ -17804,14 +18177,14 @@ mod tests {
                         folded_primal_rendering,
                         indoc! {"
                             lambda %0:ref<f32[n]>, %1:dimension<n ∈ [1, 8)> .
-                            let %2:f32[n] = zero [type=f32[n]] %1
-                                %3:ref<f32[n]> = scan [carry_count=1, iteration_count=2, reverse=false] %0 [
-                                    body={
-                                        lambda %0:i64[], %1:ref<f32[n]> .
-                                        in (%1)
-                                    },
-                                ]
-                            in (%2, %3)"},
+                            let %2:ref<f32[n]> = scan [carry_count=1, iteration_count=2, reverse=false] %0 [
+                                body={
+                                    lambda %0:i64[], %1:ref<f32[n]> .
+                                    in (%1)
+                                },
+                            ]
+                                %3:f32[n] = zero [type=f32[n]] %1
+                            in (%3, %2)"},
                     ),
                 ]
             };
@@ -17906,14 +18279,14 @@ mod tests {
                 format!(
                     indoc! {"
                         lambda %0:ref<f32[3]> .
-                        let %1:f32[3] = zero [type=f32[3]]
-                            %2:ref<f32[3]> = scan [carry_count=1, iteration_count={length}, reverse=false] %0 [
-                                body={{
-                                    lambda %0:i64[], %1:ref<f32[3]> .
-                                    in (%1)
-                                }},
-                            ]
-                        in (%1, %2)"},
+                        let %1:ref<f32[3]> = scan [carry_count=1, iteration_count={length}, reverse=false] %0 [
+                            body={{
+                                lambda %0:i64[], %1:ref<f32[3]> .
+                                in (%1)
+                            }},
+                        ]
+                            %2:f32[3] = zero [type=f32[3]]
+                        in (%2, %1)"},
                     length = length,
                 ),
             );
@@ -18057,9 +18430,9 @@ mod tests {
                 let %3:f64[], %4:f64[3] = scan [carry_count=1, iteration_count=3, reverse=false] %0 %1 %2 [
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[] .
-                        let %4:f64[] = mul %2 %1
-                            %5:f64[] = mul %3 %1
-                        in (%4, %5)
+                        let %4:f64[] = mul %3 %1
+                            %5:f64[] = mul %2 %1
+                        in (%5, %4)
                     },
                 ]
                 in (%3, %4)
@@ -18435,9 +18808,9 @@ mod tests {
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[] .
                         let %5:f64[] = add %1 %2
-                            %6:f64[] = mul %3 %5
-                            %7:f64[] = mul %4 %5
-                        in (%6, %7)
+                            %6:f64[] = mul %4 %5
+                            %7:f64[] = mul %3 %5
+                        in (%7, %6)
                     },
                 ]
                 in (%5, %6)"},
@@ -18829,9 +19202,9 @@ mod tests {
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[] .
                         let %5:f64[] = add %1 %2
-                            %6:f64[] = mul %3 %5
-                            %7:f64[] = mul %4 %5
-                        in (%6, %7)
+                            %6:f64[] = mul %4 %5
+                            %7:f64[] = mul %3 %5
+                        in (%7, %6)
                     },
                 ]
                 in (%5, %6)
@@ -19196,12 +19569,12 @@ mod tests {
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[] .
                         let %7:f64[] = mul %1 %5
-                            %8:f64[] = add %2 %7
-                            %9:f64[] = mul %5 %3
-                            %10:f64[] = mul %1 %6
-                            %11:f64[] = add %9 %10
-                            %12:f64[] = add %4 %11
-                        in (%1, %8, %3, %12)
+                            %8:f64[] = mul %5 %3
+                            %9:f64[] = mul %1 %6
+                            %10:f64[] = add %8 %9
+                            %11:f64[] = add %2 %7
+                            %12:f64[] = add %4 %10
+                        in (%1, %11, %3, %12)
                     },
                 ]
                 in (%0, %7, %3, %9)
@@ -19231,10 +19604,10 @@ mod tests {
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[] .
                             let %6:f64[] = mul %1 %4
-                                %7:f64[] = add %2 %6
-                                %8:f64[] = mul %1 %5
-                                %9:f64[] = add %3 %8
-                            in (%1, %7, %9)
+                                %7:f64[] = mul %1 %5
+                                %8:f64[] = add %2 %6
+                                %9:f64[] = add %3 %7
+                            in (%1, %8, %9)
                         },
                     ]
                     %8:f64[] = zero [type=f64[]]
@@ -19446,13 +19819,13 @@ mod tests {
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[] .
                             let %7:f64[] = add %5 %3
-                                %8:f64[] = mul %6 %7
-                                %9:f64[] = mul %1 %8
-                                %10:f64[] = add %4 %9
-                                %11:f64[] = mul %1 %8
-                                %12:f64[] = add %10 %11
-                                %13:f64[] = mul %2 %7
-                            in (%1, %2, %3, %12, %13)
+                                %8:f64[] = mul %2 %7
+                                %9:f64[] = mul %6 %7
+                                %10:f64[] = mul %1 %9
+                                %11:f64[] = add %4 %10
+                                %12:f64[] = mul %1 %9
+                                %13:f64[] = add %11 %12
+                            in (%1, %2, %3, %13, %8)
                         },
                     ]
                     %12:f64[] = add %1 %10
@@ -19609,12 +19982,12 @@ mod tests {
                         let %3:dimension<iteration ∈ [1, 4)> = dimension_from_scalar [bounds=[1, 4)] %2
                             %4:f64[iteration] = broadcast [output_axes=[]] %1 %3
                             %5:f64[] = reduce [kind=sum, axes=[0]] %4
-                            %6:u64[] = const 1
-                            %7:u64[] = add %2 %6
-                            %8:i64[] = dimension_to_scalar %3
-                            %9:dimension<iteration ∈ [1, 4)> = dimension_size [axis=0] %4
-                            %10:i64[] = dimension_to_scalar %9
-                        in (%5, %7, %5, %8, %10)
+                            %6:dimension<iteration ∈ [1, 4)> = dimension_size [axis=0] %4
+                            %7:u64[] = const 1
+                            %8:u64[] = add %2 %7
+                            %9:i64[] = dimension_to_scalar %3
+                            %10:i64[] = dimension_to_scalar %6
+                        in (%5, %8, %5, %9, %10)
                     },
                 ]
                 in (%2, %3, %4, %5)
@@ -19656,9 +20029,9 @@ mod tests {
                 let %3:f64[] = scan [carry_count=1, iteration_count=2, reverse=true] %0 %1 %2 [
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:i64[] .
-                        let %4:dimension<iteration ∈ [1, 4)> = dimension_from_scalar [bounds=[1, 4)] %3
-                            %5:f64[] = add %1 %2
-                            %6:f64[iteration] = linear_call [residual_count=1] %4 %5 [
+                        let %4:f64[] = add %1 %2
+                            %5:dimension<iteration ∈ [1, 4)> = dimension_from_scalar [bounds=[1, 4)] %3
+                            %6:f64[iteration] = linear_call [residual_count=1] %5 %4 [
                                 forward={
                                     lambda %0:dimension<iteration ∈ [1, 4)>, %1:f64[] .
                                     let %2:f64[iteration] = broadcast [output_axes=[]] %1 %0
@@ -20115,9 +20488,9 @@ mod tests {
                         let %4:f64[], %5:f64[3] = scan [carry_count=1, iteration_count=3, reverse=true] %1 %2 %3 [
                             body={
                                 lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[] .
-                                let %4:f64[] = mul %2 %1
-                                    %5:f64[] = mul %3 %1
-                                in (%4, %5)
+                                let %4:f64[] = mul %3 %1
+                                    %5:f64[] = mul %2 %1
+                                in (%5, %4)
                             },
                         ]
                         in (%4, %5)
@@ -20228,20 +20601,20 @@ mod tests {
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[], %7:f64[], \
                         %8:f64[] .
                         let %9:f64[] = mul %1 %5
-                            %10:f64[] = mul %5 %2
-                            %11:f64[] = mul %1 %6
+                            %10:f64[] = mul %5 %3
+                            %11:f64[] = mul %1 %7
                             %12:f64[] = add %10 %11
-                            %13:f64[] = mul %5 %3
-                            %14:f64[] = mul %1 %7
-                            %15:f64[] = add %13 %14
-                            %16:f64[] = mul %2 %7
-                            %17:f64[] = mul %5 %4
-                            %18:f64[] = add %16 %17
-                            %19:f64[] = mul %6 %3
-                            %20:f64[] = mul %1 %8
-                            %21:f64[] = add %19 %20
-                            %22:f64[] = add %18 %21
-                        in (%9, %12, %15, %22, %9, %12, %15, %22)
+                            %13:f64[] = mul %5 %2
+                            %14:f64[] = mul %2 %7
+                            %15:f64[] = mul %5 %4
+                            %16:f64[] = add %14 %15
+                            %17:f64[] = mul %1 %6
+                            %18:f64[] = mul %6 %3
+                            %19:f64[] = mul %1 %8
+                            %20:f64[] = add %18 %19
+                            %21:f64[] = add %13 %17
+                            %22:f64[] = add %16 %20
+                        in (%9, %21, %12, %22, %9, %21, %12, %22)
                     },
                 ]
                 in (%8, %12, %9, %13, %10, %14, %11, %15)
@@ -20342,17 +20715,17 @@ mod tests {
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[], %7:f64[], \
                         %8:f64[] .
-                        let %9:f64[] = add %2 %4
-                            %10:f64[] = mul %8 %9
-                            %11:f64[] = add %1 %3
-                            %12:f64[] = mul %5 %11
-                            %13:f64[] = add %10 %12
-                            %14:f64[] = mul %5 %9
-                            %15:f64[] = mul %7 %9
-                            %16:f64[] = mul %6 %11
-                            %17:f64[] = add %15 %16
-                            %18:f64[] = mul %6 %9
-                        in (%13, %14, %17, %18)
+                        let %9:f64[] = add %1 %3
+                            %10:f64[] = add %2 %4
+                            %11:f64[] = mul %6 %10
+                            %12:f64[] = mul %8 %10
+                            %13:f64[] = mul %5 %10
+                            %14:f64[] = mul %7 %10
+                            %15:f64[] = mul %6 %9
+                            %16:f64[] = add %14 %15
+                            %17:f64[] = mul %5 %9
+                            %18:f64[] = add %12 %17
+                        in (%18, %13, %16, %11)
                     },
                 ]
                 in (%8, %10, %9, %11)
@@ -20397,16 +20770,16 @@ mod tests {
                         lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[], %7:f64[], \
                         %8:f64[] .
                         let %9:f64[] = add %1 %3
-                            %10:f64[] = mul %4 %9
-                            %11:f64[] = mul %9 %7
-                            %12:f64[] = add %2 %6
-                            %13:f64[] = mul %4 %12
-                            %14:f64[] = add %11 %13
-                            %15:f64[] = mul %5 %9
-                            %16:f64[] = mul %9 %8
-                            %17:f64[] = mul %5 %12
+                            %10:f64[] = add %2 %6
+                            %11:f64[] = mul %5 %9
+                            %12:f64[] = mul %9 %8
+                            %13:f64[] = mul %5 %10
+                            %14:f64[] = add %12 %13
+                            %15:f64[] = mul %4 %9
+                            %16:f64[] = mul %9 %7
+                            %17:f64[] = mul %4 %10
                             %18:f64[] = add %16 %17
-                        in (%10, %14, %15, %18)
+                        in (%15, %18, %11, %14)
                     },
                 ]
                 in (%8, %10, %9, %11)"},
@@ -20454,12 +20827,12 @@ mod tests {
             batched_then_differentiated.to_string(),
             indoc! {"
                 lambda %0:f64[], %1:f64[2, 3], %2:f64[2, 3] .
-                let %3:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %0
-                    %4:f64[3, 2] = transpose [permutation=[1, 0]] %1
-                    %5:f64[3, 2] = transpose [permutation=[1, 0]] %2
+                let %3:f64[3, 2] = transpose [permutation=[1, 0]] %1
+                    %4:f64[3, 2] = transpose [permutation=[1, 0]] %2
+                    %5:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %0
                     %6:f64[2] = zero [type=f64[2]]
                     %7:f64[2], %8:f64[2], %9:f64[3, 2], %10:f64[3, 2] = scan [carry_count=2, iteration_count=3, \
-                    reverse=false] %3 %6 %4 %5 [
+                    reverse=false] %5 %6 %3 %4 [
                         body={
                             lambda %0:i64[], %1:f64[2], %2:f64[2], %3:f64[2], %4:f64[2] .
                             let %5:f64[2] = mul %1 %3
@@ -20490,13 +20863,13 @@ mod tests {
             differentiated_then_batched.to_string(),
             indoc! {"
                 lambda %0:f64[], %1:f64[2, 3], %2:f64[2, 3] .
-                let %3:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %0
-                    %4:f64[] = zero [type=f64[]]
-                    %5:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %4
-                    %6:f64[3, 2] = transpose [permutation=[1, 0]] %1
-                    %7:f64[3, 2] = transpose [permutation=[1, 0]] %2
+                let %3:f64[] = zero [type=f64[]]
+                    %4:f64[3, 2] = transpose [permutation=[1, 0]] %1
+                    %5:f64[3, 2] = transpose [permutation=[1, 0]] %2
+                    %6:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %0
+                    %7:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %3
                     %8:f64[2], %9:f64[2], %10:f64[3, 2], %11:f64[3, 2] = scan [carry_count=2, iteration_count=3, \
-                    reverse=false] %3 %5 %6 %7 [
+                    reverse=false] %6 %7 %4 %5 [
                         body={
                             lambda %0:i64[], %1:f64[2], %2:f64[2], %3:f64[2], %4:f64[2] .
                             let %5:f64[2] = mul %1 %3
@@ -20571,12 +20944,12 @@ mod tests {
             batched_then_differentiated.to_string(),
             indoc! {"
                 lambda %0:dimension<2>, %1:f32[], %2:f32[2, length], %3:dimension<length ∈ [1, 8)>, %4:f32[2, length] .
-                let %5:f32[2] = broadcast [output_axes=[]] %1 %0
-                    %6:f32[length, 2] = transpose [permutation=[1, 0]] %2
-                    %7:f32[length, 2] = transpose [permutation=[1, 0]] %4
+                let %5:f32[length, 2] = transpose [permutation=[1, 0]] %2
+                    %6:f32[length, 2] = transpose [permutation=[1, 0]] %4
+                    %7:f32[2] = broadcast [output_axes=[]] %1 %0
                     %8:f32[2] = zero [type=f32[2]]
                     %9:dimension<2>, %10:f32[2], %11:f32[2], %12:f32[length, 2], %13:f32[length, 2] = scan \
-                    [carry_count=3, iteration_count=length, reverse=false] %0 %5 %8 %6 %7 %3 [
+                    [carry_count=3, iteration_count=length, reverse=false] %0 %7 %8 %5 %6 %3 [
                         body={
                             lambda %0:i64[], %1:dimension<2>, %2:f32[2], %3:f32[2], %4:f32[2], %5:f32[2] .
                             let %6:f32[2] = mul %2 %4
@@ -20607,13 +20980,13 @@ mod tests {
             differentiated_then_batched.to_string(),
             indoc! {"
                 lambda %0:dimension<2>, %1:f32[], %2:f32[2, length], %3:dimension<length ∈ [1, 8)>, %4:f32[2, length] .
-                let %5:f32[2] = broadcast [output_axes=[]] %1 %0
-                    %6:f32[] = zero [type=f32[]]
-                    %7:f32[2] = broadcast [output_axes=[]] %6 %0
-                    %8:f32[length, 2] = transpose [permutation=[1, 0]] %2
-                    %9:f32[length, 2] = transpose [permutation=[1, 0]] %4
+                let %5:f32[] = zero [type=f32[]]
+                    %6:f32[length, 2] = transpose [permutation=[1, 0]] %2
+                    %7:f32[length, 2] = transpose [permutation=[1, 0]] %4
+                    %8:f32[2] = broadcast [output_axes=[]] %1 %0
+                    %9:f32[2] = broadcast [output_axes=[]] %5 %0
                     %10:dimension<2>, %11:f32[2], %12:f32[2], %13:f32[length, 2], %14:f32[length, 2] = scan \
-                    [carry_count=3, iteration_count=length, reverse=false] %0 %5 %7 %8 %9 %3 [
+                    [carry_count=3, iteration_count=length, reverse=false] %0 %8 %9 %6 %7 %3 [
                         body={
                             lambda %0:i64[], %1:dimension<2>, %2:f32[2], %3:f32[2], %4:f32[2], %5:f32[2] .
                             let %6:f32[2] = mul %2 %4
@@ -21111,11 +21484,11 @@ mod tests {
                 iteration_count=3, reverse=false] %0 %1 %3 %4 %2 %5 [
                     body={
                         lambda %0:i64[], %1:f32[], %2:f32[], %3:f32[], %4:f32[], %5:f32[], %6:f32[] .
-                        let %7:f32[] = add %1 %5
-                            %8:f32[] = add %2 %5
-                            %9:f32[] = add %3 %6
-                            %10:f32[] = add %4 %6
-                        in (%7, %8, %9, %10, %8, %10)
+                        let %7:f32[] = add %2 %5
+                            %8:f32[] = add %4 %6
+                            %9:f32[] = add %1 %5
+                            %10:f32[] = add %3 %6
+                        in (%9, %7, %10, %8, %7, %8)
                     },
                 ]
                 in (%6, %10, %7, %8, %11, %9)
@@ -21442,9 +21815,9 @@ mod tests {
                     body={
                         lambda %0:i64[], %1:f64[][sharding={mesh<['x'=1:auto]>, []}], \
                         %2:f64[][sharding={mesh<['x'=1:auto]>, []}], %3:f64[][sharding={mesh<['x'=1:auto]>, []}] .
-                        let %4:f64[][sharding={mesh<['x'=1:auto]>, []}] = mul %2 %1
-                            %5:f64[][sharding={mesh<['x'=1:auto]>, []}] = mul %3 %1
-                        in (%4, %5)
+                        let %4:f64[][sharding={mesh<['x'=1:auto]>, []}] = mul %3 %1
+                            %5:f64[][sharding={mesh<['x'=1:auto]>, []}] = mul %2 %1
+                        in (%5, %4)
                     },
                 ]
                 in (%3, %4)
@@ -21550,10 +21923,10 @@ mod tests {
                         body={
                             lambda %0:i64[], %1:f32[], %2:ref<f32[3]>, %3:f32[], %4:f32[] .
                             let %5:f32[] = mul %4 %1
+                                %6:f32[] = mul %3 %1
                                 () = reference_add_update [transforms=[index(axis=0, index=dynamic)]] %2 %5 %0
-                                %6:f32[] = reference_read [transforms=[index(axis=0, index=dynamic)]] %2 %0
-                                %7:f32[] = mul %3 %1
-                                %8:f32[] = add %7 %6
+                                %7:f32[] = reference_read [transforms=[index(axis=0, index=dynamic)]] %2 %0
+                                %8:f32[] = add %6 %7
                             in (%8)
                         },
                     ]
@@ -21660,9 +22033,9 @@ mod tests {
                     reverse=true{sharding_attributes}] %0 %1 %2 [
                         body={{
                             lambda %0:i64[], %1:{scalar}, %2:{scalar}, %3:{scalar} .
-                            let %4:{scalar} = mul %2 %1
-                                %5:{scalar} = mul %3 %1
-                            in (%4, %5)
+                            let %4:{scalar} = mul %3 %1
+                                %5:{scalar} = mul %2 %1
+                            in (%5, %4)
                         }},
                     ]
                     in (%3, %4)"},
@@ -23064,9 +23437,9 @@ mod tests {
                     %4:f64[], %5:f64[], %6:f64[] = scan [carry_count=3, iteration_count=3, reverse=true] %2 %3 %0 %1 [
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[] .
-                            let %5:f64[] = add %1 %2
-                                %6:f64[] = add %3 %2
-                            in (%5, %6, %3)
+                            let %5:f64[] = add %3 %2
+                                %6:f64[] = add %1 %2
+                            in (%6, %5, %3)
                         },
                     ]
                 in (%4, %5, %6)"},
@@ -24680,10 +25053,10 @@ mod tests {
         assert_eq!(program.interpret((inputs.clone(), array(Array::scalar(3i64).unwrap()))), Ok(((), inputs.clone())));
         assert_eq!(
             program.interpret((inputs, array(Array::scalar(2i64).unwrap()))),
-            Err(ProgramError::custom(DimensionError::BindingOutOfBounds {
-                variable: "3".to_string(),
-                value: 2,
-                bounds: DimensionBounds::new(3, Some(4)).unwrap(),
+            Err(ProgramError::custom(DimensionError::RequirementViolation {
+                message:
+                    "`dimension_from_scalar` failed: input dimension `3` = 2 is outside its declared bounds [3, 4)"
+                        .to_string(),
             })),
         );
     }
@@ -25022,6 +25395,8 @@ mod tests {
                 self.named_axis("m").and_then(|axis| axis.mesh().cloned())
             }
         }
+
+        impl CapturePlacementContext for RecordingContext {}
 
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let invariant_type =

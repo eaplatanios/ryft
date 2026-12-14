@@ -23,6 +23,7 @@ pub fn register_gpu_passes() {
 }
 
 mlir_pass!(gpu_async_region_pass, GPUGpuAsyncRegionPass);
+mlir_pass!(gpu_attach_select_object_pass, GPUGpuAttachSelectObjectPass);
 mlir_pass!(gpu_decompose_memrefs_pass, GPUGpuDecomposeMemrefsPass);
 mlir_pass!(gpu_eliminate_barriers_pass, GPUGpuEliminateBarriers);
 mlir_pass!(gpu_kernel_outlining_pass, GPUGpuKernelOutliningPass);
@@ -55,6 +56,8 @@ mod tests {
         );
         register_gpu_async_region_pass();
         register_gpu_async_region_pass();
+        register_gpu_attach_select_object_pass();
+        register_gpu_attach_select_object_pass();
         register_gpu_decompose_memrefs_pass();
         register_gpu_decompose_memrefs_pass();
         register_gpu_eliminate_barriers_pass();
@@ -81,6 +84,7 @@ mod tests {
     fn test_create_gpu_passes() {
         // Verify that pass creation does not crash for the various `gpu` dialect passes.
         let _ = create_gpu_async_region_pass().unwrap();
+        let _ = create_gpu_attach_select_object_pass().unwrap();
         let _ = create_gpu_decompose_memrefs_pass().unwrap();
         let _ = create_gpu_eliminate_barriers_pass().unwrap();
         let _ = create_gpu_kernel_outlining_pass().unwrap();

@@ -80,12 +80,11 @@ impl Api {
     }
 }
 
-/// Configuration that describes a multi-slice PJRT setup. This type owns the underlying
-/// [`PJRT_MultiSlice_Config`](crate::programs::ffi::PJRT_MultiSlice_Config) handle and releases it through the
-/// [`MultiSliceExtension`] that produced it. The handle is borrowed when passed through
-/// [`LoadOptions`](crate::LoadOptions).
+/// Configuration that describes a multi-slice PJRT setup. This type owns the underlying `PJRT_MultiSlice_Config`
+/// handle and releases it through the [`MultiSliceExtension`] that produced it. The handle is borrowed when passed
+/// through [`LoadOptions`](crate::LoadOptions).
 pub struct MultiSliceConfig {
-    /// Handle that represents this [`MultiSliceConfig`] in the PJRT C API.
+    /// [`PJRT_MultiSlice_Config`](crate::programs::ffi::PJRT_MultiSlice_Config) handle for this configuration.
     handle: *mut crate::programs::ffi::PJRT_MultiSlice_Config,
 
     /// [`MultiSliceExtension`] associated with this multi-slice configuration handle.

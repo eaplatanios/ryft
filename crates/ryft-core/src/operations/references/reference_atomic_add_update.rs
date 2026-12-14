@@ -458,7 +458,7 @@ impl<
 /// implement this capability for every universe with reference members (e.g., [`ArrayIrType`]), concrete array IR
 /// values implement it for [`ArrayIrType`], their projected reference members implement it for
 /// [`ReferenceType<ArrayType>`](crate::ReferenceType), and [`ReferenceView`](crate::ReferenceView)s implement it for
-/// the [`ReferenceType`](crate::ReferenceType) of their referent.
+/// the [`ReferenceType`] of their referent.
 #[capability]
 pub trait ReferenceAtomicAddUpdate<
     Transform: ReferenceTransform,
@@ -864,6 +864,7 @@ mod tests {
                     TestIrReferenceAtomicAddUpdateOperation::new(),
                     Vec::new(),
                     &[reference.clone(), update.clone()],
+                    None,
                 )
                 .map(|outputs| outputs.len()),
             Ok(0),
@@ -872,7 +873,12 @@ mod tests {
         let executing = PartialEvaluationContext::new(TestIrContext::new());
         assert_eq!(
             executing
-                .fold_or_residualize(TestIrReferenceAtomicAddUpdateOperation::new(), Vec::new(), &[reference, update])
+                .fold_or_residualize(
+                    TestIrReferenceAtomicAddUpdateOperation::new(),
+                    Vec::new(),
+                    &[reference, update],
+                    None
+                )
                 .map(|outputs| outputs.len()),
             Ok(0),
         );

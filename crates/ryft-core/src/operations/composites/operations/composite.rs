@@ -4,7 +4,9 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::arrays::ArrayIrType;
+use serde::Serialize;
+
+use crate::arrays::{ArrayIrType, ShardingDimension};
 use crate::axes::Axis;
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingLevelExtent,
@@ -23,7 +25,9 @@ use crate::operations::collectives::{CollectiveAxes, CollectiveOperation, Hidden
 use crate::operations::composites::operations::composite_transpose::{
     CompositeTransposeOperation, CompositeTransposeRules,
 };
-use crate::operations::composites::operations::{CompositeConversion, transpose_carrier_batching};
+use crate::operations::composites::operations::{
+    CompositeConversion, NamedCompositeOperation, transpose_carrier_batching,
+};
 use crate::operations::composites::rules::definitions::CompositeKey;
 use crate::operations::composites::rules::specializations::CustomRuleSpecializer;
 use crate::operations::composites::rules::{
@@ -39,17 +43,18 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{SerializationEncoder, SerializationError};
 use crate::programs::{
     AttachedRegions, EffectsSummary, InputRegionProvenance, MaybeZero, Operation, OperationBoundaryPruning,
     OperationFormatter, OperationProvider, OutputRegionProvenance, ProgramBuilder, ProgramError, ReferenceBoundary,
     ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
-    ReferenceDischargeableOperation, RegionDataFlow, RegionInterface, RegionLiveness, RegionRef, RegionSlot, Type,
-    TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value,
+    ReferenceDischargeableOperation, RegionDataFlow, RegionInterface, RegionLiveness, RegionRef, RegionSlot,
+    SemanticKeyEncoder, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value,
 };
-use crate::tracing::TracingContext;
+use crate::tracing::{TracingContext, TracingScope};
 
 /// Forward mode differentiation (i.e., Jacobian-Vector Product or JVP) rule of a [`CompositeOperation`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum CompositeJvpRule {
     /// No forward mode rule. Forward mode differentiation is rejected, and reverse mode requires a reverse mode rule.
     #[default]
@@ -261,13 +266,15 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
     }
 
     /// Returns the semantic identity of this call if it is a call of a [`NamedComposite`](crate::NamedComposite) whose
-    /// primal region is still the definition's body, and [`None`] otherwise. Batching, pruning, and reference discharge
-    /// rewrite the region of a call into another computation, so such calls keep the rules of their definition but no
-    /// longer call the definition itself, and backends must not replace them by its key.
+    /// boundary and semantics are still those of the definition, and [`None`] otherwise. Batching and pruning rewrite
+    /// the computation or boundary of a call, so such calls keep the rules of their definition but no longer call the
+    /// definition itself, and backends must not replace them by its key. Reference discharge only eliminates strictly
+    /// local reference state (external reference inputs and captured caller allocations are rejected) and preserves
+    /// both the boundary and semantics of the definition, so discharged calls retain their key.
     #[inline]
     pub fn key(&self) -> Option<&CompositeKey> {
         match &self.rules {
-            CompositeRules::Retained { rules, batching: None, discharged: false, kept_outputs: None } => rules.key(),
+            CompositeRules::Retained { rules, batching: None, kept_outputs: None, .. } => rules.key(),
             _ => None,
         }
     }
@@ -326,6 +333,78 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
                 })
             }
         }
+    }
+
+    /// Encodes this [`CompositeOperation`] into its [`CompositeOperationKey`] using `encoder`, encoding the types that
+    /// the pending batching of retained rules records with `encode_type`. Retained rules of a definition that is not
+    /// named are rejected, because the identity of such a definition is local to the process. Refer to
+    /// [`CompositeOperationKey`] for what each variant records and why.
+    pub(crate) fn encode_key<W>(
+        &self,
+        encode_type: fn(&V::Type, &mut SerializationEncoder) -> Result<W, SerializationError>,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<CompositeOperationKey<W>, SerializationError> {
+        let CompositeRules::Retained { rules, batching, discharged, kept_outputs } = &self.rules else {
+            return Ok(CompositeOperationKey::Attached {
+                non_differentiated_count: self.non_differentiated_count,
+                jvp_rule: self.jvp_rule(),
+                has_vjp_rule: self.has_vjp_rule(),
+            });
+        };
+
+        let Some(key) = rules.key() else {
+            return Err(TypeError::invalid(format!(
+                "`{COMPOSITE_OPERATION_NAME}` operations with retained rules have no semantic key encoding, \
+                 because the identity of their rules is local to the process",
+            ))
+            .into());
+        };
+
+        let encoder = encoder.encoder();
+
+        let mut encode_types = |types: &[V::Type]| {
+            types
+                .iter()
+                .map(|r#type| encode_type(r#type, encoder))
+                .collect::<Result<Vec<_>, SerializationError>>()
+        };
+
+        let batching = match batching {
+            None => None,
+            Some(batching) => Some(Box::new(CompositeBatchingKey {
+                input_types: encode_types(batching.input_types.as_slice())?,
+                output_types: encode_types(batching.output_types.as_slice())?,
+                levels: batching
+                    .levels
+                    .iter()
+                    .map(|level| {
+                        Ok(CompositeBatchingLevelKey {
+                            extent: match level.level.extent() {
+                                BatchingLevelExtent::Static(extent) => BatchingLevelExtent::Static(*extent),
+                                BatchingLevelExtent::Dynamic(r#type) => {
+                                    BatchingLevelExtent::Dynamic(encode_type(r#type, encoder)?)
+                                }
+                            },
+                            axis_name: level.level.axis_name().map(str::to_owned),
+                            axis_sharding: level.level.axis_sharding().clone(),
+                            scope: level.level.scope().clone(),
+                            boundary_input_count: level.boundary_input_count,
+                            input_axes: level.input_axes.clone(),
+                            output_axes: level.output_axes.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, SerializationError>>()?,
+            })),
+        };
+
+        Ok(CompositeOperationKey::Retained {
+            key: key.clone(),
+            scope: rules.scope().clone(),
+            non_differentiated_count: self.non_differentiated_count,
+            batching,
+            discharged: *discharged,
+            kept_outputs: kept_outputs.clone(),
+        })
     }
 
     /// Returns a description of this call for diagnostics, which names the definition of retained rules unless it has
@@ -934,6 +1013,15 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
     }
 }
 
+impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRuleSource<V, O>> NamedCompositeOperation
+    for CompositeOperation<V, O, S>
+{
+    #[inline]
+    fn composite_key(&self) -> Option<&CompositeKey> {
+        self.key()
+    }
+}
+
 impl<V, O, S, C, P> ReferenceDischargeableOperation<C, P> for CompositeOperation<V, O, S>
 where
     V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter,
@@ -1052,33 +1140,24 @@ impl<V: Typed + Parameter, P, S, O: Operation<Type = ArrayIrType>> LockstepOpera
 }
 
 // The default partial-evaluation semantics are the desired ones here, as they fold the call when every input is known
-// and otherwise residualize the complete call, so that its rules remain available to later differentiation. A call
-// whose primal region is an interned shared callee (e.g., a named composite call) folds or residualizes with that
-// callee instead of a materialized copy of its body, so that partial evaluation keeps sharing it rather than copying
-// it per call.
+// and otherwise residualize the complete call, so that its rules remain available to later differentiation. The call
+// folds or residualizes with the shared program of each of its regions (refer to `RegionRef::to_shared_program`)
+// instead of a materialized copy, so that calls that share a region (e.g., named composite calls, whose primal
+// region is an interned shared callee) keep sharing it rather than copying it per call.
 impl<C: Context<Type: DifferentiableType + Eq + Hash>, S: CustomRuleSource<C::Constant, C::Operation>>
     PartiallyEvaluatableOperation<C> for CompositeOperation<C::Constant, C::Operation, S>
 where
     C::Operation: From<CompositeOperation<C::Constant, C::Operation, S>>,
 {
+    #[inline]
     fn partially_evaluate<D: PartialEvaluationDriver<C>>(
         &self,
         context: &PartialEvaluationContext<C>,
         driver: &D,
         inputs: &[PartialEvaluationValue<C::Value>],
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
-        let callee = match driver.region_count() {
-            1 => driver.region(0).ok().and_then(|region| region.interned_callee().cloned()),
-            _ => None,
-        };
-        match callee {
-            Some(callee) => context.fold_or_residualize(
-                self.clone(),
-                AttachedRegions::Callees(std::slice::from_ref(&callee)),
-                inputs,
-            ),
-            None => context.fold_or_residualize(self.clone(), driver.region_programs(), inputs),
-        }
+        let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
+        context.fold_or_residualize(self.clone(), AttachedRegions::Callees(&callees), inputs, None)
     }
 }
 
@@ -1929,6 +2008,100 @@ where
     }
 }
 
+/// Semantic key record of a [`CompositeOperation`], which has no wire record, over the wire representation `T` of the
+/// types of its family (e.g., [`SerializedArrayType`](crate::SerializedArrayType) for array programs). Its variants
+/// mirror the two representations of the rules of a call, which differ in what a key must record:
+///
+///   - **Attached Rules:** The rules are regions of the call. The key of the enclosing program covers them, and
+///     batching, reference discharge, and output pruning were already applied to them. The key therefore records
+///     only which rule regions the call has.
+///   - **Retained Rules:** The rules are traced on demand, so the enclosing program contains nothing of them. The key
+///     therefore records the identity of their definition and the pending call state that tracing them depends on.
+///     That identity is the [`CompositeKey`] and the [`TracingScope`] of the definition, because
+///     [`NamedComposite`](crate::NamedComposite) requires definitions with equal keys and equal scopes in one
+///     operation family to have bodies and rules that implement one contract. The key relies on that contract
+///     rather than on any property of its consumers, and so it records neither the rule closures nor which rules
+///     the definition has. The operation family is given by the variant of the family key that holds this record.
+///     A definition that is not named has no identity outside its process, so its calls have no key.
+///
+/// Every [`TracingScope`] that tracing a retained rule depends on is recorded, which are the scope of the definition
+/// and the scope of each pending batching level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum CompositeOperationKey<T> {
+    /// [`CompositeOperation`] with attached rules.
+    Attached {
+        /// Number of leading non-differentiated inputs.
+        non_differentiated_count: usize,
+
+        /// Forward mode differentiation rule.
+        jvp_rule: CompositeJvpRule,
+
+        /// Whether reverse mode differentiation rules are attached.
+        has_vjp_rule: bool,
+    },
+
+    /// [`CompositeOperation`] with the retained rules of a named definition.
+    Retained {
+        /// Semantic key of the named definition.
+        key: CompositeKey,
+
+        /// [`TracingScope`] in which the rules of the definition are traced.
+        scope: TracingScope,
+
+        /// Number of leading non-differentiated inputs, which includes the boundary inputs of the batching levels.
+        non_differentiated_count: usize,
+
+        /// Batching applied to the call after it was staged, or [`None`] for an unbatched call.
+        batching: Option<Box<CompositeBatchingKey<T>>>,
+
+        /// Whether the reference state of the call was discharged.
+        discharged: bool,
+
+        /// Whether each output of the rules is an output of the call, or [`None`] when the call returns all of them.
+        kept_outputs: Option<Vec<bool>>,
+    },
+}
+
+/// Semantic key record of the batching applied to a [`CompositeOperation`] with retained rules, over the wire
+/// representation `T` of the types of its family. Its types reference the enclosing identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CompositeBatchingKey<T> {
+    /// Unbatched types of the inputs of the call, excluding all boundary inputs.
+    input_types: Vec<T>,
+
+    /// Unbatched types of the outputs of the call.
+    output_types: Vec<T>,
+
+    /// Batching levels, from the innermost (i.e., the first one applied) to the outermost.
+    levels: Vec<CompositeBatchingLevelKey<T>>,
+}
+
+/// Semantic key record of one batching level applied to a [`CompositeOperation`] with retained rules, over the wire
+/// representation `T` of the types of its family.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CompositeBatchingLevelKey<T> {
+    /// Extent of the batch axis introduced at this level.
+    extent: BatchingLevelExtent<T>,
+
+    /// Name that operations can use to refer to the batch axis, or [`None`] for an anonymous axis.
+    axis_name: Option<String>,
+
+    /// Sharding placement assigned to every newly materialized batch axis.
+    axis_sharding: ShardingDimension,
+
+    /// Enclosing [`TracingScope`] in which this level was introduced, in which the rules are batched at this level.
+    scope: TracingScope,
+
+    /// Number of policy boundary inputs that batching at this level prepended to the inputs of the call.
+    boundary_input_count: usize,
+
+    /// Batch axes of the inputs of the call at this level, excluding the boundary inputs prepended at this level.
+    input_axes: Vec<BatchAxis>,
+
+    /// Batch axes of the outputs of the call at this level.
+    output_axes: Vec<BatchAxis>,
+}
+
 /// Derivative rules of a [`CompositeOperation`], in one of the two representations that its documentation describes.
 /// Attached rules are regions of the call, so the call records only which rule regions it has. Retained rules are
 /// traced on demand by their source `S`, so the call also records the state that tracing them depends on (i.e., how
@@ -2379,9 +2552,10 @@ mod tests {
         DataType, Dimension, DimensionBounds, DimensionType, DimensionValue, DimensionVariable, Shape,
         ShardingDimension,
     };
+    use crate::axes::NamedAxis;
     use crate::batching::{
-        BatchAxis, BatchingContext, BatchingLevelExtent, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver,
-        batch,
+        BatchAxis, BatchingContext, BatchingLevel, BatchingLevelExtent, ProgramBatchingOutputAxesPolicy,
+        RecursiveBatchingDriver, batch,
     };
     use crate::contexts::{Context, EagerContext};
     use crate::differentiation::forward::JvpPartitionTransform;
@@ -2399,7 +2573,7 @@ mod tests {
     use crate::operations::composites::operations::tests::{
         ArrayContext, ConvertedProgram, IrDefinition, IrTracer, ir_custom_rule_program,
     };
-    use crate::operations::composites::rules::{CustomRuleRegistration, LiftedCustomRules};
+    use crate::operations::composites::rules::{CustomRuleRegistration, LiftedCustomRules, NamedComposite};
     use crate::operations::composites::tests::{
         MemberDefinition, RuleCounters, TestContext, TestDefinition, TestRegistration, call_jvp, cube_definition,
         cube_program, custom_rule_program, member_cube_definition, named_cube_definition, ownership_probe,
@@ -2511,7 +2685,9 @@ mod tests {
             input_known: &[bool],
             required_known_outputs: &[usize],
         ) -> Result<PartitionedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>, DifferentiationError> {
-            Ok(region.partition_with_configuration(input_known, true, true, Some(required_known_outputs), None)?.0)
+            Ok(region
+                .partition_with_configuration(input_known, true, true, true, Some(required_known_outputs), None)?
+                .0)
         }
 
         fn bind_jvp_operation<P: DifferentiationPolicy<EagerContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>>>(
@@ -2788,6 +2964,17 @@ mod tests {
     }
 
     #[test]
+    fn test_composite_jvp_rule_serialization() {
+        for (rule, expected) in [
+            (CompositeJvpRule::Absent, serde_json::json!("Absent")),
+            (CompositeJvpRule::Explicit, serde_json::json!("Explicit")),
+            (CompositeJvpRule::Derived, serde_json::json!("Derived")),
+        ] {
+            assert_eq!(serde_json::to_value(rule).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn test_composite() {
         // A call with attached rules records only which rule regions it has. The rule regions follow the primal
         // computation region in the order `["jvp", "forward", "backward"]`, omitting the ones that the call does not
@@ -2996,6 +3183,185 @@ mod tests {
                 "batched `composite` `identity` must have at least 1 non-differentiated inputs, which are the \
                  boundary inputs that its batching levels prepended to its inputs, but got 0",
             )),
+        );
+    }
+
+    #[test]
+    fn test_composite_operation_encode_key() {
+        // Calls with attached rules key on the rule regions they have and on their non-differentiated input count.
+        let attached = ArrayComposite::from_rule_regions(CompositeJvpRule::Derived, true)
+            .with_non_differentiated_count(1)
+            .unwrap();
+        let attached_key = attached.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(
+            attached_key,
+            CompositeOperationKey::Attached {
+                non_differentiated_count: 1,
+                jvp_rule: CompositeJvpRule::Derived,
+                has_vjp_rule: true,
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&attached_key).unwrap(),
+            serde_json::json!({
+                "Attached": {
+                    "non_differentiated_count": 1,
+                    "jvp_rule": "Derived",
+                    "has_vjp_rule": true,
+                }
+            }),
+        );
+
+        // Calls with retained rules key on the identity of their named definition (i.e., its key and its scope) and
+        // on the pending call state that tracing the rules depends on.
+        let traces = Arc::new(AtomicUsize::new(0));
+        let key = CompositeKey::new("ryft.cube", 1);
+        let named_registration = CustomRuleRegistration::new(named_cube_definition(key.clone(), &traces));
+        let named: ArrayComposite = CompositeOperation::new(named_registration.reference());
+        let named_key = named.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(
+            named_key,
+            CompositeOperationKey::Retained {
+                key: key.clone(),
+                scope: TracingScope::default(),
+                non_differentiated_count: 0,
+                batching: None,
+                discharged: false,
+                kept_outputs: None,
+            },
+        );
+        let serialized_key = serde_json::json!({ "name": "ryft.cube", "version": 1, "attributes": [] });
+        let serialized_scope = serde_json::json!({
+            "named_axes": [],
+            "default_mesh": null,
+            "manual_axes": [],
+            "capture_placement": "Preserve",
+        });
+        assert_eq!(
+            serde_json::to_value(&named_key).unwrap(),
+            serde_json::json!({
+                "Retained": {
+                    "key": serialized_key,
+                    "scope": serialized_scope,
+                    "non_differentiated_count": 0,
+                    "batching": null,
+                    "discharged": false,
+                    "kept_outputs": null,
+                }
+            }),
+        );
+
+        // Definitions with equal keys and different scopes are different computations, so their calls key apart.
+        let scope = TracingScope::new(vec![("batch".to_string(), NamedAxis::Batched { size: Some(3) })], None);
+        let scoped_registration =
+            CustomRuleRegistration::new(named_cube_definition(key.clone(), &traces).with_scope(scope.clone()));
+        let scoped: ArrayComposite = CompositeOperation::new(scoped_registration.reference());
+        assert_eq!(
+            scoped.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()),
+            Ok(CompositeOperationKey::Retained {
+                key: key.clone(),
+                scope,
+                non_differentiated_count: 0,
+                batching: None,
+                discharged: false,
+                kept_outputs: None,
+            }),
+        );
+
+        // Batched calls also key on their batching levels, whose types reference the identity table of the encoder.
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let extent_type = ArrayType::scalar(DataType::I64);
+        let batched = ArrayComposite {
+            non_differentiated_count: 1,
+            rules: CompositeRules::Retained {
+                rules: named_registration.reference(),
+                batching: Some(CustomRuleBatching {
+                    input_types: vec![scalar_type.clone()],
+                    output_types: vec![scalar_type.clone()],
+                    levels: vec![
+                        CustomRuleBatchingLevel {
+                            level: BatchingLevel::new(
+                                BatchingLevelExtent::Static(3),
+                                Some("batch".to_string()),
+                                ShardingDimension::Replicated,
+                            ),
+                            boundary_input_count: 0,
+                            input_axes: vec![BatchAxis::new(0)],
+                            output_axes: vec![BatchAxis::replicated()],
+                        },
+                        CustomRuleBatchingLevel {
+                            level: BatchingLevel::new(
+                                BatchingLevelExtent::Dynamic(extent_type),
+                                None,
+                                ShardingDimension::Replicated,
+                            ),
+                            boundary_input_count: 1,
+                            input_axes: vec![BatchAxis::replicated()],
+                            output_axes: vec![BatchAxis::new(0)],
+                        },
+                    ],
+                }),
+                discharged: true,
+                kept_outputs: Some(vec![true]),
+            },
+            marker: PhantomData,
+        };
+        let batched_key = batched.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()).unwrap();
+        let serialized_type = |data_type: &str| {
+            serde_json::json!({
+                "data_type": data_type,
+                "shape": [],
+                "sharding": null,
+                "layout": null,
+                "memory": "Device",
+            })
+        };
+        assert_eq!(
+            serde_json::to_value(&batched_key).unwrap(),
+            serde_json::json!({
+                "Retained": {
+                    "key": serialized_key,
+                    "scope": serialized_scope,
+                    "non_differentiated_count": 1,
+                    "batching": {
+                        "input_types": [serialized_type("F64")],
+                        "output_types": [serialized_type("F64")],
+                        "levels": [
+                            {
+                                "extent": { "Static": 3 },
+                                "axis_name": "batch",
+                                "axis_sharding": "Replicated",
+                                "scope": serialized_scope,
+                                "boundary_input_count": 0,
+                                "input_axes": [0],
+                                "output_axes": [null],
+                            },
+                            {
+                                "extent": { "Dynamic": serialized_type("I64") },
+                                "axis_name": null,
+                                "axis_sharding": "Replicated",
+                                "scope": serialized_scope,
+                                "boundary_input_count": 1,
+                                "input_axes": [null],
+                                "output_axes": [0],
+                            },
+                        ],
+                    },
+                    "discharged": true,
+                    "kept_outputs": [true],
+                }
+            }),
+        );
+
+        // Unnamed retained rules are local to the process, so their calls have no semantic key.
+        let unnamed_registration = TestRegistration::new(TestDefinition::new("unnamed"));
+        let unnamed: ArrayComposite = CompositeOperation::new(unnamed_registration.reference());
+        assert_eq!(
+            unnamed.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()),
+            Err(SerializationError::Type(TypeError::invalid(
+                "`composite` operations with retained rules have no semantic key encoding, because the identity of \
+                 their rules is local to the process",
+            ))),
         );
     }
 
@@ -4093,6 +4459,74 @@ mod tests {
     }
 
     #[test]
+    fn test_composite_key() {
+        // Returns the key of the composite call that is the only instruction of each program below.
+        let key = |program: &ConvertedProgram| match program.instructions()[0].operation() {
+            ArrayIrOperation::Composite(operation) => operation.key().cloned(),
+            operation => panic!("expected a composite call but found `{operation}`"),
+        };
+
+        // The primal `f(x) = 2x` keeps local reference state.
+        let primal = {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+            let x = builder.add_input(ArrayType::scalar(DataType::F32).into());
+            let state = builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![x], None).unwrap()[0];
+            builder
+                .add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![state, x], None)
+                .unwrap();
+            let output =
+                builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![state], None).unwrap()[0];
+            builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    vec![output],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )
+                .unwrap()
+        };
+
+        // A call of a definition with a named composite has the key of that named composite.
+        let composite_key = CompositeKey::new("ryft.tests.composite_key", 1);
+        let named = CustomRuleRegistration::new(
+            IrDefinition::new("doubled").with_reference_discharge().with_named_composite(NamedComposite::new(
+                composite_key.clone(),
+                |input_types: &[ArrayIrType]| Ok(input_types.to_vec()),
+                |inputs: &[IrTracer]| {
+                    let state = inputs[0].reference_new()?;
+                    state.add_update(&inputs[0])?;
+                    Ok(vec![state.read()?])
+                },
+            )),
+        );
+        let program = ir_custom_rule_program(&named, 0, primal.clone());
+        assert_eq!(key(&program), Some(composite_key.clone()));
+
+        // Reference discharge removes only the local reference state of the call and keeps its boundary and semantics,
+        // so the discharged call keeps its key and a backend may still replace it by that key.
+        let discharged = program.discharge_references(0).unwrap().into_program_without_external_references().unwrap();
+        assert_eq!(
+            discharged.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = composite [key=\"ryft.tests.composite_key.v1\", discharged=true] %0 [
+                    primal={
+                        lambda %0:f32[] .
+                        let %1:f32[] = add %0 %0
+                        in (%1)
+                    },
+                ]
+                in (%1)
+            "}
+            .trim_end(),
+        );
+        assert_eq!(key(&discharged), Some(composite_key));
+
+        // A call of a definition without a named composite has no key.
+        let unnamed = CustomRuleRegistration::new(IrDefinition::new("doubled").with_reference_discharge());
+        assert_eq!(key(&ir_custom_rule_program(&unnamed, 0, primal)), None);
+    }
+
+    #[test]
     fn test_composite_reference_discharge_jvp_rule() {
         // Discharging local rule state, through either a read of the accumulator or a consuming freeze, removes it
         // inside the rule region while the declared JVP rule remains attached and active. Its tangent is deliberately
@@ -4511,9 +4945,9 @@ mod tests {
                     jvp={
                         lambda %0:f64[], %1:f64[] .
                         let %2:f64[] = sin %0
-                            %3:f64[] = const 2.0
-                            %4:f64[] = cos %0
-                            %5:f64[] = mul %3 %4
+                            %3:f64[] = cos %0
+                            %4:f64[] = const 2.0
+                            %5:f64[] = mul %4 %3
                             %6:f64[] = mul %5 %1
                         in (%2, %6)
                     },
@@ -4708,6 +5142,46 @@ mod tests {
     }
 
     #[test]
+    fn test_composite_partial_evaluation_shared_imported_body() {
+        // Calls that share one region that was not interned from a shared program keep sharing it when they are
+        // residualized, because each of them binds the one shared program that the region retains.
+        let traces = Arc::new(AtomicUsize::new(0));
+        let key = CompositeKey::new("ryft.tests.partial_evaluation_shared_imported_body", 1);
+        let registration = CustomRuleRegistration::new(named_cube_definition(key, &traces));
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let body = registration.reference().body(std::slice::from_ref(&scalar_type)).unwrap();
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let region = builder.import_program(body.as_ref().clone());
+        let mut value = builder.add_input(scalar_type.clone());
+        let mut outputs = Vec::new();
+        for _ in 0..2 {
+            let operation = CompositeOperation::new(registration.reference());
+            value = builder.add_instruction(operation, vec![region], vec![value], None).unwrap()[0];
+            outputs.push(value);
+        }
+        let program =
+            builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder], vec![Placeholder; 2]).unwrap();
+        let evaluation = program.partially_evaluate(&[PartialValue::Unknown(scalar_type)]).unwrap();
+        assert_eq!(
+            evaluation.program().to_string(),
+            indoc! {"
+                lambda %0:f64[] .
+                let %1:f64[] = composite [key=\"ryft.tests.partial_evaluation_shared_imported_body.v1\"] %0 [
+                    primal=^0={
+                        lambda %0:f64[] .
+                        let %1:f64[] = mul %0 %0
+                            %2:f64[] = mul %1 %0
+                        in (%2)
+                    },
+                ]
+                    %2:f64[] = composite [key=\"ryft.tests.partial_evaluation_shared_imported_body.v1\"] %1 [
+                        primal=^0,
+                    ]
+                in (%1, %2)"},
+        );
+    }
+
+    #[test]
     fn test_composite_batching() {
         // Batching a call that has every kind of rule batches all of its regions and preserves both rules, so forward
         // mode through the batched call still uses the doubled JVP rule and reverse mode still uses the tripled
@@ -4841,18 +5315,18 @@ mod tests {
                 let %1:f64[3, 2], %2:f64[3], %3:f64[3, 2] = composite %0 [
                     primal={
                         lambda %0:f64[3, 2] .
-                        let %1:f64[3] = const [4.0, 5.0, 6.0]
-                            %2:f64[3] = const [7.0, 8.0, 9.0]
-                            %3:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %2
-                        in (%0, %1, %3)
+                        let %1:f64[3] = const [7.0, 8.0, 9.0]
+                            %2:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %1
+                            %3:f64[3] = const [4.0, 5.0, 6.0]
+                        in (%0, %3, %2)
                     },
                     jvp={
                         lambda %0:f64[3, 2], %1:f64[3, 2] .
-                        let %2:f64[3] = const [4.0, 5.0, 6.0]
-                            %3:f64[3] = const [7.0, 8.0, 9.0]
-                            %4:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %3
+                        let %2:f64[3] = const [7.0, 8.0, 9.0]
+                            %3:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %2
+                            %4:f64[3] = const [4.0, 5.0, 6.0]
                             %5:f64[3] = const [0.0, 0.0, 0.0]
-                        in (%0, %2, %4, %1, %5, %1)
+                        in (%0, %4, %3, %1, %5, %1)
                     },
                 ]
                 in (%1, %2, %3)
@@ -4923,10 +5397,10 @@ mod tests {
                     },
                     jvp={
                         lambda %0:f64[3], %1:f64[], %2:f64[3], %3:f64[] .
-                        let %4:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %1
-                            %5:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %3
-                            %6:f64[3] = mul %0 %5
-                        in (%4, %6)
+                        let %4:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %3
+                            %5:f64[3] = mul %0 %4
+                            %6:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %1
+                        in (%6, %5)
                     },
                 ]
                 in (%2)
@@ -6086,9 +6560,9 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = sin %0
-                    %2:f64[] = const 2.0
-                    %3:f64[] = cos %0
-                    %4:f64[] = mul %2 %3
+                    %2:f64[] = cos %0
+                    %3:f64[] = const 2.0
+                    %4:f64[] = mul %3 %2
                 in (%1, %4)
             "}
             .trim_end(),
@@ -6423,9 +6897,9 @@ mod tests {
                 linearization.primal().to_string(),
                 indoc! {"
                     lambda %0:f32[] .
-                    let %1:f32[] = mul %0 %0
-                        %2:f32[] = add %0 %0
-                    in (%1, %2)
+                    let %1:f32[] = add %0 %0
+                        %2:f32[] = mul %0 %0
+                    in (%2, %1)
                 "}
                 .trim_end(),
             );
@@ -6513,9 +6987,9 @@ mod tests {
                 let %1:f32[3], %2:f32[3] = scan [carry_count=0, iteration_count=3, reverse=false] %0 [
                     body={
                         lambda %0:i64[], %1:f32[] .
-                        let %2:f32[] = mul %1 %1
-                            %3:f32[] = add %1 %1
-                        in (%2, %3)
+                        let %2:f32[] = add %1 %1
+                            %3:f32[] = mul %1 %1
+                        in (%3, %2)
                     },
                 ]
                 in (%1, %2)
@@ -6891,9 +7365,9 @@ mod tests {
             indoc! {"
                 lambda %0:f64[], %1:f64[] .
                 let %2:f64[] = sin %0
-                    %3:f64[] = sin %1
-                    %4:f64[] = cos %0
-                in (%2, %3, %4)
+                    %3:f64[] = cos %0
+                    %4:f64[] = sin %1
+                in (%2, %4, %3)
             "}
             .trim_end(),
         );

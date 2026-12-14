@@ -1,4 +1,8 @@
 #![allow(clippy::missing_safety_doc)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
+)]
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -146,7 +150,7 @@ pub(crate) fn str_from_c_api<'a>(ptr: *const std::ffi::c_char, size: usize) -> C
     String::from_utf8_lossy(unsafe { slice_from_c_api(ptr as *const u8, size) })
 }
 
-/// Returns a [`HashMap`] representation for the provided [`PJRT_NamedValue`] array.
+/// Returns a [`HashMap`] representation for the provided [`PJRT_NamedValue`](values::ffi::PJRT_NamedValue) array.
 pub(crate) fn hash_map_from_c_api(ptr: *const values::ffi::PJRT_NamedValue, size: usize) -> HashMap<String, Value> {
     unsafe { slice_from_c_api(ptr, size) }
         .iter()
@@ -603,7 +607,7 @@ mod tests {
 
         let plugin = test_cpu_plugin();
         let api = plugin.api();
-        assert_eq!(plugin.attribute("stablehlo_current_version"), Ok(Value::i64_list([1, 24, 0])));
+        assert_eq!(plugin.attribute("stablehlo_current_version"), Ok(Value::i64_list([1, 27, 2])));
         assert_eq!(plugin.attribute("stablehlo_minimum_version"), Ok(Value::i64_list([0, 9, 0])));
         assert_eq!(plugin.attribute("xla_version"), Ok(Value::i64(2)));
         assert_eq!(plugin.attribute("xla_version"), api.attribute("xla_version"));
@@ -611,7 +615,7 @@ mod tests {
             plugin.attribute("__missing__"),
             Err(Error::NotFound { message, .. }) if message.contains("__missing__")));
         let attributes = plugin.attributes().unwrap();
-        assert_eq!(attributes.get("stablehlo_current_version"), Some(&Value::i64_list([1, 24, 0])));
+        assert_eq!(attributes.get("stablehlo_current_version"), Some(&Value::i64_list([1, 27, 2])));
         assert_eq!(attributes.get("stablehlo_minimum_version"), Some(&Value::i64_list([0, 9, 0])));
         assert_eq!(attributes.get("xla_version"), Some(&Value::i64(2)));
         assert_eq!(attributes.get("__missing__"), None);

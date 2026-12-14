@@ -1108,7 +1108,7 @@ impl<Transform: ReferenceTransform> ReferenceViewAnalysis<Transform> {
                 let mode = instruction
                     .operation()
                     .effects()
-                    .accesses()
+                    .reference_accesses()
                     .find_map(|(input, mode)| (input == input_index).then_some(mode))
                     .unwrap();
                 infer_reference_view_type(reference.referent(), descriptor.transforms(), &binding_types, mode)
@@ -1904,7 +1904,7 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> Traversal<'r, V, O> {
 
             // Direct accesses declared by the operation, in declaration order.
             let effects = operation.effects();
-            for (input_index, mode) in effects.accesses() {
+            for (input_index, mode) in effects.reference_accesses() {
                 let atom = input_atom(input_index, "accessed")?;
                 let record = self.resolve(value_id(atom), name, id, input_index)?;
                 let root = record.root;
@@ -5665,10 +5665,10 @@ mod tests {
                 lambda %0:f32[] .
                 let %1:ref<f32[]> = reference_new %0
                     %2:f32[] = reference_freeze %1
-                    %3:ref<f32[]> = reference_new %0
-                    () = reference_add_update %3 %0
-                    %4:f32[] = mul %2 %0
-                in (%4)
+                    %3:f32[] = mul %2 %0
+                    %4:ref<f32[]> = reference_new %0
+                    () = reference_add_update %4 %0
+                in (%3)
             "}
             .trim_end(),
         );

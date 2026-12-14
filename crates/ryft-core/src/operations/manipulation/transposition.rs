@@ -2,6 +2,8 @@ use std::fmt::{Debug, Display};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -18,6 +20,7 @@ use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_operation};
 use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
     ValueDomainDispatch,
@@ -33,8 +36,9 @@ use crate::tracing::{Tracer, TracingContext};
 /// against the input rank and checks that every input axis appears exactly once. The resulting non-negative positions
 /// are suitable for indexing and backend lowering. Equality and hashing compare the supplied notation, so `[-1, -2]`
 /// and `[1, 0]` are distinct values even though they describe the same matrix transpose.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct Permutation(Vec<Axis>);
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Permutation(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<Axis>);
 
 impl Permutation {
     /// Returns the permutation axes, where element `i` identifies the input axis routed to output axis `i`.
@@ -177,7 +181,8 @@ pub const TRANSPOSE_OPERATION_NAME: &str = "transpose";
 
 /// [`Operation`] that reorders the axes of its input array according to a static permutation.
 /// Refer to the documentation of [`Transpose`] for more information.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct TransposeOperation {
     /// Axis [`Permutation`] of this [`TransposeOperation`].
     permutation: Permutation,
@@ -732,6 +737,18 @@ mod tests {
     }
 
     #[test]
+    fn test_permutation_serialization() {
+        for (permutation, expected_json) in [
+            (Permutation::default(), serde_json::json!([])),
+            (Permutation::from([-1, 0, 2]), serde_json::json!([-1, 0, 2])),
+        ] {
+            let encoded = serde_json::to_value(&permutation).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(serde_json::from_value::<Permutation>(encoded).unwrap(), permutation);
+        }
+    }
+
+    #[test]
     fn test_transpose() {
         let operation = TransposeOperation::new(vec![1, 0]);
 
@@ -756,6 +773,14 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
+
+    #[test]
+    fn test_transpose_operation_serialization() {
+        let operation = TransposeOperation::new([-1, 0, 1]);
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::json!([-1, 0, 1]));
+        assert_eq!(serde_json::from_value::<TransposeOperation>(encoded).unwrap(), operation);
     }
 
     #[test]

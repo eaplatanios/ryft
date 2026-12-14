@@ -13,13 +13,44 @@ pub enum CompilationArtifactExchangeError {
 
     #[error("compilation artifact exchange failed: {message}")]
     Failed { message: String },
+
+    #[error("compilation artifact exchange leader failed: {message}")]
+    LeaderFailed { message: String },
+}
+
+impl CompilationArtifactExchangeError {
+    /// Returns whether the exchange may succeed when it is repeated for the same key. A timeout and a transport failure
+    /// are transient. An incompatibility, which includes a published record that this process cannot use, and a
+    /// terminal failure that the leader published are not, because the record for a key never changes once it is
+    /// published.
+    #[inline]
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::TimedOut | Self::Failed { .. })
+    }
+}
+
+/// Error returned by a compilation whose [`CompilationArtifactExchangePolicy`] requires sharing when the exchange did
+/// not supply or accept the artifact. It travels through [`ProgramError::Custom`](crate::ProgramError::Custom), so
+/// that callers can recover it using [`ProgramError::downcast_custom`](crate::ProgramError::downcast_custom) and
+/// decide whether to repeat the compilation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
+#[error("compilation artifact exchange requirement was not satisfied: {message}")]
+pub struct CompilationArtifactExchangeRequirementError {
+    /// Description of the requirement that was not satisfied.
+    pub message: String,
+
+    /// Whether repeating the compilation may satisfy the requirement, which is the case for timeouts and transport
+    /// failures and not for incompatibilities, terminal leader failures, or domains that cannot share artifacts.
+    pub is_transient: bool,
 }
 
 /// Exchanges serialized compiled programs between processes participating in a distributed job. Core treats keys and
 /// artifacts as opaque bytes. Backends must encode the complete compilation identity in keys, using identical bytes
 /// for matching compilations across processes. They must serialize every piece of invocation metadata and reject
-/// artifacts that are incompatible with the local runtime. Process zero is the leader that compiles and publishes,
-/// and every other process is a follower that receives.
+/// artifacts that are incompatible with the local runtime. For each compilation, one process is the
+/// [`artifact_exchange_leader`](crate::CompilationCacheDomain::artifact_exchange_leader) that compiles and publishes,
+/// and every other process that compiles the same program is a follower that receives. Processes that do not take part
+/// in a compilation never call this exchange for it.
 pub trait CompilationArtifactExchange: Send + Sync {
     /// Returns the zero-based index of this process.
     fn process_index(&self) -> usize;
@@ -27,15 +58,22 @@ pub trait CompilationArtifactExchange: Send + Sync {
     /// Returns the number of processes participating in the exchange.
     fn process_count(&self) -> usize;
 
-    /// Validates this process's compatibility with the leader for `key` before the leader compiles the program or a
-    /// follower waits for its artifact. Followers may wait up to `timeout` for the leader's compatibility announcement.
-    /// A process calls this function only for compilations that miss its in-memory cache. Processes may therefore call
-    /// it for different keys and in different orders, skip a key that another process compiles, or call it again for a
-    /// key whose program they evicted. Implementations must address each round by `key` rather than by call order, and
-    /// the leader must not wait for followers. Implementations should compare `key`, the process count, and any launch
-    /// or backend compatibility identity that the transport owns. The default validates only the local process
-    /// coordinates so that simple transports remain usable.
-    fn validate_compatibility(&self, key: &[u8], timeout: Duration) -> Result<(), CompilationArtifactExchangeError> {
+    /// Validates this process's compatibility with `leader`, the index of the leader process for `key`, before the
+    /// leader compiles the program or a follower waits for its artifact. Every process that calls this function for
+    /// `key` passes the same `leader`, and this process is that leader exactly when `leader` is its own index.
+    /// Followers may wait up to `timeout` for the leader's compatibility announcement, and a zero `timeout` looks it up
+    /// without waiting. A process calls this function only for compilations that miss its in-memory cache. Processes
+    /// may therefore call it for different keys and in different orders, skip a key that another process compiles, or
+    /// call it again for a key whose program they evicted. Implementations must address each round by `key` rather than
+    /// by call order, and the leader must not wait for followers. Implementations should compare `key`, the process
+    /// count, and any launch or backend compatibility identity that the transport owns. The default validates only the
+    /// local process coordinates and the leader index so that simple transports remain usable.
+    fn validate_compatibility(
+        &self,
+        key: &[u8],
+        leader: usize,
+        timeout: Duration,
+    ) -> Result<(), CompilationArtifactExchangeError> {
         let _ = key;
         let _ = timeout;
         if self.process_count() == 0 {
@@ -43,22 +81,39 @@ pub trait CompilationArtifactExchange: Send + Sync {
                 message: "exchange process count must be greater than zero".to_string(),
             });
         }
+
         if self.process_index() >= self.process_count() {
             return Err(CompilationArtifactExchangeError::Incompatible {
                 message: "exchange process index is outside the configured process count".to_string(),
             });
         }
+
+        if leader >= self.process_count() {
+            return Err(CompilationArtifactExchangeError::Incompatible {
+                message: "exchange leader index is outside the configured process count".to_string(),
+            });
+        }
+
         Ok(())
     }
 
     /// Publishes `artifact` for `key` so that follower processes can receive it. Publication must not wait for
-    /// followers to receive the artifact, because a follower may never call [`Self::receive`] for `key`.
+    /// followers to receive the artifact, because a follower may never call [`Self::receive`] for `key`. The first
+    /// record published for `key` is authoritative. A later publication for `key` keeps it, so every process that
+    /// receives `key` receives the same record, including a process that published another one. Implementations judge
+    /// the record that `key` already holds before the artifact that a publication offers, so a publisher and a receiver
+    /// of `key` report the same outcome. The publication succeeds when the record is an artifact that this process can
+    /// receive, whatever it offers. When the record is a terminal failure, which includes one that was published while
+    /// this publication was in progress, it returns [`CompilationArtifactExchangeError::LeaderFailed`] as a receiver of
+    /// `key` would, so that the publisher never reports an artifact that no process can receive.
     fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError>;
 
     /// Publishes a terminal leader failure for `key` so that followers do not wait until their deadline. The leader
-    /// calls this function whenever it cannot publish an artifact for `key`, which includes failed compilations as well
-    /// as compiled programs that cannot be serialized. Transports that cannot represent terminal failures may keep the
-    /// default no-op behavior, in which case followers follow their configured timeout policy.
+    /// calls this function whenever it cannot publish an artifact for `key`, which includes failed compilations,
+    /// compiled programs that cannot be serialized, and artifacts that [`Self::publish`] rejects with an error that is
+    /// not transient. It does not call this function after a transient publication failure, because the failure could
+    /// not be replaced once the artifact can be published. Transports that cannot represent terminal failures may keep
+    /// the default no-op behavior, in which case followers follow their configured timeout policy.
     #[inline]
     fn publish_failure(&self, key: &[u8], message: &str) -> Result<(), CompilationArtifactExchangeError> {
         let _ = key;
@@ -67,12 +122,17 @@ pub trait CompilationArtifactExchange: Send + Sync {
     }
 
     /// Waits up to `timeout` to receive an artifact published for `key`. `Ok(None)` means that no artifact became
-    /// available before the deadline. Transport and protocol failures, including terminal failures published by the
-    /// leader, are returned explicitly. A follower calls this function only when it cannot restore the artifact from
-    /// a cheaper tier, so a follower whose persistent cache already holds the artifact never receives it.
-    /// Implementations must therefore not require every follower to receive each published artifact, which rules out
-    /// transports that implement [`Self::publish`] and this function as a collective operation such as a broadcast in
-    /// which every process must take part.
+    /// available before the deadline. A zero `timeout` looks `key` up without waiting, so it returns an artifact that
+    /// was already published and `Ok(None)` otherwise. Transport failures are returned as
+    /// [`CompilationArtifactExchangeError::Failed`]. A published record that this process cannot use (e.g., one of
+    /// another protocol version or one that fails its integrity check) is returned as
+    /// [`CompilationArtifactExchangeError::Incompatible`], because the record never changes and reading it again cannot
+    /// succeed. A terminal failure published by the leader is returned as
+    /// [`CompilationArtifactExchangeError::LeaderFailed`]. A follower calls this function only when it cannot restore
+    /// the artifact from a cheaper tier, so a follower whose persistent cache already holds the artifact never receives
+    /// it. Implementations must therefore not require every follower to receive each published artifact, which rules
+    /// out transports that implement [`Self::publish`] and this function as a collective operation such as a broadcast
+    /// in which every process must take part.
     fn receive(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError>;
 }
 
@@ -165,6 +225,10 @@ mod tests {
                 CompilationArtifactExchangeError::Failed { message: "connection reset".to_string() },
                 "compilation artifact exchange failed: connection reset",
             ),
+            (
+                CompilationArtifactExchangeError::LeaderFailed { message: "backend compilation failed".to_string() },
+                "compilation artifact exchange leader failed: backend compilation failed",
+            ),
         ] {
             let diagnostic: &dyn std::error::Error = &error;
             assert_eq!(diagnostic.to_string(), message);
@@ -173,28 +237,55 @@ mod tests {
     }
 
     #[test]
+    fn test_compilation_artifact_exchange_error_is_transient() {
+        // Only failures that say nothing about the record for a key can go away when the exchange is repeated.
+        let message = || "expected failure".to_string();
+        assert!(CompilationArtifactExchangeError::TimedOut.is_transient());
+        assert!(CompilationArtifactExchangeError::Failed { message: message() }.is_transient());
+        assert!(!CompilationArtifactExchangeError::Incompatible { message: message() }.is_transient());
+        assert!(!CompilationArtifactExchangeError::LeaderFailed { message: message() }.is_transient());
+    }
+
+    #[test]
+    fn test_compilation_artifact_exchange_requirement_error_display() {
+        let error = CompilationArtifactExchangeRequirementError {
+            message: "timed out waiting for a compilation artifact".to_string(),
+            is_transient: true,
+        };
+        assert_eq!(
+            error.to_string(),
+            "compilation artifact exchange requirement was not satisfied: timed out waiting for a compilation artifact",
+        );
+    }
+
+    #[test]
     fn test_compilation_artifact_exchange_validate_compatibility() {
-        // The default checks only the process coordinates, so it accepts any key and timeout.
-        assert_eq!(
-            TestExchange { process_index: 0, process_count: 1 }.validate_compatibility(b"", Duration::ZERO),
-            Ok(())
-        );
-        assert_eq!(
-            TestExchange { process_index: 1, process_count: 2 }.validate_compatibility(b"key", Duration::from_secs(1)),
-            Ok(()),
-        );
+        // The default checks only the process coordinates and the leader index, so it accepts any key and timeout and
+        // any leader among the processes, including this process and another one.
+        let timeout = Duration::from_secs(1);
+        let exchange = |process_index, process_count| TestExchange { process_index, process_count };
+        assert_eq!(exchange(0, 1).validate_compatibility(b"", 0, Duration::ZERO), Ok(()));
+        assert_eq!(exchange(1, 2).validate_compatibility(b"key", 0, timeout), Ok(()));
+        assert_eq!(exchange(1, 3).validate_compatibility(b"key", 1, timeout), Ok(()));
+        assert_eq!(exchange(2, 3).validate_compatibility(b"key", 1, timeout), Ok(()));
 
         // An empty exchange reports its process count before the index that it cannot contain.
         assert_eq!(
-            TestExchange { process_index: 0, process_count: 0 }.validate_compatibility(b"key", Duration::from_secs(1)),
+            exchange(0, 0).validate_compatibility(b"key", 0, timeout),
             Err(CompilationArtifactExchangeError::Incompatible {
                 message: "exchange process count must be greater than zero".to_string(),
             }),
         );
         assert_eq!(
-            TestExchange { process_index: 2, process_count: 2 }.validate_compatibility(b"key", Duration::from_secs(1)),
+            exchange(2, 2).validate_compatibility(b"key", 0, timeout),
             Err(CompilationArtifactExchangeError::Incompatible {
                 message: "exchange process index is outside the configured process count".to_string(),
+            }),
+        );
+        assert_eq!(
+            exchange(1, 2).validate_compatibility(b"key", 2, timeout),
+            Err(CompilationArtifactExchangeError::Incompatible {
+                message: "exchange leader index is outside the configured process count".to_string(),
             }),
         );
     }

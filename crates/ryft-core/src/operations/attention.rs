@@ -397,6 +397,19 @@ impl AttentionKey {
             }
         };
 
+        let dropout_seed = match key.attributes().iter().find(|(name, _)| name == "dropout_seed") {
+            None => None,
+            Some((_, value)) => {
+                let seed = match value {
+                    CompositeAttribute::Integer(seed) => i64::try_from(*seed).ok(),
+                    _ => None,
+                };
+                Some(seed.ok_or_else(|| {
+                    TypeError::invalid(format!("named composite `{key}` is not a valid attention definition"))
+                })?)
+            }
+        };
+
         let configuration = AttentionConfiguration::new()
             .with_scale(optional_float("scale")?)
             .with_causal(boolean("causal")?)
@@ -422,7 +435,8 @@ impl AttentionKey {
                 }
             })
             .with_implementation(implementation)
-            .with_dropout(optional_float("dropout_rate")?);
+            .with_dropout(optional_float("dropout_rate")?)
+            .with_dropout_seed(dropout_seed);
 
         let input_structure = AttentionInputs {
             bias: boolean("bias")?.then_some(Placeholder),
@@ -474,6 +488,7 @@ impl AttentionKey {
     ///   - `implementation`: [`AttentionImplementation`] that the configuration requests, which is `0` for automatic,
     ///     `1` for portable, and `2` for fused.
     ///   - `dropout_rate`: Dropout rate of the configuration, if any.
+    ///   - `dropout_seed`: Seed for the fused kernels' dropout. Omitted when unset.
     ///   - `residual`: Whether the definition also returns the log-sum-exp residual of its softmax. Only the keys of
     ///     forward definitions have this attribute.
     ///   - `bias`, `mask`, `query_sequence_lengths`, `key_value_sequence_lengths`, and `dropout_state`: Whether the
@@ -586,6 +601,9 @@ pub struct AttentionConfiguration {
 
     /// Optional probability with which dropout drops each attention probability.
     dropout: Option<f64>,
+
+    /// Optional seed for dropout in the fused backend implementation.
+    dropout_seed: Option<i64>,
 }
 
 impl AttentionConfiguration {
@@ -644,6 +662,14 @@ impl AttentionConfiguration {
         self
     }
 
+    /// Sets the seed used by the fused kernels when applying dropout. Passing [`None`] uses the backend's default
+    /// seed. The portable implementation uses [`AttentionInputs::dropout_state`] or its portable default state.
+    #[inline]
+    pub fn with_dropout_seed<S: Into<Option<i64>>>(mut self, seed: S) -> Self {
+        self.dropout_seed = seed.into();
+        self
+    }
+
     /// Returns the explicit score scale, if one was configured.
     #[inline]
     pub fn scale(&self) -> Option<f64> {
@@ -688,6 +714,12 @@ impl AttentionConfiguration {
     pub fn dropout(&self) -> Option<f64> {
         self.dropout
     }
+
+    /// Returns the configured seed for fused dropout, if supplied.
+    #[inline]
+    pub fn dropout_seed(&self) -> Option<i64> {
+        self.dropout_seed
+    }
 }
 
 impl PartialEq for AttentionConfiguration {
@@ -698,6 +730,7 @@ impl PartialEq for AttentionConfiguration {
             && self.local_window() == other.local_window()
             && self.implementation == other.implementation
             && self.dropout.map(f64::to_bits) == other.dropout.map(f64::to_bits)
+            && self.dropout_seed == other.dropout_seed
     }
 }
 
@@ -711,6 +744,7 @@ impl Hash for AttentionConfiguration {
         self.local_window().hash(state);
         self.implementation.hash(state);
         self.dropout.map(f64::to_bits).hash(state);
+        self.dropout_seed.hash(state);
     }
 }
 
@@ -1455,6 +1489,10 @@ fn attention_composite_key(
         .with_attribute("local_window", configuration.local_window())
         .with_attribute("implementation", implementation)
         .with_attribute("dropout_rate", configuration.dropout());
+    let key = match configuration.dropout_seed() {
+        Some(seed) => key.with_attribute("dropout_seed", seed),
+        None => key,
+    };
     let key = match residual {
         Some(residual) => key.with_attribute("residual", residual),
         None => key,
@@ -3419,7 +3457,8 @@ mod tests {
             .with_scale(0.125)
             .with_causal(true)
             .with_local_window((2, 0))
-            .with_dropout(0.25);
+            .with_dropout(0.25)
+            .with_dropout_seed(i64::MIN);
         let input_structure = AttentionInputs {
             bias: Some(Placeholder),
             query_sequence_lengths: Some(Placeholder),
@@ -3472,6 +3511,14 @@ mod tests {
             AttentionKey::from_composite_key(&extended),
             Err(TypeError::invalid(format!("named composite `{extended}` is not a valid attention definition"))),
         );
+
+        for seed in [CompositeAttribute::Boolean(true), CompositeAttribute::Integer(i128::from(i64::MAX) + 1)] {
+            let malformed = forward_key.clone().with_attribute("dropout_seed", seed);
+            assert_eq!(
+                AttentionKey::from_composite_key(&malformed),
+                Err(TypeError::invalid(format!("named composite `{malformed}` is not a valid attention definition"))),
+            );
+        }
 
         // An unknown implementation, a local window with a negative radius, and a local window that is not a pair of
         // radii are all malformed.
@@ -3608,18 +3655,21 @@ mod tests {
         assert_eq!(configuration.local_window(), None);
         assert_eq!(configuration.implementation(), AttentionImplementation::Automatic);
         assert_eq!(configuration.dropout(), None);
+        assert_eq!(configuration.dropout_seed(), None);
 
         let configuration = configuration
             .with_scale(0.25)
             .with_causal(true)
             .with_local_window((2, 1))
             .with_implementation(AttentionImplementation::Fused)
-            .with_dropout(0.1);
+            .with_dropout(0.1)
+            .with_dropout_seed(0);
         assert_eq!(configuration.scale(), Some(0.25));
         assert!(configuration.causal());
         assert_eq!(configuration.local_window(), Some((2, 0)));
         assert_eq!(configuration.implementation(), AttentionImplementation::Fused);
         assert_eq!(configuration.dropout(), Some(0.1));
+        assert_eq!(configuration.dropout_seed(), Some(0));
 
         // Causal masking hides every position to the right, so the right radius is reported only without it.
         assert_eq!(configuration.with_causal(false).local_window(), Some((2, 1)));
@@ -3631,6 +3681,7 @@ mod tests {
         assert_eq!(configuration.with_causal(false).with_symmetric_local_window(3).local_window(), Some((3, 3)));
         assert_eq!(configuration.with_symmetric_local_window(None).local_window(), None);
         assert_eq!(configuration.with_dropout(None).dropout(), None);
+        assert_eq!(configuration.with_dropout_seed(None).dropout_seed(), None);
     }
 
     #[test]
@@ -3649,17 +3700,27 @@ mod tests {
     #[test]
     fn test_attention_configuration_equality_and_hashing() {
         // Equal configurations are equal and hash identically, so they work as map keys, and configurations that
-        // differ in causal masking or in their dropout rate are distinct.
-        let configuration = AttentionConfiguration::new().with_scale(0.25).with_causal(true).with_dropout(0.1);
-        let same_configuration = AttentionConfiguration::new().with_scale(0.25).with_causal(true).with_dropout(0.1);
+        // differ in causal masking, dropout rate, or the fused seed are distinct.
+        let configuration = AttentionConfiguration::new()
+            .with_scale(0.25)
+            .with_causal(true)
+            .with_dropout(0.1)
+            .with_dropout_seed(17);
+        let same_configuration = AttentionConfiguration::new()
+            .with_scale(0.25)
+            .with_causal(true)
+            .with_dropout(0.1)
+            .with_dropout_seed(17);
         assert_eq!(configuration, same_configuration);
         assert_eq!(hash_of(&configuration), hash_of(&same_configuration));
         let configurations = HashMap::from([(configuration, "configuration")]);
         assert_eq!(configurations.get(&same_configuration), Some(&"configuration"));
         assert_eq!(configurations.get(&configuration.with_dropout(0.2)), None);
+        assert_eq!(configurations.get(&configuration.with_dropout_seed(18)), None);
         assert_ne!(configuration, configuration.with_causal(false));
         assert_ne!(configuration, configuration.with_dropout(0.2));
         assert_ne!(configuration, configuration.with_dropout(None));
+        assert_ne!(configuration, configuration.with_dropout_seed(None));
 
         // The right radius of the local window has no effect with causal masking, so it does not distinguish
         // configurations or their keys there, while it does without causal masking.

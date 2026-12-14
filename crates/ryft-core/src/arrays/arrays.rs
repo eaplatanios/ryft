@@ -6,6 +6,7 @@ use std::sync::Arc;
 use approx::AbsDiffEq;
 use half::{bf16, f16};
 use num_complex::Complex;
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::Parameter;
 
@@ -13,19 +14,23 @@ use crate::arrays::addressing::{ArrayAddressing, ArraySliceAxis};
 use crate::arrays::broadcasting::Broadcastable;
 use crate::arrays::elements::{
     ArrayElement, decode_elements, decode_logical_bytes, encode_elements, encode_logical_bytes, f4e2m1fn, f6e2m3fn,
-    f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu, i1, i2, i4, u1, u2,
-    u4,
+    f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2,
+    i4, u1, u2, u4,
 };
 use crate::arrays::macros::dispatch_on_array_element_type;
 use crate::arrays::operations::ArrayOperation;
-use crate::arrays::types::arrays::ArrayType;
+use crate::arrays::types::arrays::{ArrayType, SerializedArrayType};
 use crate::arrays::types::data::DataType;
 use crate::arrays::types::dimensions::{Dimension, Shape, StaticShape};
 use crate::contexts::EagerContext;
 use crate::operations::ElementType;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
     Concretizable, LiteralIdentity, ProgramError, TypeError, Typed, Value, ValueDirectDispatch, ValueProjection,
+    literal_bytes,
 };
 
 /// Dense multidimensional [`Value`] whose [`Type`](crate::Type) is an [`ArrayType`]. It is the reference array value
@@ -156,12 +161,12 @@ impl Array {
     /// Creates a new [`Array`] of the provided [`ArrayType`] whose elements are unspecified and must all be overwritten
     /// before they are read (e.g., through [`Array::storage_bytes_mut`]). This is meant for kernels that assemble their
     /// result piece by piece. The storage is currently filled with zero bytes, which are a valid encoding for every
-    /// data type but need not encode zero, so callers must not rely on the contents. Dynamically shaped types are
-    /// rejected because they cannot describe materialized storage.
+    /// data type but need not encode zero, so callers must not rely on the contents. Returns an error if the shape is
+    /// dynamic or the physical storage span exceeds the maximum size of a host buffer.
     #[inline]
     pub fn uninitialized(r#type: ArrayType) -> Result<Self, ProgramError> {
-        let storage_byte_count = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
-        Ok(Self::new_unchecked(r#type, Arc::new(vec![0; storage_byte_count])))
+        let bytes = ArrayAddressing::new(r#type.clone())?.allocate_storage()?;
+        Ok(Self::new_unchecked(r#type, Arc::new(bytes)))
     }
 
     /// Creates a new [`Array`] with the provided [`ArrayType`] and backed by the provided shared physical storage
@@ -352,7 +357,7 @@ impl Array {
     ) -> Result<Self, ProgramError> {
         let (input_addressing, output_addressing) =
             self.validate_map_elements(&output_type, Input::data_type(), Output::data_type())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut output_bytes = output_addressing.allocate_storage()?;
         for element in 0..output_addressing.element_count() {
             let input = Input::decode(&self.bytes[input_addressing.byte_range_for_flat_index(element)]);
             let output = function(input)?;
@@ -389,7 +394,7 @@ impl Array {
         let lhs_addressing = ArrayAddressing::new(self.r#type.clone())?;
         let rhs_addressing = ArrayAddressing::new(rhs.r#type.clone())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut output_bytes = output_addressing.allocate_storage()?;
         for output_index in 0..output_addressing.element_count() {
             let lhs_index =
                 Self::broadcast_index(output_index, &output_shape, &output_strides, &lhs_shape, &lhs_strides);
@@ -421,7 +426,7 @@ impl Array {
         function: F,
     ) -> Result<Self, ProgramError> {
         let addressing = Self::validate_from_fn_elements(&r#type, T::data_type())?;
-        let mut bytes = vec![0; addressing.storage_byte_len()];
+        let mut bytes = addressing.allocate_storage()?;
         for element in 0..addressing.element_count() {
             function(element)?.encode(&mut bytes[addressing.byte_range_for_flat_index(element)]);
         }
@@ -458,7 +463,7 @@ impl Array {
         }
         let input_addressing = ArrayAddressing::new(self.r#type.clone())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut output_bytes = output_addressing.allocate_storage()?;
         for output_element in 0..output_addressing.element_count() {
             let input_element = index(output_element);
             if input_element >= input_addressing.element_count() {
@@ -508,7 +513,7 @@ impl Array {
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
         debug_assert_eq!(ranges.element_count(), output_addressing.element_count());
         let element_byte_width = input_addressing.element_byte_width();
-        let mut bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut bytes = output_addressing.allocate_storage()?;
         let output_is_dense = output_addressing.is_dense_row_major();
         let mut output_index = 0usize;
         for range in ranges {
@@ -569,6 +574,50 @@ impl Array {
         }
         debug_assert_eq!(written, update_addressing.element_count());
         output
+    }
+
+    /// Encodes this [`Array`] into its [`SerializedArray`] wire representation using `encoder`, preserving exact
+    /// logical element bits including signed zeros and NaN payloads. A portable `encoder` enforces its literal budget
+    /// (refer to [`SerializationEncoder::maximum_literal_bytes`]) on the physical storage and on the element count of
+    /// the literal.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
+        if encoder.is_portable() {
+            let addressing = ArrayAddressing::new(self.r#type().into_owned())?;
+            if addressing.element_count() > encoder.maximum_literal_bytes() {
+                return Err(SerializationError::unsupported(format!(
+                    "literal storage exceeding {} bytes",
+                    encoder.maximum_literal_bytes(),
+                )));
+            }
+            encoder.reserve_literal_bytes(addressing.storage_byte_len())?;
+        }
+        Ok(SerializedArray { r#type: self.r#type().encode(encoder)?, bytes: self.logical_bytes() })
+    }
+
+    /// Reconstructs and validates an [`Array`] from its [`SerializedArray`] wire representation using `decoder`,
+    /// checking the logical byte length, the physical storage budget, and the element encodings.
+    pub fn decode(wire: SerializedArray, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        let r#type = ArrayType::decode(wire.r#type, decoder)?;
+
+        let addressing = ArrayAddressing::new(r#type.clone())?;
+        if addressing.logical_byte_len() != wire.bytes.len() {
+            return Err(SerializationError::invalid(format!(
+                "literal expects {} bytes but received {}",
+                addressing.logical_byte_len(),
+                wire.bytes.len(),
+            )));
+        }
+
+        if addressing.element_count() > decoder.maximum_literal_bytes() {
+            return Err(SerializationError::invalid(format!(
+                "literal storage exceeds {} bytes",
+                decoder.maximum_literal_bytes(),
+            )));
+        }
+
+        decoder.reserve_literal_bytes(addressing.storage_byte_len())?;
+
+        Ok(Self::from_logical_bytes(r#type, &wire.bytes)?)
     }
 
     /// Validates the types of a [`map_elements`](Self::map_elements) application whose decoded input and encoded
@@ -693,73 +742,10 @@ impl Debug for Array {
 }
 
 impl Display for Array {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Arrays render in logical shape order. Specifically, a scalar renders as one element, and every array
-        // dimension contributes one bracketed nesting level. Real floating-point payloads use debug formatting so
-        // integral values retain a decimal point (e.g., `1.0` rather than `1`), keeping the element type visually
-        // apparent in diagnostics.
-
-        /// Renders elements in logical row-major order, adding one bracketed level per static array dimension.
-        fn write_elements(
-            formatter: &mut std::fmt::Formatter<'_>,
-            dimensions: &[Dimension],
-            mut write_element: impl FnMut(&mut std::fmt::Formatter<'_>, usize) -> std::fmt::Result,
-        ) -> std::fmt::Result {
-            // Renders the suffix of dimensions rooted at `dimensions`, consuming leaf elements through `flat_index`.
-            fn write_dimensions(
-                formatter: &mut std::fmt::Formatter<'_>,
-                dimensions: &[Dimension],
-                flat_index: &mut usize,
-                write_element: &mut impl FnMut(&mut std::fmt::Formatter<'_>, usize) -> std::fmt::Result,
-            ) -> std::fmt::Result {
-                let Some((dimension, nested_dimensions)) = dimensions.split_first() else {
-                    let index = *flat_index;
-                    *flat_index += 1;
-                    return write_element(formatter, index);
-                };
-                let Dimension::Static(extent) = dimension else {
-                    unreachable!("materialized arrays always have static shapes")
-                };
-                formatter.write_str("[")?;
-                for index in 0..*extent {
-                    if index > 0 {
-                        formatter.write_str(", ")?;
-                    }
-                    write_dimensions(formatter, nested_dimensions, flat_index, write_element)?;
-                }
-                formatter.write_str("]")
-            }
-            let mut flat_index = 0;
-            write_dimensions(formatter, dimensions, &mut flat_index, &mut write_element)
-        }
-
-        let dimensions = self.r#type.shape().dimensions();
-        let data_type = self.r#type.data_type();
-        if matches!(data_type, DataType::Token | DataType::Zero) {
-            return write_elements(formatter, dimensions, |formatter, _| {
-                formatter.write_str(if data_type == DataType::Token { "token" } else { "zero" })
-            });
-        }
-
-        let addressing = ArrayAddressing::new(self.r#type.clone()).unwrap();
-        match data_type {
-            // `f32` and `f64` payloads keep a decimal point through debug formatting,
-            // per the rendering contract stated above this implementation.
-            DataType::F32 => write_elements(formatter, dimensions, |formatter, element| {
-                let value = f32::decode(&self.bytes[addressing.byte_range_for_flat_index(element)]);
-                write!(formatter, "{value:?}")
-            }),
-            DataType::F64 => write_elements(formatter, dimensions, |formatter, element| {
-                let value = f64::decode(&self.bytes[addressing.byte_range_for_flat_index(element)]);
-                write!(formatter, "{value:?}")
-            }),
-            _ => dispatch_on_array_element_type!(data_type, |Element| {
-                write_elements(formatter, dimensions, |formatter, element| {
-                    let value = Element::decode(&self.bytes[addressing.byte_range_for_flat_index(element)]);
-                    Display::fmt(&value, formatter)
-                })
-            }),
-        }
+        let addressing = ArrayAddressing::new(self.r#type.clone()).expect("materialized arrays have valid addressing");
+        Display::fmt(&addressing.display_storage_unchecked(&self.bytes), formatter)
     }
 }
 
@@ -825,6 +811,39 @@ impl Value for Array {
     }
 }
 
+impl LiteralIdentity for Array {
+    // An array's physical storage is canonical for its type (layout holes and tile padding are always zero), so
+    // comparing the type and the storage bytes compares the literal exactly. Shared storage short-circuits the
+    // byte comparison.
+
+    #[inline]
+    fn literal_eq(&self, other: &Self) -> bool {
+        self.r#type() == other.r#type()
+            && (std::ptr::eq(self.storage_bytes(), other.storage_bytes())
+                || self.storage_bytes() == other.storage_bytes())
+    }
+
+    #[inline]
+    fn literal_hash<H: Hasher>(&self, state: &mut H) {
+        self.r#type().hash(state);
+        self.storage_bytes().hash(state);
+    }
+}
+
+impl SerializableValue for Array {
+    type Serialized = SerializedArray;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
+        Array::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedArray, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        Array::decode(wire, decoder)
+    }
+}
+
 impl ValueProjection<ArrayType> for Array {
     type Projected = Self;
     type ProjectedRef<'v> = &'v Self;
@@ -845,25 +864,6 @@ impl ValueProjection<ArrayType> for Array {
     #[inline]
     fn into_projected(self) -> Result<Self::Projected, TypeError> {
         Ok(self)
-    }
-}
-
-impl LiteralIdentity for Array {
-    // An array's physical storage is canonical for its type (layout holes and tile padding are always zero), so
-    // comparing the type and the storage bytes compares the literal exactly. Shared storage short-circuits the
-    // byte comparison.
-
-    #[inline]
-    fn literal_eq(&self, other: &Self) -> bool {
-        self.r#type() == other.r#type()
-            && (std::ptr::eq(self.storage_bytes(), other.storage_bytes())
-                || self.storage_bytes() == other.storage_bytes())
-    }
-
-    #[inline]
-    fn literal_hash<H: Hasher>(&self, state: &mut H) {
-        self.r#type().hash(state);
-        self.storage_bytes().hash(state);
     }
 }
 
@@ -1037,6 +1037,7 @@ impl_array_scalar_concretization!(@exact f8e4m3fn);
 impl_array_scalar_concretization!(@exact f8e4m3fnuz);
 impl_array_scalar_concretization!(@exact f8e5m2);
 impl_array_scalar_concretization!(@exact f8e5m2fnuz);
+impl_array_scalar_concretization!(@exact f8e5m3fnu);
 impl_array_scalar_concretization!(@exact f8e8m0fnu);
 impl_array_scalar_concretization!(@exact bf16);
 impl_array_scalar_concretization!(@exact f16);
@@ -1044,6 +1045,22 @@ impl_array_scalar_concretization!(@exact f32);
 impl_array_scalar_concretization!(@exact f64);
 impl_array_scalar_concretization!(@exact Complex<f32>);
 impl_array_scalar_concretization!(@exact Complex<f64>);
+
+/// Checked wire representation of a literal [`Array`], storing its [`SerializedArrayType`] and exact logical element
+/// bytes. [`Array`] cannot derive [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] resolves
+/// symbolic dimensions through a shared identity table, its in-memory buffer may use strided or sub-byte physical
+/// storage whereas the wire representation stores canonical row-major logical bytes, and encoding and decoding enforce
+/// a cumulative literal budget (i.e., [`SerializationDecoder::maximum_literal_bytes`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedArray {
+    /// Serialized [`ArrayType`] of the literal.
+    r#type: SerializedArrayType,
+
+    /// Concatenated logical element encodings in row-major order.
+    #[serde(with = "literal_bytes")]
+    bytes: Vec<u8>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -1057,6 +1074,7 @@ mod tests {
     use crate::arrays::types::layouts::{Layout, StridedLayout, Tile, TileDimension, TiledLayout};
     use crate::arrays::types::memories::Memory;
     use crate::contexts::Context;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_LITERAL_BYTES;
     use crate::tests::literal_hash_of;
 
     use super::*;
@@ -1354,6 +1372,7 @@ mod tests {
         check_low_precision_round_trip!(DataType::F8E4M3B11FNUZ, f8e4m3b11fnuz, [0x00, 0x01, 0x7f, 0x80]);
         check_low_precision_round_trip!(DataType::F8E5M2, f8e5m2, [0x00, 0x80, 0x7c, 0xfc, 0x7e]);
         check_low_precision_round_trip!(DataType::F8E5M2FNUZ, f8e5m2fnuz, [0x00, 0x01, 0x7f, 0x80]);
+        check_low_precision_round_trip!(DataType::F8E5M3FNU, f8e5m3fnu, [0x00, 0x7f, 0xfe, 0xff]);
         check_low_precision_round_trip!(DataType::F8E8M0FNU, f8e8m0fnu, [0x00, 0x7f, 0xfe, 0xff]);
     }
 
@@ -2501,6 +2520,7 @@ mod tests {
         check_floating_point_concretization!(f8e4m3fnuz, 0u8..=255);
         check_floating_point_concretization!(f8e5m2, 0u8..=255);
         check_floating_point_concretization!(f8e5m2fnuz, 0u8..=255);
+        check_floating_point_concretization!(f8e5m3fnu, 0u8..=255);
         check_floating_point_concretization!(f8e8m0fnu, 0u8..=255);
         check_floating_point_concretization!(bf16, [0x0000u16, 0x8000, 0x0001, 0x3f80, 0x7f80, 0xff80, 0x7fc1]);
         check_floating_point_concretization!(f16, [0x0000u16, 0x8000, 0x0001, 0x3c00, 0x7c00, 0xfc00, 0x7e01]);
@@ -2589,5 +2609,86 @@ mod tests {
             Err(ProgramError::Concretization { message })
                 if message == "cannot extract a concrete `Complex<f64>` from `c64[]`; expected `c128[]`",
         ));
+    }
+
+    #[test]
+    fn test_array_encode() {
+        let r#type =
+            ArrayType::new_static(DataType::F32, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
+        let bytes = [0x00, 0x00, 0x00, 0x80, 0x34, 0x12, 0xc0, 0x7f];
+        let array = Array::from_logical_bytes(r#type, &bytes).unwrap();
+
+        // Logical bytes keep signed zeros and NaN payloads exactly.
+        let mut encoder = SerializationEncoder::new();
+        let wire = array.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            concat!(
+                r#"{"type":{"data_type":"F32","shape":[{"Static":2}],"#,
+                r#""layout":{"Strided":{"strides":[-4]}},"memory":"Device","sharding":null},"bytes":"000000803412c07f"}"#,
+            ),
+        );
+
+        // The storage of the literal is charged against the literal budget of the encoder.
+        assert_eq!(
+            array.encode(&mut SerializationEncoder::new().with_maximum_literal_bytes(7)),
+            Err(SerializationError::unsupported("literal storage exceeding 7 bytes")),
+        );
+        assert_eq!(array.encode(&mut SerializationEncoder::new().with_maximum_literal_bytes(8)), Ok(wire));
+    }
+
+    #[test]
+    fn test_array_decode() {
+        let r#type =
+            ArrayType::new_static(DataType::F32, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
+        let bytes = [0x00, 0x00, 0x00, 0x80, 0x34, 0x12, 0xc0, 0x7f];
+        let array = Array::from_logical_bytes(r#type, &bytes).unwrap();
+        let json = concat!(
+            r#"{"type":{"data_type":"F32","shape":[{"Static":2}],"#,
+            r#""layout":{"Strided":{"strides":[-4]}},"memory":"Device","sharding":null},"bytes":"000000803412c07f"}"#,
+        );
+        let decoded =
+            Array::decode(serde_json::from_str::<SerializedArray>(json).unwrap(), &SerializationDecoder::new(vec![]))
+                .unwrap();
+        assert_eq!(decoded.r#type(), array.r#type());
+        assert_eq!(decoded.logical_bytes(), bytes);
+        assert!(decoded.literal_eq(&array));
+
+        // Mismatched logical byte lengths and physical storage budget violations are rejected on decode.
+        let bad_bytes = SerializedArray {
+            r#type: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new()).unwrap(),
+            bytes: vec![0],
+        };
+        assert_eq!(
+            Array::decode(bad_bytes, &SerializationDecoder::new(vec![])).unwrap_err(),
+            SerializationError::invalid("literal expects 4 bytes but received 1"),
+        );
+
+        let oversized_layout = ArrayType::new_static(DataType::U8, [2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![MAXIMUM_SERIALIZED_LITERAL_BYTES as isize])));
+        let oversized_wire = SerializedArray {
+            r#type: oversized_layout.encode(&mut SerializationEncoder::new()).unwrap(),
+            bytes: vec![1, 2],
+        };
+        assert_eq!(
+            Array::decode(oversized_wire.clone(), &SerializationDecoder::new(vec![])).unwrap_err(),
+            SerializationError::invalid(format!("literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes")),
+        );
+
+        // The storage and the element count are checked against the literal budget of the decoder, so a decoder with
+        // a larger budget accepts the same literal and a decoder with a smaller one rejects literals that fit the
+        // default budget.
+        let lenient = SerializationDecoder::new(vec![]).with_maximum_literal_bytes(usize::MAX);
+        assert_eq!(Array::decode(oversized_wire, &lenient).unwrap().logical_bytes(), vec![1, 2]);
+        let vector = Array::from_elements(ArrayType::new_static(DataType::U8, [4]), &[1u8, 2, 3, 4]).unwrap();
+        let vector_wire = vector.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            Array::decode(vector_wire.clone(), &SerializationDecoder::new(vec![]).with_maximum_literal_bytes(3)),
+            Err(SerializationError::invalid("literal storage exceeds 3 bytes")),
+        );
+        assert_eq!(
+            Array::decode(vector_wire, &SerializationDecoder::new(vec![]).with_maximum_literal_bytes(4)),
+            Ok(vector),
+        );
     }
 }

@@ -38,22 +38,31 @@ static PJRT_PLUGIN_METAL_LIB: &str = "PJRT_PLUGIN_METAL_LIB";
 /// Name of the environment variable that contains the path to a precompiled PJRT MPS plugin.
 static PJRT_PLUGIN_MPS_LIB: &str = "PJRT_PLUGIN_MPS_LIB";
 
-/// OpenXLA commit currently pinned in [`WORKSPACE`].
+/// OpenXLA commit currently pinned in [`MODULE.bazel`].
 static XLA_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
-    include_str!("WORKSPACE")
+    include_str!("MODULE.bazel")
         .lines()
         .find_map(|line| line.trim().strip_prefix("XLA_COMMIT = \""))
         .and_then(|line| line.strip_suffix('"'))
-        .expect("failed to parse `XLA_COMMIT` from `WORKSPACE`")
+        .expect("failed to parse `XLA_COMMIT` from `MODULE.bazel`")
 });
 
-/// JAX commit currently pinned in [`WORKSPACE`].
+/// JAX commit currently pinned in [`MODULE.bazel`].
 static JAX_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
-    include_str!("WORKSPACE")
+    include_str!("MODULE.bazel")
         .lines()
         .find_map(|line| line.trim().strip_prefix("JAX_COMMIT = \""))
         .and_then(|line| line.strip_suffix('"'))
-        .expect("failed to parse `JAX_COMMIT` from `WORKSPACE`")
+        .expect("failed to parse `JAX_COMMIT` from `MODULE.bazel`")
+});
+
+/// Expected Triton commit for the OpenXLA revision pinned in [`MODULE.bazel`].
+static TRITON_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
+    include_str!("MODULE.bazel")
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TRITON_COMMIT = \""))
+        .and_then(|line| line.strip_suffix('"'))
+        .expect("failed to parse `TRITON_COMMIT` from `MODULE.bazel`")
 });
 
 /// Crate-relative files and directories required by the Bazel native build. Directory entries are copied recursively.
@@ -71,7 +80,8 @@ static BAZEL_BUILD_PATHS: &[&str] = &[
     "src/c++",
     "tests",
     "tools",
-    "WORKSPACE",
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
 ];
 
 /// Copies `source` recursively to `target` while preserving its relative directory structure.
@@ -331,14 +341,17 @@ struct BuildConfiguration {
 }
 
 impl BuildConfiguration {
-    /// Parses the target [`BuildConfiguration`] of this build from the `CARGO_CFG_TARGET_OS`
-    /// and `CARGO_CFG_TARGET_ARCH` environment variables.
+    /// Selects the linked archive from Cargo's target and features. The CUDA archives support both Triton targets,
+    /// so prefer CUDA over ROCm when multiple GPU features are enabled and prefer CUDA 13 over CUDA 12.
     fn from_environment() -> Result<Self> {
-        Ok(Self {
-            operating_system: OperatingSystem::from_environment()?,
-            architecture: Architecture::from_environment()?,
-            device: Device::Cpu,
-        })
+        let operating_system = OperatingSystem::from_environment()?;
+        let device = match (operating_system, cfg!(feature = "triton")) {
+            (OperatingSystem::Linux, true) if cfg!(feature = "cuda-13") => Device::Cuda13,
+            (OperatingSystem::Linux, true) if cfg!(feature = "cuda-12") => Device::Cuda12,
+            (OperatingSystem::Linux, true) if cfg!(feature = "rocm-10") => Device::Rocm10,
+            _ => Device::Cpu,
+        };
+        Ok(Self { operating_system, architecture: Architecture::from_environment()?, device })
     }
 
     /// Downloads or builds the `ryft-xla-sys` native library and emits linking directives for it.
@@ -447,6 +460,10 @@ impl BuildConfiguration {
             .header(mlir_c_include_path.join("Dialect").join("EmitC.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("Func.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("GPU.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/NVVMPasses.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/ROCDLPasses.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/SPIRVPasses.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/XeVMPasses.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("Index.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("IRDL.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("Linalg.h").to_str().unwrap())
@@ -827,15 +844,14 @@ impl BuildConfiguration {
 
         println!("cargo::warning=Compiled `{}` successfully using Bazel.", artifact.name());
 
-        let artifact_file_name = match &artifact {
-            Artifact::RyftXlaSys => "ryft-xla-sys-archive.tar.gz".to_string(),
+        let artifact_path = match &artifact {
+            Artifact::RyftXlaSys => output_path.join("bazel-bin/ryft-xla-sys-archive.tar.gz"),
             Artifact::PjrtPlugin => {
                 // For PJRT plugins, we need to create a `.tar.gz` file that contains the plugin library to match the
                 // format that this function is expected to return (and in which the precompiled binaries are provided
                 // in, when downloaded from the official releases page).
-                let output_archive_name = format!("pjrt-plugin-{}.tar.gz", self.device);
-                let output_archive_path = output_path.join(&output_archive_name);
-                let output_archive = File::create(output_archive_path)?;
+                let output_archive_path = output_path.join(format!("pjrt-plugin-{}.tar.gz", self.device));
+                let output_archive = File::create(&output_archive_path)?;
                 let encoder = GzEncoder::new(output_archive, Compression::default());
                 let mut tar = tar::Builder::new(encoder);
                 let plugin_library_file_name = match self.device {
@@ -865,12 +881,12 @@ impl BuildConfiguration {
                 let plugin_library_path = output_path.join("bazel-bin").join(plugin_library_file_name);
                 let mut plugin_library_file = File::open(&plugin_library_path)?;
                 tar.append_file(self.pjrt_plugin_library_file_name(), &mut plugin_library_file)?;
-                tar.finish()?;
-                output_archive_name
+                tar.into_inner()?.finish()?;
+                output_archive_path
             }
         };
 
-        Ok(output_path.join("bazel-bin").join(artifact_file_name))
+        Ok(artifact_path)
     }
 
     /// Returns the compiled archive file name for the provided [`Artifact`] and this [`BuildConfiguration`].
@@ -878,10 +894,10 @@ impl BuildConfiguration {
         match artifact {
             Artifact::RyftXlaSys => format!("ryft-xla-sys-{self}.tar.gz"),
             Artifact::PjrtPlugin => match self.device {
-                Device::Tpu => "libtpu-0.0.47-cp311-cp311-manylinux_2_31_x86_64.whl".to_string(),
-                Device::Neuron => "libneuronxla-3.0.5356.0%2Bc743c3ec-py3-none-linux_x86_64.whl".to_string(),
+                Device::Tpu => "libtpu-0.0.53.1-cp311-cp311-manylinux_2_31_x86_64.whl".to_string(),
+                Device::Neuron => "libneuronxla-3.0.12293.0%2B7d133f20-py3-none-linux_x86_64.whl".to_string(),
                 Device::Metal => "jax_metal-0.1.1-py3-none-macosx_13_0_arm64.whl".to_string(),
-                Device::Mps => "jax_mps-0.10.10-py3-none-macosx_14_0_arm64.whl".to_string(),
+                Device::Mps => "jax_mps-0.11.1-py3-none-macosx_14_0_arm64.whl".to_string(),
                 _ => format!("pjrt-plugin-{}.tar.gz", self.platform_string()),
             },
         }
@@ -892,7 +908,7 @@ impl BuildConfiguration {
     fn precompiled_artifact_url_prefix(&self, artifact: Artifact) -> String {
         match (artifact, self.device) {
             (Artifact::PjrtPlugin, Device::Tpu) => {
-                "https://files.pythonhosted.org/packages/63/5e/d50adfd4e24d87eed40dfcea9fff89e780e87df738f0f24cce3a66d2cec4"
+                "https://files.pythonhosted.org/packages/15/57/8a5cc3ce52d57206da3ffaeecc19c13a62515f502e22521ee88c6eddcfaf"
                     .to_string()
             }
             (Artifact::PjrtPlugin, Device::Neuron) => "https://pip.repos.neuron.amazonaws.com/libneuronxla".to_string(),
@@ -901,7 +917,7 @@ impl BuildConfiguration {
                     .to_string()
             }
             (Artifact::PjrtPlugin, Device::Mps) => {
-                "https://files.pythonhosted.org/packages/2d/cc/d055fc820b97f234d975044a30118eadec0f009c4e5cec55af9d677f8bc0"
+                "https://files.pythonhosted.org/packages/fc/a1/d5d1d08ec568ab6addc3d79b724637137ccee966abd2fa56e840426e6467"
                     .to_string()
             }
             _ => format!(
@@ -916,43 +932,58 @@ impl BuildConfiguration {
     fn precompiled_artifact_checksum(&self, artifact: Artifact) -> Option<&'static str> {
         match (artifact, self.operating_system, self.architecture, self.device) {
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cpu) => {
-                Some("9d31950eedb6f7f017794be3891d1a4ea5f1be587707e735908855b749b312c9")
+                Some("c9731b36379f84f6fd0702bb5ca62c19d6f12d34c89a72b22cf6046f3a01009b")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cpu) => {
-                Some("335955712ff6e434df215fb619ab87316612777f6de65ec6dcb318ba6ae41c40")
+                Some("a2e52adcfb293b11ef986d787e5f11bf484bf5311724f1918181bb8af29231ff")
             }
             (Artifact::RyftXlaSys, OperatingSystem::MacOS, Architecture::AArch64, Device::Cpu) => {
-                Some("70ac0682fdd32750f3678963621dc9344ca1949c5ec666aaa68e9552f0a9ee70")
+                Some("9cf7d2de77ae16d5e44e9cd3078706d5226aa345ecc81f5de78a7e10bfdc4559")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Windows, Architecture::X86_64, Device::Cpu) => {
-                Some("2052b3e9919ec129be9a2873d1f3b5918e30de457af3f043ad9d1185566509dc")
+                Some("a60652b596a108787cdef09ba77242a6c548e50f90eae402b6a1b988f1078eb6")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
+                Some("fb2c771a5aea577323c5351c981f0df1a42490ebd105e67292016337231e9852")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
+                Some("61a0ca977dd6b49ffd8e1ec0cd9e56b526f927a7b0c196b87ebec4ebeb26d3f9")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
+                Some("191cc82d5068a47f1ac6483bc4a3b0b15cb2956e587947bf94f4ef33dabc26d6")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
+                Some("d1b32b5b65e884690da0946b8a76cc6bb7735081b1de724dd9b532fcd4d7024a")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
+                Some("4d865a7c7c4c15b32ccf84c7cd932f03164aafb77e6b942450b05904118f1fe9")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("03869e87edfad5be056544392cad0e17a7a929165706c72d012f96fef63b3986")
+                Some("1c10fdbf7adbf6acaa10aebc3bde3071601dbf44fa44be130f60fad5db6e676f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("7c0328f8c8c9d207bab2d529135a81c8a2fd8ecbc7fa87d25581c42c9933f02a")
+                Some("dd0052fa50d49c9cd5c4fc76a7a56afa5c01d2297d0fa8070dd102cbb61c9786")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("3ef18b348da2cbc846f072de5b67dd1e28023ba07212133e5eaa5724c8b6efdd")
+                Some("c5dd572c3b7f5fe094f40dbcb0a1ec95c2eb291f6c9c5765133a348d75faad9a")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("4b410c229ce0b871a5a7516f824bac0172fe6eb9c66dd928abc1ec927dd05cc5")
+                Some("08a92f6094ae70dd1275d4adc5b787739aca382faef907b7dccfb12843040b3f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("db660800ee5979dda10f8b68b545d7d8e821389371006b1014c5446943f5bacf")
+                Some("4ad9129b9547e6f77009aba7b4162d35b4c3b9d7ee9976b3470a26374c5f247f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
-                Some("5029587aa7f8cf5c4030857276abe0a9457ec684efd222c6128d681db781137d")
+                Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Neuron) => {
-                Some("5daa25f3ce54c562c104276b0a9f57192f3cc584445f32225c1617df5e3b0569")
+                Some("998b4e39a7bb4b78d13c35b7762a3d1ea2f74441acaa1958c54287beae2e30d9")
             }
             (Artifact::PjrtPlugin, OperatingSystem::MacOS, Architecture::AArch64, Device::Metal) => {
                 Some("f1dbfecb298cdd3ba6da3ad6dc9a2adb63d71741f8b8ece28c296b32d608b6c8")
             }
             (Artifact::PjrtPlugin, OperatingSystem::MacOS, Architecture::AArch64, Device::Mps) => {
-                Some("029f29b00c4abfbb942fc5a9b57308879e209e94c99a94f5069fd87055157fc1")
+                Some("defef43da225b50689e72300f33772610003189377cc09b0acb0f9a1364d4e2a")
             }
             _ => None,
         }
@@ -968,6 +999,7 @@ impl Display for BuildConfiguration {
 fn main() {
     println!("cargo::rustc-env=RYFT_XLA_COMMIT={}", *XLA_COMMIT);
     println!("cargo::rustc-env=RYFT_JAX_COMMIT={}", *JAX_COMMIT);
+    println!("cargo::rustc-env=RYFT_TRITON_COMMIT={}", *TRITON_COMMIT);
 
     // Skip linking to our XLA dependencies if this is executed from within a `docs.rs` pipeline.
     if env::var("DOCS_RS").is_ok() {

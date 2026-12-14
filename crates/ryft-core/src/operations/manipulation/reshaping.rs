@@ -2,12 +2,14 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrContext, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, Dimension,
-    DimensionType, DimensionValue, LinearResiduals, Shape, Sharding, ShardingDimension,
+    DimensionType, DimensionValue, LinearResiduals, SerializedDimension, Shape, Sharding, ShardingDimension,
 };
 use crate::axes::{Axes, Axis};
 use crate::batching::{
@@ -28,6 +30,9 @@ use crate::operations::manipulation::broadcasting::BroadcastOperation;
 use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
+};
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError,
@@ -94,6 +99,33 @@ impl ReshapeOperation {
     #[inline]
     pub fn output_sharding(&self) -> Option<&Sharding> {
         self.output_sharding.as_ref()
+    }
+
+    /// Encodes this [`ReshapeOperation`] into its [`SerializedReshapeOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedReshapeOperation, SerializationError> {
+        if let Some(sharding) = &self.output_sharding {
+            encoder.validate_sharding(sharding)?;
+        }
+        Ok(SerializedReshapeOperation {
+            input_shape: self.input_shape.encode(encoder)?,
+            output_shape: self.output_shape.encode(encoder)?,
+            output_sharding: self.output_sharding.clone().map(Box::new),
+        })
+    }
+
+    /// Reconstructs and validates a [`ReshapeOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedReshapeOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        if let Some(sharding) = &wire.output_sharding {
+            decoder.reserve_records(sharding.record_count())?;
+        }
+        Ok(Self::new(Shape::decode(wire.input_shape, decoder)?, Shape::decode(wire.output_shape, decoder)?)
+            .with_output_sharding(wire.output_sharding.map(|sharding| *sharding)))
     }
 
     /// Returns the output [`Shape`] of this [`ReshapeOperation`] for an input of shape `input_shape`, which must
@@ -309,6 +341,25 @@ impl_differentiable_operation! {
             }
         }
     },
+}
+
+/// Wire representation of a [`ReshapeOperation`]. [`ReshapeOperation`] uses [`SerializedReshapeOperation`]
+/// rather than deriving [`Serialize`] and [`Deserialize`] directly because its [`Shape`] fields carry symbolic
+/// [`DimensionVariable`](crate::DimensionVariable)s that must resolve through the shared [`SerializationEncoder`]
+/// and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedReshapeOperation {
+    /// Serialized input [`Shape`].
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_shape: Vec<SerializedDimension>,
+
+    /// Serialized output [`Shape`].
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_shape: Vec<SerializedDimension>,
+
+    /// Optional requested output [`Sharding`].
+    output_sharding: Option<Box<Sharding>>,
 }
 
 /// Reshapes an array without changing its element count, reading and writing elements in logical row-major order.
@@ -589,7 +640,8 @@ impl Reshape for ArrayType {
                 };
                 if input_elements != output_elements {
                     return Err(TypeError::invalid(format!(
-                        "`{RESHAPE_OPERATION_NAME}` changes the number of elements",
+                        "`{RESHAPE_OPERATION_NAME}` changes the number of elements from {input_elements} to \
+                         {output_elements}",
                     ))
                     .into());
                 }
@@ -655,7 +707,8 @@ where
 /// order. Exact dimension types produce static axes while non-exact dimension types retain their variables as dynamic
 /// axes. The operation therefore carries only reshape attributes; it does not duplicate its output shape or encode
 /// shape arithmetic in its payload.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicReshapeOperation {
     /// Refer to the documentation of [`requires_runtime_assertion`](Self::requires_runtime_assertion)
     /// for more information.
@@ -842,7 +895,7 @@ impl<C: Context<Type = ArrayIrType, Operation: From<DynamicReshapeOperation>>> P
             // an unknown array does not leave a redundant reshape in the residual program.
             return Ok(vec![input.clone()]);
         }
-        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs)
+        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
     }
 }
 
@@ -1759,7 +1812,9 @@ fn infer_dynamic_reshape_output_type(
     if let (Some(input_elements), Some(output_elements)) = (input_elements, output_elements)
         && input_elements != output_elements
     {
-        return Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements")));
+        return Err(TypeError::invalid(format!(
+            "`{RESHAPE_OPERATION_NAME}` changes the number of elements from {input_elements} to {output_elements}",
+        )));
     }
     infer_reshape_output_type(input, output_shape, requested_sharding)
 }
@@ -1784,7 +1839,7 @@ mod tests {
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, DimensionBounds, DimensionOperation,
         DimensionValue, DimensionVariable, DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis,
-        MeshAxisType, Sharding, StridedLayout,
+        MeshAxisType, SerializedDimensionVariable, Sharding, StridedLayout,
     };
     use crate::contexts::{EagerContext, ProjectedContext, StagingContext};
     use crate::differentiation::{
@@ -1800,6 +1855,7 @@ mod tests {
     use crate::operations::manipulation::transposition::TransposeOperation;
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use crate::programs::{
         AttachedRegions, EmptyRegionDriver, OperationProvider, Program, ProgramBuilder, ProgramError, Provenance,
         ProvenanceScope, Typed, TypedProgram, ValueDomainDispatch,
@@ -1969,6 +2025,82 @@ mod tests {
     }
 
     #[test]
+    fn test_reshape_operation_encode() {
+        // Dynamic dimensions shared by both shapes encode as one identity table index.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let operation = ReshapeOperation::new(
+            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(6)]),
+            Shape::new(vec![Dimension::Dynamic(rows), Dimension::Static(2), Dimension::Static(3)]),
+        );
+        let mut encoder = SerializationEncoder::new();
+        let wire = operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "input_shape": [{ "Dynamic": 0 }, { "Static": 6 }],
+                "output_shape": [{ "Dynamic": 0 }, { "Static": 2 }, { "Static": 3 }],
+                "output_sharding": null,
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Requested output sharding is preserved on encode.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let sharded = ReshapeOperation::new(Shape::new(vec![6.into()]), Shape::new(vec![2.into(), 3.into()]))
+            .with_output_sharding(sharding.clone());
+        let sharded_wire = sharded.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&sharded_wire).unwrap(),
+            serde_json::json!({
+                "input_shape": [{ "Static": 6 }],
+                "output_shape": [{ "Static": 2 }, { "Static": 3 }],
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_reshape_operation_decode() {
+        // Dynamic dimensions resolve through the decoder's identity table.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let wire = serde_json::from_value::<SerializedReshapeOperation>(serde_json::json!({
+            "input_shape": [{ "Dynamic": 0 }, { "Static": 6 }],
+            "output_shape": [{ "Dynamic": 0 }, { "Static": 2 }, { "Static": 3 }],
+            "output_sharding": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            ReshapeOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(ReshapeOperation::new(
+                Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(6)]),
+                Shape::new(vec![Dimension::Dynamic(rows), Dimension::Static(2), Dimension::Static(3)]),
+            )),
+        );
+
+        // Requested output sharding is preserved and validated on decode, and unknown fields are rejected by serde.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let sharded_wire = serde_json::from_value::<SerializedReshapeOperation>(serde_json::json!({
+            "input_shape": [{ "Static": 6 }],
+            "output_shape": [{ "Static": 2 }, { "Static": 3 }],
+            "output_sharding": serde_json::to_value(&sharding).unwrap(),
+        }))
+        .unwrap();
+        assert_eq!(
+            ReshapeOperation::decode(sharded_wire, &SerializationDecoder::new(Vec::new())),
+            Ok(ReshapeOperation::new(Shape::new(vec![6.into()]), Shape::new(vec![2.into(), 3.into()]))
+                .with_output_sharding(sharding)),
+        );
+        assert!(
+            serde_json::from_str::<SerializedReshapeOperation>(r#"{"input_shape":[],"output_shape":[],"extra":true}"#,)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_reshape_type_inference() {
         let shape = Shape::new(vec![2.into(), 3.into()]);
         let operation = ReshapeOperation::new(Shape::new(vec![6.into()]), shape.clone());
@@ -1999,7 +2131,7 @@ mod tests {
         assert_eq!(
             ReshapeOperation::new(Shape::new(vec![6.into()]), Shape::new(vec![4.into()]))
                 .infer_output_types(std::slice::from_ref(&input_type), &[]),
-            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"))),
+            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 4"))),
         );
 
         // An operation created for a dynamic input shape also accepts every input shape that refines it, and each
@@ -2231,7 +2363,7 @@ mod tests {
         assert_eq!(
             interpret(split_shape, vec![rows, 5.into()], &input),
             Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{RESHAPE_OPERATION_NAME}` changes the number of elements",
+                "`{RESHAPE_OPERATION_NAME}` changes the number of elements from 12 to 15",
             )))),
         );
     }
@@ -3895,7 +4027,7 @@ mod tests {
         assert!(matches!(
             matrix.reshape(Shape::new(vec![Dimension::Static(4)])),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 4"),
         ));
 
         // Reshaping preserves logical order independently of the input's physical placement.
@@ -3995,6 +4127,110 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_reshape_operation_serialization() {
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let other = DimensionVariable::new("other", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_array = ArrayIrType::Array(ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(4)]),
+        ));
+        let proven_inputs = [
+            dynamic_array.clone(),
+            ArrayIrType::Dimension(DimensionType::from(rows.clone())),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+        ];
+        let unproven_inputs = [
+            dynamic_array,
+            ArrayIrType::Dimension(DimensionType::from(other)),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+        ];
+
+        // Proven and conservative `requires_runtime_assertion` states roundtrip with and without `output_sharding`.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(
+            mesh,
+            vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+        )
+        .unwrap();
+        let conservative = DynamicReshapeOperation::new().with_output_sharding(sharding.clone());
+        let proven = DynamicReshapeOperation::new()
+            .with_output_sharding(sharding.clone())
+            .with_input_types(&proven_inputs)
+            .unwrap();
+        assert!(!proven.requires_runtime_assertion());
+        let proven_output = ArrayIrType::Array(
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows), 2.into(), 2.into()]))
+                .with_sharding(sharding.clone())
+                .unwrap(),
+        );
+
+        for (operation, expected_json) in [
+            (
+                proven.clone(),
+                serde_json::json!({
+                    "requires_runtime_assertion": false,
+                    "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                }),
+            ),
+            (
+                conservative,
+                serde_json::json!({
+                    "requires_runtime_assertion": true,
+                    "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded = serde_json::from_value::<DynamicReshapeOperation>(encoded).unwrap();
+            assert_eq!(decoded, operation);
+            assert_eq!(decoded.infer_output_types(&proven_inputs, &[]), Ok(vec![proven_output.clone()]));
+        }
+
+        // A forged record without a runtime assertion decodes, and type inference rejects it for inputs that do not
+        // prove equal element counts.
+        let forged = serde_json::from_str::<DynamicReshapeOperation>(
+            r#"{"requires_runtime_assertion":false,"output_sharding":null}"#,
+        )
+        .unwrap();
+        assert!(!forged.requires_runtime_assertion());
+        assert_eq!(
+            forged.infer_output_types(&unproven_inputs, &[]),
+            Err(TypeError::invalid(
+                "`reshape` was constructed without a runtime element-count check but these input types require one",
+            )),
+        );
+        assert!(serde_json::from_str::<DynamicReshapeOperation>("{}").is_err());
+        assert!(
+            serde_json::from_str::<DynamicReshapeOperation>(
+                r#"{"requires_runtime_assertion":false,"output_sharding":null,"extra":true}"#,
+            )
+            .is_err()
+        );
+
+        // The budget includes one mesh axis, three dimensions, and one sharded axis reference.
+        let sharding_records = 5;
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - sharding_records;
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(already_used).unwrap();
+        let operation = ArrayIrOperation::<Array>::Reshape(proven.clone());
+        let wire = operation.encode(&proven_inputs, &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(already_used).unwrap();
+        assert_eq!(ArrayIrOperation::decode(wire, &proven_inputs, &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
     fn test_dynamic_reshape_type_inference() {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -4062,7 +4298,7 @@ mod tests {
                         two.clone(),
                         two.clone(),
                     ],
-                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 4"),
                 },
                 {
                     input_types = [
@@ -4070,7 +4306,7 @@ mod tests {
                         two.clone(),
                         two.clone(),
                     ],
-                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 1 to 4"),
                 },
             ],
         );
@@ -4583,7 +4819,7 @@ mod tests {
         assert!(matches!(
             program.interpret(vec![values, ArrayIrValue::Dimension(DimensionValue::constant(5).unwrap())]),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 12 to 10"),
         ));
     }
 
@@ -5022,10 +5258,10 @@ mod tests {
             rendered_primal,
             indoc! {"
                 lambda %0:f64[source, 4] .
-                let %1:dimension<2> = const 2
-                    %2:dimension<source ∈ [0, 9)> = dimension_size [axis=0] %0
-                    %3:dimension<source * 2 ∈ [0, 17)> = dimension_mul %2 %1
-                    %4:f64[2, source * 2] = reshape %0 %1 %3
+                let %1:dimension<source ∈ [0, 9)> = dimension_size [axis=0] %0
+                    %2:dimension<2> = const 2
+                    %3:dimension<source * 2 ∈ [0, 17)> = dimension_mul %1 %2
+                    %4:f64[2, source * 2] = reshape %0 %2 %3
                     %5:dimension<source ∈ [0, 9)> = dimension_size [axis=0] %0
                 in (%4, %3, %5)
             "}
@@ -5350,10 +5586,10 @@ mod tests {
             linearization.primal().to_string(),
             indoc! {"
                 lambda %0:f64[extent, extent] .
-                let %1:f64[extent, extent] = transpose [permutation=[1, 0]] %0
-                    %2:dimension<extent ∈ [0, 5)> = dimension_size [axis=0] %0
-                    %3:f64[extent, extent] = reshape [requires_runtime_assertion=false] %1 %2 %2
-                in (%3, %2)
+                let %1:dimension<extent ∈ [0, 5)> = dimension_size [axis=0] %0
+                    %2:f64[extent, extent] = transpose [permutation=[1, 0]] %0
+                    %3:f64[extent, extent] = reshape [requires_runtime_assertion=false] %2 %1 %1
+                in (%3, %1)
             "}
             .trim_end(),
         );
@@ -5774,7 +6010,7 @@ mod tests {
             TracingContext::<Array, ArrayOperation<Array>>::trace(|array| array.dynamic_reshape(&[4, 2]), input_type)
                 .map(|(_, program)| program.to_string()),
             Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{RESHAPE_OPERATION_NAME}` changes the number of elements",
+                "`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 8",
             )))),
         );
     }
@@ -5790,7 +6026,7 @@ mod tests {
         assert!(matches!(
             input.dynamic_reshape_to_sizes(&[5]),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 5"),
         ));
 
         // The shape is validated before any dimension constant is staged, so an invalid element count leaves no dead
@@ -5800,7 +6036,7 @@ mod tests {
         assert!(matches!(
             input.dynamic_reshape_to_sizes(&[5]),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 5"),
         ));
         assert!(trace.builder().borrow().instructions().is_empty());
     }
@@ -6296,7 +6532,7 @@ mod tests {
         // Statically provable mismatches are rejected; dynamic relationships remain explicit graph facts.
         assert_eq!(
             infer_dynamic_reshape_output_type(&input, Shape::new(vec![5.into()]), None),
-            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"))),
+            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 5"))),
         );
         assert_eq!(
             infer_dynamic_reshape_output_type(&input, Shape::new(vec![Dimension::Dynamic(rows.clone())]), None),

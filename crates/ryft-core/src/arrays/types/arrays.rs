@@ -3,17 +3,19 @@ use std::collections::BTreeSet;
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::addressing::ArrayAddressing;
 use crate::arrays::broadcasting::Broadcastable;
-use crate::arrays::sharding::meshes::{DeviceMesh, MeshAxisType};
+use crate::arrays::sharding::meshes::{DeviceMesh, LogicalMesh, MeshAxisType};
 use crate::arrays::sharding::shardings::{Sharding, ShardingDimension, UnreducedKind};
 use crate::arrays::sharding::{ShardableType, ShardingError};
 use crate::arrays::types::data::DataType;
 use crate::arrays::types::dimensions::{
     Dimension, DimensionComparison, DimensionRefinementFact, DimensionRefinements, DimensionType, DimensionVariable,
-    Shape, StaticShape,
+    SerializedDimension, Shape, StaticShape,
 };
 use crate::arrays::types::layouts::Layout;
 use crate::arrays::types::memories::Memory;
@@ -23,6 +25,9 @@ use crate::operations::collectives::PARALLEL_VARY_OPERATION_NAME;
 use crate::operations::manipulation::diagonal::diagonal_layout;
 use crate::operations::{Gather, GatherOptions, Reshape, Slice};
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
     NoReferent, ProgramError, ReferenceMemberType, ReferenceType, Type, TypeError, TypeIdentityClass,
@@ -110,6 +115,13 @@ impl ArrayType {
         Self::new(data_type, StaticShape::new(dimensions.into()).into())
     }
 
+    /// Constructs a new [`ArrayType`] from static extents or symbolic [`Dimension`]s with the default metadata
+    /// of [`Self::new`].
+    #[inline]
+    pub fn from_dimensions<D: Clone + Into<Dimension>>(data_type: DataType, dimensions: &[D]) -> Self {
+        Self::new(data_type, Shape::new(dimensions.iter().cloned().map(Into::into).collect()))
+    }
+
     /// Returns this [`ArrayType`] with its [`DataType`] replaced by the provided one, keeping its [`Shape`],
     /// [`Layout`], [`Sharding`], and [`Memory`] unchanged.
     #[inline]
@@ -151,7 +163,9 @@ impl ArrayType {
     /// Array types record placement over explicit and manual mesh axes only. The partitioner owns placement over auto
     /// mesh axes, so a type cannot promise it: placement over auto axes is either a compiler constraint (i.e.,
     /// [`ConstrainSharding`](crate::ConstrainSharding)) or runtime metadata of a concrete array. Code that
-    /// derives a type from such a placement uses [`Sharding::without_auto_axes`] explicitly.
+    /// derives a type from such a placement uses [`Sharding::without_auto_axes`] explicitly. After validation,
+    /// this function omits sharding over [`LogicalMesh::single_device`]. Other singleton descriptors, including a
+    /// mesh with zero axes, retain their topology in the type.
     #[inline]
     pub fn with_sharding<S: Into<Option<Sharding>>>(self, sharding: S) -> Result<Self, ShardingError> {
         let sharding = sharding.into();
@@ -163,6 +177,9 @@ impl ArrayType {
             }
             if sharding.references_auto_axis() {
                 return Err(ShardingError::AutoAxisInArrayType { sharding: sharding.clone() });
+            }
+            if sharding.mesh() == &LogicalMesh::single_device() {
+                return Ok(self.with_sharding_unchecked(None));
             }
         }
         Ok(self.with_sharding_unchecked(sharding))
@@ -270,13 +287,14 @@ impl ArrayType {
     /// reference to cached shape metadata.
     #[inline]
     pub fn static_shape(&self) -> Option<StaticShape> {
-        self.payload
-            .shape
-            .dimensions()
-            .iter()
-            .map(Dimension::value)
-            .collect::<Option<Vec<_>>>()
-            .map(StaticShape::new)
+        self.static_dimensions().map(StaticShape::new)
+    }
+
+    /// Returns the extents in axis order, or [`None`] if any dimension is dynamic. A scalar has an empty vector
+    /// of extents.
+    #[inline]
+    pub fn static_dimensions(&self) -> Option<Vec<usize>> {
+        self.shape().dimensions().iter().map(Dimension::value).collect()
     }
 
     /// Returns the rank (i.e., the number of dimensions) of this [`ArrayType`].
@@ -333,7 +351,25 @@ impl ArrayType {
         self.payload.layout.as_ref()
     }
 
-    /// Returns [`Sharding`] information about the array if it is known.
+    /// Returns whether arrays of this type use contiguous row-major storage with no explicit strides. An unspecified
+    /// [`Layout`] allows the compiler to select this order, and an explicit [`Layout::Tiled`] layout must specify the
+    /// descending minor-to-major dimension order with no tiles. Unlike [`ArrayAddressing::is_dense_row_major`], which
+    /// accepts a static [`Layout::Strided`] layout whose byte strides happen to match dense row-major storage, this
+    /// function always returns `false` for [`Layout::Strided`] because strided layouts require a backend that supports
+    /// explicit strides and this query also applies to dynamically shaped types.
+    #[inline]
+    pub fn has_contiguous_row_major_layout(&self) -> bool {
+        match self.layout() {
+            None => true,
+            Some(Layout::Tiled(layout)) => {
+                layout.tiles().is_empty() && layout.minor_to_major().iter().copied().eq((0..self.rank()).rev())
+            }
+            Some(Layout::Strided(_)) => false,
+        }
+    }
+
+    /// Returns the [`Sharding`] tracked by this type, if any. A concrete array on [`LogicalMesh::single_device`]
+    /// has no type sharding. Its placement is available through [`Placed`](crate::Placed) when supported by the value.
     #[inline]
     pub fn sharding(&self) -> Option<&Sharding> {
         self.payload.sharding.as_ref()
@@ -510,14 +546,14 @@ impl ArrayType {
         Ok(())
     }
 
-    /// Validates this array type's explicit [`Layout`], if any, against its [`Shape`] using the storage addressing
-    /// rules of [`ArrayAddressing`] (e.g., a strided or tiled layout must have the array's rank, and strides may not
-    /// alias elements). Dynamic extents are checked at their known lower bounds, because a symbolic type does not
-    /// know its runtime extents. Larger runtime extents can still expose additional stride aliasing or a storage size
-    /// overflow, which interpretation validates against the resolved extents. Operations whose output types request
-    /// a layout (e.g., [`BroadcastOperation`](crate::BroadcastOperation) and [`CastOperation`](crate::CastOperation))
-    /// call this function during type inference, so that a malformed request fails there rather than when the output
-    /// is materialized or lowered.
+    /// Validates this array type's explicit [`Layout`], if any, against its whole [`Shape`] using the storage
+    /// addressing rules of [`ArrayAddressing`] (e.g., a strided or tiled layout must have the array's rank, and strides
+    /// may not alias elements). Dynamic extents are checked at their known lower bounds, because a symbolic type does
+    /// not know its runtime extents. Larger runtime extents can still expose additional stride aliasing or a storage
+    /// size overflow, which interpretation validates against the resolved extents. This is the check for storage that
+    /// holds the whole value in one buffer (e.g., a reference [`Array`](crate::Array), or one shard whose shape is this
+    /// shape). A layout of a value that a sharding distributes describes each of its shards instead, so type rules
+    /// validate a requested layout with [`Self::validate_shard_layout`].
     ///
     /// # Errors
     ///
@@ -540,6 +576,96 @@ impl ArrayType {
             })?;
         }
         Ok(())
+    }
+
+    /// Validates `layout` as the storage layout of each shard of a value of this type that `sharding` distributes, as
+    /// far as the type and `sharding` determine those shards. A layout describes each shard (i.e., the buffer that one
+    /// device holds), never the whole value, so this is the layout check of every type rule that requests or keeps a
+    /// layout for a value with a sharding (e.g., [`BroadcastOperation`](crate::BroadcastOperation),
+    /// [`CastOperation`](crate::CastOperation), and [`PlaceOperation`](crate::PlaceOperation), which passes the
+    /// sharding of its target or the concrete sharding of its input), so that a type that one of them accepts is
+    /// accepted by the others. A value without `sharding` has one shard, which is the whole value.
+    ///
+    /// A tiled layout must be a valid permutation with tiles, and a strided layout must keep the elements of a shard
+    /// apart. Both checks also verify that the shard's physical size is representable. The check uses the largest
+    /// shard (i.e., the first shard along each dimension, which holds the ceiling of its extent divided by the number
+    /// of shards along it, also when that number does not divide it), when the sharding determines its shape. An
+    /// unconstrained dimension (i.e., `{?}`) is stored replicated (refer to [`ShardingDimension::Unconstrained`]),
+    /// so each shard has its whole extent. A dynamic extent is replaced by its lower bound, so a layout is
+    /// rejected when it overlaps the elements of a shard for every extent that the bounds permit (e.g., a zero stride
+    /// of an `f32[n]` with `2 <= n <= 8`), and accepted when it only overlaps those of larger extents (e.g., a zero
+    /// stride of an `f32[n]` with `1 <= n <= 8`), which the backend that places a concrete value validates against the
+    /// shards that it creates. The shards are only determined when `sharding` describes every mesh axis, which
+    /// `is_complete` states (e.g., the runtime sharding of a concrete value), or when its mesh has no
+    /// [`MeshAxisType::Auto`] axis larger than one, along which a value may be split without its type recording it.
+    /// Otherwise, a tiled layout is checked against the global shape and a strided layout is checked for rank.
+    /// A `sharding` must have the rank of this type for every layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShardingError::ShardingRankMismatch`] for a `sharding` whose rank is not the rank of this type, the
+    /// [`TypeError`] of [`Self::validate_layout`] for the largest shard, and one for a strided layout whose rank is not
+    /// the rank of this type when the shards are not determined.
+    pub fn validate_shard_layout(
+        &self,
+        layout: &Layout,
+        sharding: Option<&Sharding>,
+        is_complete: bool,
+    ) -> Result<(), TypeError> {
+        if let Some(sharding) = sharding
+            && sharding.rank() != self.rank()
+        {
+            return Err(ShardingError::ShardingRankMismatch {
+                sharding_rank: sharding.rank(),
+                array_rank: self.rank(),
+            }
+            .into());
+        }
+
+        let shard_shape = match (layout, sharding) {
+            (_, Some(sharding))
+                if is_complete
+                    || sharding
+                        .mesh()
+                        .axes()
+                        .iter()
+                        .all(|axis| axis.r#type() != MeshAxisType::Auto || axis.size() == 1) =>
+            {
+                let dimensions = self
+                    .shape()
+                    .dimensions()
+                    .iter()
+                    .zip(sharding.dimensions())
+                    .map(|(dimension, sharding_dimension)| {
+                        let extent = dimension.bounds().lower();
+                        Dimension::Static(match sharding_dimension {
+                            ShardingDimension::Replicated | ShardingDimension::Unconstrained => extent,
+                            ShardingDimension::Sharded(axis_names) => {
+                                // The product over distinct axes is bounded by the mesh's device count.
+                                let count = axis_names
+                                    .iter()
+                                    .filter_map(|name| sharding.mesh().axis_size(name))
+                                    .product::<usize>();
+                                extent.div_ceil(count.max(1))
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Some(Shape::new(dimensions))
+            }
+            (Layout::Tiled(_), _) | (_, None) => Some(self.shape().clone()),
+            (Layout::Strided(_), Some(_)) => None,
+        };
+
+        match (layout, shard_shape) {
+            (_, Some(shape)) => self.clone().with_shape(shape).with_layout(layout.clone()).validate_layout(),
+            (Layout::Strided(strided), None) if strided.rank() != self.rank() => Err(TypeError::invalid(format!(
+                "strided layout rank {} does not match array rank {}",
+                strided.rank(),
+                self.rank(),
+            ))),
+            (_, None) => Ok(()),
+        }
     }
 
     /// Returns this array type's sharding for a same-rank resize, preserving dimension placement and reduction state.
@@ -587,6 +713,58 @@ impl ArrayType {
             }
         }
         Ok(Some(sharding.clone()))
+    }
+
+    /// Encodes this [`ArrayType`] into its [`SerializedArrayType`] wire representation using `encoder`. A portable
+    /// encoder validates the explicit layout of a dynamically shaped type at the lower bounds of its dynamic extents,
+    /// as [`Self::validate_layout`] does.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayType, SerializationError> {
+        let sharding = self.sharding();
+        if let Some(sharding) = sharding {
+            encoder.validate_sharding(sharding)?;
+        }
+
+        let shape = self.shape().encode(encoder)?;
+
+        let layout = self.layout();
+        if let Some(layout) = layout {
+            encoder.validate_layout(layout)?;
+        }
+
+        if encoder.is_portable() {
+            validate_serialized_array_type(self)?;
+        }
+
+        Ok(SerializedArrayType {
+            data_type: self.data_type(),
+            shape,
+            layout: layout.cloned(),
+            memory: self.memory(),
+            sharding: sharding.cloned().map(Box::new),
+        })
+    }
+
+    /// Reconstructs and validates an [`ArrayType`] from its [`SerializedArrayType`] wire representation using
+    /// `decoder`.
+    pub fn decode(wire: SerializedArrayType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        let shape = Shape::decode(wire.shape, decoder)?;
+        if let Some(layout) = &wire.layout {
+            decoder.reserve_records(layout.record_count())?;
+        }
+
+        if let Some(sharding) = &wire.sharding {
+            decoder.reserve_records(sharding.record_count())?;
+        }
+
+        let r#type = Self::new(wire.data_type, shape)
+            .with_layout(wire.layout)
+            .with_memory(wire.memory)
+            .with_sharding(wire.sharding.map(|sharding| *sharding))
+            .map_err(|error| SerializationError::invalid(error.to_string()))?;
+
+        validate_serialized_array_type(&r#type)?;
+
+        Ok(r#type)
     }
 
     /// Returns whether `other` has the same element [`DataType`] and [`Memory`] placement as this [`ArrayType`] and
@@ -785,15 +963,28 @@ impl ReferenceMemberType for ArrayType {
     }
 }
 
+impl SerializableType for ArrayType {
+    type Serialized = SerializedArrayType;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayType, SerializationError> {
+        ArrayType::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedArrayType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        ArrayType::decode(wire, decoder)
+    }
+}
+
 // `ArrayType` describes itself. This fixed point (rather than a dummy unit-like type) is deliberate and load-bearing
 // for metadata-only programs. The whole value of tracing with `ArrayType` as the carrier is that it inhabits the
 // same type universe as real arrays, so every piece of machinery it reuses (e.g., `Operation<Type = ArrayType>` type
-// inference, lowering bounds such as `MlirLowerableValue: Value<Type = ArrayType>` in `ryft-xla`, and tracing and
-// staging code pinned on `V: Value<Type = ArrayType>`) accepts it anywhere a concrete array value would slot in.
-// A dummy `Type` would place the carrier in a fresh operation universe with no operations or inference rules and an
-// opaque unit type would additionally discard the shape, element-type, and sharding payload that `r#type()` feeds to
-// type inference during a metadata trace. This is the standard abstract-interpretation move (e.g., JAX's `eval_shape`
-// traces with `ShapeDtypeStruct` standing in for arrays, and an abstract value's abstract value is itself).
+// inference, lowering of `ArrayOperation<V>` in `ryft-xla`, and tracing and staging code pinned on
+// `V: Value<Type = ArrayType>`) accepts it anywhere a concrete array value would slot in. A dummy `Type` would place
+// the carrier in a fresh operation universe with no operations or inference rules and an opaque unit type would
+// additionally discard the shape, element-type, and sharding payload that `r#type()` feeds to type inference during
+// a metadata trace. This is the standard abstract-interpretation move.
 impl Typed for ArrayType {
     type Type = ArrayType;
 
@@ -838,6 +1029,29 @@ impl From<ReferenceType<NoReferent>> for ArrayType {
     fn from(r#type: ReferenceType<NoReferent>) -> Self {
         match *r#type.referent() {}
     }
+}
+
+/// Wire representation of an [`ArrayType`]. [`ArrayType`] cannot derive [`Serialize`] and [`Deserialize`] directly
+/// because its [`Shape`] may contain symbolic [`DimensionVariable`]s that must resolve through a shared
+/// [`SerializationEncoder`] / [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedArrayType {
+    /// Element [`DataType`] of the array.
+    data_type: DataType,
+
+    /// Serialized extent of each dimension, in dimension order.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    shape: Vec<SerializedDimension>,
+
+    /// Explicit storage [`Layout`], or [`None`] for the default layout.
+    layout: Option<Layout>,
+
+    /// [`Memory`] placement of the array.
+    memory: Memory,
+
+    /// Logical [`Sharding`] of the array, or [`None`] when unsharded.
+    sharding: Option<Box<Sharding>>,
 }
 
 /// Array type metadata shared by immutable copies of an [`ArrayType`].
@@ -1079,12 +1293,37 @@ impl ArrayMemberType for NoReferent {
     }
 }
 
+/// Validates local [`ArrayType`] invariants shared by transport encoding and decoding. A [`Sharding`] must have the
+/// rank of the [`Shape`], which [`ArrayType::with_shape`] does not maintain, so that encoding never produces a record
+/// that decoding rejects. Static shapes must have valid layouts and representable physical storage sizes. The layout
+/// of a dynamically shaped type is validated at the lower bounds of its dynamic extents, as
+/// [`ArrayType::validate_layout`] does, because a symbolic type does not know its runtime extents.
+fn validate_serialized_array_type(r#type: &ArrayType) -> Result<(), SerializationError> {
+    if let Some(sharding) = r#type.sharding()
+        && sharding.rank() != r#type.rank()
+    {
+        return Err(SerializationError::invalid(
+            ShardingError::ShardingRankMismatch { sharding_rank: sharding.rank(), array_rank: r#type.rank() }
+                .to_string(),
+        ));
+    }
+
+    if r#type.shape().dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_))) {
+        ArrayAddressing::new(r#type.clone())?;
+    } else {
+        r#type.validate_layout()?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use pretty_assertions::assert_eq;
 
+    use crate::arrays::SerializedDimensionVariable;
     use crate::arrays::sharding::ShardingError;
     use crate::arrays::sharding::meshes::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
     use crate::arrays::sharding::shardings::{Sharding, ShardingDimension};
@@ -1092,8 +1331,18 @@ mod tests {
     use crate::arrays::types::dimensions::{DimensionBounds, DimensionError, DimensionType, DimensionVariable};
     use crate::arrays::types::ir::ArrayIrType;
     use crate::arrays::types::layouts::{StridedLayout, Tile, TileDimension, TiledLayout};
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_RECORDS};
 
     use super::*;
+
+    /// Transport JSON of the sharded `f32[4, 2]` array type shared by the encode and decode tests.
+    const SHARDED_ARRAY_TYPE_JSON: &str = concat!(
+        r#"{"data_type":"F32","shape":[{"Static":4},{"Static":2}],"layout":null,"memory":"Device","#,
+        r#""sharding":{"mesh":[{"name":"x","size":2,"type":"Explicit"},"#,
+        r#"{"name":"y","size":2,"type":"Explicit"},{"name":"z","size":2,"type":"Manual"}],"#,
+        r#""dimensions":[{"Sharded":["x"]},"Unconstrained"],"#,
+        r#""unreduced_axes":["y"],"unreduced_kind":"Max","reduced_axes":[],"varying_manual_axes":["z"]}}"#,
+    );
 
     #[test]
     fn test_array_type_clone_shares_immutable_metadata() {
@@ -1245,6 +1494,14 @@ mod tests {
     }
 
     #[test]
+    fn test_array_type_from_dimensions() {
+        assert_eq!(ArrayType::from_dimensions(F32, &[2, 3]), ArrayType::new_static(F32, [2, 3]));
+        let rows = DimensionVariable::new("rows", DimensionBounds::unbounded());
+        let dimensions = [Dimension::Dynamic(rows), Dimension::Static(3)];
+        assert_eq!(ArrayType::from_dimensions(F32, &dimensions), ArrayType::new(F32, Shape::new(dimensions.to_vec())));
+    }
+
+    #[test]
     fn test_array_type_scalar_like() {
         // The scalar keeps the source's data type, memory, mesh, and distributed dependency metadata,
         // but neither its shape nor its layout.
@@ -1330,6 +1587,16 @@ mod tests {
     }
 
     #[test]
+    fn test_array_type_static_dimensions() {
+        assert_eq!(ArrayType::scalar(F32).static_dimensions(), Some(vec![]));
+        assert_eq!(ArrayType::new_static(F32, [2, 0, 3]).static_dimensions(), Some(vec![2, 0, 3]));
+
+        let dimension = DimensionVariable::new("n", DimensionBounds::new(2, Some(3)).unwrap());
+        let dynamic_type = ArrayType::new(F32, Shape::new(vec![2.into(), dimension.into()]));
+        assert_eq!(dynamic_type.static_dimensions(), None);
+    }
+
+    #[test]
     fn test_array_type_rank() {
         let s1 = Shape::new(vec![Dimension::Static(42), Dimension::Static(4), Dimension::Static(2)]);
         let s2 = Shape::new(vec![
@@ -1378,6 +1645,26 @@ mod tests {
         assert_eq!(scalar.element_count(), Ok(Some(1)));
         assert_eq!(static_array_type.element_count(), Ok(Some(336)));
         assert_eq!(dynamic_array_type.element_count(), Ok(None));
+    }
+
+    #[test]
+    fn test_array_type_has_contiguous_row_major_layout() {
+        let matrix = ArrayType::new_static(F32, [2, 3]);
+        assert!(matrix.has_contiguous_row_major_layout());
+        assert!(
+            matrix
+                .clone()
+                .with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])))
+                .has_contiguous_row_major_layout()
+        );
+        for layout in [
+            Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])),
+            Layout::Tiled(TiledLayout::new(vec![1, 0], vec![Tile::new(vec![TileDimension::Sized(2)])])),
+            Layout::Strided(StridedLayout::new(vec![12, 4])),
+            Layout::Strided(StridedLayout::new(vec![16, 4])),
+        ] {
+            assert!(!matrix.clone().with_layout(layout).has_contiguous_row_major_layout());
+        }
     }
 
     #[test]
@@ -1968,6 +2255,95 @@ mod tests {
     }
 
     #[test]
+    fn test_array_type_validate_shard_layout() {
+        let strided = |strides: Vec<isize>| Layout::Strided(StridedLayout::new(strides));
+        let overlap = |stride: isize, axis: usize, span: usize| {
+            Err(TypeError::invalid(format!(
+                "strided layout stride {stride} on axis {axis} is smaller than the {span}-byte span occupied by more \
+                 minor axes and may alias array elements",
+            )))
+        };
+        let explicit = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let auto = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let split = |mesh: &LogicalMesh, dimensions: Vec<ShardingDimension>| Sharding::new(mesh.clone(), dimensions);
+
+        // A layout describes each shard, so the byte strides `[8, 4]` of a dense `f32[4, 2]` column shard address the
+        // column shards of an `f32[4, 4]` value, while they overlap the rows of the whole value and of a replicated
+        // value, and strides that overlap a column shard are rejected. A tiled layout is valid for any shape of its
+        // rank.
+        let matrix = ArrayType::new_static(F32, [4, 4]);
+        let columns = split(&explicit, vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]).unwrap();
+        let replicated = Sharding::replicated(explicit.clone(), 2);
+        assert_eq!(matrix.validate_shard_layout(&strided(vec![8, 4]), Some(&columns), false), Ok(()));
+        assert_eq!(matrix.validate_shard_layout(&strided(vec![8, 4]), None, false), overlap(8, 0, 16));
+        assert_eq!(matrix.validate_shard_layout(&strided(vec![8, 4]), Some(&replicated), false), overlap(8, 0, 16));
+        assert_eq!(matrix.validate_shard_layout(&strided(vec![4, 8]), Some(&columns), false), overlap(8, 1, 16));
+        let tiled = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
+        assert_eq!(matrix.validate_shard_layout(&tiled, Some(&columns), false), Ok(()));
+
+        // The largest shard can fit in addressable storage even when an unsharded tiled array would overflow.
+        let tiles = Layout::Tiled(TiledLayout::new(vec![0], vec![]));
+        let large_vector = ArrayType::new_static(F32, [usize::MAX / 4 + 1]);
+        let split_vector = split(&explicit, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        assert_eq!(large_vector.validate_shard_layout(&tiles, Some(&split_vector), true), Ok(()));
+        assert_eq!(
+            large_vector.validate_shard_layout(&tiles, None, true),
+            Err(TypeError::invalid(format!(
+                "array type `{}` requires more bytes than can be represented",
+                large_vector.with_layout(tiles),
+            ))),
+        );
+
+        // An uneven split is validated against its largest shard, which is the first one (e.g., two of the three
+        // elements of an `f32[3]` over two devices).
+        let vector = ArrayType::new_static(F32, [3]);
+        let elements = split(&explicit, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        assert_eq!(vector.validate_shard_layout(&strided(vec![0]), Some(&elements), false), overlap(0, 0, 4));
+        assert_eq!(
+            ArrayType::new_static(F32, [2]).validate_shard_layout(&strided(vec![0]), Some(&elements), false),
+            Ok(()),
+        );
+
+        // A dynamic extent is replaced by its lower bound (divided by the number of shards and rounded up for a split
+        // dimension), so a layout that overlaps a shard for every extent that the bounds permit is rejected, and one
+        // that overlaps only the shards of larger extents is accepted.
+        let dynamic = |lower: usize| {
+            let extent = DimensionVariable::new("n", DimensionBounds::new(lower, Some(9)).unwrap());
+            ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent)]))
+        };
+        let replicated = Sharding::replicated(explicit.clone(), 1);
+        for sharding in [None, Some(&replicated)] {
+            assert_eq!(dynamic(2).validate_shard_layout(&strided(vec![0]), sharding, false), overlap(0, 0, 4));
+            assert_eq!(dynamic(1).validate_shard_layout(&strided(vec![0]), sharding, false), Ok(()));
+        }
+        assert_eq!(dynamic(3).validate_shard_layout(&strided(vec![0]), Some(&elements), false), overlap(0, 0, 4));
+        assert_eq!(dynamic(2).validate_shard_layout(&strided(vec![0]), Some(&elements), false), Ok(()));
+
+        // Along an auto axis larger than one, a value may be split without its type recording it, so its shards are
+        // only determined by a sharding that describes every mesh axis, and otherwise only the rank of a strided
+        // layout is validated.
+        let auto_replicated = Sharding::replicated(auto, 2);
+        assert_eq!(matrix.validate_shard_layout(&strided(vec![8, 4]), Some(&auto_replicated), false), Ok(()));
+        assert_eq!(matrix.validate_shard_layout(&strided(vec![8, 4]), Some(&auto_replicated), true), overlap(8, 0, 16));
+        assert_eq!(
+            matrix.validate_shard_layout(&strided(vec![4]), Some(&auto_replicated), false),
+            Err(TypeError::invalid("strided layout rank 1 does not match array rank 2")),
+        );
+
+        // A sharding of another rank than the type does not describe its shards, so it is rejected for every layout,
+        // whether or not it describes every mesh axis (e.g., an all-zero stride would otherwise pass as a rank check).
+        for rank in [1, 3] {
+            let sharding = Sharding::replicated(explicit.clone(), rank);
+            let mismatch =
+                Err(TypeError::from(ShardingError::ShardingRankMismatch { sharding_rank: rank, array_rank: 2 }));
+            for is_complete in [false, true] {
+                assert_eq!(matrix.validate_shard_layout(&strided(vec![0, 0]), Some(&sharding), is_complete), mismatch);
+                assert_eq!(matrix.validate_shard_layout(&tiled, Some(&sharding), is_complete), mismatch);
+            }
+        }
+    }
+
+    #[test]
     fn test_array_type_resized_sharding() {
         // An unsharded input has no sharding to carry.
         let input = ArrayType::new_static(DataType::F32, [4, 4]);
@@ -2379,5 +2755,229 @@ mod tests {
             refinements.retype_actual(&symbolic, &plain, &[]),
             Err(TypeError::invalid("type f32[2, 3] does not refine declared type f32[n]")),
         );
+    }
+
+    #[test]
+    fn test_array_type_encode() {
+        // Local static and dynamic array types encode into stable transport JSON.
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let mut encoder = SerializationEncoder::new();
+        for (r#type, json) in [
+            (
+                ArrayType::new_static(F32, [2, 3]).with_memory(Memory::Host { pinned: true }),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"layout":null,"#,
+                    r#""memory":{"Host":{"pinned":true}},"sharding":null}"#,
+                ),
+            ),
+            (
+                ArrayType::new_static(F32, [2, 3]).with_layout(Layout::Strided(StridedLayout::new(vec![16, -4]))),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"#,
+                    r#""layout":{"Strided":{"strides":[16,-4]}},"memory":"Device","sharding":null}"#,
+                ),
+            ),
+            (
+                ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent.clone()), Dimension::Static(4)])),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Dynamic":0},{"Static":4}],"layout":null,"#,
+                    r#""memory":"Device","sharding":null}"#,
+                ),
+            ),
+        ] {
+            let wire = r#type.encode(&mut encoder).unwrap();
+            assert_eq!(serde_json::to_string(&wire).unwrap(), json);
+        }
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("extent", 1, Some(8))]);
+
+        // Dynamic shapes with explicit layouts encode identically into wire representations and semantic keys. A
+        // portable encoder validates the layout at the lower bounds of the dynamic extents.
+        let dynamic = ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent)]));
+        let dynamic_with_layout = dynamic.clone().with_layout(Layout::Strided(StridedLayout::new(vec![4])));
+        for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
+            assert_eq!(
+                serde_json::to_string(&dynamic_with_layout.encode(&mut encoder).unwrap()).unwrap(),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Dynamic":0}],"layout":{"Strided":{"strides":[4]}},"#,
+                    r#""memory":"Device","sharding":null}"#,
+                ),
+            );
+        }
+        assert_eq!(
+            dynamic
+                .with_layout(Layout::Strided(StridedLayout::new(vec![4, 4])))
+                .encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::Type(TypeError::invalid("strided layout rank 2 does not match array rank 1"))),
+        );
+
+        // Sharded array types encode identically into wire representations and semantic keys.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("z", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::Unconstrained])
+            .unwrap()
+            .with_unreduced_axes(["y"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap()
+            .with_varying_manual_axes(["z"])
+            .unwrap();
+        let sharded = ArrayType::new_static(F32, [4, 2]).with_sharding(sharding).unwrap();
+        for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
+            let sharded_wire = sharded.encode(&mut encoder).unwrap();
+            assert_eq!(serde_json::to_string(&sharded_wire).unwrap(), SHARDED_ARRAY_TYPE_JSON);
+        }
+
+        // A sharding whose rank no longer matches the shape is rejected on encode, as it would be on decode.
+        assert_eq!(
+            sharded.clone().with_shape([4]).encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::invalid("sharding rank (2) does not match array rank (1)")),
+        );
+    }
+
+    #[test]
+    fn test_array_type_decode() {
+        // Local static and dynamic array types decode from transport JSON.
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let decoder =
+            SerializationDecoder::from_variables(vec![SerializedDimensionVariable::new("extent", 1, Some(8))]).unwrap();
+        for (json, r#type) in [
+            (
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"layout":null,"#,
+                    r#""memory":{"Host":{"pinned":true}},"sharding":null}"#,
+                ),
+                ArrayType::new_static(F32, [2, 3]).with_memory(Memory::Host { pinned: true }),
+            ),
+            (
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"#,
+                    r#""layout":{"Strided":{"strides":[16,-4]}},"memory":"Device","sharding":null}"#,
+                ),
+                ArrayType::new_static(F32, [2, 3]).with_layout(Layout::Strided(StridedLayout::new(vec![16, -4]))),
+            ),
+            (
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Dynamic":0},{"Static":4}],"layout":null,"#,
+                    r#""memory":"Device","sharding":null}"#,
+                ),
+                ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent), Dimension::Static(4)])),
+            ),
+        ] {
+            let decoded = ArrayType::decode(serde_json::from_str(json).unwrap(), &decoder).unwrap();
+            assert_eq!(decoded.data_type(), r#type.data_type());
+            assert_eq!(decoded.layout(), r#type.layout());
+            assert_eq!(decoded.memory(), r#type.memory());
+            assert_eq!(decoded.to_string(), r#type.to_string());
+        }
+
+        // Dynamic shapes with explicit layouts decode, with the layout validated at the lower bounds of the dynamic
+        // extents.
+        let dynamic = ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(decoder.variable(0).unwrap())]));
+        let dynamic_with_layout = |strides: &str| {
+            serde_json::from_str::<SerializedArrayType>(&format!(
+                concat!(
+                    r#"{{"data_type":"F32","shape":[{{"Dynamic":0}}],"layout":{{"Strided":{{"strides":{}}}}},"#,
+                    r#""memory":"Device","sharding":null}}"#,
+                ),
+                strides,
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            ArrayType::decode(dynamic_with_layout("[4]"), &decoder),
+            Ok(dynamic.with_layout(Layout::Strided(StridedLayout::new(vec![4])))),
+        );
+        assert_eq!(
+            ArrayType::decode(dynamic_with_layout("[4,4]"), &decoder),
+            Err(SerializationError::Type(TypeError::invalid("strided layout rank 2 does not match array rank 1"))),
+        );
+
+        // Sharded array types decode to an equal type, and shardings whose rank differs from the shape are rejected.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("z", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::Unconstrained])
+            .unwrap()
+            .with_unreduced_axes(["y"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap()
+            .with_varying_manual_axes(["z"])
+            .unwrap();
+        let sharded = ArrayType::new_static(F32, [4, 2]).with_sharding(sharding).unwrap();
+        let sharded_wire = serde_json::from_str::<SerializedArrayType>(SHARDED_ARRAY_TYPE_JSON).unwrap();
+        assert_eq!(ArrayType::decode(sharded_wire, &SerializationDecoder::new(vec![])), Ok(sharded));
+
+        let mut rank_mismatch = serde_json::from_str::<serde_json::Value>(SHARDED_ARRAY_TYPE_JSON).unwrap();
+        rank_mismatch["shape"] = serde_json::json!([{ "Static": 4 }]);
+        assert_eq!(
+            ArrayType::decode(
+                serde_json::from_value::<SerializedArrayType>(rank_mismatch).unwrap(),
+                &SerializationDecoder::new(vec![]),
+            ),
+            Err(SerializationError::invalid("sharding rank (2) does not match array rank (1)")),
+        );
+    }
+
+    #[test]
+    fn test_array_type_encode_charges_layout_records() -> Result<(), SerializationError> {
+        let tiled = Layout::Tiled(TiledLayout::new(
+            vec![1, 0],
+            vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(2)])],
+        ));
+        let strided = Layout::Strided(StridedLayout::new(vec![16, 4]));
+        for (layout, layout_records) in [(tiled, 5), (strided, 2)] {
+            let r#type = ArrayType::new_static(F32, [4, 4]).with_layout(layout);
+            let already_used = MAXIMUM_SERIALIZED_RECORDS - r#type.rank() - layout_records;
+
+            let mut encoder = SerializationEncoder::new();
+            encoder.reserve_records(already_used)?;
+            let wire = r#type.encode(&mut encoder)?;
+            assert_eq!(
+                encoder.reserve_records(1),
+                Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+            );
+
+            let decoder = SerializationDecoder::new(Vec::new());
+            decoder.reserve_records(already_used)?;
+            assert_eq!(ArrayType::decode(wire, &decoder)?, r#type);
+            assert_eq!(
+                decoder.reserve_records(1),
+                Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+            );
+        }
+
+        let large_layout = Layout::Strided(StridedLayout::new(vec![4; MAXIMUM_SERIALIZED_RECORDS + 1]));
+        let large_type = ArrayType::scalar(F32).with_layout(large_layout);
+        assert_eq!(
+            large_type.encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        large_type.encode(&mut SerializationEncoder::for_semantic_key())?;
+
+        // Tile nesting is bounded on both sides, because addressing costs grow with the cube of the nesting depth.
+        let nested = |tile_count: usize| {
+            ArrayType::new_static(F32, [4]).with_layout(Layout::Tiled(TiledLayout::new(
+                vec![0],
+                vec![Tile::new(vec![TileDimension::Sized(1)]); tile_count],
+            )))
+        };
+
+        let largest = nested(MAXIMUM_SERIALIZED_LAYOUT_TILES);
+        let wire = largest.encode(&mut SerializationEncoder::new())?;
+        assert_eq!(ArrayType::decode(wire, &SerializationDecoder::new(Vec::new()))?, largest);
+        assert_eq!(
+            nested(MAXIMUM_SERIALIZED_LAYOUT_TILES + 1).encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported("tiled layout with more than 16 tiles")),
+        );
+
+        Ok(())
     }
 }

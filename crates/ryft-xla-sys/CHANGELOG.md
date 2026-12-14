@@ -10,11 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added CUDA 12, CUDA 13, and ROCm 10 static archives to the native release workflow. Triton builds select the
+  corresponding GPU archive when a GPU feature is enabled.
 - Added native bindings for converting XProf `XSpace` traces into XLA feedback-directed optimization profiles and
   aggregating multiple instruction profiles at a configurable percentile.
 - Added support for Linux AArch64.
 - Added C++ bindings for the `affine`, `arith`, `bufferization`, `builtin`, `complex`, `gpu`, `llvm`, `mosaic_gpu`,
-  `mosaic_tpu`, `nvgpu`, `shape`, `sparse_tensor`, `transform`, Triton `tt`, and `ub` MLIR dialects.
+  `mosaic_tpu`, `nvgpu`, `shape`, `sparse_tensor`, `transform`, Triton `tt` and `ttg`, and `ub` MLIR dialects.
 - Added the `mps` feature for loading the `jax-mps` PJRT plugin (version `0.10.10`) on macOS AArch64.
 - Added the `cuda` module for launching precompiled CUDA kernels through `ryft-cuda` using PJRT clients and XLA FFI
   buffers and streams. Includes client CUDA version queries and launcher construction, plus unsafe buffer and stream
@@ -26,9 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Upgraded the OpenXLA dependency pin to commit `f824cdd4dce2f2c0ce092fb7cfdc7ad1ebc92163` and the JAX dependency pin
-  to commit `9564ca1d3df0d312cad4346458b8d41ce5204ff7`, together with their LLVM, StableHLO, Shardy, and Triton pins.
-  Native builds now use Bazel 8.8.2, CCCL 3.4.0 and XLA's pinned ROCm 10.0.0 multiarch distribution.
+- Upgraded OpenXLA to `81e0dbf11b269cffad51cfc546dab6f078249227` with its LLVM, StableHLO, Shardy, and Triton
+  revisions. Adapted JAX `9564ca1d3df0d312cad4346458b8d41ce5204ff7` to XLA's relocated GPU lowering APIs
+  and LLVM's target-specific command-line options.
+- Migrated the native build to Bazel 9.3.3 modules. CPU and CUDA builds use the glibc 2.31 sysroot for C++20 support.
+  The CUDA 13 configuration uses SDK 13.4.1. ROCm builds use TheRock 10.2.0 and the glibc 2.35 sysroot.
+- Synchronized the Protobuf definitions for unsigned FP8, scheduler estimates and debug options, including the
+  retirement of debug option 475. Updated the generated XLA FFI and MLIR bindings and exposed Shardy's
+  elementwise classification to inline lowering.
+- Used LLVM's `bit_cast` in the Triton NVIDIA lowering to support the pinned Linux standard library.
+- Initialized the OpenXLA GPU client's stream options explicitly to support the pinned Linux standard library.
+- Limited CUDA Triton output to PTX 9.0 for the qualified CUDA 13.0 assembler.
+- Updated the JAX Mosaic GPU serde pass to compile with the NVVM barrier's new builder signature.
 - Updated the ROCm plugin feature, artifact names, environment variables and path accessor to ROCm 10.
 - Removed the obsolete `enable_libnvjitlink_support` Bazel flag following XLA's unconditional nvJitLink support.
 - Removed the CUDA 12 `sm_50` target because the pinned Eigen headers require compute capability 6.0 or newer.
@@ -63,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from Rust consumers that target the workspace baseline.
 - Compiled the native XLA/MLIR archive with hidden C++ symbol visibility while explicitly exporting source-owned C API
   entry points, avoiding symbol interposition with PJRT plugins that bundle their own XLA/MLIR copy.
+- Generated the native compiler's XLA, JAX, and Triton version metadata from the Bazel source pins, with Bazel
+  verifying the Triton revision against OpenXLA.
+
+### Fixed
+
+- Fixed the distributed runtime key-value lookups (i.e., `PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get` and
+  `PJRT_Distributed_Runtime_Client_Key_Value_Try_Get`) returning a native value that their caller could not release.
+  Their argument structs now return a `value_deleter` for it.
 
 ## [0.0.2] - 2026-03-02
 

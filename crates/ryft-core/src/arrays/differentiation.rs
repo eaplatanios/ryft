@@ -41,6 +41,11 @@ where
         r#type.identities().any(|(position, _)| position == TypeIdentityPosition::Reference)
     }
 
+    #[inline]
+    fn zero_operation_with_exemplar(r#type: &ArrayType) -> Option<O> {
+        Self::requires_zero_source(r#type).then(|| O::from(ZeroLikeOperation::new()))
+    }
+
     fn materialize_zero_from_residual_sources<
         'v,
         C: Context<Type = ArrayType, Value: 'v, Operation = O> + Zero<C::Value>,
@@ -895,6 +900,18 @@ mod tests {
         assert!(!ArrayOperation::<Array>::requires_zero_source(&ArrayType::new_static(DataType::F32, [2])));
         assert!(!ArrayOperation::<Array>::requires_zero_source(&ArrayType::new_static(DataType::Zero, [2])));
         assert!(ArrayOperation::<Array>::requires_zero_source(&symbolic_type));
+    }
+
+    #[test]
+    fn test_array_operation_zero_operation_with_exemplar() {
+        let n = DimensionVariable::new("n", DimensionBounds::unbounded());
+        let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(n)]));
+        assert_eq!(
+            ArrayOperation::<Array>::zero_operation_with_exemplar(&dynamic),
+            Some(ArrayOperation::ZeroLike(ZeroLikeOperation::new())),
+        );
+        assert_eq!(ArrayOperation::<Array>::zero_operation_with_exemplar(&ArrayType::scalar(DataType::F32)), None);
+        assert_eq!(ArrayIrOperation::<Array>::zero_operation_with_exemplar(&dynamic.into()), None);
     }
 
     #[test]
@@ -1973,10 +1990,10 @@ mod tests {
             indoc! {"
                 lambda %0:f32[n], %1:f32[n] .
                 let %2:f32[n] = stop_gradient %1
-                    %3:c64[n] = complex %0 %2
-                    %4:dimension<n ∈ [1, 5)> = dimension_size [axis=0] %2
-                    %5:f32[n] = zero [type=f32[n]] %4
-                in (%3, %5)"}
+                    %3:dimension<n ∈ [1, 5)> = dimension_size [axis=0] %2
+                    %4:f32[n] = zero [type=f32[n]] %3
+                    %5:c64[n] = complex %0 %2
+                in (%5, %4)"}
         );
         assert_eq!(
             linearization.tangent().to_string(),

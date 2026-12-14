@@ -42,6 +42,7 @@ use crate::batching::{
     BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy,
     ProgramBatchingOutputAxesPolicy,
 };
+use crate::captures::{CapturePlacement, CapturePlacementContext};
 use crate::contexts::{Context, ContextProjection, Domain, StagingContext};
 use crate::differentiation::{
     CotangentAccumulator, CotangentDestinationKind, DifferentiableOperation, DifferentiableType,
@@ -59,7 +60,8 @@ use crate::operations::constants::constant::ConstantOperation;
 use crate::operations::constants::zero::ZeroOperation;
 use crate::operations::control_flow::select::{Select, SelectOperation};
 use crate::operations::control_flow::{
-    RegionReferenceSource, refine_control_flow_output_types, validate_control_flow_output_identity_scope,
+    ControlFlowType, RegionReferenceSource, common_control_flow_signature, refine_control_flow_output_types,
+    retrace_control_flow_region, validate_control_flow_output_identity_scope,
     validate_control_flow_region_input_refinement,
 };
 use crate::operations::differentiation::stop_gradient::StopGradient;
@@ -67,6 +69,7 @@ use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSize
 use crate::operations::manipulation::broadcasting::{
     Broadcast, BroadcastOperation, DynamicBroadcast, DynamicBroadcastOperation,
 };
+use crate::operations::manipulation::conversions::CastOperation;
 use crate::operations::manipulation::transposition::{Transpose, TransposeOperation};
 use crate::operations::references::ReferenceNewOperation;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
@@ -112,7 +115,7 @@ use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 /// Transposing it with respect to such an input fails as well, because the input's cotangent differs across devices and
 /// its mesh sum would run inside the branches. As for a `while` loop with a varying predicate, keeping collectives out
 /// of branches that devices may take differently is the program's responsibility.
-pub trait ConditionType: ShardableType {
+pub trait ConditionType: ControlFlowType + ShardableType {
     /// Returns whether this type represents a valid scalar Boolean predicate for [`ConditionOperation`].
     fn is_condition_predicate(&self) -> bool;
 
@@ -457,8 +460,9 @@ impl<T: ConditionType> Operation for ConditionOperation<T> {
         // the first branch does not prevent specializing its peer. The facts that the inputs establish do not include
         // metadata such as shardings, which only replay propagates, so a branch already specialized at the inputs can
         // carry metadata that its pending peer lacks (e.g., `f32[4]` replayed at a sharded input). The pending peer
-        // then only needs to be refined by the specialized branch, and the final inference of the specialized condition
-        // rejects branches that still disagree after both are replayed. Original branches must agree exactly.
+        // then only needs to be refined by the specialized branch or to join with it, and the final inference of the
+        // specialized condition rejects branches that still disagree after both are replayed. Original branches must
+        // declare equal inputs and outputs that join, like those of the condition itself.
         // `Operation::validate_region_interfaces` separately requires them to declare the same input types,
         // so exactly one branch declaring the requested input types identifies a partially reconciled pair.
         let refined_signatures = region_interfaces
@@ -498,21 +502,35 @@ impl<T: ConditionType> Operation for ConditionOperation<T> {
             _ => None,
         };
         if !refined_signatures.is_ok_and(|signatures| {
-            let (agree, signature) = match pending {
+            let (agree, outputs) = match pending {
                 Some((pending, specialized)) => {
                     let (declared_inputs, declared_outputs) = &signatures[pending];
                     let (actual_inputs, actual_outputs) = &signatures[specialized];
-                    let agree = [(declared_inputs, actual_inputs), (declared_outputs, actual_outputs)].into_iter().all(
-                        |(declared, actual)| {
-                            declared.len() == actual.len()
-                                && declared.iter().zip(actual).all(|(declared, actual)| declared.is_refined_by(actual))
-                        },
-                    );
-                    (agree, &signatures[specialized])
+                    let agree = declared_inputs.len() == actual_inputs.len()
+                        && declared_inputs
+                            .iter()
+                            .zip(actual_inputs)
+                            .all(|(declared, actual)| declared.is_refined_by(actual))
+                        && declared_outputs.len() == actual_outputs.len()
+                        && declared_outputs.iter().zip(actual_outputs).all(|(declared, actual)| {
+                            declared.is_refined_by(actual) || declared.join_for_control_flow(actual).is_some()
+                        });
+                    (agree, actual_outputs.clone())
                 }
-                None => (signatures[0] == signatures[1], &signatures[0]),
+                None => {
+                    let ((true_inputs, true_outputs), (false_inputs, false_outputs)) = (&signatures[0], &signatures[1]);
+                    let outputs = common_control_flow_signature(
+                        format_args!("`{CONDITION_OPERATION_NAME}` branch output"),
+                        true_outputs,
+                        false_outputs,
+                    );
+                    match outputs {
+                        Ok(outputs) => (true_inputs == false_inputs, outputs),
+                        Err(_) => (false, Vec::new()),
+                    }
+                }
             };
-            agree && signature.1.iter().all(|output| output.validate_condition_output(&input_types[0]).is_ok())
+            agree && outputs.iter().all(|output| output.validate_condition_output(&input_types[0]).is_ok())
         }) {
             return Ok(vec![None, None]);
         }
@@ -553,21 +571,25 @@ impl<T: ConditionType> Operation for ConditionOperation<T> {
 
         // Which input a branch forwards to a reference output is only visible in its body, so reference outputs are
         // refined by the input facts like value outputs rather than taking the type of one input. Output-defined
-        // identities stay symbolic, rather than inheriting facts about the entering values. Compare the two refined
-        // output signatures before checking their variation.
+        // identities stay symbolic, rather than inheriting facts about the entering values. The two refined output
+        // signatures must join. The joined types are the output types, whose variation is checked last.
         let [true_output_types, false_output_types] = [true_interface, false_interface].map(|interface| {
             refine_control_flow_output_types(branch_input_types, &input_types[1..], interface.output_types(), |_| None)
         });
         let (true_output_types, false_output_types) = (true_output_types?, false_output_types?);
-        check_types!(@same, format!("`{CONDITION_OPERATION_NAME}` branch output"), [
-            true_output_types,
-            false_output_types,
-        ]);
-        for output_type in &true_output_types {
+        let output_types = common_control_flow_signature(
+            format_args!("`{CONDITION_OPERATION_NAME}` branch output"),
+            &true_output_types,
+            &false_output_types,
+        )?;
+
+        for output_type in &output_types {
             output_type.validate_condition_output(&input_types[0])?;
         }
-        validate_control_flow_output_identity_scope(CONDITION_OPERATION_NAME, input_types, &true_output_types)?;
-        Ok(true_output_types)
+
+        validate_control_flow_output_identity_scope(CONDITION_OPERATION_NAME, input_types, &output_types)?;
+
+        Ok(output_types)
     }
 
     #[inline]
@@ -738,7 +760,7 @@ impl<
         // that a concrete predicate cannot skip the contracts of the branch that it does not select.
         let branches = driver.condition_branches(inputs.len())?;
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        self.validate_application(&input_types, branches)?;
+        let mut output_types = self.validate_application(&input_types, branches)?;
 
         // A known predicate selects a branch only when it resolves to a program constant: under a staging known-side
         // context "known" means known to the outer program, and a genuine tracer carries no boolean to branch on. A
@@ -752,6 +774,7 @@ impl<
             .and_then(|predicate| predicate.concretize().ok())
             .map(|predicate| if predicate { 0 } else { 1 });
         if let Some(index) = selected_branch {
+            // Inlining eliminates the join. Primal and residual work can both use the selected branch's types.
             return driver.partially_evaluate_region(context, index, inputs[1..].to_vec());
         }
 
@@ -769,6 +792,11 @@ impl<
             let branch_input_types = true_branch.input_types();
             let mut guarded_inputs = vec![inputs[0].clone()];
             guarded_inputs.extend(context.guard_inputs(&branch_input_types, inputs[1..].to_vec(), false)?);
+            let guarded_types = guarded_inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+            if guarded_types != input_types {
+                output_types =
+                    self.infer_output_types(&guarded_types, &branches.map(|branch| branch.interface().clone()))?;
+            }
             let input_known = guarded_inputs[1..].iter().map(PartialEvaluationValue::is_known).collect::<Vec<_>>();
 
             // Partition each branch in its own fresh known-side context, whose inputs stand in for the known inputs,
@@ -786,17 +814,17 @@ impl<
             if let Ok(outputs) = reconstruct_partitioned_condition(
                 guarded_inputs[0].r#type().as_ref(),
                 &branch_input_types,
-                true_branch.output_types().len(),
+                output_types.len(),
                 &guarded_inputs,
                 &input_known,
                 [true_partition, false_partition],
                 |builder: &mut ProgramBuilder<_, _>, edge_type: &C::Type, _known_inputs: &[AtomId]| {
                     zero_placeholder(builder, edge_type)
                 },
-                |operation, programs, inputs: &[_]| context.fold_or_residualize(operation, programs, inputs),
+                |operation, programs, inputs: &[_]| context.fold_or_residualize(operation, programs, inputs, None),
                 |operation, programs, inputs: &[_]| context.residualize(operation, programs, inputs),
             )? {
-                return Ok(outputs);
+                return PartialEvaluationValue::with_declared_output_types(outputs, &output_types);
             }
 
             // Reconstruction rejects unsupported splits before binding either half. Preserve the entry guards when
@@ -804,7 +832,10 @@ impl<
             inputs = Cow::Owned(guarded_inputs);
         }
 
-        context.fold_or_residualize(O::from(*self), driver.region_programs(), &inputs)
+        // A condition whose inputs are all known but whose predicate selects no branch here folds whole, unless one
+        // of its branches holds work that must not fold under this context (e.g., a copy that every execution of a
+        // specialized program must make), in which case the default rule keeps the whole condition residual.
+        context.fold_or_residualize(O::from(*self), driver.region_programs(), &inputs, Some(&output_types))
     }
 
     fn split_on_residual_demand<D: PartialEvaluationDriver<C>>(
@@ -852,7 +883,7 @@ impl<
             |builder: &mut ProgramBuilder<_, _>, edge_type: &C::Type, _known_inputs: &[AtomId]| {
                 zero_placeholder(builder, edge_type)
             },
-            |operation, programs, inputs: &[_]| context.fold_or_residualize(operation, programs, inputs),
+            |operation, programs, inputs: &[_]| context.fold_or_residualize(operation, programs, inputs, None),
             |operation, programs, inputs: &[_]| context.residualize(operation, programs, inputs),
         )?
         else {
@@ -1116,7 +1147,8 @@ where
         // specializing the attached regions alone validates only their input interfaces.
         let branches = driver.condition_branches(inputs.len())?;
         let input_types = inputs.iter().map(|input| input.primal().r#type().into_owned()).collect::<Vec<_>>();
-        let output_count = self.validate_application(&input_types, branches)?.len();
+        let output_types = self.validate_application(&input_types, branches)?;
+        let output_count = output_types.len();
 
         // Both branches receive the same live input tangents. Equal primal signatures and reference roots give them the
         // same tangent slots, including reference tangents, which cannot be padded with invented allocation state.
@@ -1319,6 +1351,7 @@ impl<
         + ResidualZeroProvider<T, Operation = O>
         + OperationProvider<T, AddOperation<T>, Operation = O>
         + OperationProvider<T, ReferenceNewOperation<T::Referent, T>, Operation = O>
+        + From<CastOperation<T>>
         + From<ConditionOperation<T>>,
 > TransposableOperation<V, O> for ConditionOperation<T>
 where
@@ -1513,13 +1546,18 @@ where
             transposed_inputs.extend(cotangents.references().iter().cloned());
             transposed_inputs.extend(residuals);
 
-            // The shared transposed-branch handles are attached directly, so repeated binds of one transposed branch
-            // intern by `Arc` identity instead of copying it again.
+            // The output cotangents have the cotangent types of the joined outputs of the condition, while each
+            // transposed branch declares the cotangents of its own outputs, which may differ from them in untracked
+            // placement. Retrace a branch at the cotangent types when they do not refine its declared inputs (refer
+            // to `retrace_transposed_branch`). Attach the other branches directly so repeated binds can intern their
+            // shared handles by `Arc` identity.
+            let transposed_input_types =
+                transposed_inputs[1..].iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             let branch_cotangents = context.bind(
                 O::from(ConditionOperation::new()),
                 AttachedRegions::Callees(&[
-                    transposed_branches[0].program().clone(),
-                    transposed_branches[1].program().clone(),
+                    retrace_transposed_branch(transposed_branches[0].program(), &transposed_input_types)?,
+                    retrace_transposed_branch(transposed_branches[1].program(), &transposed_input_types)?,
                 ]),
                 transposed_inputs.as_slice(),
             )?;
@@ -1537,9 +1575,25 @@ where
                 .iter()
                 .map(|input| Ok(MaybeZero::Zero(input.r#type().cotangent()?)))
                 .collect::<Result<Vec<_>, ProgramError>>()?;
-            for (&index, cotangent) in branch_input_indices.iter().zip(branch_cotangents) {
+            for ((&index, cotangent), expected_type) in
+                branch_input_indices.iter().zip(branch_cotangents).zip(branch_cotangent_types)
+            {
                 if cotangents.kind(index + 1) == CotangentDestinationKind::Return {
-                    input_cotangents[index + 1] = cotangent.unwrap();
+                    let mut cotangent = cotangent.unwrap();
+                    if let MaybeZero::Value(value) = &mut cotangent {
+                        let actual_type = value.r#type().into_owned();
+
+                        // Retracing a branch at the joined seed type can drop placement from a forwarded cotangent.
+                        // Restore the input's placement after branch selection, before accumulating its cotangent.
+                        if !expected_type.is_interchangeable_with(&actual_type)
+                            && actual_type.join_for_control_flow(&expected_type).as_ref() == Some(&actual_type)
+                        {
+                            let cast = CastOperation::checked(expected_type, vec![actual_type])?;
+                            *value = context.bind(O::from(cast), Vec::new(), std::slice::from_ref(value))?.remove(0);
+                        }
+                    }
+
+                    input_cotangents[index + 1] = cotangent;
                 }
             }
 
@@ -1641,8 +1695,10 @@ pub trait Condition<T = <Self as Capability>::Universe>: Capability + Value<Doma
 
 impl<
     T,
-    V: Value<Type: ConditionType, Domain: Context<Operation: From<ConditionOperation<V::Type>>>>
-        + Capability<Universe = T>
+    V: Value<
+            Type: ConditionType,
+            Domain: Context<Operation: From<ConditionOperation<V::Type>>> + CapturePlacementContext,
+        > + Capability<Universe = T>
         + ManualVariationAlignment,
 > Condition<T> for V
 where
@@ -1678,7 +1734,18 @@ where
             Some(sharding) => Self::align_manual_variation_to(&inputs, sharding)?,
             None => inputs.clone(),
         };
-        let input_types = aligned_inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+
+        // A context whose values follow the computation (refer to `CapturePlacementContext::capture_placement`) moves
+        // an input that is free to move onto the devices where the condition runs, so the branches are traced at the
+        // type that the input declares without the placement that it only happens to have.
+        let follows_computation = context.capture_placement() == CapturePlacement::FollowCall;
+        let input_types = aligned_inputs
+            .iter()
+            .map(|input| match follows_computation.then(|| input.relocatable_type()).flatten() {
+                Some(r#type) => r#type,
+                None => input.r#type().into_owned(),
+            })
+            .collect::<Vec<_>>();
 
         // Align branch outputs before they leave the nested trace: even an invariant branch result may be selected
         // differently across devices. Preserve the output structure and static fields around its aligned leaves.
@@ -2672,6 +2739,38 @@ fn merge_condition_edges<T: Type>(edges: [&[(T, usize)]; 2]) -> (Vec<T>, [Vec<us
     (slot_types, own_slots)
 }
 
+/// Returns the transposed condition branch `program` with input types that the actual inputs of types `input_types`
+/// refine. The output cotangents that a transposed branch receives have the cotangent types of the joined outputs of
+/// the condition. These types may omit a sharding that the branch's own outputs, and thus its declared cotangents,
+/// carry. Such a branch is traced again with the joined cotangent types (refer to [`retrace_control_flow_region`]),
+/// so that both transposed branches declare the same input types. A branch whose declared input types the actual
+/// input types already refine is returned unchanged.
+fn retrace_transposed_branch<V: Value, O: Operation<Type = V::Type>>(
+    program: &Arc<Program<V, O, Vec<V>, Vec<V>>>,
+    input_types: &[V::Type],
+) -> Result<Arc<Program<V, O, Vec<V>, Vec<V>>>, ProgramError>
+where
+    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
+{
+    let declared_input_types = program.input_types();
+    if declared_input_types.len() != input_types.len()
+        || declared_input_types
+            .iter()
+            .zip(input_types)
+            .all(|(declared, actual)| declared.is_refined_by(actual))
+    {
+        return Ok(program.clone());
+    }
+
+    let retraced_input_types = declared_input_types
+        .iter()
+        .zip(input_types)
+        .map(|(declared, actual)| if declared.is_refined_by(actual) { declared.clone() } else { actual.clone() })
+        .collect::<Vec<_>>();
+
+    Ok(Arc::new(retrace_control_flow_region(program, retraced_input_types)?))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -2687,14 +2786,14 @@ mod tests {
         DimensionError, DimensionOperation, DimensionType, DimensionValue, DimensionVariable, LogicalMesh, Memory,
         MeshAxis, MeshAxisType, Shape, Sharding, ShardingDimension,
     };
-    use crate::axes::NamedAxis;
+    use crate::axes::{MeshContext, NamedAxes, NamedAxis};
     use crate::batching::{BatchAxis, BatchingContext, BatchingTracer, RecursiveBatchingDriver, batch};
     use crate::captures::{CapturingContext, ClosedProgram};
     use crate::contexts::{EagerContext, StagingContext};
     use crate::differentiation::reverse::tests::{run_transposed_with_destinations, transposition_statistics};
     use crate::differentiation::{
-        DotsSavable, ForwardModeDifferentiate, LinearizationTracer, NothingSavable, ReverseModeDifferentiate,
-        TransposedProgram, differentiate_at,
+        Differentiate, DotsSavable, ForwardModeDifferentiate, LinearizationTracer, NothingSavable,
+        ReverseModeDifferentiate, TransposedProgram, differentiate_at,
     };
     use crate::macros::{check_gradient, check_operation_batching};
     use crate::operations::GuardOperation;
@@ -2730,9 +2829,9 @@ mod tests {
         ResidualProducer, ResidualRejection,
     };
     use crate::programs::{
-        EffectClasses, ExternalReferenceBinding, ProgramBuilder, ReferenceAccessOperation, ReferenceAnalysisError,
-        ReferenceDischargeResult, ReferenceDischargeTarget, ReferenceSource, ReferenceType, ReferenceView,
-        RegionDriver, RegionRef, TypeError,
+        EffectClasses, ExternalReferenceBinding, ProgramBuilder, Provenance, ProvenanceScope, ReferenceAccessOperation,
+        ReferenceAnalysisError, ReferenceDischargeResult, ReferenceDischargeTarget, ReferenceSource, ReferenceType,
+        ReferenceView, RegionDriver, RegionRef, TypeError,
     };
     use crate::tracing::{DomainTracingContext, NestedTracingContext, Trace, Tracer, TracingContext};
 
@@ -4192,6 +4291,108 @@ mod tests {
             assert_eq!(
                 context.bind(operation, branches.clone(), &[Array::scalar(predicate).unwrap(), input]),
                 Err(ProgramError::Type(expected.clone())),
+            );
+        }
+    }
+
+    #[test]
+    fn test_condition_type_inference_joins_branch_outputs_that_differ_in_untracked_placement() {
+        // One branch returns a constant replicated on a mesh without explicit axes, and the other returns its input,
+        // whose type records no sharding. The outputs differ in placement that the types do not track, so they join to
+        // the type without a sharding whichever branch comes first. Inference, construction, tracing, and eager binding
+        // all accept the branches, and an eager condition returns the value of the selected branch.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let declared_type = ArrayType::scalar(DataType::F64);
+        let placed_type = declared_type.clone().with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        builder.add_input(declared_type.clone());
+        let output = builder.add_constant(Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap());
+        let placed_branch =
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let input = builder.add_input(declared_type.clone());
+        let identity_branch =
+            builder.build::<Vec<Array>, Vec<Array>>(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
+        let predicate_type = ArrayType::scalar(DataType::Boolean);
+        let input_types = [predicate_type.clone(), declared_type.clone()];
+        let operation = ConditionOperation::new();
+        for (placed_first, branches) in [
+            (true, [placed_branch.clone(), identity_branch.clone()]),
+            (false, [identity_branch.clone(), placed_branch.clone()]),
+        ] {
+            let interfaces = branches.each_ref().map(|program| program.interface().clone());
+            assert_eq!(operation.infer_output_types(&input_types, &interfaces), Ok(vec![declared_type.clone()]));
+            assert_eq!(operation.infer_region_input_types(&input_types, &interfaces), Ok(vec![None, None]));
+
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let regions = branches.each_ref().map(|branch| builder.import_region(branch.entry_region_ref()));
+            let predicate = builder.add_input(predicate_type.clone());
+            let input = builder.add_input(declared_type.clone());
+            let outputs =
+                builder.add_instruction(operation, regions.to_vec(), vec![predicate, input], None).unwrap().to_vec();
+            let program =
+                builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder; 2], vec![Placeholder]).unwrap();
+            assert_eq!(program.output_types(), vec![declared_type.clone()]);
+
+            let context = TracingContext::<Array, ArrayOperation<Array>>::new();
+            let predicate = context.input(predicate_type.clone());
+            let input = context.input(declared_type.clone());
+            let traced = context.bind(operation, branches.clone(), &[predicate, input]).unwrap();
+            assert_eq!(traced[0].r#type().as_ref(), &declared_type);
+
+            let placed_output = Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap();
+            let input = Array::from_elements::<f64>(declared_type.clone(), &[1.0]).unwrap();
+            for predicate in [false, true] {
+                let expected = if predicate == placed_first { placed_output.clone() } else { input.clone() };
+                assert_eq!(
+                    EagerContext::<Array, ArrayOperation<Array>>::new().bind(
+                        operation,
+                        branches.clone(),
+                        &[Array::scalar(predicate).unwrap(), input.clone()],
+                    ),
+                    Ok(vec![expected]),
+                );
+            }
+        }
+        assert_eq!(
+            placed_branch.to_string(),
+            indoc! {"
+            lambda %0:f64[] .
+            let %1:f64[][sharding={mesh<['devices'=2:auto]>, []}] = const 2.0
+            in (%1)"},
+        );
+    }
+
+    #[test]
+    fn test_condition_type_inference_rejects_branch_outputs_that_do_not_join() {
+        // Branch outputs that differ in a placement that their types track (i.e., different shardings over a mesh with
+        // an explicit axis) do not join, so inference rejects them with the mismatch of the two signatures in either
+        // order and region input inference declines to specialize them.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let vector_type = ArrayType::new_static(DataType::F64, [2]);
+        let replicated_type = vector_type.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap();
+        let split_type = vector_type
+            .clone()
+            .with_sharding(Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
+            .unwrap();
+        let branch = |output_type: &ArrayType| {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            builder.add_input(vector_type.clone());
+            let output = builder.add_constant(Array::from_elements::<f64>(output_type.clone(), &[1.0, 2.0]).unwrap());
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        let input_types = [ArrayType::scalar(DataType::Boolean), vector_type.clone()];
+        for (true_type, false_type) in [(&replicated_type, &split_type), (&split_type, &replicated_type)] {
+            let interfaces = [branch(true_type), branch(false_type)].map(|program| program.interface().clone());
+            assert_eq!(
+                ConditionOperation::new().infer_output_types(&input_types, &interfaces),
+                Err(TypeError::invalid(format!(
+                    "`condition` branch output type signature mismatch: expected [{true_type}] but got [{false_type}]",
+                ))),
+            );
+            assert_eq!(
+                ConditionOperation::new().infer_region_input_types(&input_types, &interfaces),
+                Ok(vec![None, None]),
             );
         }
     }
@@ -7233,6 +7434,83 @@ mod tests {
     }
 
     #[test]
+    fn test_condition_partial_evaluation_joins_branch_outputs_that_differ_in_untracked_placement() {
+        // One branch returns a constant replicated on a mesh without explicit axes, and the other returns its input.
+        // A concrete predicate folds the selected branch, and an unknown predicate keeps both branches in a residual
+        // condition whose output has the joined type, in either branch order.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let sharding = Sharding::replicated(mesh, 0);
+        let placed_type = scalar_type.clone().with_sharding(sharding.clone()).unwrap();
+        let predicate_type = ArrayType::scalar(DataType::Boolean);
+        let placed_predicate_type = predicate_type.clone().with_sharding(sharding).unwrap();
+        let placed_output = Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap();
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        builder.add_input(scalar_type.clone());
+        let output = builder.add_constant(placed_output.clone());
+        let placed_branch =
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let input = builder.add_input(scalar_type.clone());
+        let identity_branch =
+            builder.build::<Vec<Array>, Vec<Array>>(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
+        let input = Array::scalar(1.0f64).unwrap();
+        for (placed_first, branches) in [
+            (true, vec![placed_branch.clone(), identity_branch.clone()]),
+            (false, vec![identity_branch.clone(), placed_branch.clone()]),
+        ] {
+            for predicate in [true, false] {
+                let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new());
+
+                // A staged input declaration must still allow a concrete predicate to specialize the result type.
+                let mut predicate_value =
+                    context.known_value(Array::from_elements(placed_predicate_type.clone(), &[predicate]).unwrap());
+                predicate_value.set_declared_type(&predicate_type).unwrap();
+                let predicate_tracer = PartialTracer::new(context.clone(), predicate_value);
+                let input_tracer = context.lift(input.clone()).unwrap();
+                let outputs = context
+                    .bind(ConditionOperation::new(), branches.clone(), &[predicate_tracer, input_tracer])
+                    .unwrap();
+                let PartialValue::Known(output) = outputs[0].value().unwrap().value() else {
+                    panic!("expected a known output")
+                };
+
+                assert_eq!(outputs[0].r#type(), output.r#type());
+                assert_eq!(output, if predicate == placed_first { &placed_output } else { &input });
+            }
+
+            let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new());
+            let predicate =
+                PartialTracer::new(context.clone(), context.unknown_input(ArrayType::scalar(DataType::Boolean), 0));
+            let input = PartialTracer::new(context.clone(), context.unknown_input(scalar_type.clone(), 1));
+            let outputs = context.bind(ConditionOperation::new(), branches.clone(), &[predicate, input]).unwrap();
+            let evaluation = finish_partial_evaluation(context, Vec::new(), outputs);
+            let placed = indoc! {"
+                {
+                        lambda %0:f64[] .
+                        let %1:f64[][sharding={mesh<['devices'=2:auto]>, []}] = const 2.0
+                        in (%1)
+                    }"};
+            let identity = indoc! {"
+                {
+                        lambda %0:f64[] .
+                        in (%0)
+                    }"};
+            let (true_branch, false_branch) = if placed_first { (placed, identity) } else { (identity, placed) };
+            assert_eq!(
+                evaluation.program.to_string(),
+                formatdoc! {"
+                    lambda %0:bool[], %1:f64[] .
+                    let %2:f64[] = condition %0 %1 [
+                        true={true_branch},
+                        false={false_branch},
+                    ]
+                    in (%2)"},
+            );
+        }
+    }
+
+    #[test]
     fn test_condition_partial_evaluation_validates_direct_branch_contracts() {
         let operation = ConditionOperation::<ArrayType>::new();
         let scalar_branch = scalar_branch(ArrayOperation::Add(AddOperation::new()));
@@ -7947,9 +8225,9 @@ mod tests {
             evaluation.program.to_string(),
             formatdoc! {"
                 lambda %0:f32[n] .
-                let %1:dimension<2> = const 2
-                    %2:f32[n] = add %0 %0
-                    %3:dimension<2>, %4:f32[2] = {guard} %1 %2
+                let %1:f32[n] = add %0 %0
+                    %2:dimension<2> = const 2
+                    %3:dimension<2>, %4:f32[2] = {guard} %2 %1
                     %5:f32[2] = mul %4 %4
                 in (%5)"},
         );
@@ -8023,13 +8301,13 @@ mod tests {
             evaluation.program.to_string(),
             indoc! {r#"
                 lambda %0:f32[n], %1:ref<f32[n]> .
-                let %2:dimension<2> = const 2
-                    %3:f32[n] = add %0 %0
+                let %2:f32[n] = add %0 %0
+                    %3:dimension<2> = const 2
                     %4:dimension<n ∈ [1, 8)>, %5:f32[n] = guard [
                         boundary="partial evaluation",
                         declared_types=[dimension<n ∈ [1, 8)>, f32[n], ref<f32[n]>],
                         retained_identities=[n],
-                    ] %2 %3 %1
+                    ] %3 %2 %1
                     () = reference_write %1 %5
                 in ()"#},
         );
@@ -8473,9 +8751,9 @@ mod tests {
                 let %5:f64[], %6:f64[], %7:f64[], %8:f64[] = condition %1 %0 %2 %3 %4 [
                     true={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
-                        let %4:f64[] = mul %1 %0
-                            %5:f64[] = sin %0
-                        in (%2, %4, %3, %5)
+                        let %4:f64[] = sin %0
+                            %5:f64[] = mul %1 %0
+                        in (%2, %5, %3, %4)
                     },
                     false={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
@@ -8687,7 +8965,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(evaluation.outputs, Vec::new());
-        assert!(evaluation.program.effects().classes().is_ordered());
+        assert!(evaluation.program.effects().classes().contains_ordered_class());
         let known_program = known_side_program(&outer, &evaluation, 2);
         assert_eq!(
             known_program.to_string(),
@@ -9479,8 +9757,24 @@ mod tests {
         };
         let true_branch = branch("true");
         let false_branch = branch("false");
-        assert!(true_branch.partition(&[false]).unwrap().residual_program().effects().classes().is_ordered());
-        assert!(false_branch.partition(&[false]).unwrap().residual_program().effects().classes().is_ordered());
+        assert!(
+            true_branch
+                .partition(&[false])
+                .unwrap()
+                .residual_program()
+                .effects()
+                .classes()
+                .contains_ordered_class()
+        );
+        assert!(
+            false_branch
+                .partition(&[false])
+                .unwrap()
+                .residual_program()
+                .effects()
+                .classes()
+                .contains_ordered_class()
+        );
 
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let true_region = builder.import_region(true_branch.entry_region_ref());
@@ -9509,7 +9803,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(evaluation.outputs.as_slice(), [PartialEvaluationOutput::Known(_)]));
-        assert!(evaluation.program.effects().classes().is_ordered());
+        assert!(evaluation.program.effects().classes().contains_ordered_class());
         assert_eq!(
             evaluation.program.to_string(),
             indoc! {"
@@ -10560,6 +10854,63 @@ mod tests {
     }
 
     #[test]
+    fn test_condition_batching_joins_branch_outputs_that_differ_in_untracked_placement() {
+        // One branch scales its input by a constant replicated on a mesh without explicit axes, which places its
+        // output, while the other scales it by an unplaced constant. A replicated predicate keeps one condition over
+        // the batched branches, whose outputs join, and a mapped predicate selects between the outputs of both
+        // branches per item, in either branch order.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let placed_type = ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let placed_scale_branch = || {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let input = builder.add_input(ArrayType::scalar(DataType::F64));
+            let factor = builder.add_constant(Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap());
+            let output =
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, factor], None).unwrap()[0];
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        let input = Array::vector(vec![1.0, 4.0, 9.0]).unwrap();
+        for (placed_first, branches) in [
+            (true, [placed_scale_branch(), scalar_scale_branch(3.0)]),
+            (false, [scalar_scale_branch(3.0), placed_scale_branch()]),
+        ] {
+            let (placed, unplaced) = (vec![2.0, 8.0, 18.0], vec![3.0, 12.0, 27.0]);
+            for predicate in [true, false] {
+                let output = batch(
+                    |(predicate, input)| {
+                        let operation = ArrayOperation::Condition(ConditionOperation::new());
+                        Ok(input.context().bind(operation, branches.to_vec(), &[predicate, input.clone()])?.remove(0))
+                    },
+                    (Array::scalar(predicate).unwrap(), input.clone()),
+                    (BatchAxis::replicated(), BatchAxis::new(0)),
+                    BatchAxis::new(0),
+                    None,
+                )
+                .unwrap();
+                let expected = if predicate == placed_first { &placed } else { &unplaced };
+                assert_eq!(output.elements::<f64>().unwrap(), *expected);
+            }
+            let predicates = Array::from_elements::<bool>(
+                ArrayType::new_static(DataType::Boolean, [3]),
+                &[placed_first, !placed_first, placed_first],
+            )
+            .unwrap();
+            let output = batch(
+                |(predicate, input)| {
+                    let operation = ArrayOperation::Condition(ConditionOperation::new());
+                    Ok(input.context().bind(operation, branches.to_vec(), &[predicate, input.clone()])?.remove(0))
+                },
+                (predicates, input.clone()),
+                (BatchAxis::new(0), BatchAxis::new(0)),
+                BatchAxis::new(0),
+                None,
+            )
+            .unwrap();
+            assert_eq!(output.elements::<f64>().unwrap(), vec![2.0, 12.0, 18.0]);
+        }
+    }
+
+    #[test]
     fn test_condition_batching_compares_refined_branch_outputs() {
         // The batched branches compare their outputs after refinement by the batched inputs, whether the predicate is
         // replicated (and stays a condition) or mapped (and becomes a `select`): an `f64[2, 3]` input makes the
@@ -11161,7 +11512,7 @@ mod tests {
                 ]
                 in (%2)"},
         );
-        assert!(program.effects().classes().is_ordered());
+        assert!(program.effects().classes().contains_ordered_class());
         let input = Array::vector(vec![1.0, 2.0, 3.0]).unwrap();
         assert_eq!(
             program.interpret(vec![Array::scalar(true).unwrap(), input.clone()]),
@@ -11484,22 +11835,22 @@ mod tests {
             indoc! {"
                 lambda %0:bool[2], %1:f64[2], %2:f64[2] .
                 let %3:f64[2] = stop_gradient %1
-                    %4:f64[2] = select %0 %1 %3
-                    %5:f64[] = const 2.0
-                    %6:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %5
-                    %7:f64[2] = mul %4 %6
-                    %8:f64[2] = select %0 %3 %1
-                    %9:f64[2] = sin %8
-                    %10:f64[2] = select %0 %7 %9
-                    %11:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %5
-                    %12:f64[2] = stop_gradient %2
-                    %13:f64[2] = select %0 %2 %12
-                    %14:f64[2] = mul %11 %13
-                    %15:f64[2] = cos %8
-                    %16:f64[2] = select %0 %12 %2
-                    %17:f64[2] = mul %15 %16
-                    %18:f64[2] = select %0 %14 %17
-                in (%10, %18)"},
+                    %4:f64[2] = stop_gradient %2
+                    %5:f64[2] = select %0 %1 %3
+                    %6:f64[2] = select %0 %2 %4
+                    %7:f64[] = const 2.0
+                    %8:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %7
+                    %9:f64[2] = mul %5 %8
+                    %10:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %7
+                    %11:f64[2] = mul %10 %6
+                    %12:f64[2] = select %0 %3 %1
+                    %13:f64[2] = select %0 %4 %2
+                    %14:f64[2] = sin %12
+                    %15:f64[2] = cos %12
+                    %16:f64[2] = mul %15 %13
+                    %17:f64[2] = select %0 %9 %14
+                    %18:f64[2] = select %0 %11 %16
+                in (%17, %18)"},
         );
         assert_eq!(
             batched.interpret(vec![
@@ -11871,26 +12222,26 @@ mod tests {
                 matrix(&[11.0, 24.0, 39.0, 44.0, 55.0, 66.0]),
                 indoc! {"
                     lambda %0:dimension<2>, %1:bool[2], %2:f64[2, 3], %3:f64[2, 3] .
-                    let %4:dimension<3> = constant [value=3]
-                        %5:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %4
+                    let %4:f64[2, 3] = stop_gradient %2
+                        %5:f64[2, 3] = stop_gradient %3
                         %6:dimension<3> = constant [value=3]
                         %7:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %6
-                        %8:f64[2, 3] = stop_gradient %2
-                        %9:f64[2, 3] = select %7 %2 %8
-                        %10:f64[2, 3] = mul %9 %9
-                        %11:dimension<3> = constant [value=3]
-                        %12:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %11
-                        %13:f64[2, 3] = stop_gradient %3
-                        %14:f64[2, 3] = select %12 %3 %13
-                        %15:f64[2, 3] = add %10 %14
-                        %16:dimension<3> = constant [value=3]
-                        %17:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %16
-                        %18:f64[2, 3] = select %17 %8 %2
-                        %19:dimension<3> = constant [value=3]
-                        %20:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %19
-                        %21:f64[2, 3] = select %20 %13 %3
-                        %22:f64[2, 3] = add %18 %21
-                        %23:f64[2, 3] = select %5 %15 %22
+                        %8:f64[2, 3] = select %7 %2 %4
+                        %9:dimension<3> = constant [value=3]
+                        %10:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %9
+                        %11:f64[2, 3] = select %10 %3 %5
+                        %12:f64[2, 3] = mul %8 %8
+                        %13:f64[2, 3] = add %12 %11
+                        %14:dimension<3> = constant [value=3]
+                        %15:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %14
+                        %16:f64[2, 3] = select %15 %4 %2
+                        %17:dimension<3> = constant [value=3]
+                        %18:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %17
+                        %19:f64[2, 3] = select %18 %5 %3
+                        %20:f64[2, 3] = add %16 %19
+                        %21:dimension<3> = constant [value=3]
+                        %22:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %21
+                        %23:f64[2, 3] = select %22 %13 %20
                     in (%0, %23)"},
             ),
         ] {
@@ -12632,6 +12983,198 @@ mod tests {
     }
 
     #[test]
+    fn test_condition_differentiation_joins_branch_outputs_that_differ_in_untracked_placement() {
+        // Like a device backend, this eager context executes known branches but leaves their predicates opaque to
+        // partial evaluation. That keeps the tangent condition staged even when the chosen primal branch is known.
+        #[derive(Clone)]
+        struct OpaquePredicateContext(EagerContext<Array, ArrayOperation<Array>>);
+
+        impl Domain for OpaquePredicateContext {
+            type Type = ArrayType;
+            type Value = Array;
+            type Constant = Array;
+            type Operation = ArrayOperation<Array>;
+        }
+
+        impl Context for OpaquePredicateContext {
+            fn lift(&self, constant: Array) -> Result<Array, ProgramError> {
+                self.0.lift(constant)
+            }
+
+            fn bind<'r, O: Into<Self::Operation>, R: Into<AttachedRegions<'r, Array, Self::Operation>>>(
+                &self,
+                operation: O,
+                regions: R,
+                inputs: &[Array],
+            ) -> Result<Vec<Array>, ProgramError> {
+                self.0.bind(operation, regions, inputs)
+            }
+
+            fn is_eager(&self) -> bool {
+                true
+            }
+
+            fn provenance(&self) -> Provenance {
+                self.0.provenance()
+            }
+
+            fn invoke_with_provenance_origin<R, F: FnOnce() -> R>(&self, origin: Provenance, function: F) -> R {
+                self.0.invoke_with_provenance_origin(origin, function)
+            }
+
+            fn invoke_with_provenance_scope<R, F: FnOnce() -> R>(&self, scope: ProvenanceScope, function: F) -> R {
+                self.0.invoke_with_provenance_scope(scope, function)
+            }
+        }
+
+        impl NamedAxes for OpaquePredicateContext {
+            fn named_axis(&self, name: &str) -> Option<NamedAxis> {
+                self.0.named_axis(name)
+            }
+
+            fn named_axes(&self) -> Vec<(String, NamedAxis)> {
+                self.0.named_axes()
+            }
+        }
+
+        impl MeshContext for OpaquePredicateContext {
+            fn default_mesh(&self) -> Option<LogicalMesh> {
+                self.0.default_mesh()
+            }
+        }
+
+        // One branch scales its input by a constant replicated on a mesh without explicit axes, which places its
+        // output, while the other scales it by an unplaced constant. Forward and reverse mode differentiate the joined
+        // condition in either branch order, and their derivatives agree with finite differences.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let placed_type = ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let placed_scale_branch = || {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let input = builder.add_input(ArrayType::scalar(DataType::F64));
+            let factor = builder.add_constant(Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap());
+            let output =
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, factor], None).unwrap()[0];
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        assert_eq!(placed_scale_branch().output_types(), vec![placed_type.clone()]);
+
+        // The forward derivative is the tangent of the selected branch's output, which keeps the placement of that
+        // output, while the reverse derivative is the cotangent of the unplaced input.
+        let placed = Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap();
+        let unplaced = Array::scalar(2.0f64).unwrap();
+        let scaled = Array::scalar(3.0f64).unwrap();
+        for (input, branches, expected_forward, expected_reverse) in [
+            (4.0, [placed_scale_branch(), scalar_scale_branch(3.0)], &placed, &unplaced),
+            (-4.0, [placed_scale_branch(), scalar_scale_branch(3.0)], &scaled, &scaled),
+            (4.0, [scalar_scale_branch(3.0), placed_scale_branch()], &scaled, &scaled),
+            (-4.0, [scalar_scale_branch(3.0), placed_scale_branch()], &placed, &unplaced),
+        ] {
+            let at = Array::scalar(input).unwrap();
+            let forward = differentiate_at(at.clone())
+                .jacobian_forward(|input| stage_runtime_predicate_condition(input, branches.clone()))
+                .unwrap();
+            let reverse = differentiate_at(at.clone())
+                .jacobian_reverse(|input| stage_runtime_predicate_condition(input, branches.clone()))
+                .unwrap();
+            assert_eq!(forward.into_values(), vec![expected_forward.clone()]);
+            assert_eq!(reverse.into_values(), vec![expected_reverse.clone()]);
+
+            // Linearization must carry the control-flow declaration through a consumer of the joined value.
+            let context = OpaquePredicateContext(EagerContext::new());
+            let (primal, pushforward) = context
+                .differentiate_at(at.clone())
+                .linearize(|input| Ok(-stage_runtime_predicate_condition(input, branches.clone())?))
+                .unwrap();
+            assert_eq!(primal.r#type(), expected_forward.r#type());
+            let declared_type = ArrayType::scalar(DataType::F64);
+            assert_eq!(pushforward.program().output_types(), vec![declared_type.clone()]);
+            assert_eq!(pushforward.apply(Array::scalar(1.0f64).unwrap()).unwrap(), -expected_forward.clone());
+            let (_, pullback) = context
+                .differentiate_at(at.clone())
+                .vjp(|input| Ok(-stage_runtime_predicate_condition(input, branches.clone())?))
+                .unwrap();
+            assert_eq!(pullback.linear_program().output_types(), vec![declared_type.clone()]);
+            let seed = Array::from_elements(primal.r#type().into_owned(), &[1.0f64]).unwrap();
+            let cotangent = pullback.apply(seed).unwrap();
+            assert_eq!(
+                Concretizable::<f64>::concretize(cotangent.as_value().unwrap()).unwrap(),
+                -Concretizable::<f64>::concretize(expected_reverse).unwrap(),
+            );
+
+            // Ordinary elementwise rules infer from the joined declaration. The nonlinear rules also use the joined
+            // primal as a saved coefficient or compute a coefficient from it.
+            let consumers = |input: LinearizationTracer<OpaquePredicateContext>| {
+                let joined = stage_runtime_predicate_condition(input.clone(), branches.clone())?;
+                Ok((joined.clone() + input, joined.clone() * joined.clone(), joined.sin()?))
+            };
+            let ((sum, square, sine), pushforward) = context.differentiate_at(at.clone()).linearize(consumers).unwrap();
+            let scale = Concretizable::<f64>::concretize(expected_forward).unwrap();
+            let joined = input * scale;
+            let derivatives = [scale + 1.0, 2.0 * joined * scale, joined.cos() * scale];
+            let concrete_type = expected_forward.r#type();
+            assert_eq!(pushforward.program().output_types(), vec![declared_type.clone(); 3]);
+
+            let (sum_tangent, square_tangent, sine_tangent) =
+                pushforward.apply(Array::scalar(1.0f64).unwrap()).unwrap();
+            for (value, expected) in [
+                (sum, joined + input),
+                (square, joined * joined),
+                (sine, joined.sin()),
+                (sum_tangent, derivatives[0]),
+                (square_tangent, derivatives[1]),
+                (sine_tangent, derivatives[2]),
+            ] {
+                assert_eq!(value.r#type(), concrete_type);
+                let actual = Concretizable::<f64>::concretize(&value).unwrap();
+                assert!((actual - expected).abs() < 1e-12, "expected {expected}, got {actual}");
+            }
+
+            // A public tangent that merely refines the staged input type still fails the tangent boundary.
+            assert!(matches!(
+                pushforward.apply(placed.clone()),
+                Err(ProgramError::MalformedProgram(message)) if message == format!(
+                    "pushforward tangent 0 has type {placed_type} but its primal boundary requires tangent type {declared_type}",
+                ),
+            ));
+
+            // The pullback accepts seeds at the concrete outputs' sharding and at the alternate placement allowed by
+            // the joined declaration. Seed each output independently to check every consumer's contribution.
+            let (_, pullback) = context.differentiate_at(at.clone()).vjp(consumers).unwrap();
+            assert_eq!(pullback.linear_program().output_types(), vec![declared_type.clone(); 3]);
+            let cotangent_type = concrete_type.cotangent().unwrap();
+            let one = Array::from_elements(cotangent_type.clone(), &[1.0f64]).unwrap();
+            let zero = Array::from_elements(cotangent_type.clone(), &[0.0f64]).unwrap();
+            let alternate_type = if cotangent_type.sharding().is_some() { &declared_type } else { &placed_type };
+            let alternate = Array::from_elements(alternate_type.clone(), &[1.0f64]).unwrap();
+            let apply = |[sum, square, sine]: [Array; 3]| pullback.apply((sum, square, sine));
+            for (index, expected) in derivatives.into_iter().enumerate() {
+                let mut seeds = std::array::from_fn(|_| zero.clone());
+                seeds[index] = one.clone();
+                let cotangent = apply(seeds.clone()).unwrap();
+                let actual = Concretizable::<f64>::concretize(cotangent.as_value().unwrap()).unwrap();
+                assert!((actual - expected).abs() < 1e-12, "output {index}: expected {expected}, got {actual}");
+
+                seeds[index] = alternate.clone();
+                let cotangent = apply(seeds).unwrap();
+                let value = cotangent.as_value().unwrap();
+
+                // The sum passes through the seed's placement. The nonlinear rules can also inherit the saved
+                // coefficient's placement, so at least one factor carries the automatic mesh.
+                let expected_type = if index == 0 { alternate_type } else { &placed_type };
+                assert_eq!(value.r#type().as_ref(), expected_type);
+                let actual = Concretizable::<f64>::concretize(value).unwrap();
+                assert!((actual - expected).abs() < 1e-12, "output {index}: expected {expected}, got {actual}");
+            }
+            check_gradient!(
+                |input| stage_runtime_predicate_condition(input, branches.clone()),
+                at = at,
+                step = 1e-6,
+                tolerance = 1e-6,
+            );
+        }
+    }
+
+    #[test]
     fn test_condition_differentiation_accepts_eager_reference_refinements() {
         // Identical branches forward a `ref<f32[n]>` input. Eager execution accepts a live `ref<f32[3]>` for it, as a
         // refinement of its symbolic allocation type, and so must linearization, whose primal context is eager.
@@ -12784,18 +13327,18 @@ mod tests {
             linearization.tangent().to_string(),
             indoc! {"
                 lambda %0:ref<f32[3]>, %1:bool[] .
-                let %2:f32[3] = zero [type=f32[3]]
-                    %3:ref<f32[3]> = condition %1 %0 [
-                        true={
-                            lambda %0:ref<f32[3]> .
-                            in (%0)
-                        },
-                        false={
-                            lambda %0:ref<f32[3]> .
-                            in (%0)
-                        },
-                    ]
-                in (%2, %3)"},
+                let %2:ref<f32[3]> = condition %1 %0 [
+                    true={
+                        lambda %0:ref<f32[3]> .
+                        in (%0)
+                    },
+                    false={
+                        lambda %0:ref<f32[3]> .
+                        in (%0)
+                    },
+                ]
+                    %3:f32[3] = zero [type=f32[3]]
+                in (%3, %2)"},
         );
     }
 
@@ -13821,10 +14364,10 @@ mod tests {
                     true={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
                         let %4:f64[] = sin %0
-                            %5:f64[] = sin %2
-                            %6:f64[] = cos %0
-                            %7:f64[] = mul %6 %3
-                        in (%4, %5, %7)
+                            %5:f64[] = cos %0
+                            %6:f64[] = mul %5 %3
+                            %7:f64[] = sin %2
+                        in (%4, %7, %6)
                     },
                     false={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
@@ -13849,9 +14392,9 @@ mod tests {
                     true={
                         lambda %0:f64[], %1:f64[], %2:f64[] .
                         let %3:f64[] = sin %0
-                            %4:f64[] = sin %2
-                            %5:f64[] = cos %0
-                        in (%3, %4, %5)
+                            %4:f64[] = cos %0
+                            %5:f64[] = sin %2
+                        in (%3, %5, %4)
                     },
                     false={
                         lambda %0:f64[], %1:f64[], %2:f64[] .
@@ -14709,13 +15252,13 @@ mod tests {
                     %3:bool[3] = compare [direction=GreaterThan] %0 %2
                     %4:f64[3] = stop_gradient %0
                     %5:f64[3] = select %3 %0 %4
-                    %6:f64[3] = sqrt %5
-                    %7:f64[3] = select %3 %4 %0
-                    %8:f64[3] = select %3 %6 %7
-                    %9:f64[3] = zero [type=f64[3]]
-                    %10:f64[3] = add %6 %6
-                    %11:f64[3] = zero [type=f64[3]]
-                in (%8, %3, %9, %10, %11)"},
+                    %6:f64[3] = zero [type=f64[3]]
+                    %7:f64[3] = sqrt %5
+                    %8:f64[3] = add %7 %7
+                    %9:f64[3] = select %3 %4 %0
+                    %10:f64[3] = zero [type=f64[3]]
+                    %11:f64[3] = select %3 %7 %9
+                in (%11, %3, %6, %8, %10)"},
         );
         assert_eq!(
             linearization.tangent().to_string(),
@@ -14792,13 +15335,13 @@ mod tests {
                     %4:bool[3] = compare [direction=GreaterThan] %1 %3
                     %5:f64[3] = stop_gradient %1
                     %6:f64[3] = select %4 %1 %5
-                    %7:f64[3] = sqrt %6
-                    %8:f64[3] = select %4 %5 %1
-                    %9:f64[3] = select %4 %7 %8
-                    %10:f64[3] = zero [type=f64[3]]
-                    %11:f64[3] = add %7 %7
-                    %12:f64[3] = zero [type=f64[3]]
-                in (%0, %9, %4, %10, %11, %12)"},
+                    %7:f64[3] = zero [type=f64[3]]
+                    %8:f64[3] = sqrt %6
+                    %9:f64[3] = add %8 %8
+                    %10:f64[3] = select %4 %5 %1
+                    %11:f64[3] = zero [type=f64[3]]
+                    %12:f64[3] = select %4 %8 %10
+                in (%0, %12, %4, %7, %9, %11)"},
         );
         assert_eq!(
             linearization.tangent().to_string(),
@@ -15195,6 +15738,126 @@ mod tests {
             ]),
             Ok(vec![Array::scalar(30.0f64).unwrap(), Array::scalar(12.0f64).unwrap()]),
         );
+    }
+
+    #[test]
+    fn test_condition_transposition_joins_branch_outputs_that_differ_in_untracked_placement() {
+        // One branch scales its input by a constant replicated on a mesh without explicit axes, which places its
+        // output, while the other scales it by an unplaced constant. The output cotangent has the joined type, which
+        // records no sharding, so both transposed branches receive it at that type in either branch order.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let placed_type = scalar_type.clone().with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let scale_branch = |factor: Array| {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let input = builder.add_input(scalar_type.clone());
+            let factor = builder.add_constant(factor);
+            let output =
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, factor], None).unwrap()[0];
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        let placed_factor = Array::from_elements::<f64>(placed_type.clone(), &[2.0]).unwrap();
+        let unplaced_factor = Array::scalar(3.0f64).unwrap();
+        for (placed_first, factors) in
+            [(true, [placed_factor.clone(), unplaced_factor.clone()]), (false, [unplaced_factor, placed_factor])]
+        {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let branches = factors.map(|factor| builder.import_program(scale_branch(factor)));
+            let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean));
+            let input = builder.add_input(scalar_type.clone());
+            let outputs = builder
+                .add_instruction(ConditionOperation::new(), branches.to_vec(), vec![predicate, input], None)
+                .unwrap()
+                .to_vec();
+            let program =
+                builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder; 2], vec![Placeholder]).unwrap();
+            assert_eq!(program.output_types(), vec![scalar_type.clone()]);
+
+            // Linearization gives the tangent and the cotangent the types of the joined output and of the input.
+            let linearization = program.linearize().unwrap();
+            assert_eq!(linearization.tangent().output_types(), vec![scalar_type.clone()]);
+            assert_eq!(linearization.pullback().unwrap().into_program().output_types(), vec![scalar_type.clone()]);
+
+            let transposed = program.transpose_with_respect_to(&[1], &[]).unwrap();
+            let placed_branch = indoc! {"
+                {
+                        lambda %0:f64[] .
+                        let %1:f64[][sharding={mesh<['devices'=2:auto]>, []}] = const 2.0
+                            %2:f64[][sharding={mesh<['devices'=2:auto]>, []}] = mul %1 %0
+                            %3:f64[] = broadcast [output_type=f64[], output_axes=[]] %2
+                        in (%3)
+                    }"};
+            let unplaced_branch = indoc! {"
+                {
+                        lambda %0:f64[] .
+                        let %1:f64[] = const 3.0
+                            %2:f64[] = mul %1 %0
+                        in (%2)
+                    }"};
+            let (true_branch, false_branch) =
+                if placed_first { (placed_branch, unplaced_branch) } else { (unplaced_branch, placed_branch) };
+            assert_eq!(
+                transposed.to_string(),
+                formatdoc! {"
+                    lambda %0:f64[], %1:bool[] .
+                    let %2:f64[] = condition %1 %0 [
+                        true={true_branch},
+                        false={false_branch},
+                    ]
+                    in (%2)"},
+            );
+            for predicate in [true, false] {
+                let expected = if predicate == placed_first { 10.0 } else { 15.0 };
+                assert_eq!(
+                    transposed
+                        .interpret(vec![Array::scalar(5.0f64).unwrap(), Array::scalar(predicate).unwrap()])
+                        .map(|outputs| outputs[0].elements::<f64>().unwrap()),
+                    Ok(vec![expected]),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_condition_transposition_restores_input_sharding_after_retracing_a_forwarded_seed() {
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("devices", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let placed_type = scalar_type.clone().with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let branch = |keep_placement| {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let input = builder.add_input(placed_type.clone());
+            let output = if keep_placement {
+                input
+            } else {
+                let negative = builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+                let cast = CastOperation::unchecked(scalar_type.clone(), vec![placed_type.clone()]).unwrap();
+                builder.add_instruction(cast, Vec::new(), vec![negative], None).unwrap()[0]
+            };
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        for placed_first in [false, true] {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let branches = [branch(placed_first), branch(!placed_first)].map(|branch| builder.import_program(branch));
+            let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean));
+            let input = builder.add_input(placed_type.clone());
+            let output = builder
+                .add_instruction(ConditionOperation::new(), branches.to_vec(), vec![predicate, input], None)
+                .unwrap()[0];
+            let program = builder
+                .build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
+                .unwrap();
+            assert_eq!(program.output_types(), vec![scalar_type.clone()]);
+            // The identity branch now receives an unplaced seed but contributes to the placed input's accumulator.
+            let transposed = program.transpose_with_respect_to(&[1], &[]).unwrap();
+            assert_eq!(transposed.output_types(), vec![placed_type.clone()]);
+            for predicate in [false, true] {
+                let expected = if predicate == placed_first { 7.0 } else { -7.0 };
+                assert_eq!(
+                    transposed.interpret(vec![Array::scalar(7.0f64).unwrap(), Array::scalar(predicate).unwrap()]),
+                    Ok(vec![Array::from_elements(placed_type.clone(), &[expected]).unwrap()]),
+                );
+            }
+        }
     }
 
     #[test]
@@ -15857,7 +16520,7 @@ mod tests {
             .unwrap();
         let transposed = program.entry_region_ref().transpose(&[1], &[], &[]).unwrap();
         assert_eq!(transposed.cotangents(), &[TransposedProgramCotangent::Zero]);
-        assert!(transposed.program().effects().classes().is_ordered());
+        assert!(transposed.program().effects().classes().contains_ordered_class());
         assert!(transposed.program().output_ids().is_empty());
         assert_eq!(
             transposed.program().to_string(),
@@ -15901,7 +16564,7 @@ mod tests {
         // Standard-error capture is unavailable here. The retained ordered print and successful execution of both
         // selected branches pin this path; backend tests additionally capture the actual callback output.
         for program in [transposed.program().as_ref(), &simplified] {
-            assert!(program.effects().classes().is_ordered());
+            assert!(program.effects().classes().contains_ordered_class());
             assert!(program.output_ids().is_empty());
             for predicate in [true, false] {
                 assert_eq!(

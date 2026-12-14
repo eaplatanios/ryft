@@ -1,5 +1,7 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, MeshAxisType, Sharding,
     ShardingDimension,
@@ -20,9 +22,6 @@ use crate::programs::{
     ValueDirectDispatch, ValueDomainDispatch, ValueProjection,
 };
 
-#[cfg(doc)]
-use crate::operations::sharding::reshard::{Reshard, ReshardOperation};
-
 /// Canonical operation name for [`ConstrainShardingOperation`].
 pub const CONSTRAIN_SHARDING_OPERATION_NAME: &str = "constrain_sharding";
 
@@ -33,15 +32,16 @@ pub const CONSTRAIN_SHARDING_OPERATION_NAME: &str = "constrain_sharding";
 /// The constraint is nevertheless binding. When the program is lowered, the backend compiler must place the value as
 /// requested over the auto axes and only remains free where the constraint is unconstrained. A constraint that shards
 /// a dimension over a non-auto axis is rejected, because such placements are tracked transitions that belong to a
-/// [`ReshardOperation`], and a constraint on a different mesh than the input's tracked sharding is rejected as well.
-/// Refer to the documentation of [`ConstrainSharding`] for more information.
+/// [`ReshardOperation`](crate::ReshardOperation), and a constraint on a different mesh than the input's tracked
+/// sharding is rejected as well. Refer to the documentation of [`ConstrainSharding`] for more information.
 ///
 /// Interpretation passes the value through unchanged. Batching leaves the new batch axis unconstrained in the lifted
 /// constraint, so that the compiler remains free to place it. Differentiation applies the same constraint to the
 /// tangent, and the operation is self-adjoint under transposition, so the same constraint applies to the cotangent as
 /// well. Backends lower [`lowered_sharding`](Self::lowered_sharding) rather than the constraint itself, so that the
 /// emitted constraint also carries the input's tracked placement.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ConstrainShardingOperation {
     /// Underlying [`Sharding`] constraint over [`MeshAxisType::Auto`] mesh axes.
     sharding: Sharding,
@@ -380,7 +380,9 @@ impl<
 /// while recording a [`ConstrainShardingOperation`] that backend lowering must enforce. Lowering merges the requested
 /// auto-axis placement with the input's tracked placement (refer to [`ConstrainShardingOperation::lowered_sharding`]),
 /// so the compiler must honor both and remains free where placement is unconstrained. To perform a tracked transition
-/// over [`Explicit`](MeshAxisType::Explicit) axes, use [`Reshard::reshard`].
+/// over [`Explicit`](MeshAxisType::Explicit) axes, use [`Reshard::reshard`](crate::Reshard::reshard). Use
+/// [`place`](crate::Place) to choose a destination device or mesh, or [`transfer_to_memory`](crate::TransferToMemory)
+/// to change only the memory space.
 ///
 /// Concrete single-device arrays are returned unchanged after type validation. Context-carrying values stage the
 /// operation, preserving the constraint through interpretation and transformations. Differentiation applies the
@@ -594,6 +596,25 @@ mod tests {
             Err(TypeError::invalid(format!(
                 "`{CONSTRAIN_SHARDING_OPERATION_NAME}` rank (3) does not match the input rank (1)",
             ))),
+        );
+    }
+
+    #[test]
+    fn test_constrain_sharding_operation_serialization() {
+        let constraint = Sharding::new(mesh(), vec![ShardingDimension::sharded(["a"])]).unwrap();
+        let operation = ConstrainShardingOperation::new(constraint.clone());
+
+        // `ConstrainShardingOperation` serializes transparently as its `Sharding` constraint and validates `Sharding`
+        // invariants on deserialization.
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::to_value(&constraint).unwrap());
+        assert_eq!(serde_json::from_value::<ConstrainShardingOperation>(encoded.clone()).unwrap(), operation);
+
+        let mut invalid = encoded;
+        invalid["dimensions"] = serde_json::json!([{ "Sharded": ["missing"] }]);
+        assert_eq!(
+            serde_json::from_value::<ConstrainShardingOperation>(invalid).unwrap_err().to_string(),
+            "unknown mesh axis name: `missing`",
         );
     }
 

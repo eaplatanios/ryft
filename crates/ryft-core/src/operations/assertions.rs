@@ -79,13 +79,15 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
 use half::{bf16, f16};
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrType, ArrayIrValue, ArrayType, DataType, Dimension, DimensionSource, DimensionType, DimensionValue,
-    DynamicArrayExtentBatchingPolicy, StaticArrayExtentBatchingPolicy,
+    DimensionVariable, DynamicArrayExtentBatchingPolicy, SerializedArrayIrType, SerializedDimensionVariable,
+    StaticArrayExtentBatchingPolicy,
 };
 use crate::axes::Axis;
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy};
@@ -123,12 +125,15 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{
+    SerializationEncoder, SerializationError, deserialize_bounded_string, deserialize_bounded_strings,
+};
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter,
     OperationPayloadProjection, OperationProvider, ProgramError, ReferenceAccessMode, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
-    ReferenceEffect, ReferenceMemberType, RegionInterface, Type, TypeError, TypeIdentity, TypeIdentityRenaming,
-    TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
+    ReferenceEffect, ReferenceMemberType, RegionInterface, SemanticKeyEncoder, Type, TypeError, TypeIdentity,
+    TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 
 use crate::tracing::{Tracer, TracingContext};
@@ -277,18 +282,22 @@ pub const ASSERT_OPERATION_NAME: &str = "assert";
 /// one unused padding item so that diagnostic selection remains valid; the padded extent must also fit `i32`.
 ///
 /// Refer to the documentation of [`Assert`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct AssertOperation<T: Type> {
     /// Refer to the documentation of [`message`](Self::message) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     message: String,
 
     /// Refer to the documentation of [`labels`](Self::labels) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
     labels: Vec<String>,
 
     /// Refer to the documentation of [`failure_limit`](Self::failure_limit) for more information.
     failure_limit: Option<NonZeroUsize>,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -466,7 +475,7 @@ impl<C: Context<Type: Into<ArrayIrType>, Constant: AssertionValue, Operation: Fr
         // Elementwise assertions need the ordinary execution path to collect failing indices and observations.
         // The default policy decides whether to bind them in the parent or retain them in the residual program.
         if self.failure_limit.is_some() {
-            return context.fold_or_residualize(self.clone(), Vec::new(), inputs);
+            return context.fold_or_residualize(self.clone(), Vec::new(), inputs, None);
         }
 
         // A known input can still be symbolic in the parent context. Inspect it only if it resolves to a constant.
@@ -482,12 +491,12 @@ impl<C: Context<Type: Into<ArrayIrType>, Constant: AssertionValue, Operation: Fr
                     // Raise immediately only under eager execution when effect folding is allowed and no earlier
                     // deferred ordered effect must run first. Otherwise, let the default policy place the assertion.
                     if !context.parent().is_eager() || !context.can_fold_effects(self.effects().classes()) {
-                        return context.fold_or_residualize(self.clone(), Vec::new(), inputs);
+                        return context.fold_or_residualize(self.clone(), Vec::new(), inputs, None);
                     }
                 }
                 Err(ProgramError::Concretization { .. }) => {
                     // An unavailable concrete Boolean is not an assertion failure; defer to ordinary binding.
-                    return context.fold_or_residualize(self.clone(), Vec::new(), inputs);
+                    return context.fold_or_residualize(self.clone(), Vec::new(), inputs, None);
                 }
                 Err(error) => return Err(error),
             }
@@ -508,7 +517,7 @@ impl<C: Context<Type: Into<ArrayIrType>, Constant: AssertionValue, Operation: Fr
         }
 
         // Without a concrete condition, preserve the assertion through the default partial evaluation policy.
-        context.fold_or_residualize(self.clone(), Vec::new(), inputs)
+        context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)
     }
 }
 
@@ -1730,6 +1739,45 @@ impl<T: Type> GuardOperation<T> {
     }
 }
 
+impl<T: Type<Identity = DimensionVariable>> GuardOperation<T> {
+    /// Encodes this [`GuardOperation`] into its [`GuardOperationKey`] using `encoder`, numbering its declared
+    /// identities in a local table and its retained identities in the enclosing table, while rejecting guards with
+    /// discharged reference anchors.
+    pub(crate) fn encode_key(
+        &self,
+        encode_declared_type: fn(&T, &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError>,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<GuardOperationKey, SerializationError> {
+        let reconstructed = GuardOperation::new(self.boundary(), self.declared_types().to_vec())
+            .with_retained_identities(self.retained_identities().to_vec());
+        if reconstructed != *self {
+            return Err(TypeError::invalid(format!(
+                "`{GUARD_OPERATION_NAME}` operations with discharged reference anchors have no semantic key encoding",
+            ))
+            .into());
+        }
+
+        // The declared identities are local names, so they are numbered in a table of their own. The retained
+        // identities belong to the surrounding program and are numbered in the table of `encoder`.
+        let mut local_encoder = SerializationEncoder::for_semantic_key();
+        let declared_types = self
+            .declared_types()
+            .iter()
+            .map(|r#type| encode_declared_type(r#type, &mut local_encoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let variables = local_encoder.into_variables();
+
+        let encoder = encoder.encoder();
+        let retained_identities = self
+            .retained_identities()
+            .iter()
+            .map(|identity| encoder.identity(identity))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(GuardOperationKey { boundary: self.boundary().to_owned(), variables, declared_types, retained_identities })
+    }
+}
+
 impl<T: Type> Display for GuardOperation<T> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1850,8 +1898,10 @@ impl<T: Type> Operation for GuardOperation<T> {
     }
 }
 
-impl<C: Context<Type: ReferenceMemberType, Operation: From<GuardOperation<C::Type>>>, P: ReferenceDischargePolicy<C>>
-    ReferenceDischargeableOperation<C, P> for GuardOperation<C::Type>
+impl<C: Context<Type: ReferenceMemberType>, P: ReferenceDischargePolicy<C>> ReferenceDischargeableOperation<C, P>
+    for GuardOperation<C::Type>
+where
+    C::Operation: OperationProvider<C::Type, GuardOperation<C::Type>, Operation = C::Operation>,
 {
     fn discharge_references<D: ReferenceDischargeDriver<C, P>>(
         &self,
@@ -1893,7 +1943,12 @@ impl<C: Context<Type: ReferenceMemberType, Operation: From<GuardOperation<C::Typ
                 },
             }
         }
-        let outputs = context.parent().bind(Self { declared_types, ..self.clone() }, Vec::new(), &values)?;
+        let types = values.iter().map(Typed::r#type).collect::<Vec<_>>();
+        let operation = C::Operation::provide(
+            Self { declared_types, ..self.clone() },
+            &types.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )?;
+        let outputs = context.parent().bind(operation, Vec::new(), &values)?;
         check_count!("output", outputs, kept_outputs.len(), ProgramError);
         Ok(outputs
             .into_iter()
@@ -1955,12 +2010,13 @@ impl<C: Context<Operation: From<GuardOperation<C::Type>>>> PartiallyEvaluatableO
             &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
             &driver.region_interfaces(),
         )?;
-        context.fold_or_residualize(self.clone(), Vec::new(), inputs)
+        context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)
     }
 }
 
-impl<T: Type, C: Context<Type = T, Operation: From<GuardOperation<T>>>, P: BatchingPolicy<C>> BatchableOperation<C, P>
-    for GuardOperation<T>
+impl<T: Type, C: Context<Type = T>, P: BatchingPolicy<C>> BatchableOperation<C, P> for GuardOperation<T>
+where
+    C::Operation: OperationProvider<T, GuardOperation<T>, Operation = C::Operation>,
 {
     fn batch<D: BatchingDriver<C, P>>(
         &self,
@@ -1996,8 +2052,12 @@ impl<T: Type, C: Context<Type = T, Operation: From<GuardOperation<T>>>, P: Batch
             })
             .collect::<Result<Vec<_>, _>>()?;
         let values = inputs.iter().map(|input| P::value(input).clone()).collect::<Vec<_>>();
-
-        let outputs = context.parent().bind(Self { declared_types, ..self.clone() }, Vec::new(), &values)?;
+        let types = values.iter().map(Typed::r#type).collect::<Vec<_>>();
+        let operation = C::Operation::provide(
+            Self { declared_types, ..self.clone() },
+            &types.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )?;
+        let outputs = context.parent().bind(operation, Vec::new(), &values)?;
         let inputs = self
             .declared_types
             .iter()
@@ -2205,6 +2265,24 @@ impl<T: Type, O: Operation<Type = T> + From<GuardOperation<T>>> OperationProvide
     }
 }
 
+/// Semantic key record of a [`GuardOperation`], which has no wire record. [`GuardOperation`] uses [`GuardOperationKey`]
+/// rather than deriving [`Serialize`] directly because its declared identities are locally scoped and must be numbered
+/// in a table of their own, whereas its retained identities reference the enclosing identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GuardOperationKey {
+    /// Diagnostic name of the guarded boundary.
+    boundary: String,
+
+    /// Local identity table of the guard's declared types, in registration order.
+    variables: Vec<SerializedDimensionVariable>,
+
+    /// Declared input types referencing `variables`.
+    declared_types: Vec<SerializedArrayIrType>,
+
+    /// Indices of the retained identities in the enclosing identity table.
+    retained_identities: Vec<usize>,
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::{formatdoc, indoc};
@@ -2214,8 +2292,9 @@ mod tests {
     use ryft_macros::Operation;
 
     use crate::arrays::{
-        ArrayIrOperation, ArrayOperation, ArrayReference, DimensionBounds, DimensionError, Layout, LogicalMesh,
-        MeshAxis, MeshAxisType, Shape, Sharding, ShardingDimension, StridedLayout,
+        ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceDischarge,
+        DimensionBounds, DimensionError, Layout, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
+        ShardingDimension, StridedLayout,
     };
     use crate::axes::NamedAxis;
     use crate::batching::{
@@ -4497,6 +4576,112 @@ mod tests {
     }
 
     #[test]
+    fn test_guard_operation_encode_key() {
+        let bounds = DimensionBounds::positive(Some(8)).unwrap();
+        let ambient = DimensionVariable::new("ambient", bounds);
+        let retained = DimensionVariable::new("retained", bounds);
+        let local_a = DimensionVariable::new("local_a", bounds);
+        let local_b = DimensionVariable::new("local_b", bounds);
+        let vector = |variable: &DimensionVariable| {
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(variable.clone())]))
+        };
+
+        let guard_a = GuardOperation::new(
+            "region",
+            vec![ArrayIrType::from(vector(&local_a)), DimensionType::from(local_a.clone()).into()],
+        )
+        .with_retained_identities(vec![retained.clone()]);
+        let guard_b = GuardOperation::new(
+            "region",
+            vec![ArrayIrType::from(vector(&local_b)), DimensionType::from(local_b.clone()).into()],
+        )
+        .with_retained_identities(vec![retained.clone()]);
+
+        // `GuardOperation` numbers declared identities in a fresh local table while indexing `retained_identities`
+        // in the enclosing key table.
+        let mut encoder_a = SemanticKeyEncoder::new();
+        assert_eq!(encoder_a.encoder().identity(&ambient), Ok(0));
+        let key_a = guard_a.encode_key(ArrayIrType::encode, &mut encoder_a).unwrap();
+
+        let mut encoder_b = SemanticKeyEncoder::new();
+        assert_eq!(encoder_b.encoder().identity(&ambient), Ok(0));
+        let key_b = guard_b.encode_key(ArrayIrType::encode, &mut encoder_b).unwrap();
+
+        // Alpha-equivalent local declared variables produce identical key records, and the outer table retains only
+        // `[ambient, retained]`.
+        assert_eq!(key_a, key_b);
+        assert_eq!(
+            encoder_a.into_variables(),
+            vec![SerializedDimensionVariable::new("", 1, Some(8)), SerializedDimensionVariable::new("", 1, Some(8))],
+        );
+        assert_eq!(
+            serde_json::to_value(&key_a).unwrap(),
+            serde_json::json!({
+                "boundary": "region",
+                "variables": [{ "name": "", "lower": 1, "upper": 8 }],
+                "declared_types": [
+                    {
+                        "Array": {
+                            "data_type": "F32",
+                            "shape": [{ "Dynamic": 0 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        }
+                    },
+                    { "Dimension": { "Dynamic": 0 } },
+                ],
+                "retained_identities": [1],
+            }),
+        );
+
+        // Homogeneous `GuardOperation<ArrayType>` uses the caller-supplied declared-type encoder.
+        let array_guard = GuardOperation::new("entry", vec![vector(&local_a)]);
+        let array_key = array_guard
+            .encode_key(
+                |r#type, local_encoder| Ok(SerializedArrayIrType::Array(r#type.encode(local_encoder)?)),
+                &mut SemanticKeyEncoder::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&array_key).unwrap(),
+            serde_json::json!({
+                "boundary": "entry",
+                "variables": [{ "name": "", "lower": 1, "upper": 8 }],
+                "declared_types": [
+                    {
+                        "Array": {
+                            "data_type": "F32",
+                            "shape": [{ "Dynamic": 0 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        }
+                    },
+                ],
+                "retained_identities": [],
+            }),
+        );
+
+        // Guards with discharged reference anchors cannot be reconstructed from `(boundary, declared_types,
+        // retained_identities)` and have no semantic key.
+        let reference_guard = GuardOperation::new(
+            "region",
+            vec![ArrayIrType::from(ReferenceType::new(vector(&local_a))), ArrayIrType::from(vector(&local_a))],
+        );
+        let discharged = GuardOperation {
+            declared_types: vec![ArrayIrType::from(vector(&local_a)), ArrayIrType::from(vector(&local_a))],
+            ..reference_guard
+        };
+        assert_eq!(
+            discharged.encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new()),
+            Err(SerializationError::Type(TypeError::invalid(
+                "`guard` operations with discharged reference anchors have no semantic key encoding",
+            ))),
+        );
+    }
+
+    #[test]
     fn test_guard_type_inference() {
         let (_, declared) = guard_signature();
         let guard = GuardOperation::new("region", declared.clone());
@@ -5601,5 +5786,85 @@ mod tests {
             Family::provide(guard.clone(), &[&r#type]),
             Ok(Family::Checked(actual)) if actual == guard,
         ));
+
+        // A family that delegates guard provision through `#[ryft(family)]` without implementing `From<GuardOperation>`
+        // still supports guard reference discharge and batching.
+        #[derive(Clone, Debug, PartialEq, Operation)]
+        #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>))]
+        enum DelegatingFamily {
+            #[ryft(family)]
+            Inner(ArrayIrOperation<Array>),
+        }
+
+        impl OperationProjection<ArrayType> for DelegatingFamily {
+            type Projected = ArrayOperation<Array>;
+        }
+
+        impl From<ArrayOperation<Array>> for DelegatingFamily {
+            fn from(operation: ArrayOperation<Array>) -> Self {
+                Self::Inner(operation.into())
+            }
+        }
+
+        let dynamic_array = ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![
+                DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap()).simplified_dimension(),
+            ]),
+        );
+        let dynamic = ArrayIrType::from(dynamic_array.clone());
+        let delegated_guard = GuardOperation::new(
+            "entry",
+            vec![ArrayIrType::Reference(ReferenceType::new(dynamic_array.clone())), dynamic.clone()],
+        );
+        let (discharged_output_types, discharged_program) =
+            TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::trace(
+                |(initial, value)| {
+                    let discharge_context =
+                        ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(initial.context().clone());
+                    let reference =
+                        discharge_context.bind_discharged(ReferenceType::new(dynamic_array.clone()), initial)?;
+                    let outputs = delegated_guard.discharge_references(
+                        &discharge_context,
+                        &EmptyRegionDriver,
+                        &[ReferenceDischargeValue::from(reference), ReferenceDischargeValue::Value(value)],
+                    )?;
+                    Ok(vec![outputs[0].clone().try_as_value("discharged guard output")?.clone()])
+                },
+                (dynamic.clone(), dynamic.clone()),
+            )
+            .unwrap();
+        assert_eq!(discharged_output_types, vec![dynamic.clone()]);
+        assert_eq!(
+            discharged_program.to_string(),
+            indoc! {r#"
+                lambda %0:f32[n], %1:f32[n] .
+                let %2:f32[n], %3:f32[n] = guard [boundary="entry", declared_types=[f32[n], f32[n]], reference_anchor_inputs=[0]] %0 %1
+                in (%3)"#},
+        );
+        let batch_guard = GuardOperation::new("entry", vec![dynamic.clone()]);
+        let batch_extent_type =
+            ArrayIrType::Dimension(DimensionType::new("b", DimensionBounds::positive(Some(8)).unwrap()));
+        let (_, batched_program) = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::trace(
+            |(batch_extent, value)| {
+                let batch_context =
+                    BatchingContext::<_, ArrayIrBatchingPolicy>::new(batch_extent.context().clone(), batch_extent);
+                let batched_input = ArrayIrBatch::new(value, BatchAxis::replicated()).unwrap();
+                let outputs = batch_guard
+                    .batch(&batch_context, &EmptyRegionDriver, &[batched_input])
+                    .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+                assert_eq!(outputs[0].batch_axis(), BatchAxis::replicated());
+                Ok(vec![outputs[0].value().clone()])
+            },
+            (batch_extent_type, dynamic),
+        )
+        .unwrap();
+        assert_eq!(
+            batched_program.to_string(),
+            indoc! {r#"
+                lambda %0:dimension<b ∈ [1, 8)>, %1:f32[n] .
+                let %2:f32[n] = guard [boundary="entry", declared_types=[f32[n]]] %1
+                in (%2)"#},
+        );
     }
 }

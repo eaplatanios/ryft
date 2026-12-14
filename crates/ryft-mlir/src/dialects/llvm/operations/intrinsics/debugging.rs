@@ -262,7 +262,7 @@ pub fn intr_debug_trap<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     })
 }
 
-/// Canonical MLIR operation name for [`EhTypeidForOperation`].
+/// Canonical MLIR operation name for [`EhTypeIdForOperation`].
 pub const EH_TYPEID_FOR_OPERATION_NAME: &str = "llvm.intr.eh.typeid.for";
 
 /// Operation trait for `llvm.intr.eh.typeid.for`.

@@ -4,13 +4,14 @@
 //! support. A [`CompositeOperation`](crate::CompositeOperation) with retained rules calls a definition over a traced
 //! primal program: ordinary execution uses only the primal, forward mode traces and replays the Jacobian-Vector Product
 //! (JVP) rule, and reverse mode traces the Vector-Jacobian Product (VJP) forward rule and stages a
-//! [`CompositeTransposeOperation`] whose transposition specializes the backward rule against the actual cotangent
-//! destinations. Every rule is traced lazily, on the first request of each static specialization, and cached by the
-//! definition's [`CustomRuleRegistration`]. Batching a call or carrier likewise traces no derivative rule: it records
-//! the batching level, and a later derivative request structurally batches the rule program traced at the unbatched
-//! types. Only a custom batching rule (set via [`CustomRuleDefinition::with_batching_rule`]) is traced when a call is
-//! batched, because its program becomes the batched call's primal region. Refer to the documentation of
-//! [`CompositeOperation`](crate::CompositeOperation) and [`CompositeTransposeOperation`] for more information.
+//! [`CompositeTransposeOperation`](crate::CompositeTransposeOperation) whose transposition specializes the backward
+//! rule against the actual cotangent destinations. Every rule is traced lazily, on the first request of each static
+//! specialization, and cached by the definition's [`CustomRuleRegistration`]. Batching a call or carrier likewise
+//! traces no derivative rule: it records the batching level, and a later derivative request structurally batches the
+//! rule program traced at the unbatched types. Only a custom batching rule (set via
+//! [`CustomRuleDefinition::with_batching_rule`]) is traced when a call is batched, because its program becomes the
+//! batched call's primal region. Refer to the documentation of [`CompositeOperation`](crate::CompositeOperation) and
+//! [`CompositeTransposeOperation`](crate::CompositeTransposeOperation) for more information.
 //!
 //! This module contains flat, family-level representations that are hidden behind the public
 //! [`composite`](fn@crate::composite) builder. That builder adapts structured closures to the flat rule interfaces
@@ -25,9 +26,6 @@ use crate::differentiation::{CotangentDestinationKind, TransposedProgramCotangen
 use crate::parameters::Parameter;
 use crate::programs::{Program, ProgramError, Type, TypeError, TypeIdentityRenaming, Typed};
 use crate::tracing::{Tracer, TracingContext};
-
-#[cfg(doc)]
-use crate::operations::composites::operations::CompositeTransposeOperation;
 
 pub mod definitions;
 pub mod registrations;
@@ -56,16 +54,16 @@ pub enum CustomRuleBatchedOutputs {
 }
 
 /// One batching level applied to a [`CompositeOperation`](crate::CompositeOperation) or
-/// [`CompositeTransposeOperation`] after it was staged. Batching such an operation batches no derivative rule. Instead,
-/// it records this level so that a later derivative request can batch the rule program that it traces at the unbatched
-/// types.
+/// [`CompositeTransposeOperation`](crate::CompositeTransposeOperation) after it was staged. Batching such an operation
+/// batches no derivative rule. Instead, it records this level so that a later derivative request can batch the rule
+/// program that it traces at the unbatched types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CustomRuleBatchingLevel<T> {
     /// Context-neutral description of the batching level.
     pub(super) level: BatchingLevel<T>,
 
     /// Number of policy boundary inputs (e.g., a first-class batch extent) that batching at this level prepended to the
-    /// operation's inputs (refer to the documentation of [`BatchingPolicy::boundary_inputs`]).
+    /// operation's inputs (see [`BatchingPolicy::boundary_inputs`](crate::BatchingPolicy::boundary_inputs)).
     pub(super) boundary_input_count: usize,
 
     /// Batch axes of the operation's inputs at this level, excluding the boundary inputs prepended at this level.
@@ -75,8 +73,9 @@ pub(super) struct CustomRuleBatchingLevel<T> {
     pub(super) output_axes: Vec<BatchAxis>,
 }
 
-/// Batching applied to a [`CompositeOperation`](crate::CompositeOperation) or [`CompositeTransposeOperation`]
-/// after it was staged, which determines how its lazily traced rule programs are batched.
+/// Batching applied to a [`CompositeOperation`](crate::CompositeOperation) or
+/// [`CompositeTransposeOperation`](crate::CompositeTransposeOperation) after it was staged, which determines how its
+/// lazily traced rule programs are batched.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CustomRuleBatching<T> {
     /// Unbatched types of the operation's inputs, excluding all boundary inputs.
@@ -287,7 +286,8 @@ pub(super) struct CustomRuleBackwardSpecializationKey<T> {
     /// extents), excluding boundary inputs.
     pub(super) leading_input_types: Vec<T>,
 
-    /// Number of trailing leading inputs that carry seed extents (refer to [`CompositeTransposeOperation`]).
+    /// Number of trailing leading inputs that carry seed extents (refer to
+    /// [`CompositeTransposeOperation`](crate::CompositeTransposeOperation)).
     pub(super) seed_extent_count: usize,
 
     /// Unbatched tangent types of the differentiated inputs.
@@ -325,7 +325,7 @@ pub(super) struct CustomRuleBatchingSpecializationKey<T> {
 
     /// Per-item types of the call's batched inputs at this level (i.e., the input types of the call's primal region
     /// before this level batched it), which derived batching rules need to batch programs structurally (refer to
-    /// [`CustomRuleDerivation`]).
+    /// [`CustomRuleDerivation`](specializations::CustomRuleDerivation)).
     pub(super) unbatched_input_types: Vec<T>,
 
     /// Batch axis of each batched input.
@@ -405,7 +405,8 @@ pub(super) struct CustomRuleSpecialization<V: Typed + Parameter, O> {
     /// Representation of the cotangent of each differentiated input of a backward-rule specialization, in input order,
     /// of which only the [`TransposedProgramCotangent::Output`]s consume an output of the program, and which is empty
     /// for every other specialization. A structural-zero cotangent (e.g., one that the backward rule declares with
-    /// [`MaybeZero::Zero`]) is [`TransposedProgramCotangent::Zero`] and contributes nothing to its destination.
+    /// [`MaybeZero::Zero`](crate::MaybeZero::Zero)) is [`TransposedProgramCotangent::Zero`] and contributes nothing
+    /// to its destination.
     pub(super) cotangents: Vec<TransposedProgramCotangent>,
 }
 

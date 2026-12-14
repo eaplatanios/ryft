@@ -14,7 +14,7 @@ use crate::{Api, Version, invoke_pjrt_api_error_fn, invoke_pjrt_api_void_fn, str
 /// includes a `backtrace` field that captures the call stack at the point where the error was created, which is useful
 /// for debugging. Note that it is represented as a [`String`] and not as a [`Backtrace`] because using the latter is
 /// only currently supported in unstable Rust.
-#[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum Error {
     #[error("error while loading a PJRT plugin from `{path}`: {error}")]
     PluginLoadingError { path: String, error: String, backtrace: String },
@@ -75,8 +75,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// Constructs a new [`Error`] from the provided [`PJRT_Error`](ffi::PJRT_Error) handle that came
-    /// from a function in the PJRT C API. Note that this function will return [`None`] if the provided
+    /// Constructs a new [`Error`](enum@Error) from the provided [`PJRT_Error`](ffi::PJRT_Error) handle that
+    /// came from a function in the PJRT C API. Note that this function will return [`None`] if the provided
     /// [`PJRT_Error`](ffi::PJRT_Error) has a status code which represents that nothing went wrong.
     #[allow(non_upper_case_globals)]
     pub(crate) unsafe fn from_c_api(handle: *const ffi::PJRT_Error, api: Api) -> Result<Option<Self>, Self> {
@@ -183,8 +183,8 @@ impl Error {
         Ok(error)
     }
 
-    /// Returns the [`PJRT_Error`](ffi::PJRT_Error) that corresponds to this [`Error`] and which can
-    /// be passed to functions in the PJRT C API.
+    /// Returns the [`PJRT_Error`](ffi::PJRT_Error) that corresponds to this [`Error`](enum@Error) and which can be
+    /// passed to functions in the PJRT C API.
     pub(crate) fn to_c_api(&self, callback: *mut ffi::PJRT_CallbackError) -> *const ffi::PJRT_Error {
         unsafe {
             if callback.is_null() {
@@ -324,7 +324,7 @@ impl Error {
         }
     }
 
-    /// Returns the payload metadata attached to this [`Error`].
+    /// Returns the payload metadata attached to this [`Error`](enum@Error).
     pub fn payloads(&self) -> &[(String, String)] {
         match self {
             Self::Cancelled { payload, .. }
@@ -347,8 +347,8 @@ impl Error {
         }
     }
 
-    /// Returns the payload metadata value that is associated with the provided `name`,
-    /// if this [`Error`] carries such a payload entry.
+    /// Returns the payload metadata value that is associated with the provided `name`, if this [`Error`](enum@Error)
+    /// carries such a payload entry.
     pub fn payload<N: AsRef<str>>(&self, name: N) -> Option<&str> {
         let name = name.as_ref();
         self.payloads()
@@ -356,7 +356,7 @@ impl Error {
             .find_map(|(payload_name, payload_value)| (payload_name == name).then_some(payload_value.as_str()))
     }
 
-    /// Returns the [`PJRT_Error_Code`](ffi::PJRT_Error_Code) that corresponds to this [`Error`].
+    /// Returns the [`PJRT_Error_Code`](ffi::PJRT_Error_Code) that corresponds to this [`Error`](enum@Error).
     pub(crate) fn code(&self) -> ffi::PJRT_Error_Code {
         match self {
             Self::PluginLoadingError { .. } | Self::PluginVersionMismatch { .. } | Self::Unknown { .. } => {
@@ -380,18 +380,23 @@ impl Error {
         }
     }
 
-    /// Returns the message that is stored in this [`Error`] as a [`std::ffi::CString`].
+    /// Returns the message stored in this [`Error`](enum@Error) as a [`std::ffi::CString`], escaping any interior NUL
+    /// bytes so C callbacks never panic or truncate diagnostic context.
     pub(crate) fn message(&self) -> std::ffi::CString {
+        let sanitize = |message: &str| {
+            if message.as_bytes().contains(&0) {
+                std::ffi::CString::new(message.replace('\0', "\\0")).unwrap()
+            } else {
+                std::ffi::CString::new(message).unwrap()
+            }
+        };
+
         match self {
             Self::PluginLoadingError { path, error, .. } => {
-                let message = format!("failed to load plugin from {path:?}; {error}");
-                std::ffi::CString::new(message.as_str()).unwrap()
+                sanitize(&format!("failed to load plugin from {path:?}; {error}"))
             }
-            Self::PluginVersionMismatch { message, .. } => {
-                let message = format!("plugin version mismatch; {message}");
-                std::ffi::CString::new(message.as_str()).unwrap()
-            }
-            Self::MissingFunction { .. } => std::ffi::CString::new(self.to_string()).unwrap(),
+            Self::PluginVersionMismatch { message, .. } => sanitize(&format!("plugin version mismatch; {message}")),
+            Self::MissingFunction { .. } => sanitize(&self.to_string()),
             Self::Cancelled { message, .. }
             | Self::Unknown { message, .. }
             | Self::InvalidArgument { message, .. }
@@ -407,7 +412,7 @@ impl Error {
             | Self::Internal { message, .. }
             | Self::Unavailable { message, .. }
             | Self::DataLoss { message, .. }
-            | Self::Unauthenticated { message, .. } => std::ffi::CString::new(message.as_str()).unwrap(),
+            | Self::Unauthenticated { message, .. } => sanitize(message),
         }
     }
 }
@@ -616,6 +621,15 @@ mod tests {
         assert_eq!(errors[0].payloads().len(), 0);
         assert_eq!(errors[3].payload("missing"), None);
         assert_eq!(errors[3].payloads().len(), 0);
+        assert_eq!(Error::invalid_argument("bad\0name").message().to_str().unwrap(), "bad\\0name");
+        assert_eq!(
+            Error::plugin_loading_error("bad\0path", "bad\0error").message().to_str().unwrap(),
+            "failed to load plugin from \"bad\\0path\"; bad\\0error",
+        );
+        assert_eq!(
+            Error::plugin_version_mismatch("bad\0version").message().to_str().unwrap(),
+            "plugin version mismatch; bad\\0version",
+        );
     }
 
     #[test]

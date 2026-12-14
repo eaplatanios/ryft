@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 
 use prost::Message;
@@ -850,9 +851,12 @@ impl<'c> LoadedExecutable<'c> {
     ///     specified at compile time. Note that not all PJRT [`Plugin`]s or [`LoadedExecutable`]s support overriding
     ///     the execution device.
     ///   - `custom_options`: Per-execution runtime options. PJRT copies these values if it retains them after the call.
+    ///     The [`EXECUTION_CONTEXT_OPTION`] marker opts into FFI user data lookup and requires a supplied `context`.
     ///
     /// If native submission succeeds but a later step of this function fails or unwinds, this function waits for every
-    /// participating device to complete before returning, so borrowed resources are never released early.
+    /// participating device to complete before returning, so borrowed resources are never released early. Use
+    /// [`Self::submit`] when the caller must distinguish rejection from an error converting an accepted launch's
+    /// outputs, for example to decide whether an input may have been donated.
     #[allow(clippy::too_many_arguments)]
     pub fn execute<'l>(
         &self,
@@ -865,7 +869,48 @@ impl<'c> LoadedExecutable<'c> {
         device: Option<&Device<'c>>,
         custom_options: &[NamedValue],
     ) -> Result<Execution<Vec<ExecutionDeviceOutputs<'c>>>, Error> {
+        let execution = self.submit(
+            inputs,
+            hlo_output_callbacks,
+            launch_id,
+            context,
+            call_location,
+            incarnation_ids,
+            device,
+            custom_options,
+        )?;
+        let (outputs, fence) = execution.into_parts();
+        Ok(Execution::new(outputs?, fence))
+    }
+
+    /// Submits an execution with the same arguments and ownership rules as [`Self::execute`]. A successful submission
+    /// always returns an [`Execution`] with the fence of the whole launch. Its output is a [`Result`] so a caller can
+    /// account for donated inputs and effects even when PJRT returned invalid output handles.
+    ///
+    /// # Errors
+    ///
+    /// The outer result reports validation or submission failure. The inner result reports an error converting the
+    /// output handles after native submission. In that case cleanup waits for all devices before returning, and the
+    /// fence still reports any execution error independently of the conversion error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit<'l>(
+        &self,
+        inputs: Vec<ExecutionDeviceInputs<'c, 'l>>,
+        hlo_output_callbacks: Vec<HloOutputCallback>,
+        launch_id: usize,
+        context: Option<ExecutionContext>,
+        call_location: Option<&str>,
+        incarnation_ids: Option<HashMap<usize, usize>>,
+        device: Option<&Device<'c>>,
+        custom_options: &[NamedValue],
+    ) -> Result<Execution<Result<Vec<ExecutionDeviceOutputs<'c>>, Error>>, Error> {
         use ffi::PJRT_LoadedExecutable_Execute_Args;
+
+        if context.is_none() && custom_options.iter().any(|option| option.name == EXECUTION_CONTEXT_OPTION) {
+            return Err(Error::invalid_argument(format!(
+                "the `{EXECUTION_CONTEXT_OPTION}` execute option requires an execution context",
+            )));
+        }
 
         let mut inputs = inputs;
         let (addressable_device_count, output_count) = match self.execution_counts.get() {
@@ -1110,7 +1155,13 @@ impl<'c> LoadedExecutable<'c> {
             let mut outputs = Vec::with_capacity(output_count);
             for output_index in 0..output_count {
                 let slot = device_index * output_count + output_index;
-                let buffer = unsafe { Buffer::from_c_api(submission.outputs[slot], self.api(), self.client) }?;
+                let buffer = match unsafe { Buffer::from_c_api(submission.outputs[slot], self.api(), self.client) } {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        // The submission guard still drains the launch and releases any remaining handles.
+                        return Ok(Execution::new(Err(error), fence));
+                    }
+                };
                 submission.outputs[slot] = std::ptr::null_mut();
                 outputs.push(buffer);
             }
@@ -1123,7 +1174,7 @@ impl<'c> LoadedExecutable<'c> {
         // All output handles and launch owners have transferred to their asynchronous owners.
         submission.outputs.clear();
 
-        Ok(Execution::new(execution_outputs, fence))
+        Ok(Execution::new(Ok(execution_outputs), fence))
     }
 
     /// Returns `true` if and only if this [`LoadedExecutable`] has been deleted using [`LoadedExecutable::delete`].
@@ -1330,9 +1381,9 @@ unsafe impl Send for FrozenExecutionContext {}
 /// Callback invoked once with an [`ExecutionFence`]'s terminal result.
 type ExecutionFenceCallback = Box<dyn FnOnce(Result<(), Error>) + Send + 'static>;
 
-/// Mutable joined-completion state driven by the native callbacks of every device event.
+/// Mutable state for the dependencies of an [`ExecutionFence`].
 struct ExecutionFenceCompletion {
-    /// Number of device events that have not completed or failed callback registration yet.
+    /// Number of dependencies that have yet to report their terminal result.
     remaining: usize,
 
     /// First observed asynchronous execution or callback-registration failure.
@@ -1361,10 +1412,31 @@ struct ExecutionFenceState {
 }
 
 impl ExecutionFenceState {
-    /// Records one device event result and invokes terminal callbacks after releasing the state lock.
+    /// Creates shared completion state for `remaining` dependencies.
+    fn new(remaining: usize, keepalive: Option<Box<dyn Send>>) -> Self {
+        Self {
+            keepalive: Mutex::new(keepalive),
+            events: Mutex::new(Vec::new()),
+            completion: Mutex::new(ExecutionFenceCompletion {
+                remaining,
+                error: None,
+                result: (remaining == 0).then_some(Ok(())),
+                callbacks: Vec::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Locks the recorded completion state even if the mutex was poisoned. Native cleanup and callbacks run outside
+    /// this lock, and callers still use the result published by [`Self::record`] after cleanup finishes.
+    fn lock_completion(&self) -> MutexGuard<'_, ExecutionFenceCompletion> {
+        self.completion.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records one dependency's result and invokes terminal callbacks after releasing the state lock.
     fn record(&self, error: Option<Error>) {
         let result = {
-            let mut completion = self.completion.lock().expect("execution fence completion mutex poisoned");
+            let mut completion = self.lock_completion();
             if completion.remaining == 0 {
                 return;
             }
@@ -1375,9 +1447,10 @@ impl ExecutionFenceState {
             (completion.remaining == 0).then(|| completion.error.clone().map_or(Ok(()), Err))
         };
         if let Some(result) = result {
+            // The owner locks protect ownership transfers. Recover their contents so cleanup can finish after poison.
             // Native context destruction can inspect userdata. It must finish while callers still see this fence
             // as pending and therefore retain every borrowed userdata allocation.
-            let keepalive = self.keepalive.lock().expect("execution fence keepalive mutex poisoned").take();
+            let keepalive = self.keepalive.lock().unwrap_or_else(PoisonError::into_inner).take();
             drop(keepalive);
 
             // Native callbacks retain this state so registered completion consumers survive after every public fence
@@ -1385,28 +1458,36 @@ impl ExecutionFenceState {
             // state` cycle. A fence whose events never complete retains that cycle deliberately, like a bare pending
             // event (refer to the ownership-cycle explanation on `EventState::waker`).
             //
-            // This transition runs inside the final native `PJRT_Event_OnReady` callback. Native event destruction
-            // from that callback is sanctioned PJRT usage: the upstream `ConvertCEventToCppFuture` bridge likewise
-            // calls `PJRT_Event_Destroy` as its callback's final action (refer to `pjrt_c_api_helpers.cc`). Plugins
-            // must tolerate event destruction overlapping callback-dispatch teardown. Destruction runs outside locks.
-            let events = std::mem::take(&mut *self.events.lock().expect("execution fence events mutex poisoned"));
+            // For native events, this transition can run inside the final `PJRT_Event_OnReady` callback. The upstream
+            // `ConvertCEventToCppFuture` bridge likewise calls `PJRT_Event_Destroy` as its callback's final action
+            // (refer to `pjrt_c_api_helpers.cc`). Destruction runs outside locks.
+            let events = std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner));
             drop(events);
 
             let callbacks = {
-                let mut completion = self.completion.lock().expect("execution fence completion mutex poisoned");
+                let mut completion = self.lock_completion();
                 completion.result = Some(result.clone());
                 std::mem::take(&mut completion.callbacks)
             };
             self.ready.notify_all();
             for callback in callbacks {
-                callback(result.clone());
+                // Catch each panic before it can skip later callbacks or reach PJRT's native callback boundary.
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(result.clone())))
+                    && let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+                    && !drop_panic.is::<&'static str>()
+                    && !drop_panic.is::<String>()
+                {
+                    // Ordinary panic messages drop safely. A custom payload could start another unwind, so forget it.
+                    std::mem::forget(drop_panic);
+                }
             }
         }
     }
 }
 
-/// Shared completion state for one asynchronous PJRT execution across all participating addressable devices. PJRT
-/// execution is enqueued before this value is constructed. Creation is asynchronous when native callback registration
+/// Shared completion state for asynchronous PJRT work. A fence can observe the events of one launch across all
+/// participating devices or join fences for several launches and transfers. PJRT execution is enqueued before this
+/// value is constructed. Creation is asynchronous when native callback registration
 /// succeeds while registration failure waits for the affected event before publishing its terminal error. Cloning never
 /// waits. Native event callbacks join device completion into one immutable terminal result shared by blocking waiters,
 /// readiness queries, and callbacks registered through [`Self::on_ready`]. Call [`Self::block_until_ready`] only
@@ -1436,6 +1517,21 @@ impl ExecutionFence {
         Self::with_keepalive(events, None)
     }
 
+    /// Returns a fence that completes when every input fence completes and reports the first error it observes.
+    /// This function registers callbacks without waiting for pending work.
+    pub fn join<F: IntoIterator<Item = Self>>(fences: F) -> Self {
+        let mut fences = fences.into_iter().filter(|fence| fence.state.is_some()).collect::<Vec<_>>();
+        if fences.len() <= 1 {
+            return fences.pop().unwrap_or(Self { state: None });
+        }
+        let state = Arc::new(ExecutionFenceState::new(fences.len(), None));
+        for fence in fences {
+            let state = Arc::clone(&state);
+            fence.on_ready(move |result| state.record(result.err()));
+        }
+        Self { state: Some(state) }
+    }
+
     /// Joins native completion while retaining launch owners through the terminal transition.
     fn with_keepalive(events: Vec<Event<()>>, keepalive: Option<Box<dyn Send>>) -> Self {
         if events.iter().all(|event| event.ready().unwrap_or(false) && event.ready_error().is_none()) {
@@ -1443,20 +1539,8 @@ impl ExecutionFence {
             return Self { state: None };
         }
 
-        let event_count = events.len();
-        let state = Arc::new(ExecutionFenceState {
-            keepalive: Mutex::new(keepalive),
-            events: Mutex::new(Vec::new()),
-            completion: Mutex::new(ExecutionFenceCompletion {
-                remaining: event_count,
-                error: None,
-                result: (event_count == 0).then_some(Ok(())),
-                callbacks: Vec::new(),
-            }),
-            ready: Condvar::new(),
-        });
-
-        let mut retained_events = Vec::with_capacity(event_count);
+        let state = Arc::new(ExecutionFenceState::new(events.len(), keepalive));
+        let mut retained_events = Vec::with_capacity(events.len());
         for event in events {
             let callback_state = Arc::clone(&state);
             if let Err(error) = event.on_ready(move |error| callback_state.record(error)) {
@@ -1467,7 +1551,7 @@ impl ExecutionFence {
                     Err(Error::MissingFunction { function_name: "PJRT_Event_Await", .. }) => {
                         // No observer can establish completion. Pin owned launch data rather than freeing pointers
                         // that a nonconforming plugin may still borrow after all public fence handles disappear.
-                        if state.keepalive.lock().expect("execution fence keepalive mutex poisoned").is_some() {
+                        if state.keepalive.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
                             std::mem::forget(Arc::clone(&state));
                         }
                         continue;
@@ -1480,15 +1564,15 @@ impl ExecutionFence {
             }
         }
 
-        *state.events.lock().expect("execution fence events mutex poisoned") = retained_events;
+        *state.events.lock().unwrap_or_else(PoisonError::into_inner) = retained_events;
 
         // If every event completed while its callback was still being registered, the terminal transition has already
         // run against an empty retention vector, and no later `record` call will release the events that were just
         // installed. Releasing them here, on the constructing thread, keeps the ownership cycle bounded in that race
         // as well: a concurrent terminal `record` and this cleanup take from the same vector, so the events are dropped
         // exactly once.
-        if state.completion.lock().expect("execution fence completion mutex poisoned").remaining == 0 {
-            let events = std::mem::take(&mut *state.events.lock().expect("execution fence events mutex poisoned"));
+        if state.lock_completion().remaining == 0 {
+            let events = std::mem::take(&mut *state.events.lock().unwrap_or_else(PoisonError::into_inner));
             drop(events);
         }
 
@@ -1505,33 +1589,25 @@ impl ExecutionFence {
             return Ok(true);
         };
 
-        state
-            .completion
-            .lock()
-            .expect("execution fence completion mutex poisoned")
-            .result
-            .clone()
-            .map_or(Ok(false), |result| result.map(|_| true))
+        state.lock_completion().result.clone().map_or(Ok(false), |result| result.map(|_| true))
     }
 
-    /// Blocks until every participating [`Event`] is completed and returns the first execution error, if any.
+    /// Blocks until every dependency completes and returns the first observed error, if any.
     pub fn block_until_ready(&self) -> Result<(), Error> {
         let Some(state) = &self.state else {
             return Ok(());
         };
 
-        let mut completion = state.completion.lock().expect("execution fence completion mutex poisoned");
+        let mut completion = state.lock_completion();
         while completion.result.is_none() {
-            completion = state.ready.wait(completion).expect("execution fence completion mutex poisoned while waiting");
+            completion = state.ready.wait(completion).unwrap_or_else(PoisonError::into_inner);
         }
         completion.result.clone().unwrap()
     }
 
-    /// Waits asynchronously until every participating [`Event`] is completed and returns the first execution error, if
-    /// any. Unlike [`Self::block_until_ready`], this function never parks the calling thread: a pending fence suspends
-    /// the task and wakes it from the thread that completes the last participating event (refer to [`Self::on_ready`]).
-    /// Use it from asynchronous code, where a fence may stay pending for a long time (e.g., a fence over transfers that
-    /// complete only once another process receives them).
+    /// Waits asynchronously until every dependency completes and returns the first observed error, if any. A
+    /// pending fence suspends the task and wakes it from the thread that completes the last dependency (refer to
+    /// [`Self::on_ready`]). A fence can stay pending while another process is preparing to receive a transfer.
     pub async fn ready(&self) -> Result<(), Error> {
         // The completion callback wakes the most recent waker of the task, which each pending poll replaces.
         let waker = Arc::new(Mutex::new(None::<Waker>));
@@ -1540,7 +1616,10 @@ impl ExecutionFence {
             Ok(true) => Poll::Ready(Ok(())),
             Err(error) => Poll::Ready(Err(error)),
             Ok(false) => {
-                *waker.lock().expect("execution fence waker mutex poisoned") = Some(context.waker().clone());
+                let task_waker = context.waker().clone();
+                let previous = waker.lock().unwrap_or_else(PoisonError::into_inner).replace(task_waker);
+                // A waker's destructor can run executor code. Drop it after releasing the slot mutex.
+                drop(previous);
                 if !registered {
                     registered = true;
                     let waker = Arc::clone(&waker);
@@ -1548,8 +1627,10 @@ impl ExecutionFence {
                     // A fence that completed since the readiness check runs this callback inline, which wakes the
                     // task so that it is polled again and observes the terminal result.
                     self.on_ready(move |_| {
-                        if let Some(waker) = waker.lock().expect("execution fence waker mutex poisoned").take() {
-                            waker.wake();
+                        // Take the stored waker before invoking executor code outside the mutex.
+                        let task_waker = waker.lock().unwrap_or_else(PoisonError::into_inner).take();
+                        if let Some(task_waker) = task_waker {
+                            task_waker.wake();
                         }
                     });
                 }
@@ -1566,13 +1647,16 @@ impl ExecutionFence {
     /// which the native event callbacks themselves keep alive, so delivery survives dropping every public
     /// [`ExecutionFence`] handle. The callback must therefore own its captured state for the full asynchronous
     /// lifetime and be safe to send between threads.
+    ///
+    /// During fence completion, each queued callback's unwinding panic is caught so the remaining callbacks can
+    /// run. Panics from callbacks invoked inline by this function propagate to the caller.
     pub fn on_ready(&self, callback: impl FnOnce(Result<(), Error>) + Send + 'static) {
         let Some(state) = &self.state else {
             return callback(Ok(()));
         };
 
         let callback = {
-            let mut completion = state.completion.lock().expect("execution fence completion mutex poisoned");
+            let mut completion = state.lock_completion();
             if let Some(result) = &completion.result {
                 Some((Box::new(callback) as ExecutionFenceCallback, result.clone()))
             } else {
@@ -1673,10 +1757,9 @@ impl SendCallback {
     ///
     /// # Safety
     ///
-    /// This function consumes this callback returning a [`PJRT_SendCallbackInfo`](ffi::PJRT_SendCallbackInfo)
-    /// that owns the underlying callback state. The returned [`PJRT_SendCallbackInfo::user_arg`] must be freed after
-    /// the execution that uses this callback completes. The [`LoadedExecutable::execute`] implementation handles this
-    /// by tying cleanup to the execution completion events.
+    /// This consumes the callback. The returned [`PJRT_SendCallbackInfo`](ffi::PJRT_SendCallbackInfo) owns the callback
+    /// state. The caller must free [`user_arg`](ffi::PJRT_SendCallbackInfo::user_arg) after the execution that uses the
+    /// callback completes. [`LoadedExecutable::execute`] ties cleanup to the execution completion events.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) unsafe fn to_c_api(self) -> ffi::PJRT_SendCallbackInfo {
         extern "C" fn callback(
@@ -1734,10 +1817,9 @@ impl ReceiveCallback {
     ///
     /// # Safety
     ///
-    /// This function consumes this callback returning a [`PJRT_RecvCallbackInfo`](ffi::PJRT_RecvCallbackInfo)
-    /// that owns the underlying callback state. The returned [`PJRT_RecvCallbackInfo::user_arg`] must be freed after
-    /// the execution that uses this callback completes. The [`LoadedExecutable::execute`] implementation handles this
-    /// by tying cleanup to the execution completion events.
+    /// This consumes the callback. The returned [`PJRT_RecvCallbackInfo`](ffi::PJRT_RecvCallbackInfo) owns the callback
+    /// state. The caller must free [`user_arg`](ffi::PJRT_RecvCallbackInfo::user_arg) after the execution that uses the
+    /// callback completes. [`LoadedExecutable::execute`] ties cleanup to the execution completion events.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) unsafe fn to_c_api(self) -> ffi::PJRT_RecvCallbackInfo {
         extern "C" fn callback(
@@ -1809,10 +1891,10 @@ impl HloOutputCallback {
     ///
     /// # Safety
     ///
-    /// This function consumes this callback returning a [`PJRT_HloOutputCallbackInfo`](ffi::PJRT_HloOutputCallbackInfo)
-    /// that owns the underlying callback state. The returned [`PJRT_HloOutputCallbackInfo::user_arg`] must be freed
-    /// after the execution that uses this callback completes. The [`LoadedExecutable::execute`] implementation handles
-    /// this by tying cleanup to the execution completion events.
+    /// This consumes the callback. The returned [`PJRT_HloOutputCallbackInfo`](ffi::PJRT_HloOutputCallbackInfo) owns
+    /// the callback state. The caller must free [`user_arg`](ffi::PJRT_HloOutputCallbackInfo::user_arg) after the
+    /// execution that uses the callback completes. [`LoadedExecutable::execute`] ties cleanup to the execution
+    /// completion events.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) unsafe fn to_c_api(self) -> ffi::PJRT_HloOutputCallbackInfo {
         unsafe extern "C" fn callback(
@@ -1860,6 +1942,11 @@ impl HloOutputCallback {
         }
     }
 }
+
+/// Reserved PJRT execute option for FFI handlers that look up user data in an [`ExecutionContext`].
+/// [`LoadedExecutable::execute`] requires a context whenever this option is present. Omit the option to keep
+/// user data private from handlers that only read it when the caller opts in.
+pub const EXECUTION_CONTEXT_OPTION: &str = "ryft.execution_context";
 
 /// Opaque context that can be provided when executing [`LoadedExecutable`]s to supply additional information
 /// to the runtime.
@@ -3227,6 +3314,16 @@ mod tests {
         static SUBMISSION_EVENTS: RefCell<Vec<*mut crate::events::ffi::PJRT_Event>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// Poisons `mutex` by unwinding while holding its lock.
+    fn poison_mutex<T>(mutex: &Mutex<T>) {
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("fixture poisoned the mutex");
+        });
+        assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"fixture poisoned the mutex"));
+        assert!(mutex.is_poisoned());
+    }
+
     /// Transfers controlled real native events through a successful launch while leaving output handles null.
     unsafe extern "C" fn submit_controlled_events(
         args: *mut ffi::PJRT_LoadedExecutable_Execute_Args,
@@ -4062,6 +4159,128 @@ mod tests {
     }
 
     #[test]
+    fn test_loaded_executable_submit() {
+        let client = test_cpu_client();
+        let mut table = Box::new(unsafe { std::ptr::read(client.api().to_c_api()) });
+        table.PJRT_LoadedExecutable_Execute = Some(submit_controlled_events);
+        table.PJRT_ExecuteContext_Destroy = Some(destroy_counted_context);
+        let api = unsafe { Api::from_c_api(&*table) }.unwrap();
+        let executable = controlled_executable(&client, api, 2, 1);
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        // A rejected submission produces no execution and releases the context immediately.
+        let rejected = executable.submit(vec![], vec![], 0, Some(counted_context(api, &drops)), None, None, None, &[]);
+        assert!(matches!(
+            rejected,
+            Err(Error::InvalidArgument { message, .. })
+                if message == "expected inputs for 2 device(s) but got inputs for 0 device(s)",
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // The native launch succeeds with null outputs. The conversion and completion failures remain distinct.
+        let mut completions = control_submission_events(api, 2);
+        completions.pop().unwrap().set(Some(Error::aborted("device failed")));
+        completions.pop().unwrap().set(None);
+        let execution = executable
+            .submit(
+                vec![ExecutionDeviceInputs::default(), ExecutionDeviceInputs::default()],
+                vec![],
+                0,
+                Some(counted_context(api, &drops)),
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            execution.output(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "the provided PJRT buffer handle is a null pointer",
+        ));
+        assert!(matches!(
+            execution.fence().is_ready(),
+            Err(Error::Aborted { message, .. }) if message == "device failed",
+        ));
+
+        // No caller retains the execution or fence. Even with no output handles, the native context must outlive
+        // both devices, including the one that completes after its peer fails.
+        let executable = controlled_executable(&client, api, 2, 0);
+        let mut completions = control_submission_events(api, 2);
+        let execution = executable
+            .submit(
+                vec![ExecutionDeviceInputs::default(), ExecutionDeviceInputs::default()],
+                vec![],
+                0,
+                Some(counted_context(api, &drops)),
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let (finished, result) = mpsc::channel();
+        execution.fence().on_ready(move |outcome| finished.send(outcome).unwrap());
+        let outputs = execution.into_output().unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs.iter().all(|device| device.outputs.is_empty()));
+        completions.pop().unwrap().set(Some(Error::aborted("device failed")));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        completions.pop().unwrap().set(None);
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Error::Aborted { message, .. }) if message == "device failed",
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn test_donate_borrowed_device_buffer() {
+        let client = test_cpu_client();
+        let program = Program::Mlir {
+            bytecode: indoc! {"
+                module {
+                  func.func @main(%input: tensor<4xi32> {tf.aliasing_output = 0 : i64}) -> tensor<4xi32> {
+                    %one = stablehlo.constant dense<1> : tensor<4xi32>
+                    %result = stablehlo.add %input, %one : tensor<4xi32>
+                    return %result : tensor<4xi32>
+                  }
+                }
+            "}
+            .as_bytes()
+            .to_vec(),
+        };
+        let executable = client.compile(&program, &test_compilation_options()).unwrap();
+        let device = executable.addressable_devices().unwrap()[0].clone();
+        for is_mutable in [false, true] {
+            let owner = client.buffer(&[0u8; 16], BufferType::I32, [4], None, device.clone(), None).unwrap();
+            owner.ready().unwrap().r#await().unwrap();
+            let ptr = unsafe { owner.as_ptr() }.unwrap();
+            let view = unsafe {
+                client.borrowed_on_device_buffer_with_mutability(
+                    ptr,
+                    move || drop(owner),
+                    BufferSpecification::new(BufferType::I32, [4]),
+                    device.clone(),
+                    None,
+                    is_mutable,
+                )
+            }
+            .unwrap();
+            let inputs = [ExecutionInput { buffer: Arc::new(view), donatable: true }];
+            let outputs = executable
+                .execute(vec![ExecutionDeviceInputs::from(inputs.as_slice())], vec![], 0, None, None, None, None, &[])
+                .unwrap()
+                .block_until_ready()
+                .unwrap();
+            let output = &outputs[0].outputs[0];
+            assert_eq!(unsafe { output.as_ptr() }.unwrap() == ptr, is_mutable);
+            assert_eq!(output.copy_to_host(None).unwrap().r#await().unwrap(), 1i32.to_ne_bytes().repeat(4));
+        }
+    }
+
+    #[test]
     fn test_loaded_executable_execute_with_native_token() {
         let client = test_cpu_client();
         let program = Program::Mlir {
@@ -4374,6 +4593,23 @@ mod tests {
     }
 
     #[test]
+    fn test_execution_fence_join() {
+        let client = test_cpu_client();
+        let (first, first_promise) = client.event(()).unwrap();
+        let (second, second_promise) = client.event(()).unwrap();
+        let joined = ExecutionFence::join([ExecutionFence::new(vec![first]), ExecutionFence::new(vec![second])]);
+        let expected = Error::aborted("first execution failed");
+        first_promise.set(Some(expected.clone())).unwrap();
+        assert_eq!(joined.is_ready(), Ok(false));
+
+        second_promise.set(None).unwrap();
+        let error = joined.block_until_ready().unwrap_err();
+        assert_eq!(error.code(), expected.code());
+        assert_eq!(error.message(), expected.message());
+        assert_eq!(ExecutionFence::join([]).is_ready(), Ok(true));
+    }
+
+    #[test]
     fn test_execution_fence_new_waits_after_failed_callback_registration() {
         let client = test_cpu_client();
         let mut table = Box::new(unsafe { std::ptr::read(client.api().to_c_api()) });
@@ -4487,30 +4723,28 @@ mod tests {
     }
 
     #[test]
-    fn test_execution_fence_readiness_transitions_around_a_blocked_waiter() {
+    fn test_execution_fence_observes_completion_with_a_poisoned_mutex() {
         let client = test_cpu_client();
         let (event, promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![event]);
 
-        // Nothing has completed the underlying event yet, so readiness polling reports `false` instead of waiting.
+        poison_mutex(&fence.state.as_ref().unwrap().completion);
         assert_eq!(fence.is_ready(), Ok(false));
 
-        // Poll while another thread enters `block_until_ready`. This cannot distinguish a conservative poll from a
-        // truthful one (the waiter releases the completion lock either way and the event is genuinely pending), and
-        // the handshake orders only thread start, not parking, so the poll-while-parked overlap is opportunistic
-        // rather than guaranteed. What it pins is that after completion the waiter and a poll observe one shared
-        // terminal result.
         let waiting_fence = fence.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (started, waiting) = mpsc::channel();
+        let (finished, completed) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            sender.send(()).unwrap();
-            waiting_fence.block_until_ready()
+            started.send(()).unwrap();
+            finished.send(waiting_fence.block_until_ready()).unwrap();
         });
-        receiver.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(fence.is_ready(), Ok(false));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let before_completion = completed.recv_timeout(Duration::from_millis(100));
 
         promise.set(None).unwrap();
-        assert_eq!(waiter.join().unwrap(), Ok(()));
+        assert_eq!(before_completion, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(completed.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        waiter.join().unwrap();
         assert_eq!(fence.is_ready(), Ok(true));
     }
 
@@ -4536,6 +4770,10 @@ mod tests {
             vec![event],
             Some(Box::new(BlockingCleanup { started, release: release_receiver })),
         );
+        let state = fence.state.as_ref().unwrap();
+        poison_mutex(&state.keepalive);
+        poison_mutex(&state.events);
+
         std::thread::scope(|threads| {
             threads.spawn(move || promise.set(None).unwrap());
             started_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -4547,6 +4785,7 @@ mod tests {
             assert_eq!(fence.block_until_ready(), Ok(()));
             assert_eq!(callback_receiver.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
         });
+        assert!(state.events.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
     }
 
     #[test]
@@ -4622,6 +4861,41 @@ mod tests {
     }
 
     #[test]
+    fn test_execution_fence_ready_delivers_callbacks_after_a_replaced_waker_panics() {
+        /// Waker whose last owner panics when dropped.
+        struct PanickingWaker;
+
+        impl Wake for PanickingWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for PanickingWaker {
+            fn drop(&mut self) {
+                panic!("fixture waker panicked on drop");
+            }
+        }
+
+        let client = test_cpu_client();
+        let (event, promise) = client.event(()).unwrap();
+        let fence = ExecutionFence::new(vec![event]);
+        let mut ready = pin!(fence.ready());
+        let task_waker = Waker::from(Arc::new(PanickingWaker));
+        assert_eq!(ready.as_mut().poll(&mut Context::from_waker(&task_waker)), Poll::Pending);
+
+        // Leave the stored waker as the last owner, so replacing it on the next poll runs its destructor.
+        drop(task_waker);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ready.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        }));
+        assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"fixture waker panicked on drop"));
+
+        let (finished, completed) = mpsc::channel();
+        fence.on_ready(move |result| finished.send(result).unwrap());
+        promise.set(None).unwrap();
+        assert_eq!(completed.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    }
+
+    #[test]
     fn test_execution_fence_notifies_callbacks_before_and_after_completion() {
         let client = test_cpu_client();
         let (event, promise) = client.event(()).unwrap();
@@ -4634,6 +4908,79 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         fence.on_ready(move |result| sender.send(result).unwrap());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
+
+        let panic = catch_unwind(AssertUnwindSafe(|| fence.on_ready(|_| panic!("fixture inline callback panicked"))));
+        assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"fixture inline callback panicked"));
+    }
+
+    #[test]
+    fn test_execution_fence_on_ready_continues_after_queued_callbacks_panic() {
+        /// Records the wake attempt before panicking.
+        struct PanickingWaker(AtomicBool);
+
+        impl Wake for PanickingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("fixture waker panicked");
+            }
+        }
+
+        /// Custom second panic payload that records whether its destructor runs.
+        struct SecondPanicPayload(Arc<AtomicBool>);
+
+        impl Drop for SecondPanicPayload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// Panic payload whose destructor panics with either a string or a custom payload.
+        struct PanickingPayload {
+            /// Number of initial panic payloads dropped in this test.
+            drops: Arc<AtomicUsize>,
+
+            /// Custom payload to panic with, or `None` to panic with a string.
+            second_payload: Option<SecondPanicPayload>,
+        }
+
+        impl Drop for PanickingPayload {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if let Some(payload) = self.second_payload.take() {
+                    std::panic::panic_any(payload);
+                }
+                panic!("fixture panic payload panicked on drop");
+            }
+        }
+
+        let client = test_cpu_client();
+        let (event, promise) = client.event(()).unwrap();
+        let fence = ExecutionFence::new(vec![event]);
+        let wake_attempt = Arc::new(PanickingWaker(AtomicBool::new(false)));
+        let task_waker = Waker::from(Arc::clone(&wake_attempt));
+        let mut context = Context::from_waker(&task_waker);
+        let mut ready = pin!(fence.ready());
+        assert_eq!(ready.as_mut().poll(&mut context), Poll::Pending);
+
+        let initial_payload_drops = Arc::new(AtomicUsize::new(0));
+        let payload = PanickingPayload { drops: Arc::clone(&initial_payload_drops), second_payload: None };
+        fence.on_ready(move |_| std::panic::panic_any(payload));
+
+        let second_payload_dropped = Arc::new(AtomicBool::new(false));
+        let payload = PanickingPayload {
+            drops: Arc::clone(&initial_payload_drops),
+            second_payload: Some(SecondPanicPayload(Arc::clone(&second_payload_dropped))),
+        };
+        fence.on_ready(move |_| std::panic::panic_any(payload));
+        let (finished, completed) = mpsc::channel();
+        fence.on_ready(move |result| finished.send(result).unwrap());
+
+        promise.set(None).unwrap();
+        assert_eq!(completed.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        assert!(wake_attempt.0.load(Ordering::SeqCst));
+        assert_eq!(initial_payload_drops.load(Ordering::SeqCst), 2);
+        assert!(!second_payload_dropped.load(Ordering::SeqCst));
+        assert_eq!(ready.as_mut().poll(&mut context), Poll::Ready(Ok(())));
     }
 
     #[test]
@@ -4762,6 +5109,26 @@ mod tests {
         let executable = client.compile(&program, &options).unwrap();
         let devices = executable.addressable_devices().unwrap();
         assert_eq!(devices.len(), 2);
+
+        // Presence is what handlers check, so even a false value cannot stand in for a missing context.
+        for value in [true, false] {
+            assert!(matches!(
+                executable.execute(
+                    vec![],
+                    vec![],
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[NamedValue::new(EXECUTION_CONTEXT_OPTION, value)],
+                ),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!(
+                        "the `{EXECUTION_CONTEXT_OPTION}` execute option requires an execution context",
+                    ),
+            ));
+        }
 
         // `LoadedExecutable::execute` expects a `Vec` of inputs per device.
         assert!(matches!(

@@ -2,8 +2,11 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
+use crate::arrays::arrays::{Array, SerializedArray};
 use crate::arrays::dimensions::DimensionValue;
 use crate::arrays::operations::ArrayIrOperation;
 use crate::arrays::references::ArrayReference;
@@ -13,6 +16,9 @@ use crate::arrays::types::ir::ArrayIrType;
 use crate::contexts::{Context, EagerContext};
 use crate::macros::check_count;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
     Concretizable, LiteralIdentity, OperationProjection, ProgramError, ReferenceId, ReferenceType, Type, TypeError,
     TypeIdentityRenaming, Typed, Value, ValueDirectDispatch, ValueProjection,
@@ -52,6 +58,32 @@ impl<A: Value<Type = ArrayType>> ArrayIrValue<A> {
     }
 }
 
+impl ArrayIrValue<Array> {
+    /// Encodes this [`ArrayIrValue<Array>`] constant into its [`SerializedArrayIrValue`] wire representation using
+    /// `encoder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerializationError::Type`] if `self` is an [`ArrayIrValue::Reference`], because reference handles
+    /// cannot be serialized as program constants.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
+        match self {
+            Self::Array(value) => Ok(SerializedArrayIrValue::Array(Box::new(value.encode(encoder)?))),
+            Self::Dimension(value) => Ok(SerializedArrayIrValue::Dimension(value.clone())),
+            Self::Reference(_) => Err(TypeError::invalid("reference constants cannot be serialized").into()),
+        }
+    }
+
+    /// Reconstructs and validates an [`ArrayIrValue<Array>`] constant from its [`SerializedArrayIrValue`] wire
+    /// representation using `decoder`.
+    pub fn decode(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        match wire {
+            SerializedArrayIrValue::Array(value) => Ok(Self::Array(Array::decode(*value, decoder)?)),
+            SerializedArrayIrValue::Dimension(value) => Ok(Self::Dimension(value)),
+        }
+    }
+}
+
 impl<A: Value<Type = ArrayType>> Display for ArrayIrValue<A> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,6 +114,14 @@ impl<A: Value<Type = ArrayType>> Value for ArrayIrValue<A> {
     #[inline]
     fn domain(&self) -> Self::Domain {
         EagerContext::new()
+    }
+
+    #[inline]
+    fn relocatable_type(&self) -> Option<ArrayIrType> {
+        match self {
+            Self::Array(value) => value.relocatable_type().map(ArrayIrType::Array),
+            Self::Dimension(_) | Self::Reference(_) => None,
+        }
     }
 
     fn rename_type_identities(
@@ -155,6 +195,20 @@ impl<A: Value<Type = ArrayType> + LiteralIdentity> LiteralIdentity for ArrayIrVa
             Self::Dimension(dimension) => dimension.literal_hash(state),
             Self::Reference(reference) => reference.hash(state),
         }
+    }
+}
+
+impl SerializableValue for ArrayIrValue<Array> {
+    type Serialized = SerializedArrayIrValue;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
+        ArrayIrValue::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        ArrayIrValue::decode(wire, decoder)
     }
 }
 
@@ -289,12 +343,29 @@ impl<A: Concretizable<bool> + Value<Type = ArrayType>> Concretizable<bool> for A
     }
 }
 
-impl<A: Value<Type = ArrayType> + TryFrom<bool, Error = ProgramError>> TryFrom<bool> for ArrayIrValue<A> {
+impl<A: Value<Type = ArrayType> + TryFrom<bool>> TryFrom<bool> for ArrayIrValue<A>
+where
+    ProgramError: From<<A as TryFrom<bool>>::Error>,
+{
     type Error = ProgramError;
 
     fn try_from(value: bool) -> Result<Self, Self::Error> {
         Ok(Self::Array(A::try_from(value)?))
     }
+}
+
+/// Wire representation of a storable [`ArrayIrValue<Array>`] constant. [`ArrayIrValue`] cannot derive [`Serialize`] and
+/// [`Deserialize`] directly because its [`ArrayIrValue::Array`] variant requires [`SerializedArray`]'s shared identity
+/// table and literal byte budget, and its [`ArrayIrValue::Reference`] variant holds process-local runtime state that is
+/// excluded from storable constants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedArrayIrValue {
+    /// Array literal.
+    Array(Box<SerializedArray>),
+
+    /// First-class dimension literal.
+    Dimension(DimensionValue),
 }
 
 /// Extension of [`Context`] for contexts over the mixed [`ArrayIrType`] universe.
@@ -350,10 +421,11 @@ impl<C: Context<Type = ArrayIrType, Operation: OperationProjection<ArrayType>>> 
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::arrays::arrays::Array;
     use crate::arrays::operations::ArrayIrOperation;
     use crate::arrays::types::data::DataType;
-    use crate::arrays::types::dimensions::{Dimension, DimensionBounds, DimensionVariable, Shape};
+    use crate::arrays::types::dimensions::{
+        Dimension, DimensionBounds, DimensionVariable, MAX_DIMENSION_EXTENT, Shape,
+    };
     use crate::captures::CaptureReference;
     use crate::contexts::{Context, StagingContext};
     use crate::differentiation::DifferentiationTracer;
@@ -653,5 +725,59 @@ mod tests {
         assert_projection::<DifferentiationTracer<TestContext>>();
         assert_reference_projection::<PartialTracer<TestContext>>();
         assert_reference_projection::<DifferentiationTracer<TestContext>>();
+    }
+
+    #[test]
+    fn test_array_ir_value_encode() {
+        let array_value = ArrayIrValue::Array(Array::scalar(-0.0f32).unwrap());
+        let mut encoder = SerializationEncoder::new();
+        let array_wire = array_value.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_string(&array_wire).unwrap(),
+            concat!(
+                r#"{"Array":{"type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+                r#""bytes":"00000080"}}"#,
+            ),
+        );
+
+        let dimension_value = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
+        let dimension_wire = dimension_value.encode(&mut encoder).unwrap();
+        assert_eq!(serde_json::to_string(&dimension_wire).unwrap(), r#"{"Dimension":{"extent":3}}"#);
+
+        // Reference constants are rejected in both wire representations and semantic keys with the canonical
+        // `TypeError`.
+        let reference = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1.0f32).unwrap()));
+        for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
+            assert_eq!(
+                reference.encode(&mut encoder),
+                Err(SerializationError::Type(TypeError::invalid("reference constants cannot be serialized"))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_array_ir_value_decode() {
+        let array_value = ArrayIrValue::Array(Array::scalar(-0.0f32).unwrap());
+        let array_wire = serde_json::from_str::<SerializedArrayIrValue>(concat!(
+            r#"{"Array":{"type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+            r#""bytes":"00000080"}}"#,
+        ))
+        .unwrap();
+        let decoded_array = ArrayIrValue::decode(array_wire, &SerializationDecoder::new(vec![])).unwrap();
+        assert!(decoded_array.literal_eq(&array_value));
+
+        let dimension_value = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
+        let dimension_wire = serde_json::from_str::<SerializedArrayIrValue>(r#"{"Dimension":{"extent":3}}"#).unwrap();
+        assert_eq!(ArrayIrValue::decode(dimension_wire, &SerializationDecoder::new(vec![])), Ok(dimension_value));
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            let json = format!(r#"{{"extent":{wide}}}"#);
+            assert_eq!(
+                serde_json::from_str::<DimensionValue>(&json).unwrap_err().to_string(),
+                format!(
+                    "dimension extent {wide} exceeds backend maximum {MAX_DIMENSION_EXTENT} at line 1 column {}",
+                    json.len(),
+                ),
+            );
+        }
     }
 }

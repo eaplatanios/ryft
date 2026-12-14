@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::types::dimensions::{DimensionComparison, DimensionRefinementFact};
@@ -9,15 +11,14 @@ use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, ArrayTypeRefinements, Dimension,
     DimensionMemberType, DimensionRefinements, DimensionType, DimensionValue, Layout, LinearResiduals, MeshAxisType,
-    Shape, Sharding, ShardingDimension, StridedLayout, TiledLayout,
+    SerializedArrayType, Shape, Sharding, ShardingDimension, StridedLayout, TiledLayout,
 };
 use crate::axes::Axis;
 use crate::batching::{BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, ContextProjection, Domain, StagingContext};
-use crate::differentiation::elementwise::reduce_broadcast_cotangent;
+use crate::differentiation::elementwise::{reduce_broadcast_cotangent, unalign_broadcast_cotangent};
 use crate::differentiation::{
-    BroadcastDerivativeAlignment, DifferentiableType, DifferentiationDual, DifferentiationError, TransposableOperation,
-    TranspositionContext,
+    DifferentiableType, DifferentiationDual, DifferentiationError, TransposableOperation, TranspositionContext,
 };
 use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_operation, impl_reference_dischargeable_operation};
@@ -30,13 +31,16 @@ use crate::operations::constants::zero::ZeroOperation;
 use crate::operations::constants::zero_like::ZeroLikeOperation;
 use crate::operations::differentiation::linear_call::LinearCallOperation;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
-use crate::operations::manipulation::conversions::ConvertElementTypeOperation;
-use crate::operations::manipulation::reshaping::{DynamicReshapeOperation, ReshapeOperation};
+use crate::operations::manipulation::conversions::{ConvertElementType, ConvertElementTypeOperation};
+use crate::operations::manipulation::reshaping::{DynamicReshapeOperation, Reshape, ReshapeOperation};
 use crate::operations::manipulation::transposition::{Transpose, TransposeOperation};
-use crate::operations::reductions::{ReduceOperation, ReductionKind};
-use crate::operations::sharding::reshard::ReshardOperation;
+use crate::operations::reductions::{Reduce, ReduceOperation, ReductionKind};
+use crate::operations::sharding::reshard::{Reshard, ReshardOperation};
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
+};
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, OperationProvider, ProgramError, RegionInterface,
@@ -84,6 +88,28 @@ impl BroadcastOperation {
     #[inline]
     pub fn output_axes(&self) -> &[usize] {
         self.output_axes.as_slice()
+    }
+
+    /// Encodes this [`BroadcastOperation`] into its [`SerializedBroadcastOperation`] wire representation using
+    /// `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedBroadcastOperation, SerializationError> {
+        encoder.reserve_records(self.output_axes.len())?;
+        Ok(SerializedBroadcastOperation {
+            output_type: Box::new(self.output_type.encode(encoder)?),
+            output_axes: self.output_axes.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`BroadcastOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedBroadcastOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.output_axes.len())?;
+        Ok(Self::new(ArrayType::decode(*wire.output_type, decoder)?, wire.output_axes))
     }
 }
 
@@ -323,6 +349,21 @@ impl<O: Operation<Type = ArrayType> + From<BroadcastOperation>> OperationProvide
         check_count!("input", input_types, 1, ProgramError);
         Ok(Self::from(request))
     }
+}
+
+/// Wire representation of a [`BroadcastOperation`]. [`BroadcastOperation`] uses [`SerializedBroadcastOperation`]
+/// rather than deriving [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] output resolves symbolic
+/// [`DimensionVariable`](crate::DimensionVariable)s through the shared [`SerializationEncoder`] and
+/// [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedBroadcastOperation {
+    /// Serialized output [`ArrayType`].
+    output_type: Box<SerializedArrayType>,
+
+    /// Output axis of each input axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_axes: Vec<usize>,
 }
 
 /// Replicates an array along new axes or expands axes of size one to a requested output shape. Input axis `i` maps to
@@ -600,7 +641,12 @@ impl Broadcast for ArrayType {
             }
         }
 
-        output_type.validate_layout()?;
+        // A layout describes each shard of the output, so it is validated against the shards that its sharding
+        // determines, as every type rule that requests or keeps a layout validates it.
+        if let Some(layout) = output_type.layout() {
+            output_type.validate_shard_layout(layout, output_type.sharding(), false)?;
+        }
+
         Ok(output_type)
     }
 }
@@ -626,7 +672,7 @@ impl Broadcast for Array {
         let output_count = Self::element_count(&r#type)?;
         let input_addressing = ArrayAddressing::new(self.r#type().into_owned())?;
         let output_addressing = ArrayAddressing::new(r#type.clone())?;
-        let mut bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut bytes = output_addressing.allocate_storage()?;
 
         // Structural-zero elements need no storage, regardless of the logical replication count.
         if bytes.is_empty() {
@@ -684,9 +730,11 @@ pub const BROADCAST_LIKE_OPERATION_NAME: &str = "broadcast_like";
 /// stays an input, so the extents of its dynamic dimensions are read at execution time and the broadcast may replicate
 /// its first input along them, while the element values of the exemplar never affect the result. Refer to
 /// [`BroadcastLike`] for the value-level contract.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BroadcastLikeOperation {
     /// Vector that contains, for each axis of the broadcast input, the axis of the exemplar that it maps to.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     output_axes: Vec<usize>,
 }
 
@@ -976,9 +1024,11 @@ where
 /// dimension types produce static axes while non-exact dimension types retain their variables as dynamic axes.
 /// `output_axes[input_axis]` names the output axis to which that input axis maps.
 /// Refer to [`DynamicBroadcast`] for information on the underlying array broadcasting semantics.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicBroadcastOperation {
     /// Vector that contains, for each input axis, the output axis to which it maps.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     output_axes: Vec<usize>,
 
     /// Optional requested output [`Sharding`].
@@ -1139,7 +1189,7 @@ impl<C: Context<Type = ArrayIrType, Operation: From<DynamicBroadcastOperation>>>
             // so an unknown array does not leave a redundant broadcast in the residual program.
             return Ok(vec![input.clone()]);
         }
-        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs)
+        context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
     }
 }
 
@@ -1885,7 +1935,7 @@ where
 
 /// Returns the contribution of the output `cotangent` of a broadcast to the cotangent of its broadcast input, whose
 /// type is `input_cotangent_type`, where `output_axes` contains, for each input axis, the output axis that it maps to.
-/// The local part of the pullback is [`BroadcastDerivativeAlignment::unalign_cotangent_along`]. A broadcast that places
+/// The local part of the pullback is [`unalign_broadcast_cotangent`]. A broadcast that places
 /// an invariant input along a manual mesh axis also makes its output vary along that axis (refer to
 /// [`validate_broadcast_manual_state`]), which treats the one shared input as one copy per device, exactly like
 /// [`ParallelVaryOperation`]. The adjoint of that implicit transition sums the contributions of the devices, so each
@@ -1902,7 +1952,7 @@ fn transpose_broadcast_cotangent<V, O>(
 where
     V: Value<Type = ArrayType>,
     O: Operation<Type = ArrayType> + OperationProvider<ArrayType, ParallelReduceOperation, Operation = O>,
-    Tracer<TracingContext<V, O>>: BroadcastDerivativeAlignment,
+    Tracer<TracingContext<V, O>>: Reduce + Transpose + Reshape + Broadcast + ConvertElementType + Reshard,
     TracingContext<V, O>: StagingContext<Type = ArrayType, Constant = V, Operation = O>,
 {
     let cotangent_type = cotangent.r#type();
@@ -1915,7 +1965,7 @@ where
         .cloned()
         .collect::<Vec<_>>();
     let Some(sharding) = cotangent_type.sharding().filter(|_| !introduced_axes.is_empty()) else {
-        return cotangent.unalign_cotangent_along(input_cotangent_type, output_axes);
+        return unalign_broadcast_cotangent(cotangent, input_cotangent_type, output_axes);
     };
 
     // Summing the contributions of the devices is the adjoint only when every device holds a whole copy of the input,
@@ -1953,7 +2003,7 @@ where
         .clone()
         .with_sharding(local_sharding)
         .map_err(|error| TypeError::invalid(error.to_string()))?;
-    let mut contribution = cotangent.unalign_cotangent_along(&local_type, output_axes)?;
+    let mut contribution = unalign_broadcast_cotangent(cotangent, &local_type, output_axes)?;
     for axis_name in introduced_axes {
         let reduction = O::provide(
             ParallelReduceOperation::new(ReductionKind::Sum, axis_name).with_mesh(sharding.mesh().clone()),
@@ -1968,7 +2018,7 @@ where
     // sharding does not have, so the contribution is finally pinned to the input cotangent type.
     if contribution.r#type().as_ref() != input_cotangent_type {
         let axes = (0..input_cotangent_type.rank()).collect::<Vec<_>>();
-        contribution = contribution.unalign_cotangent_along(input_cotangent_type, axes.as_slice())?;
+        contribution = unalign_broadcast_cotangent(&contribution, input_cotangent_type, axes.as_slice())?;
     }
 
     Ok(contribution)
@@ -2033,7 +2083,11 @@ fn infer_broadcast_like_output_type(
             )));
         }
     }
-    output_type.validate_layout()?;
+
+    if let Some(layout) = output_type.layout() {
+        output_type.validate_shard_layout(layout, output_type.sharding(), false)?;
+    }
+
     Ok(output_type)
 }
 
@@ -2102,7 +2156,10 @@ fn infer_explicit_broadcast_output_type(
         output_type = output_type.with_layout(layout.clone());
     }
 
-    output_type.validate_layout()?;
+    if let Some(layout) = output_type.layout() {
+        output_type.validate_shard_layout(layout, output_type.sharding(), false)?;
+    }
+
     Ok(output_type)
 }
 
@@ -2252,8 +2309,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, DimensionBounds, DimensionError,
-        DimensionValue, DimensionVariable, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Sharding,
-        ShardingDimension, StridedLayout, Tile, TileDimension, f8e8m0fnu,
+        DimensionValue, DimensionVariable, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType,
+        SerializedDimensionVariable, Sharding, ShardingDimension, StridedLayout, Tile, TileDimension, f8e8m0fnu,
     };
     use crate::batching::{BatchAxis, BatchingTracer, batch};
     use crate::contexts::{EagerContext, StagingContext};
@@ -2266,6 +2323,10 @@ mod tests {
     use crate::operations::reductions::{Reduce, ReductionKind};
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
+    };
     use crate::programs::{
         AttachedRegions, EffectClasses, EmptyRegionDriver, ProgramBuilder, ProgramError, Provenance, ProvenanceScope,
         Typed, TypedProgram, ValueDomainDispatch,
@@ -2392,6 +2453,97 @@ mod tests {
     }
 
     #[test]
+    fn test_broadcast_operation_encode() {
+        // Dynamic output extents encode as identity table indices, so the encoder registers the variable they
+        // reference.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let output_type =
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows), Dimension::Static(3)]));
+        let operation = BroadcastOperation::new(output_type, vec![0]);
+        let mut encoder = SerializationEncoder::new();
+        let wire = operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "output_type": {
+                    "data_type": "F32",
+                    "shape": [{ "Dynamic": 0 }, { "Static": 3 }],
+                    "layout": null,
+                    "memory": "Device",
+                    "sharding": null,
+                },
+                "output_axes": [0],
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Record budgets account for both `output_axes` and `output_type`'s shape dimensions.
+        let static_operation = BroadcastOperation::new(ArrayType::new_static(DataType::F32, [2, 3]), vec![1]);
+        let records = static_operation.output_axes().len() + static_operation.output_type().rank();
+        let mut budget_encoder = SerializationEncoder::new();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - records).unwrap();
+        static_operation.encode(&mut budget_encoder).unwrap();
+        assert_eq!(
+            budget_encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
+    fn test_broadcast_operation_decode() {
+        // Dynamic output extents resolve through the decoder's identity table, and unknown fields are rejected
+        // by serde.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let wire = serde_json::from_value::<SerializedBroadcastOperation>(serde_json::json!({
+            "output_type": {
+                "data_type": "F32",
+                "shape": [{ "Dynamic": 0 }, { "Static": 3 }],
+                "layout": null,
+                "memory": "Device",
+                "sharding": null,
+            },
+            "output_axes": [0],
+        }))
+        .unwrap();
+        assert_eq!(
+            BroadcastOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(BroadcastOperation::new(
+                ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows), Dimension::Static(3)])),
+                vec![0],
+            )),
+        );
+        assert!(
+            serde_json::from_str::<SerializedBroadcastOperation>(concat!(
+                r#"{"output_type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+                r#""output_axes":[],"extra":1}"#,
+            ))
+            .is_err()
+        );
+
+        // Record budgets account for both `output_axes` and `output_type`'s shape dimensions.
+        let static_operation = BroadcastOperation::new(ArrayType::new_static(DataType::F32, [2, 3]), vec![1]);
+        let records = static_operation.output_axes().len() + static_operation.output_type().rank();
+        let static_wire = serde_json::from_value::<SerializedBroadcastOperation>(serde_json::json!({
+            "output_type": {
+                "data_type": "F32",
+                "shape": [{ "Static": 2 }, { "Static": 3 }],
+                "layout": null,
+                "memory": "Device",
+                "sharding": null,
+            },
+            "output_axes": [1],
+        }))
+        .unwrap();
+        let budget_decoder = SerializationDecoder::new(Vec::new());
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - records).unwrap();
+        assert_eq!(BroadcastOperation::decode(static_wire, &budget_decoder), Ok(static_operation));
+        assert_eq!(
+            budget_decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
     fn test_broadcast_type_inference() {
         // Singleton symbolic extents retain their identity when restoring a refined cotangent signature.
         let extent = DimensionVariable::new("extent", DimensionBounds::new(4, Some(5)).unwrap());
@@ -2451,6 +2603,57 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_broadcast_type_inference_shard_layouts() {
+        // A layout describes each shard, so the byte strides `[8, 4]` of a dense `f32[4, 2]` column shard are valid
+        // for an `f32[4, 4]` value that is split into two column shards (e.g., the output of a `place` onto those
+        // shards), although they would overlap the rows of the whole value. Every form of broadcasting accepts that
+        // type, and rejects strides that overlap the elements of a shard.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let columns =
+            Sharding::new(mesh, vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]).unwrap();
+        let unplaced_type = ArrayType::new_static(DataType::F32, [4, 4]).with_sharding(columns.clone()).unwrap();
+        let shard_strides = Layout::Strided(StridedLayout::new(vec![8, 4]));
+        let overlapping = Layout::Strided(StridedLayout::new(vec![4, 8]));
+        let placed_type = unplaced_type.clone().with_layout(shard_strides.clone());
+        let overlap_error = "strided layout stride 8 on axis 1 is smaller than the 16-byte span occupied by more minor \
+                             axes and may alias array elements";
+        check_operation_type_inference!(
+            operation = BroadcastOperation::new(placed_type.clone(), vec![0, 1]),
+            cases = [{
+                input_types = [placed_type.clone()],
+                output_types = [placed_type.clone()],
+            }],
+        );
+        check_operation_type_inference!(
+            operation = BroadcastOperation::new(unplaced_type.clone().with_layout(overlapping.clone()), vec![0, 1]),
+            cases = [{
+                input_types = [placed_type.clone()],
+                error = overlap_error,
+            }],
+        );
+        check_operation_type_inference!(
+            operation = BroadcastLikeOperation::new(vec![0, 1]),
+            cases = [{
+                input_types = [unplaced_type.clone(), placed_type.clone()],
+                output_types = [placed_type.clone()],
+            }],
+        );
+        let dimension_type = |extent: usize| ArrayIrType::Dimension(DimensionType::from(Dimension::Static(extent)));
+        for (layout, expected) in [(shard_strides, Ok(placed_type.clone())), (overlapping, Err(overlap_error))] {
+            assert_eq!(
+                DynamicBroadcastOperation::new(vec![0, 1])
+                    .with_output_sharding(columns.clone())
+                    .with_output_layout(layout)
+                    .infer_output_types(
+                        &[ArrayIrType::Array(unplaced_type.clone()), dimension_type(4), dimension_type(4)],
+                        &[],
+                    ),
+                expected.map(|r#type| vec![ArrayIrType::Array(r#type)]).map_err(TypeError::invalid),
+            );
+        }
     }
 
     #[test]
@@ -3640,6 +3843,19 @@ mod tests {
     }
 
     #[test]
+    fn test_array_broadcast_rejects_oversized_storage() {
+        let output_type =
+            ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
+        let scalar = Array::scalar(1u8).unwrap();
+        assert_eq!(
+            scalar.broadcast(output_type.clone(), &[]),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "array type `{output_type}` requires more storage bytes than the host can allocate",
+            )))),
+        );
+    }
+
+    #[test]
     fn test_array_broadcast_axis_mappings_and_metadata() {
         // Arbitrary axis mappings replicate the payload along every unmapped target axis.
         let target = ArrayType::new(
@@ -3751,6 +3967,14 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
+
+    #[test]
+    fn test_broadcast_like_operation_serialization() {
+        let operation = BroadcastLikeOperation::new(vec![1, 3]);
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::json!([1, 3]));
+        assert_eq!(serde_json::from_value::<BroadcastLikeOperation>(encoded).unwrap(), operation);
     }
 
     #[test]
@@ -4455,6 +4679,56 @@ mod tests {
         assert_eq!(HashMap::from([(operation.clone(), "broadcast")]).get(&operation), Some(&"broadcast"));
         let layout = Layout::Strided(StridedLayout::new(vec![24, 8]));
         assert_eq!(operation.with_output_layout(layout.clone()).output_layout(), Some(&layout));
+    }
+
+    #[test]
+    fn test_dynamic_broadcast_operation_serialization() {
+        let plain = DynamicBroadcastOperation::new(vec![1]);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            plain_json,
+            serde_json::json!({ "output_axes": [1], "output_sharding": null, "output_layout": null }),
+        );
+        assert_eq!(serde_json::from_value::<DynamicBroadcastOperation>(plain_json).unwrap(), plain);
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let layout = Layout::Strided(StridedLayout::new(vec![12, 4]));
+        let operation = DynamicBroadcastOperation::new(vec![1])
+            .with_output_sharding(sharding.clone())
+            .with_output_layout(layout.clone());
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "output_axes": [1],
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                "output_layout": serde_json::to_value(&layout).unwrap(),
+            }),
+        );
+        assert_eq!(serde_json::from_value::<DynamicBroadcastOperation>(encoded).unwrap(), operation);
+        assert!(serde_json::from_str::<DynamicBroadcastOperation>(r#"{"output_axes":[],"extra":1}"#).is_err());
+
+        // Record budgets account for `output_axes`, `output_layout`, and `output_sharding`.
+        let total_records = 1 + 2 + 4;
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - total_records;
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(already_used).unwrap();
+        let operation = ArrayIrOperation::<Array>::Broadcast(operation);
+        let wire = operation.encode(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(already_used).unwrap();
+        assert_eq!(ArrayIrOperation::decode(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
     }
 
     #[test]

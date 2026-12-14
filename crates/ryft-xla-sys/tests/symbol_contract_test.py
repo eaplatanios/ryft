@@ -401,10 +401,10 @@ def check_sources(args: argparse.Namespace) -> set[str]:
     ryft_xla_sys_root = args.ryft_xla_sys_root.resolve()
     ryft_mlir_root = args.ryft_mlir_root.resolve()
 
-    workspace_path = Path("WORKSPACE")
-    workspace = read(ryft_xla_sys_root, workspace_path)
-    extract_revision(workspace, "XLA_COMMIT", workspace_path.as_posix())
-    extract_revision(workspace, "JAX_COMMIT", workspace_path.as_posix())
+    module_path = Path("MODULE.bazel")
+    module = read(ryft_xla_sys_root, module_path)
+    extract_revision(module, "XLA_COMMIT", module_path.as_posix())
+    extract_revision(module, "JAX_COMMIT", module_path.as_posix())
     llvm_workspace_path = Path("third_party/llvm/workspace.bzl")
     llvm_workspace = read(xla_root, llvm_workspace_path)
     extract_revision(llvm_workspace, "LLVM_COMMIT", llvm_workspace_path.as_posix())
@@ -768,7 +768,7 @@ llvm::orc::absoluteSymbols(std::move(runtime_symbols));
 
         self.write(
             self.ryft_xla_sys,
-            "WORKSPACE",
+            "MODULE.bazel",
             """
 XLA_COMMIT = "f16a4aeb435b2896ab96b605f004f982f6c97eb8"
 JAX_COMMIT = "a33ed614c58ee8a10d0b7536c50c2609c38500c1"

@@ -3,6 +3,7 @@ use std::backtrace::Backtrace;
 use thiserror::Error;
 
 use crate::extensions::ffi::handlers::FfiApi;
+use crate::extensions::ffi::handlers::ffi::XLA_FFI_Api;
 use crate::macros::invoke_xla_ffi_api_void_fn;
 
 /// Represents errors that can occur when interacting with the XLA FFI C API. The error types are based on the
@@ -11,7 +12,7 @@ use crate::macros::invoke_xla_ffi_api_void_fn;
 /// Each variant includes a `backtrace` field that captures the call stack at the point where the error was created,
 /// which is useful for debugging. Note that it is represented as a [`String`] and not as a [`Backtrace`] because using
 /// the latter is only currently supported in unstable Rust.
-#[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum FfiError {
     #[error("the loaded XLA FFI API version is not supported by ryft; {message}")]
     ApiVersionMismatch { message: String, backtrace: String },
@@ -114,18 +115,20 @@ impl FfiError {
         result
     }
 
-    /// Returns the [`XLA_FFI_Error`](ffi::XLA_FFI_Error) that corresponds to this [`FfiError`] and which can
-    /// be returned from an [`XLA_FFI_Handler`](crate::extensions::ffi::handlers::ffi::XLA_FFI_Handler).
+    /// Creates an owned [`XLA_FFI_Error`](ffi::XLA_FFI_Error) to return from an XLA FFI handler. Returns a null
+    /// pointer if the API does not provide `XLA_FFI_Error_Create` and cannot represent the error.
+    ///
+    /// # Safety
+    ///
+    /// `api` must remain valid for the call. The caller must transfer any non-null error to XLA or release it
+    /// using the same API.
     pub unsafe fn to_c_api(&self, api: FfiApi) -> *mut ffi::XLA_FFI_Error {
-        unsafe {
-            let error_create_fn = (*api.to_c_api())
-                .XLA_FFI_Error_Create
-                .unwrap_or_else(|| panic!("the provided XLA FFI API is missing the `XLA_FFI_Error_Create` function"));
-            let code = self.code();
-            let message = self.message();
-            let mut args = ffi::XLA_FFI_Error_Create_Args::new(message.as_ptr(), code);
-            error_create_fn(&mut args as *mut _)
-        }
+        let Some(create) = api.error_create() else { return std::ptr::null_mut() };
+        let message = self.message();
+        let mut args = ffi::XLA_FFI_Error_Create_Args::new(message.as_ptr(), self.code());
+
+        // SAFETY: The caller provides a live API and the message remains valid until XLA copies it.
+        unsafe { create(&mut args) }
     }
 
     /// Creates a new [`FfiError::ApiVersionMismatch`].
@@ -235,13 +238,19 @@ impl FfiError {
         }
     }
 
-    /// Returns the message that is stored in this [`FfiError`] as a [`std::ffi::CString`].
+    /// Returns the message that is stored in this [`FfiError`] as a [`std::ffi::CString`], escaping any interior NUL
+    /// bytes so C FFI error creation never panics or truncates diagnostic context.
     pub(crate) fn message(&self) -> std::ffi::CString {
-        match self {
-            Self::ApiVersionMismatch { message, .. } => {
-                let message = format!("plugin version mismatch; {message}");
-                std::ffi::CString::new(message.as_str()).unwrap()
+        let sanitize = |message: &str| {
+            if message.as_bytes().contains(&0) {
+                std::ffi::CString::new(message.replace('\0', "\\0")).unwrap()
+            } else {
+                std::ffi::CString::new(message).unwrap()
             }
+        };
+
+        match self {
+            Self::ApiVersionMismatch { message, .. } => sanitize(&format!("plugin version mismatch; {message}")),
             Self::Cancelled { message, .. }
             | Self::Unknown { message, .. }
             | Self::InvalidArgument { message, .. }
@@ -257,7 +266,24 @@ impl FfiError {
             | Self::Internal { message, .. }
             | Self::Unavailable { message, .. }
             | Self::DataLoss { message, .. }
-            | Self::Unauthenticated { message, .. } => std::ffi::CString::new(message.as_str()).unwrap(),
+            | Self::Unauthenticated { message, .. } => sanitize(message),
+        }
+    }
+}
+
+impl FfiApi {
+    /// Returns the native error constructor, if provided by this XLA FFI API.
+    pub(super) fn error_create(&self) -> Option<ffi::XLA_FFI_Error_Create> {
+        // SAFETY: Every live API table starts with its size. Check that it covers the entire function pointer
+        // before reading it, since the runtime may expose a shorter table.
+        unsafe {
+            let api = self.to_c_api();
+            let end = std::mem::offset_of!(XLA_FFI_Api, XLA_FFI_Error_Create)
+                + size_of::<Option<ffi::XLA_FFI_Error_Create>>();
+            if (*api).struct_size < end {
+                return None;
+            }
+            (*api).XLA_FFI_Error_Create
         }
     }
 }
@@ -352,6 +378,8 @@ pub(crate) mod ffi {
 
 #[cfg(test)]
 mod tests {
+    use crate::extensions::ffi::handlers::FfiApi;
+    use crate::extensions::ffi::handlers::ffi::XLA_FFI_Api;
     use crate::extensions::ffi::tests::test_ffi_api;
 
     use super::{FfiError, ffi};
@@ -424,6 +452,11 @@ mod tests {
         assert_eq!(errors[14].message().to_str().unwrap(), "unavailable");
         assert_eq!(errors[15].message().to_str().unwrap(), "data loss");
         assert_eq!(errors[16].message().to_str().unwrap(), "unauthenticated");
+        assert_eq!(FfiError::invalid_argument("bad\0name").message().to_str().unwrap(), "bad\\0name");
+        assert_eq!(
+            FfiError::api_version_mismatch("bad\0version").message().to_str().unwrap(),
+            "plugin version mismatch; bad\\0version",
+        );
     }
 
     #[test]
@@ -441,6 +474,19 @@ mod tests {
             unsafe { FfiError::from_c_api(handle, api) },
             Ok(Some(FfiError::Unavailable { message, .. })) if message.is_empty(),
         ));
+    }
+
+    #[test]
+    fn test_ffi_error_to_c_api_missing_error_create() {
+        // SAFETY: Zero initializes the integer fields, null pointers, and absent function pointers of the API.
+        let mut table: XLA_FFI_Api = unsafe { std::mem::zeroed() };
+        table.struct_size = size_of::<XLA_FFI_Api>();
+
+        // SAFETY: The table remains live through the conversion.
+        let api = unsafe { FfiApi::from_c_api(&table) }.unwrap();
+
+        // SAFETY: This API cannot allocate an error because its constructor is absent.
+        assert!(unsafe { FfiError::internal("fixture").to_c_api(api) }.is_null());
     }
 
     #[test]

@@ -193,8 +193,30 @@ bool mlirAttributeIsAGpuSelectObjectAttr(MlirAttribute attribute) {
 }
 
 MlirAttribute mlirGpuSelectObjectAttrGet(MlirContext context, MlirAttribute target) {
-  mlir::Attribute targetValue = target.ptr == nullptr ? mlir::Attribute() : unwrap(target);
-  return wrap(mlir::gpu::SelectObjectAttr::get(unwrap(context), targetValue));
+  return mlirGpuSelectObjectAttrGetWithPriority(context, target, mlir::gpu::SelectObjectAttr::kDefaultPriority);
+}
+
+MlirAttribute mlirGpuSelectObjectAttrGetWithPriority(MlirContext context, MlirAttribute target, uint16_t priority) {
+  auto *ctx = unwrap(context);
+  auto selector = unwrap(target);
+  if (selector && selector.getContext() != ctx) {
+    return {nullptr};
+  }
+  // The upstream verifier calls IntegerAttr::getInt(), which requires a signless integer or index that fits in i64.
+  if (auto index = llvm::dyn_cast_if_present<mlir::IntegerAttr>(selector)) {
+    if (!index.getType().isSignlessIntOrIndex() || !index.getValue().isSignedIntN(64)) {
+      return {nullptr};
+    }
+  }
+  return wrap(mlir::gpu::SelectObjectAttr::getChecked(mlir::UnknownLoc::get(ctx), ctx, selector, priority));
+}
+
+MlirAttribute mlirGpuSelectObjectAttrGetTarget(MlirAttribute attribute) {
+  return wrap(llvm::cast<mlir::gpu::SelectObjectAttr>(unwrap(attribute)).getTarget());
+}
+
+uint16_t mlirGpuSelectObjectAttrGetPriority(MlirAttribute attribute) {
+  return llvm::cast<mlir::gpu::SelectObjectAttr>(unwrap(attribute)).getPriority();
 }
 
 bool mlirAttributeIsAGpuEnumAttr(MlirAttribute attribute, enum MlirGpuEnumAttribute kind) {

@@ -2,13 +2,15 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrContext, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayReferenceTransform, ArraySliceAxis, ArrayType,
-    DataType, Dimension, DimensionType, DimensionValue, LinearResiduals, MeshAxisType, Shape, Sharding,
-    ShardingDimension, StaticShape,
+    DataType, Dimension, DimensionType, DimensionValue, LinearResiduals, MeshAxisType, SerializedDimension, Shape,
+    Sharding, ShardingDimension, StaticShape,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -56,6 +58,9 @@ use crate::operations::reductions::{Reduce, ReductionKind};
 use crate::operations::references::{ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceWriteOperation};
 use crate::operations::sharding::reshard::Reshard;
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, EmptyRegionDriver, MaybeZero, Operation, OperationFormatter,
     OperationProjection, OperationProvider, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
@@ -133,6 +138,32 @@ impl SliceOperation {
     #[inline]
     pub fn strides(&self) -> &[usize] {
         self.strides.as_slice()
+    }
+
+    /// Encodes this [`SliceOperation`] into its [`SerializedSliceOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedSliceOperation, SerializationError> {
+        encoder.reserve_records(self.start_indices.len())?;
+        encoder.reserve_records(self.limits.len())?;
+        encoder.reserve_records(self.strides.len())?;
+        Ok(SerializedSliceOperation {
+            start_indices: self.start_indices.clone(),
+            limits: self.limits.iter().map(|limit| limit.encode(encoder)).collect::<Result<_, _>>()?,
+            strides: self.strides.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`SliceOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedSliceOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.start_indices.len())?;
+        decoder.reserve_records(wire.strides.len())?;
+        let limits = Shape::decode(wire.limits, decoder)?.dimensions().to_vec();
+        Ok(Self::new(wire.start_indices, limits).with_strides(wire.strides)?)
     }
 
     /// Returns the limits of this [`SliceOperation`] refined against `input_type`. A dynamic limit keeps its axis whole,
@@ -565,6 +596,26 @@ where
     }
 }
 
+/// Wire representation of a [`SliceOperation`]. [`SliceOperation`] uses [`SerializedSliceOperation`] rather
+/// than deriving [`Serialize`] and [`Deserialize`] directly because its [`Dimension`] limits carry symbolic
+/// [`DimensionVariable`](crate::DimensionVariable)s that must resolve through the shared [`SerializationEncoder`]
+/// and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedSliceOperation {
+    /// First selected index of each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    start_indices: Vec<usize>,
+
+    /// Exclusive limit of each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    limits: Vec<SerializedDimension>,
+
+    /// Distance between consecutive selected indices of each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    strides: Vec<usize>,
+}
+
 /// Represents the ability to extract a (possibly strided) sub-array using static start and stride values and
 /// [`Dimension`] limits. Its semantics follow StableHLO's [`slice`](https://openxla.org/stablehlo/spec#slice) operation.
 ///
@@ -849,9 +900,11 @@ pub const UPDATE_SLICE_OPERATION_NAME: &str = "update_slice";
 
 /// [`Operation`] that overwrites a contiguous sub-array of its first input with its second input at static start
 /// indices. Refer to the documentation of [`UpdateSlice`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct UpdateSliceOperation {
     /// Refer to the documentation of [`start_indices`](Self::start_indices) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     start_indices: Vec<usize>,
 }
 
@@ -1282,7 +1335,7 @@ impl<
 /// Determines how a [`DynamicSliceOperation`] over dimension-valued starts resolves its start coordinates against the
 /// input's logical extents. Dimension starts are non-negative by construction, so no negative-index policy applies to
 /// that form.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DynamicSliceBounds {
     /// Clamp each start so the entire requested window fits. The window itself must fit the input.
     Clamp,
@@ -1302,12 +1355,22 @@ pub const DYNAMIC_SLICE_OPERATION_NAME: &str = "dynamic_slice";
 /// an enclosing reference accumulator without constructing a dense zero gradient. It currently reads and replaces the
 /// complete referent, which may copy storage in eager execution. Value accumulators use the ordinary projected
 /// transpose rule. Refer to [`DynamicSlice`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that both forms share one wire record, and a deserialized [`DynamicSliceOperation`] is untrusted until type
+/// inference accepts it. The homogeneous form never reads the strides, the bounds policy, or the assertion requirement,
+/// and the mixed form never reads the sizes or the negative-index policy, so inference rejects an operation whose
+/// unread fields differ from what the constructors of its form produce. Inference also checks the sizes and the
+/// strides against the input rank before anything indexes them, rejects a zero stride, and rejects a mixed operation
+/// without a runtime assertion whose input types do not prove its window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct DynamicSliceOperation<T: Type = ArrayType> {
     /// Refer to the documentation of [`sizes`](DynamicSliceOperation::<ArrayType>::sizes) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     sizes: Vec<usize>,
 
     /// Refer to the documentation of [`strides`](DynamicSliceOperation::<ArrayIrType>::strides) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     strides: Vec<usize>,
 
     /// Refer to the documentation of [`bounds`](Self::bounds) for more information.
@@ -1321,6 +1384,7 @@ pub struct DynamicSliceOperation<T: Type = ArrayType> {
     requires_runtime_assertion: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -1335,8 +1399,8 @@ impl<T: Type> DynamicSliceOperation<T> {
     /// Returns whether a negative signed start index counts from the end of its axis. When `true` (the default), a
     /// negative start `i` on an axis of extent `d` is replaced by `i + d` once before clamping, so `-1` names the last
     /// valid origin and a start that is still negative after that single wrap clamps to zero. When `false`, negative
-    /// starts are out of bounds and clamp to zero directly. Unsigned and Boolean starts cannot be negative and are
-    /// unaffected. This is a semantic switch that every execution path honors, and not just a lowering hint.
+    /// starts are out of bounds and clamp to zero directly. Unsigned starts cannot be negative and are unaffected.
+    /// This is a semantic switch that every execution path honors, and not just a lowering hint.
     #[inline]
     pub fn allows_negative_indices(&self) -> bool {
         self.allow_negative_indices
@@ -1663,12 +1727,23 @@ impl Operation for DynamicSliceOperation<ArrayType> {
         region_interfaces: &[RegionInterface<ArrayType>],
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The homogeneous form never reads these fields and its constructor leaves them empty, clamping, and cleared,
+        // so only a forged record can change them.
+        if !self.strides.is_empty() || self.bounds != DynamicSliceBounds::Clamp || self.requires_runtime_assertion {
+            return Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` over arrays must have no strides, clamped bounds, and no runtime \
+                 assertion requirement",
+            )));
+        }
+
         if input_types.is_empty() {
             return Err(TypeError::invalid(format!(
                 "`{DYNAMIC_SLICE_OPERATION_NAME}` expects an array input followed by its start index inputs \
                  but got no inputs",
             )));
         }
+
         match input_types[0].dynamic_slice(&input_types[1..], self.sizes.as_slice()) {
             Ok(output_type) => Ok(vec![output_type]),
             Err(ProgramError::Type(error)) => Err(error),
@@ -1782,17 +1857,26 @@ where
                 // The gather clamps but never wraps, so mapped signed starts are wrapped first under the negative-index
                 // policy: each negative entry has its axis extent added, taken as a value (a constant for a static
                 // axis, and a reduction over the source for a dynamic one), so that the clamp-only gather resolves it
-                // like the unbatched kernel does. Unsigned starts cannot be negative and Boolean starts are predicate
-                // carriers, so neither wraps.
+                // like the unbatched kernel does. Unsigned starts cannot be negative, so they do not wrap. The sum of a
+                // negative start and an extent must not overflow, so signed starts whose data type cannot hold every
+                // extent of the input (e.g., one-bit starts on any axis, or `i8` starts on an axis of 300 elements)
+                // are widened to `i64` first, in which the wrapped starts are exact like in the unbatched kernel.
                 let input_type = &input_types[0];
+                let starts_data_type = input_types[1].data_type();
+                let wraps = self.allow_negative_indices && starts_data_type.is_signed();
+                let largest_start = (1i128 << (starts_data_type.bit_width() - 1)) - 1;
+                let widens = wraps
+                    && input_type.shape().dimensions().iter().any(|dimension| {
+                        dimension.upper_bound().is_none_or(|upper_bound| upper_bound as i128 - 1 > largest_start)
+                    });
                 let indices = inputs[1..]
                     .iter()
                     .enumerate()
                     .map(|(axis, input)| {
                         let starts = P::match_axis(context, input, Axis::from(0))?.value().clone();
+                        let starts = if widens { starts.convert_element_type(DataType::I64)? } else { starts };
                         let starts_type = starts.r#type().into_owned();
-                        let wraps = !starts_type.data_type().is_unsigned() && starts_type.data_type() != DataType::I1;
-                        let starts = if self.allow_negative_indices && wraps {
+                        let starts = if wraps {
                             let extent = match input_type.dimension(axis) {
                                 Dimension::Static(extent) => {
                                     // The extent is a non-differentiable integer constant, so it is created directly
@@ -2188,9 +2272,20 @@ impl Operation for DynamicSliceOperation<ArrayIrType> {
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The mixed form takes its sizes as dimension inputs and never reads a negative-index policy, and its
+        // constructor leaves the stored sizes empty and the policy set, so only a forged record can change them.
+        if !self.sizes.is_empty() || !self.allow_negative_indices {
+            return Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` over array IR values must have no stored sizes and must keep its \
+                 negative-index policy",
+            )));
+        }
+
         let Some(input_type) = input_types.first() else {
             return Err(TypeError::invalid(format!("`{DYNAMIC_SLICE_OPERATION_NAME}` expects an array input")));
         };
+
         let input_type = <&ArrayType>::try_from(input_type)?;
         if self.strides.len() != input_type.rank() {
             return Err(TypeError::invalid(format!(
@@ -2200,6 +2295,13 @@ impl Operation for DynamicSliceOperation<ArrayIrType> {
                 input_type.rank(),
             )));
         }
+
+        if let Some(axis) = self.strides.iter().position(|stride| *stride == 0) {
+            return Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` stride must be positive on axis {axis}",
+            )));
+        }
+
         check_count!("input", input_types, 1 + 2 * input_type.rank(), TypeError);
 
         let starts = &input_types[1..1 + input_type.rank()];
@@ -2597,8 +2699,8 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     /// of extent `d`, a start `i < 0` becomes `i + d` once). Every start is then clamped so that the extracted block
     /// always lies in bounds: the effective start index along axis `d` is `clamp(0, start_indices[d],
     /// input_dimension[d] - sizes[d])`, so `-1` names the last valid origin and a start that is still negative after
-    /// the single wrap clamps to zero. Unsigned and Boolean starts never wrap. The output shape is exactly `sizes` and
-    /// is fully static even though the slice origin is not. Each static input axis must satisfy `sizes[d] <=
+    /// the single wrap clamps to zero. Unsigned starts never wrap. The output shape is exactly `sizes` and is fully
+    /// static even though the slice origin is not. Each static input axis must satisfy `sizes[d] <=
     /// input_dimension[d]`. For a [`Dimension::Dynamic`] input axis, its declared lower bound must be at least the
     /// requested size, proving that the block fits every admitted runtime extent. The input and start indices must
     /// reside in the same memory space. A slice whose sizes equal the input shape passes it through unchanged because
@@ -2631,8 +2733,8 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     /// Extracts a statically shaped sub-array at runtime start indices like [`dynamic_slice`](Self::dynamic_slice),
     /// selecting how negative signed starts are treated. With `allow_negative_indices` set to `true`, a negative start
     /// counts from the end of its axis exactly as [`dynamic_slice`](Self::dynamic_slice) describes; with `false`,
-    /// negative starts are out of bounds and clamp to zero, which is StableHLO's native rule. Unsigned and Boolean
-    /// starts are unaffected either way.
+    /// negative starts are out of bounds and clamp to zero, which is StableHLO's native rule. Unsigned starts are
+    /// unaffected either way.
     ///
     /// # Example
     ///
@@ -3251,8 +3353,7 @@ impl<A: DimensionSize<Extent = usize> + Slice + DynamicSlice + Value<Type = Arra
 
                 let input_size = input.dimension_size(axis)?;
                 let start = match policy {
-                    DynamicSliceBounds::Clamp if span <= input_size => start.clamp(0, (input_size - span) as i128),
-                    DynamicSliceBounds::Clamp => start.max(0),
+                    DynamicSliceBounds::Clamp => start.clamp(0, input_size.saturating_sub(span) as i128),
                     DynamicSliceBounds::Checked => start,
                 };
                 let start = usize::try_from(start).map_err(|_| ProgramError::InvalidArgument {
@@ -3334,7 +3435,8 @@ pub const DYNAMIC_UPDATE_SLICE_OPERATION_NAME: &str = "dynamic_update_slice";
 /// indices that are computed at run time, counting negative signed starts from the end of their axes under its
 /// [`allows_negative_indices`](Self::allows_negative_indices) policy and then clamping.
 /// Refer to the documentation of [`DynamicUpdateSlice`] for more information.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicUpdateSliceOperation {
     /// Refer to the documentation of [`allows_negative_indices`](Self::allows_negative_indices) for more information.
     allow_negative_indices: bool,
@@ -3844,8 +3946,8 @@ where
 /// start counts from the end of its axis (i.e., on an axis of extent `d`, a start `i < 0` becomes `i + d` once). The
 /// effective start on axis `d` is then `clamp(0, start_indices[d], input_dimension[d] - update_dimension[d])`, keeping
 /// the complete update in bounds, so `-1` places the update's last element at the end of the axis and a start that is
-/// still negative after the single wrap clamps to zero. Unsigned and Boolean starts never wrap. All starts must be
-/// scalar arrays with the same integer element data type, one per input axis.
+/// still negative after the single wrap clamps to zero. Unsigned starts never wrap. All starts must be scalar arrays
+/// with the same integer element data type, one per input axis.
 ///
 /// The update must have the input's element data type and rank, with static dimensions. A static input axis must be
 /// at least as large as its update axis. A dynamic input axis is accepted when its declared lower bound proves that
@@ -3913,8 +4015,8 @@ pub trait DynamicUpdateSlice<T = <Self as Capability>::Universe>: Capability + S
     /// Overwrites the block of `self` starting at `start_indices` with `update` like
     /// [`dynamic_update_slice`](Self::dynamic_update_slice), selecting how negative signed starts are treated.
     /// With `allow_negative_indices` set to `true`, a negative start counts from the end of its axis exactly as
-    /// [`dynamic_update_slice`](Self::dynamic_update_slice) describes; with `false`, negative starts are out of bounds
-    /// and clamp to zero, which is StableHLO's native rule. Unsigned and Boolean starts are unaffected either way.
+    /// [`dynamic_update_slice`](Self::dynamic_update_slice) describes; with `false`, negative starts are out of
+    /// bounds and clamp to zero, which is StableHLO's native rule. Unsigned starts are unaffected either way.
     ///
     /// # Examples
     ///
@@ -4564,8 +4666,8 @@ mod tests {
     use crate::arrays::{
         Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference,
         ArrayReferenceDischarge, DataType, DimensionBounds, DimensionType, DimensionValue, DimensionVariable,
-        DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Sharding,
-        ShardingDimension, StridedLayout, f8e8m0fnu, i4,
+        DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType,
+        SerializedDimensionVariable, Sharding, ShardingDimension, StridedLayout, f8e8m0fnu, i4,
     };
     use crate::axes::{AxisError, NamedAxis};
     use crate::batching::{BatchAxis, BatchingContext, batch};
@@ -4587,6 +4689,7 @@ mod tests {
     use crate::operations::reductions::{Reduce, ReduceOperation, ReductionKind};
     use crate::operations::references::{ReferenceNew, ReferenceRead};
     use crate::parameters::Placeholder;
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use crate::programs::{
         EmptyRegionDriver, ProgramBuilder, ProgramError, ReferenceDischargeContext, ReferenceDischargeValue,
         ReferenceDischargeableOperation, Typed, TypedProgram,
@@ -4687,6 +4790,108 @@ mod tests {
         assert_eq!(
             strided.infer_output_types(std::slice::from_ref(&vector_type), &[]),
             Ok(vec![ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)]))]),
+        );
+    }
+
+    #[test]
+    fn test_slice_operation_encode() {
+        // Dynamic limits encode as identity table indices, so the encoder registers the variable they reference.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let operation = SliceOperation::new(vec![0, 1], vec![Dimension::Dynamic(rows), Dimension::Static(6)])
+            .with_strides(vec![1, 2])
+            .unwrap();
+        let mut encoder = SerializationEncoder::new();
+        let wire = operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "start_indices": [0, 1],
+                "limits": [{ "Dynamic": 0 }, { "Static": 6 }],
+                "strides": [1, 2],
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Record budgets account for `start_indices`, `limits`, and `strides`.
+        let static_slice = SliceOperation::new(vec![0, 1], vec![2usize, 4]);
+        let mut budget_encoder = SerializationEncoder::new();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        static_slice.encode(&mut budget_encoder).unwrap();
+        assert_eq!(
+            budget_encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
+    fn test_slice_operation_decode() {
+        // Dynamic limits resolve through the decoder's identity table.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let wire = serde_json::from_value::<SerializedSliceOperation>(serde_json::json!({
+            "start_indices": [0, 1],
+            "limits": [{ "Dynamic": 0 }, { "Static": 6 }],
+            "strides": [1, 2],
+        }))
+        .unwrap();
+        assert_eq!(
+            SliceOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(SliceOperation::new(vec![0, 1], vec![Dimension::Dynamic(rows), Dimension::Static(6)])
+                .with_strides(vec![1, 2])
+                .unwrap()),
+        );
+
+        // Zero strides and mismatched stride lengths are rejected by the constructor that decode reuses, and unknown
+        // fields are rejected by serde.
+        assert_eq!(
+            SliceOperation::decode(
+                SerializedSliceOperation {
+                    start_indices: vec![0],
+                    limits: vec![SerializedDimension::Static(2)],
+                    strides: vec![0],
+                },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`{SLICE_OPERATION_NAME}` strides must be at least 1 but axis 0 has stride 0",
+            ))))),
+        );
+        assert_eq!(
+            SliceOperation::decode(
+                SerializedSliceOperation {
+                    start_indices: vec![0, 1],
+                    limits: vec![SerializedDimension::Static(2), SerializedDimension::Static(3)],
+                    strides: vec![1],
+                },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`{SLICE_OPERATION_NAME}` `strides` has length 1 but `start_indices` has length 2",
+            ))))),
+        );
+        assert!(
+            serde_json::from_str::<SerializedSliceOperation>(
+                r#"{"start_indices":[],"limits":[],"strides":[],"extra":1}"#,
+            )
+            .is_err()
+        );
+
+        // Record budgets account for `start_indices`, `limits`, and `strides`.
+        let budget_decoder = SerializationDecoder::new(Vec::new());
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        assert_eq!(
+            SliceOperation::decode(
+                SerializedSliceOperation {
+                    start_indices: vec![0, 1],
+                    limits: vec![SerializedDimension::Static(2), SerializedDimension::Static(4)],
+                    strides: vec![1, 1],
+                },
+                &budget_decoder,
+            ),
+            Ok(SliceOperation::new(vec![0, 1], vec![2usize, 4])),
+        );
+        assert_eq!(
+            budget_decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
 
@@ -5582,6 +5787,14 @@ mod tests {
     }
 
     #[test]
+    fn test_update_slice_operation_serialization() {
+        let operation = UpdateSliceOperation::new(vec![1, 2]);
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::json!([1, 2]));
+        assert_eq!(serde_json::from_value::<UpdateSliceOperation>(encoded).unwrap(), operation);
+    }
+
+    #[test]
     fn test_update_slice_type_inference() {
         let operation = UpdateSliceOperation::new(vec![0, 1]);
         // Type inference validates that the update fits and returns the input type, and the type-level (abstract)
@@ -6308,6 +6521,166 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_slice_operation_serialization() {
+        // The homogeneous form encodes its sizes and its negative-index policy. The fields that only the mixed form
+        // reads keep the values that the homogeneous constructor produces.
+        for allow_negative_indices in [true, false] {
+            let operation = DynamicSliceOperation::new(vec![2, 3]).with_allow_negative_indices(allow_negative_indices);
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "sizes": [2, 3],
+                    "strides": [],
+                    "bounds": "Clamp",
+                    "allow_negative_indices": allow_negative_indices,
+                    "requires_runtime_assertion": false,
+                }),
+            );
+            let decoded = serde_json::from_value::<DynamicSliceOperation>(encoded).unwrap();
+            assert_eq!(decoded, operation);
+        }
+
+        // A homogeneous record that changes a field which only the mixed form reads decodes, and type inference
+        // rejects it because no constructor produces it.
+        for (field, value) in [
+            ("strides", serde_json::json!([1, 1])),
+            ("bounds", serde_json::json!("Checked")),
+            ("requires_runtime_assertion", serde_json::json!(true)),
+        ] {
+            let mut record = serde_json::to_value(DynamicSliceOperation::new(vec![2, 3])).unwrap();
+            record[field] = value;
+            let forged = serde_json::from_value::<DynamicSliceOperation>(record).unwrap();
+            assert_eq!(
+                forged.infer_output_types(
+                    &[
+                        ArrayType::new_static(DataType::F32, [4, 4]),
+                        ArrayType::scalar(DataType::I32),
+                        ArrayType::scalar(DataType::I32),
+                    ],
+                    &[],
+                ),
+                Err(TypeError::invalid(format!(
+                    "`{DYNAMIC_SLICE_OPERATION_NAME}` over arrays must have no strides, clamped bounds, and no \
+                     runtime assertion requirement",
+                ))),
+            );
+        }
+
+        // The mixed form encodes its strides, its bounds policy, and its assertion requirement, both when the input
+        // types prove its window and when they do not.
+        let input_types: Vec<ArrayIrType> = vec![
+            ArrayType::new_static(DataType::F32, [4]).into(),
+            DimensionValue::constant(1).unwrap().r#type().into_owned().into(),
+            DimensionValue::constant(2).unwrap().r#type().into_owned().into(),
+        ];
+        let conservative = DynamicSliceOperation::<ArrayIrType>::from_rank(1).with_strides(vec![2]).unwrap();
+        let proven = conservative.clone().with_input_types(&input_types).unwrap();
+        assert!(!proven.requires_runtime_assertion());
+        for (operation, expected_assertion) in [(&proven, false), (&conservative, true)] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "sizes": [],
+                    "strides": [2],
+                    "bounds": "Checked",
+                    "allow_negative_indices": true,
+                    "requires_runtime_assertion": expected_assertion,
+                }),
+            );
+            let decoded = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(encoded).unwrap();
+            assert_eq!(&decoded, operation);
+            assert_eq!(
+                decoded.infer_output_types(&input_types, &[]),
+                Ok(vec![ArrayType::new_static(DataType::F32, [2]).into()]),
+            );
+        }
+        let clamped = conservative.clone().with_bounds(DynamicSliceBounds::Clamp);
+        assert_eq!(serde_json::to_value(&clamped).unwrap()["bounds"], serde_json::json!("Clamp"));
+
+        // A mixed record that changes a field which only the homogeneous form reads decodes, and type inference
+        // rejects it because no constructor produces it.
+        for (field, value) in [("sizes", serde_json::json!([2])), ("allow_negative_indices", serde_json::json!(false))]
+        {
+            let mut record = serde_json::to_value(&conservative).unwrap();
+            record[field] = value;
+            let forged = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(record).unwrap();
+            assert_eq!(
+                forged.infer_output_types(&input_types, &[]),
+                Err(TypeError::invalid(format!(
+                    "`{DYNAMIC_SLICE_OPERATION_NAME}` over array IR values must have no stored sizes and must keep \
+                     its negative-index policy",
+                ))),
+            );
+        }
+
+        // A zero stride decodes, and type inference rejects it before any rule divides by it.
+        let mut record = serde_json::to_value(&conservative).unwrap();
+        record["strides"] = serde_json::json!([0]);
+        let forged = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(record).unwrap();
+        assert_eq!(
+            forged.infer_output_types(&input_types, &[]),
+            Err(TypeError::invalid(format!("`{DYNAMIC_SLICE_OPERATION_NAME}` stride must be positive on axis 0"))),
+        );
+
+        // A forged mixed record without a runtime assertion decodes, and type inference rejects it for inputs that
+        // do not prove its window.
+        let mut unproven_input_types = input_types.clone();
+        unproven_input_types[1] = DimensionType::new("start", DimensionBounds::new(0, Some(4)).unwrap()).into();
+        let forged =
+            serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(serde_json::to_value(&proven).unwrap())
+                .unwrap();
+        assert_eq!(
+            forged.infer_output_types(&unproven_input_types, &[]),
+            Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` was constructed without a runtime window check but these input \
+                 types require one",
+            ))),
+        );
+
+        // Unknown fields are rejected during deserialization.
+        let mut record = serde_json::to_value(DynamicSliceOperation::new(vec![1])).unwrap();
+        record["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<DynamicSliceOperation>(record).is_err());
+
+        // Both directions charge the sizes of the homogeneous form against the record budget.
+        let operation = ArrayOperation::<Array>::DynamicSlice(DynamicSliceOperation::new(vec![2, 3]));
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        let wire = operation.encode(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // Both directions charge the strides of the mixed form against the record budget.
+        let stride_count = conservative.strides().len();
+        let operation = ArrayIrOperation::<Array>::DynamicSlice(conservative);
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
+        let wire = operation.encode(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
+        assert_eq!(ArrayIrOperation::decode(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
     fn test_dynamic_slice_manual_variation_alignment() {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let input = ArrayType::new_static(DataType::F32, [4]);
@@ -6816,6 +7189,36 @@ mod tests {
             .unwrap();
         assert_eq!(outputs[0].batch_axis(), BatchAxis::new(0));
         assert_eq!(outputs[0].value().to_f64s(), vec![1.0, 2.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn test_dynamic_slice_batching_with_mapped_narrow_signed_indices() -> Result<(), ProgramError> {
+        // A wrapped start is the sum of a negative start and the extent of its axis, which the data type of the starts
+        // cannot always hold (e.g., no one-bit integer holds an extent, and `i8` holds none above 127). Every batched
+        // window must still be the one that the unbatched kernel selects for its item.
+        let source = Array::vector((0..300).map(f64::from).collect::<Vec<_>>())?;
+        for (data_type, starts) in [
+            (DataType::I1, vec![0i64, -1]),
+            (DataType::I4, vec![-1, -8, 7, 2]),
+            (DataType::I8, vec![-1, -128, 127, 5]),
+            (DataType::I16, vec![-1, -300, 299, -301]),
+        ] {
+            let mut expected = Vec::new();
+            for start in &starts {
+                let start = Array::scalar(*start)?.convert_element_type(data_type)?;
+                expected.extend(source.dynamic_slice(&[start], &[2])?.to_f64s());
+            }
+            let batched = batch(
+                |(input, start)| input.dynamic_slice(&[start], &[2]),
+                (source.clone(), Array::vector(starts.clone())?.convert_element_type(data_type)?),
+                (BatchAxis::replicated(), BatchAxis::new(0)),
+                BatchAxis::new(0),
+                None,
+            )?;
+            assert_eq!(batched.r#type().shape().dimensions(), &[Dimension::Static(starts.len()), Dimension::Static(2)]);
+            assert_eq!(batched.to_f64s(), expected, "{data_type}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -8868,21 +9271,21 @@ mod tests {
                         forward={
                             lambda %0:i32[], %1:dimension<2>, %2:dimension<extent ∈ [2, 6)>, %3:f64[2] .
                             let %4:f64[extent] = zero [type=f64[extent]] %2
-                                %5:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
-                                %6:dimension<0> = constant [value=0]
-                                %7:i64[] = dimension_to_scalar %6
-                                %8:i64[] = transfer_to_memory [destination=Device] %7
-                                %9:i64[] = convert_element_type [data_type=i64] %0
-                                %10:i64[] = transfer_to_memory [destination=Device] %9
-                                %11:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
-                                %12:dimension<1> = constant [value=1]
-                                %13:dimension<1> = saturating_sub %1 %12
-                                %14:dimension<2> = dimension_add %13 %12
-                                %15:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %11 %14
-                                %16:i64[] = dimension_to_scalar %15
+                                %5:dimension<1> = constant [value=1]
+                                %6:dimension<1> = saturating_sub %1 %5
+                                %7:dimension<2> = dimension_add %6 %5
+                                %8:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
+                                %9:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %8 %7
+                                %10:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
+                                %11:i64[] = convert_element_type [data_type=i64] %0
+                                %12:i64[] = transfer_to_memory [destination=Device] %11
+                                %13:dimension<0> = constant [value=0]
+                                %14:i64[] = dimension_to_scalar %13
+                                %15:i64[] = transfer_to_memory [destination=Device] %14
+                                %16:i64[] = dimension_to_scalar %9
                                 %17:i64[] = transfer_to_memory [destination=Device] %16
-                                %18:i64[] = clamp %8 %10 %17
-                                %19:i64[2, 1] = add %5 %18
+                                %18:i64[] = clamp %15 %12 %17
+                                %19:i64[2, 1] = add %10 %18
                                 %20:f64[extent] = scatter [
                                     kind=add,
                                     dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
@@ -8940,23 +9343,23 @@ mod tests {
                         forward={
                             lambda %0:u64[], %1:dimension<2>, %2:dimension<extent ∈ [2, 6)>, %3:f64[2] .
                             let %4:f64[extent] = zero [type=f64[extent]] %2
-                                %5:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
-                                %6:dimension<0> = constant [value=0]
-                                %7:i64[] = dimension_to_scalar %6
-                                %8:i64[] = transfer_to_memory [destination=Device] %7
-                                %9:u64[] = convert_element_type [data_type=u64] %8
-                                %10:u64[] = transfer_to_memory [destination=Device] %0
-                                %11:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
-                                %12:dimension<1> = constant [value=1]
-                                %13:dimension<1> = saturating_sub %1 %12
-                                %14:dimension<2> = dimension_add %13 %12
-                                %15:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %11 %14
+                                %5:dimension<1> = constant [value=1]
+                                %6:dimension<1> = saturating_sub %1 %5
+                                %7:dimension<2> = dimension_add %6 %5
+                                %8:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
+                                %9:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %8 %7
+                                %10:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
+                                %11:i64[] = dimension_to_scalar %9
+                                %12:i64[] = transfer_to_memory [destination=Device] %11
+                                %13:u64[] = convert_element_type [data_type=u64] %12
+                                %14:u64[] = transfer_to_memory [destination=Device] %0
+                                %15:dimension<0> = constant [value=0]
                                 %16:i64[] = dimension_to_scalar %15
                                 %17:i64[] = transfer_to_memory [destination=Device] %16
                                 %18:u64[] = convert_element_type [data_type=u64] %17
-                                %19:u64[] = clamp %9 %10 %18
+                                %19:u64[] = clamp %18 %14 %13
                                 %20:i64[] = convert_element_type [data_type=i64] %19
-                                %21:i64[2, 1] = add %5 %20
+                                %21:i64[2, 1] = add %10 %20
                                 %22:f64[extent] = scatter [
                                     kind=add,
                                     dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
@@ -9102,8 +9505,8 @@ mod tests {
         let start = ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap());
         let size = ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap());
 
-        // `Clamp` moves a start whose window extends past the input back so that the window fits, whereas `Checked.
-        // rejects it. Both reject a window wider than the input.
+        // `Clamp` moves a start whose window extends past the input back so that the window fits, whereas `Checked`
+        // rejects it.
         assert_eq!(
             input.dynamic_slice_with_bounds(
                 std::slice::from_ref(&start),
@@ -9118,13 +9521,18 @@ mod tests {
             Err(ProgramError::InvalidArgument { message })
                 if message == format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit 5 exceeds input axis 0 extent 4"),
         ));
+
+        // No start lets a window wider than the input fit, so `Clamp` moves every start to zero and reports the limit
+        // of that window, whatever the requested start is.
         let zero = ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap());
         let wide = ArrayIrValue::Dimension(DimensionValue::constant(5).unwrap());
-        assert!(matches!(
-            input.dynamic_slice_with_bounds(&[zero], &[wide], &[1], DynamicSliceBounds::Clamp),
-            Err(ProgramError::InvalidArgument { message })
-                if message == format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit 5 exceeds input axis 0 extent 4"),
-        ));
+        for start in [zero, start] {
+            assert!(matches!(
+                input.dynamic_slice_with_bounds(&[start], std::slice::from_ref(&wide), &[1], DynamicSliceBounds::Clamp),
+                Err(ProgramError::InvalidArgument { message })
+                    if message == format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit 5 exceeds input axis 0 extent 4"),
+            ));
+        }
 
         // Tracing records the policy on the staged operation, which then clamps at run time.
         let start_type = DimensionType::new("start", DimensionBounds::new(0, Some(4)).unwrap());
@@ -9329,6 +9737,20 @@ mod tests {
                 in (%4)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_dynamic_update_slice_operation_serialization() {
+        for allow_negative_indices in [true, false] {
+            let operation = DynamicUpdateSliceOperation::new().with_allow_negative_indices(allow_negative_indices);
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, serde_json::json!({ "allow_negative_indices": allow_negative_indices }));
+            assert_eq!(serde_json::from_value::<DynamicUpdateSliceOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_str::<DynamicUpdateSliceOperation>(r#"{"allow_negative_indices":true,"extra":1}"#)
+                .is_err()
         );
     }
 

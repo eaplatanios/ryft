@@ -2,12 +2,17 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::operations::DimensionOperation;
 use crate::arrays::types::dimensions::{Dimension, DimensionError, DimensionType, MAX_DIMENSION_EXTENT};
 use crate::contexts::EagerContext;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
     Concretizable, LiteralIdentity, ProgramError, Type, TypeError, TypeIdentityRenaming, Typed, Value,
     ValueDirectDispatch,
@@ -27,9 +32,11 @@ use crate::programs::{
 /// the symbolic types at which to stage its inputs explicitly. Refer to the documentation of
 /// [`CompiledFunctionDispatcher::with_staged_input_types`](crate::CompiledFunctionDispatcher::with_staged_input_types)
 /// for more information on that.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DimensionValue {
     /// Concrete non-negative extent of this [`DimensionValue`].
+    #[serde(deserialize_with = "deserialize_dimension_extent")]
     extent: usize,
 }
 
@@ -121,11 +128,31 @@ impl LiteralIdentity for DimensionValue {
     }
 }
 
+impl SerializableValue for DimensionValue {
+    type Serialized = Self;
+
+    #[inline]
+    fn encode(&self, _encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
+        Ok(self.clone())
+    }
+
+    #[inline]
+    fn decode(wire: Self, _decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        Ok(wire)
+    }
+}
+
 impl Concretizable<usize> for DimensionValue {
     #[inline]
     fn concretize(&self) -> Result<usize, ProgramError> {
         Ok(self.extent)
     }
+}
+
+/// Deserializes a concrete dimension extent while enforcing [`DimensionValue::constant`] invariants.
+fn deserialize_dimension_extent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let extent = usize::deserialize(deserializer)?;
+    DimensionValue::constant(extent).map(|value| value.extent()).map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]
@@ -243,5 +270,26 @@ mod tests {
         assert!(dimension.literal_eq(&DimensionValue::constant(3).unwrap()));
         assert_eq!(literal_hash_of(&dimension), literal_hash_of(&DimensionValue::constant(3).unwrap()));
         assert!(!dimension.literal_eq(&DimensionValue::constant(4).unwrap()));
+    }
+
+    #[test]
+    fn test_dimension_value_serialization() {
+        for (extent, json) in [(0usize, r#"{"extent":0}"#), (7usize, r#"{"extent":7}"#)] {
+            let value = DimensionValue::constant(extent).unwrap();
+            let encoded = serde_json::to_string(&value).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<DimensionValue>(&encoded).unwrap(), value);
+        }
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            let json = format!(r#"{{"extent":{wide}}}"#);
+            assert_eq!(
+                serde_json::from_str::<DimensionValue>(&json).unwrap_err().to_string(),
+                format!(
+                    "dimension extent {wide} exceeds backend maximum {MAX_DIMENSION_EXTENT} at line 1 column {}",
+                    json.len(),
+                ),
+            );
+        }
+        assert!(serde_json::from_str::<DimensionValue>(r#"{"extent":1,"extra":2}"#).is_err());
     }
 }

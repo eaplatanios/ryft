@@ -3,9 +3,10 @@
 //! inserted anywhere in a computation, including inside traced and transformed programs, and later removed without
 //! touching the surrounding code. This module provides the following:
 //!
-//!   - The [`Print`] value capability, whose [`print`](Print::print) returns its input unchanged while printing it to
-//!     standard error under a label, and whose [`print_with_effect_class`](Print::print_with_effect_class) selects how
-//!     strongly the print is ordered relative to other I/O.
+//!   - The [`Print`] value capability, whose [`print`](Print::print) returns its input unchanged while printing it
+//!     under a label (to standard error by default, although a backend may let its caller redirect the output), and
+//!     whose [`print_with_effect_class`](Print::print_with_effect_class) selects how strongly the print is ordered
+//!     relative to other I/O.
 //!   - The [`PrintOperation`] that the capability stages. By default, it declares the [`EffectClass::OrderedIo`]
 //!     effect, so dead-code elimination never removes it and prints appear in program order across all participating
 //!     devices. [`EffectClass::DeviceOrderedIo`] keeps program order only among the prints executing on the same
@@ -56,6 +57,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -68,6 +71,7 @@ use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_elementwise_operation};
 use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError,
     Value, ValueDomainDispatch, ValueProjection,
@@ -76,7 +80,8 @@ use crate::programs::{
 /// Canonical operation name for [`PrintOperation`].
 pub const PRINT_OPERATION_NAME: &str = "print";
 
-/// [`Operation`] that returns its input unchanged while printing it to standard error with a label.
+/// [`Operation`] that returns its input unchanged while printing it with a label. Prints go to standard error by
+/// default, and a backend may let its caller redirect them.
 ///
 /// By default, [`Operation::effects`] reports [`EffectClass::OrderedIo`], so program transforms never eliminate it as
 /// dead code (even when nothing consumes its output) and preserve its execution order relative to other ordered-I/O
@@ -100,15 +105,18 @@ pub const PRINT_OPERATION_NAME: &str = "print";
 /// [`Operation`] contract.
 ///
 /// Refer to the documentation of [`Print`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct PrintOperation<T: Type> {
     /// Refer to the documentation of [`label`](Self::label) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     label: String,
 
     /// Refer to the documentation of [`effect_class`](Self::effect_class) for more information.
     effect_class: EffectClass,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -243,18 +251,19 @@ impl<A: Value<Type = ArrayType>> From<PrintOperation<ArrayIrType>> for ArrayIrOp
 }
 
 /// Represents the ability to print values in programs with labels. [`Print`] stages a [`PrintOperation`], which is
-/// effectively an identity function that prints its input to standard error when executed. Because the staged operation
-/// defaults to [`EffectClass::OrderedIo`], the print survives dead-code elimination and keeps its execution order
-/// relative to other ordered print instructions.
+/// effectively an identity function that prints its input when executed (to standard error by default, although a
+/// backend may let its caller redirect the output). Because the staged operation defaults to
+/// [`EffectClass::OrderedIo`], the print survives dead-code elimination and keeps its
+/// execution order relative to other ordered print instructions.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this capability for [`ArrayType`] and array IR values implement it for [`ArrayIrType`].
 #[capability]
 pub trait Print<T = <Self as Capability>::Universe>: Capability + Sized {
-    /// Returns this value unchanged while printing it to standard error with `label`, and a [`ProgramError`] if the
-    /// value's context fails to bind the operation. Tracing contexts never fail here, because the value is always
-    /// native to its own context, but contexts that execute operations eagerly (e.g., a backend running operation
-    /// by operation) may.
+    /// Returns this value unchanged while printing it with `label` (to standard error by default, although a backend
+    /// may redirect the output), and a [`ProgramError`] if the value's context fails to bind the operation. Tracing
+    /// contexts never fail here, because the value is always native to its own context, but contexts that execute
+    /// operations eagerly (e.g., a backend running operation by operation) may.
     #[inline]
     fn print(self, label: &str) -> Result<Self, ProgramError> {
         self.print_with_effect_class(label, EffectClass::OrderedIo)

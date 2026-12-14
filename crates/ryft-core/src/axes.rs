@@ -37,16 +37,18 @@
 //!
 //! # Errors and Extension Points
 //!
-//! [`AxisError`] distinguishes an out-of-range positional axis, a duplicate normalized position, and an unbound name.
-//! New context wrappers that introduce a named axis should resolve their local binding first and delegate every other
-//! name to the parent. Transparent wrappers should delegate all names unchanged. New named-axis operations should use
-//! [`NamedAxes`] for scope validation and leave per-value dimension handling to the transform that owns that metadata.
+//! [`AxisError`] distinguishes out-of-range and duplicate positional axes, empty and duplicate axis names, and unbound
+//! axis names. New context wrappers that introduce a named axis should resolve their local binding first and delegate
+//! every other name to the parent. Transparent wrappers should delegate all names unchanged. New named-axis operations
+//! should use [`NamedAxes`] for scope validation and leave per-value dimension handling to the transform that owns that
+//! metadata.
 
 use std::cell::RefCell;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -57,6 +59,7 @@ use crate::contexts::{Context, DomainProjection, EagerContext, ProjectedContext}
 use crate::differentiation::{DifferentiationContext, DifferentiationPolicy};
 use crate::parameters::Parameter;
 use crate::partial::PartialEvaluationContext;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{Operation, Type, Value};
 use crate::tracing::{NestedTracingContext, TracingContext};
 
@@ -69,6 +72,12 @@ pub enum AxisError {
     #[error("axes contain duplicate axis {axis}")]
     DuplicateAxis { axis: usize },
 
+    #[error("axes contain duplicate axis name `{name}`")]
+    DuplicateAxisName { name: String },
+
+    #[error("axis name cannot be empty")]
+    EmptyAxisName,
+
     #[error("axis name `{name}` is not bound by any enclosing transform")]
     UnboundAxisName { name: String },
 }
@@ -76,7 +85,8 @@ pub enum AxisError {
 /// Positional array axis. Negative values index from the final axis, so `-1` denotes the trailing axis. [`Axis`]
 /// converts from signed and unsigned integer types and defers normalization until the rank of the indexed array
 /// is known.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Parameter, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Axis(i128);
 
 impl Axis {
@@ -107,8 +117,9 @@ impl Display for Axis {
 
 /// Zero or more positional array [`Axis`] values. Scalar conversions produce a one-element axis list, while vectors,
 /// arrays, and borrowed slices preserve every provided axis.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
-pub struct Axes(Vec<Axis>);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Axes(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<Axis>);
 
 impl Axes {
     /// Returns the axes as a slice.
@@ -247,7 +258,7 @@ impl_axis_conversions!(usize);
 /// per-value mapping is partial (a replicated input has no such dimension even though a collective over it is still
 /// meaningful) and is supplied at consumption time by the owning transform's rule dispatch (e.g., an
 /// [`ArrayBatch`](crate::ArrayBatch)'s [`batch_axis`](crate::ArrayBatch::batch_axis)).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum NamedAxis {
     /// Axis bound by an enclosing batching (i.e., vectorization) level.
     Batched {
@@ -523,10 +534,12 @@ where
 /// differentiation) delegate to their parent, and eager contexts have none. A derived default mesh would be wrong
 /// in two ways. A named batching level that shadows a manual mesh axis hides the binding of that axis although the
 /// computation is still inside the manual region of its mesh (and with several enclosing meshes, the shadowing may
-/// expose an outer mesh instead), and a context may have a default mesh without binding any manual axes. Concrete
-/// device meshes stay with backend domains and compilation options.
+/// expose an outer mesh instead), and a context may have a default mesh without binding any manual axes. Contexts do
+/// not own concrete device meshes. Programs name them explicitly through the [`Placement`](crate::Placement)s of
+/// [`place`](crate::Place::place), and backend domains and compilation options supply the rest.
 pub trait MeshContext: Context {
-    /// Returns the default [`LogicalMesh`] of this context, or [`None`] when it has none.
+    /// Returns the default [`LogicalMesh`] of this context, or [`None`] when it has none. It is the mesh that
+    /// functions use when they are given none (e.g., the mesh of the innermost enclosing `shard_map`).
     fn default_mesh(&self) -> Option<LogicalMesh>;
 
     /// Runs `function` with `mesh` retyped to `retyped_mesh` in this context, which must have the topology of `mesh`,
@@ -826,6 +839,11 @@ mod tests {
 
     #[test]
     fn test_axis_error_renders_unbound_axis_name() {
+        assert_eq!(AxisError::EmptyAxisName.to_string(), "axis name cannot be empty");
+        assert_eq!(
+            AxisError::DuplicateAxisName { name: "batch".to_string() }.to_string(),
+            "axes contain duplicate axis name `batch`",
+        );
         let error = AxisError::UnboundAxisName { name: "batch".to_string() };
         assert_eq!(error.to_string(), "axis name `batch` is not bound by any enclosing transform");
         assert_eq!(format!("{error:?}"), "UnboundAxisName { name: \"batch\" }");
@@ -850,6 +868,17 @@ mod tests {
     }
 
     #[test]
+    fn test_axis_serialization() {
+        for (axis, json) in
+            [(Axis::from(0), "0"), (Axis::from(-2), "-2"), (Axis::from(usize::MAX), &usize::MAX.to_string())]
+        {
+            let encoded = serde_json::to_string(&axis).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Axis>(&encoded).unwrap(), axis);
+        }
+    }
+
+    #[test]
     fn test_axes() {
         let axes = Axes::from([0, -1, 1]);
         assert_eq!(axes.as_slice(), &[Axis::from(0), Axis::from(-1), Axis::from(1)]);
@@ -858,6 +887,15 @@ mod tests {
         assert_eq!(Axes::from(Axis::from(1)).as_slice(), &[Axis::from(1)]);
         assert_eq!(Axes::from(&axes), axes);
         assert_eq!(Axes::default().normalize(0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_axes_serialization() {
+        for (axes, json) in [(Axes::default(), "[]"), (Axes::from([0, -1, 2]), "[0,-1,2]")] {
+            let encoded = serde_json::to_string(&axes).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Axes>(&encoded).unwrap(), axes);
+        }
     }
 
     #[test]

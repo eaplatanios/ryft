@@ -1,6 +1,16 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="549" height="136" viewBox="0 0 549 136">
   <title>ryft-core</title>
   <desc>Three folded chevrons form a pipeline. The ryft-core wordmark appears alongside.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+      [stop-color="#06CEF5"] { stop-color: #04E9FF; }
+      [fill="#0B0B12"] { fill: #fff; }
+      [fill="#626979"] { fill: #ACB2C1; }
+    }
+  </style>
   <g transform="translate(8 4) scale(1)">
     <g transform="translate(12.63296 11.74532) scale(0.40824)">
       <defs>

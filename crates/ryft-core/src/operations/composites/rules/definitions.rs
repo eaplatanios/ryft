@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::ThreadId;
 
+use serde::Serialize;
+
 use crate::arrays::{ArrayType, DataType, ShardingDimension};
 use crate::axes::NamedAxis;
 use crate::batching::{
@@ -34,7 +36,7 @@ use crate::partial::{PartialEvaluationContext, PartialValue, PartiallyEvaluatabl
 use crate::programs::{
     MaybeZero, Operation, OperationProvider, Program, ProgramError, ReferenceAccessOperation, ReferenceDischargePolicy,
     ReferenceDischargeableOperation, ReferenceDischargeableType, ReferenceMemberType, ReferenceTransform,
-    ReferenceType, Type, Typed, Value,
+    ReferenceType, Type, Typed, Value, f64_bits,
 };
 use crate::tracing::{TracingContext, TracingScope};
 
@@ -58,11 +60,11 @@ static NEXT_CUSTOM_RULE_DEFINITION_ID: AtomicU64 = AtomicU64::new(0);
 /// assert_eq!(dropout.to_string(), "some([0.25, 18446744073709551615])");
 /// assert_ne!(CompositeAttribute::from(None::<i64>), CompositeAttribute::from(Some(None::<i64>)));
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 pub enum CompositeAttribute {
     Boolean(bool),
     Integer(i128),
-    Float(f64),
+    Float(#[serde(with = "f64_bits")] f64),
     DataType(DataType),
     Sequence(Vec<Self>),
     Optional(Option<Box<Self>>),
@@ -240,8 +242,9 @@ impl<T: Into<CompositeAttribute>> From<Option<T>> for CompositeAttribute {
 /// Semantic identity of a named composite computation, given by a stable name, a version that changes whenever the
 /// semantics change, and ordered attributes. Two computations with equal keys at equal typed boundaries compute the
 /// same function, so backends may share one lowering between them and recognize the computation by its key (e.g., to
-/// replace it with a fused kernel). The typed boundary is not part of the key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// replace it with a fused kernel). The typed boundary is not part of the key. The key also stands for the rules of
+/// the definitions that it names, which is why the semantic key of a call records it in place of them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct CompositeKey {
     /// Stable semantic name (e.g., `ryft.dot_product_attention`).
     name: Cow<'static, str>,
@@ -1102,8 +1105,8 @@ pub struct CustomRuleDefinition<V: Typed + Parameter, O> {
     >,
 
     /// Specializations that each thread is producing without a cache (i.e., after the registration handle was
-    /// dropped), which reject recursive production exactly as a [`SpecializationCache`] does. The markers contain
-    /// static keys only, so they never retain a program.
+    /// dropped), which reject recursive production exactly as a [`SpecializationCache`](crate::SpecializationCache)
+    /// does. The markers contain static keys only, so they never retain a program.
     uncached_specializations: Mutex<HashSet<(ThreadId, CustomRuleSpecializationRequest<V::Type>)>>,
 
     /// Definitions derived from this definition, held weakly so that a derived definition that some call still holds
@@ -2241,6 +2244,44 @@ mod tests {
     }
 
     #[test]
+    fn test_composite_attribute_serialization() {
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+
+        // Distinct attributes have distinct encodings, including those that differ only in a NaN payload.
+        let attributes = [
+            CompositeAttribute::Boolean(true),
+            CompositeAttribute::Integer(i128::MIN),
+            CompositeAttribute::Integer(i128::MAX),
+            CompositeAttribute::Float(-0.0),
+            CompositeAttribute::Float(nan_a),
+            CompositeAttribute::DataType(DataType::BF16),
+            CompositeAttribute::Sequence(vec![
+                CompositeAttribute::Boolean(false),
+                CompositeAttribute::Float(-0.0),
+                CompositeAttribute::Float(nan_b),
+            ]),
+            CompositeAttribute::Optional(None),
+            CompositeAttribute::Optional(Some(Box::new(CompositeAttribute::Sequence(vec![
+                CompositeAttribute::Float(nan_a),
+                CompositeAttribute::DataType(DataType::F32),
+            ])))),
+        ];
+        let encodings = attributes.iter().map(|attribute| serde_json::to_string(attribute).unwrap());
+        assert_eq!(encodings.collect::<HashSet<_>>().len(), attributes.len());
+
+        // Floating-point attributes serialize their exact IEEE 754 `u64` bit patterns.
+        assert_eq!(
+            serde_json::to_value(CompositeAttribute::Float(-0.0)).unwrap(),
+            serde_json::json!({ "Float": (-0.0f64).to_bits() }),
+        );
+        assert_ne!(
+            serde_json::to_value(CompositeAttribute::Float(nan_a)).unwrap(),
+            serde_json::to_value(CompositeAttribute::Float(nan_b)).unwrap(),
+        );
+    }
+
+    #[test]
     fn test_composite_key() {
         let key = CompositeKey::new("ryft.example", 2)
             .with_attribute("causal", true)
@@ -2278,6 +2319,43 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert!(keys.contains(&positive_zero));
         assert!(keys.contains(&negative_zero));
+    }
+
+    #[test]
+    fn test_composite_key_serialization() {
+        let empty_key = CompositeKey::new("ryft.example", 1);
+        assert_eq!(
+            serde_json::to_value(&empty_key).unwrap(),
+            serde_json::json!({
+                "name": "ryft.example",
+                "version": 1,
+                "attributes": [],
+            }),
+        );
+
+        // Serialization preserves IEEE floating-point bit patterns, attribute order, and data types.
+        let complex_key = CompositeKey::new("ryft.example", 3)
+            .with_attribute("flag", true)
+            .with_attribute("count", -42i128)
+            .with_attribute("zero", -0.0f64)
+            .with_attribute("nan", f64::from_bits(0x7ff8_0000_0000_0007))
+            .with_attribute("data_type", DataType::BF16)
+            .with_attribute("nested", Some((0.5f64, None::<i64>)));
+        assert_eq!(
+            serde_json::to_value(&complex_key).unwrap(),
+            serde_json::json!({
+                "name": "ryft.example",
+                "version": 3,
+                "attributes": [
+                    ["flag", { "Boolean": true }],
+                    ["count", { "Integer": -42 }],
+                    ["zero", { "Float": (-0.0f64).to_bits() }],
+                    ["nan", { "Float": 0x7ff8_0000_0000_0007u64 }],
+                    ["data_type", { "DataType": "BF16" }],
+                    ["nested", { "Optional": { "Sequence": [{ "Float": 0.5f64.to_bits() }, { "Optional": null }] } }],
+                ],
+            }),
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -43,6 +45,7 @@ use crate::operations::manipulation::gathering::{
 use crate::operations::manipulation::reshaping::{DynamicReshape, Reshape};
 use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, TypeError, Typed,
     Value, ValueDomainDispatch, ValueProjection,
@@ -51,7 +54,7 @@ use crate::tracing::{Tracer, TracingContext};
 
 /// Determines how [`Scatter`] handles windows extending outside its input. Negative indices are out of bounds;
 /// they do not count backward from an axis end. The mode does not change the output shape.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScatterMode {
     /// The caller promises every update window is in bounds. Violating the promise leaves results and
     /// gradients undefined.
@@ -93,7 +96,7 @@ impl Display for ScatterMode {
 /// its primal and tangent. Non-linear derivatives require static update window sizes, and repeated overwrite
 /// additionally requires a static update shape. Overlapping updates may execute in any order; a unique-index hint
 /// is a caller promise and not a check.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScatterReductionKind {
     /// The update replaces the input value.
     Overwrite,
@@ -142,27 +145,33 @@ impl Display for ScatterReductionKind {
 /// [`Self::inserted_window_dimensions`] mirrors `collapsed_slice_dimensions`, and
 /// [`Self::scatter_dimensions_to_operand_dimensions`] mirrors `start_index_map`. The index vector dimension
 /// is implicit and always the last axis of the indices input. The output has the same shape as the input.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScatterDimensionNumbers {
     /// Refer to the documentation of [`update_window_dimensions`](Self::update_window_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     update_window_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`inserted_window_dimensions`](Self::inserted_window_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     inserted_window_dimensions: Vec<usize>,
 
     /// Refer to the documentation of
     /// [`scatter_dimensions_to_operand_dimensions`](Self::scatter_dimensions_to_operand_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     scatter_dimensions_to_operand_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`input_batching_dimensions`](Self::input_batching_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     input_batching_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`scatter_indices_batching_dimensions`](Self::scatter_indices_batching_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     scatter_indices_batching_dimensions: Vec<usize>,
 }
 
@@ -249,7 +258,8 @@ impl ScatterDimensionNumbers {
 
 /// Optional bounds handling, index promises, and output placement for [`Scatter::scatter`]. The default promises
 /// in-bounds indices, makes no sortedness or uniqueness promise, and infers output [`Sharding`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScatterOptions {
     /// Refer to the documentation of [`mode`](Self::mode) for more information.
     mode: ScatterMode,
@@ -357,7 +367,8 @@ pub const SCATTER_OPERATION_NAME: &str = "scatter";
 
 /// [`Operation`] that writes update windows into a copy of an input at positions named by an integer index input,
 /// combining overlaps with a [`ScatterReductionKind`]. Refer to the documentation of [`Scatter`] for the semantics.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScatterOperation {
     /// Refer to the documentation of [`dimensions`](Self::dimensions) for more information.
     dimensions: ScatterDimensionNumbers,
@@ -2395,6 +2406,10 @@ mod tests {
     use crate::operations::reductions::{Reduce, ReductionKind};
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
+    };
     use crate::programs::{
         EffectClasses, EmptyRegionDriver, Program, ProgramBuilder, ReferenceDischargeContext, ReferenceDischargeValue,
         ReferenceDischargeableOperation, TypedProgram,
@@ -2517,6 +2532,20 @@ mod tests {
     }
 
     #[test]
+    fn test_scatter_mode_serialization() {
+        for (mode, tag) in [
+            (ScatterMode::PromiseInBounds, "PromiseInBounds"),
+            (ScatterMode::Clip, "Clip"),
+            (ScatterMode::Drop, "Drop"),
+        ] {
+            let encoded = serde_json::to_value(mode).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ScatterMode>(encoded).unwrap(), mode);
+        }
+        assert!(serde_json::from_str::<ScatterMode>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_scatter_reduction_kind() {
         for (kind, name, debug) in [
             (ScatterReductionKind::Overwrite, "overwrite", "Overwrite"),
@@ -2529,6 +2558,22 @@ mod tests {
             assert_eq!(kind.to_string(), name);
             assert_eq!(format!("{kind:?}"), debug);
         }
+    }
+
+    #[test]
+    fn test_scatter_reduction_kind_serialization() {
+        for (kind, tag) in [
+            (ScatterReductionKind::Overwrite, "Overwrite"),
+            (ScatterReductionKind::Add, "Add"),
+            (ScatterReductionKind::Mul, "Mul"),
+            (ScatterReductionKind::Min, "Min"),
+            (ScatterReductionKind::Max, "Max"),
+        ] {
+            let encoded = serde_json::to_value(kind).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ScatterReductionKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<ScatterReductionKind>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -2559,6 +2604,32 @@ mod tests {
         assert_eq!(dimensions.scatter_dimensions_to_operand_dimensions(), &[1]);
         assert_eq!(dimensions.input_batching_dimensions(), &[0]);
         assert_eq!(dimensions.scatter_indices_batching_dimensions(), &[1]);
+    }
+
+    #[test]
+    fn test_scatter_dimension_numbers_serialization() {
+        let dimensions =
+            ScatterDimensionNumbers::new(vec![1, 2], vec![0], vec![0, 2]).with_batching_dimensions(vec![1], vec![0]);
+        let encoded = serde_json::to_value(&dimensions).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "update_window_dimensions": [1, 2],
+                "inserted_window_dimensions": [0],
+                "scatter_dimensions_to_operand_dimensions": [0, 2],
+                "input_batching_dimensions": [1],
+                "scatter_indices_batching_dimensions": [0],
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterDimensionNumbers>(encoded).unwrap(), dimensions);
+        assert!(
+            serde_json::from_str::<ScatterDimensionNumbers>(concat!(
+                r#"{"update_window_dimensions":[],"inserted_window_dimensions":[],"#,
+                r#""scatter_dimensions_to_operand_dimensions":[],"input_batching_dimensions":[],"#,
+                r#""scatter_indices_batching_dimensions":[],"extra":1}"#,
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2602,6 +2673,48 @@ mod tests {
         let options = ScatterOptions::new().with_output_sharding(sharding.clone());
         assert_eq!(options.output_sharding(), Some(&sharding));
         assert_eq!(options.with_output_sharding(None), ScatterOptions::new());
+    }
+
+    #[test]
+    fn test_scatter_options_serialization() {
+        let defaults = ScatterOptions::new();
+        let defaults_json = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(
+            defaults_json,
+            serde_json::json!({
+                "mode": "PromiseInBounds",
+                "indices_are_sorted": false,
+                "unique_indices": false,
+                "output_sharding": null,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterOptions>(defaults_json).unwrap(), defaults);
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let configured = ScatterOptions::new()
+            .with_mode(ScatterMode::Drop)
+            .with_indices_are_sorted(true)
+            .with_unique_indices(true)
+            .with_output_sharding(sharding.clone());
+        let configured_json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            configured_json,
+            serde_json::json!({
+                "mode": "Drop",
+                "indices_are_sorted": true,
+                "unique_indices": true,
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterOptions>(configured_json).unwrap(), configured);
+        assert!(
+            serde_json::from_str::<ScatterOptions>(
+                r#"{"mode":"Clip","indices_are_sorted":false,"unique_indices":false,"extra":1}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2714,6 +2827,64 @@ mod tests {
         let maximum = ScatterOperation::new(dimensions, ScatterReductionKind::Max);
         assert!(!maximum.is_linear());
         assert!(!maximum.with_unique_indices(true).with_indices_are_sorted(true).is_linear());
+    }
+
+    #[test]
+    fn test_scatter_operation_serialization() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let dimensions =
+            ScatterDimensionNumbers::new(vec![1], vec![0], vec![0]).with_batching_dimensions(vec![2], vec![0]);
+        let operation = ScatterOperation::new(dimensions.clone(), ScatterReductionKind::Add)
+            .with_mode(ScatterMode::Clip)
+            .with_indices_are_sorted(true)
+            .with_unique_indices(true)
+            .with_output_sharding(sharding.clone());
+
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "dimensions": serde_json::to_value(&dimensions).unwrap(),
+                "kind": "Add",
+                "options": {
+                    "mode": "Clip",
+                    "indices_are_sorted": true,
+                    "unique_indices": true,
+                    "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                },
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterOperation>(encoded).unwrap(), operation);
+        assert!(
+            serde_json::from_str::<ScatterOperation>(concat!(
+                r#"{"dimensions":{"update_window_dimensions":[],"inserted_window_dimensions":[],"#,
+                r#""scatter_dimensions_to_operand_dimensions":[],"input_batching_dimensions":[],"#,
+                r#""scatter_indices_batching_dimensions":[]},"kind":"Add","#,
+                r#""options":{"mode":"Clip","indices_are_sorted":false,"unique_indices":false},"extra":1}"#,
+            ))
+            .is_err()
+        );
+
+        // Record budgets account for `dimensions` and `output_sharding`.
+        let total_records = 5 + 4;
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - total_records;
+        let mut encoder = SerializationEncoder::new();
+        encoder.reserve_records(already_used).unwrap();
+        let operation = ArrayOperation::<Array>::Scatter(operation);
+        let wire = operation.encode(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.reserve_records(already_used).unwrap();
+        assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
     }
 
     #[test]
@@ -5140,36 +5311,36 @@ mod tests {
             linearization.primal().to_string(),
             indoc! {"
                 lambda %0:f64[4], %1:f64[2] .
-                let %2:f64[4] = zero [type=f64[4]]
-                    %3:u64[4] = convert_element_type [data_type=u64] %2
-                    %4:i32[2, 1] = const [[1], [1]]
-                    %5:u64[2] = iota [type=u64[2], dimension=0]
-                    %6:u64[2] = one_like %5
-                    %7:u64[2] = add %5 %6
+                let %2:u64[2] = iota [type=u64[2], dimension=0]
+                    %3:u64[2] = one_like %2
+                    %4:u64[2] = add %2 %3
+                    %5:f64[4] = zero [type=f64[4]]
+                    %6:u64[4] = convert_element_type [data_type=u64] %5
+                    %7:i32[2, 1] = const [[1], [1]]
                     %8:u64[4] = scatter [
                         kind=overwrite,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                     operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
-                    ] %3 %4 %7
-                    %9:bool[4] = compare [direction=Equal] %8 %3
-                    %10:f64[4] = zero [type=f64[4]]
-                    %11:f64[4] = select %9 %0 %10
-                    %12:u64[2] = gather [
+                    ] %6 %7 %4
+                    %9:u64[2] = gather [
                         dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[]),
                         slice_sizes=[1],
                         indices_are_sorted=true,
-                    ] %8 %4
-                    %13:bool[2] = compare [direction=Equal] %7 %12
+                    ] %8 %7
+                    %10:bool[4] = compare [direction=Equal] %8 %6
+                    %11:bool[2] = compare [direction=Equal] %4 %9
+                    %12:f64[4] = zero [type=f64[4]]
+                    %13:f64[4] = select %10 %0 %12
                     %14:f64[2] = zero [type=f64[2]]
-                    %15:f64[2] = select %13 %1 %14
+                    %15:f64[2] = select %11 %1 %14
                     %16:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                     operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
-                    ] %11 %4 %15
-                in (%16, %9, %13)
+                    ] %13 %7 %15
+                in (%16, %10, %11)
             "}
             .trim_end(),
         );
@@ -5178,16 +5349,16 @@ mod tests {
             indoc! {"
                 lambda %0:f64[4], %1:f64[2], %2:bool[4], %3:bool[2] .
                 let %4:f64[4] = zero_like %0
-                    %5:f64[4] = select %2 %0 %4
-                    %6:i32[2, 1] = const [[1], [1]]
-                    %7:f64[2] = zero_like %1
-                    %8:f64[2] = select %3 %1 %7
+                    %5:f64[2] = zero_like %1
+                    %6:f64[4] = select %2 %0 %4
+                    %7:f64[2] = select %3 %1 %5
+                    %8:i32[2, 1] = const [[1], [1]]
                     %9:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
-                    ] %5 %6 %8
+                    ] %6 %8 %7
                 in (%9)
             "}
             .trim_end(),
@@ -5333,20 +5504,20 @@ mod tests {
                         indices_are_sorted=true,
                         unique_indices=true,
                     ] %0 %2 %1
-                    %4:f64[4] = zero [type=f64[4]]
-                    %5:f64[2] = one_like %1
-                    %6:f64[4] = scatter [
+                    %4:bool[4] = compare [direction=Equal] %0 %3
+                    %5:f64[4] = zero [type=f64[4]]
+                    %6:f64[2] = one_like %1
+                    %7:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
                         unique_indices=true,
-                    ] %4 %2 %5
-                    %7:f64[4] = zero [type=f64[4]]
-                    %8:bool[4] = compare [direction=Equal] %6 %7
-                    %9:bool[4] = compare [direction=Equal] %0 %3
-                    %10:bool[4] = one_like %9
-                    %11:bool[4] = select %8 %10 %9
+                    ] %5 %2 %6
+                    %8:f64[4] = zero [type=f64[4]]
+                    %9:bool[4] = compare [direction=Equal] %7 %8
+                    %10:bool[4] = one_like %4
+                    %11:bool[4] = select %9 %10 %4
                     %12:f64[2] = gather [
                         dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[]),
                         slice_sizes=[1],
@@ -5378,17 +5549,17 @@ mod tests {
             indoc! {"
                 lambda %0:f64[4], %1:f64[2], %2:bool[4], %3:bool[2], %4:f64[4] .
                 let %5:f64[4] = zero_like %0
-                    %6:f64[4] = select %2 %0 %5
-                    %7:i32[2, 1] = const [[1], [3]]
-                    %8:f64[2] = zero_like %1
-                    %9:f64[2] = select %3 %1 %8
+                    %6:f64[2] = zero_like %1
+                    %7:f64[4] = select %2 %0 %5
+                    %8:f64[2] = select %3 %1 %6
+                    %9:i32[2, 1] = const [[1], [3]]
                     %10:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
                         unique_indices=true,
-                    ] %6 %7 %9
+                    ] %7 %9 %8
                     %11:f64[4] = mul %10 %4
                 in (%11)
             "}
@@ -5443,18 +5614,18 @@ mod tests {
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                     ] %0 %2 %1
-                    %4:f64[4] = zero [type=f64[4]]
-                    %5:f64[2] = one_like %1
-                    %6:f64[4] = scatter [
+                    %4:bool[4] = compare [direction=Equal] %0 %3
+                    %5:f64[4] = zero [type=f64[4]]
+                    %6:f64[2] = one_like %1
+                    %7:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
-                    ] %4 %2 %5
-                    %7:f64[4] = zero [type=f64[4]]
-                    %8:bool[4] = compare [direction=Equal] %6 %7
-                    %9:bool[4] = compare [direction=Equal] %0 %3
-                    %10:bool[4] = one_like %9
-                    %11:bool[4] = select %8 %10 %9
+                    ] %5 %2 %6
+                    %8:f64[4] = zero [type=f64[4]]
+                    %9:bool[4] = compare [direction=Equal] %7 %8
+                    %10:bool[4] = one_like %4
+                    %11:bool[4] = select %9 %10 %4
                     %12:f64[2] = gather [
                         dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[]),
                         slice_sizes=[1],
@@ -5482,15 +5653,15 @@ mod tests {
             indoc! {"
                 lambda %0:f64[4], %1:f64[2], %2:bool[4], %3:bool[2], %4:f64[4] .
                 let %5:f64[4] = zero_like %0
-                    %6:f64[4] = select %2 %0 %5
-                    %7:i32[2, 1] = const [[1], [1]]
-                    %8:f64[2] = zero_like %1
-                    %9:f64[2] = select %3 %1 %8
+                    %6:f64[2] = zero_like %1
+                    %7:f64[4] = select %2 %0 %5
+                    %8:f64[2] = select %3 %1 %6
+                    %9:i32[2, 1] = const [[1], [1]]
                     %10:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
-                    ] %6 %7 %9
+                    ] %7 %9 %8
                     %11:f64[4] = mul %10 %4
                 in (%11)
             "}
@@ -5796,18 +5967,18 @@ mod tests {
                     dimensions=(update_window=[], inserted_window=[1], scatter_to_operand=[1], operand_batching=[0], \
                         scatter_indices_batching=[0]),
                 ] %1 %2 %3
-                    %5:f64[items, 3] = zero_like %1
-                    %6:f64[items, 1] = one_like %3
-                    %7:f64[items, 3] = scatter [
+                    %5:bool[items, 3] = compare [direction=Equal] %1 %4
+                    %6:f64[items, 3] = zero_like %1
+                    %7:f64[items, 1] = one_like %3
+                    %8:f64[items, 3] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[1], scatter_to_operand=[1], \
                             operand_batching=[0], scatter_indices_batching=[0]),
-                    ] %5 %2 %6
-                    %8:f64[items, 3] = zero_like %7
-                    %9:bool[items, 3] = compare [direction=Equal] %7 %8
-                    %10:bool[items, 3] = compare [direction=Equal] %1 %4
-                    %11:bool[items, 3] = one_like %10
-                    %12:bool[items, 3] = select %9 %11 %10
+                    ] %6 %2 %7
+                    %9:f64[items, 3] = zero_like %8
+                    %10:bool[items, 3] = compare [direction=Equal] %8 %9
+                    %11:bool[items, 3] = one_like %5
+                    %12:bool[items, 3] = select %10 %11 %5
                     %13:f64[items, 1] = gather [
                         dimensions=(offset=[], collapsed_slice=[1], start_index_map=[1], batching=[(0, 0)]),
                         slice_sizes=[0, 1],

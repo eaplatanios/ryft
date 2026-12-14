@@ -176,6 +176,7 @@ impl<C: Context> PartialEvaluationContext<C> {
                 provenance,
                 reference_placement: ReferencePlacement::Execute,
                 allow_effect_folding: true,
+                allow_copy_folding: true,
                 defer_ordered_effects: Rc::new(Cell::new(false)),
                 residual_placement: None,
                 error: Rc::new(RefCell::new(None)),
@@ -208,25 +209,51 @@ impl<C: Context> PartialEvaluationContext<C> {
         self
     }
 
+    /// Returns this context with the provided permission to fold operations whose results must have storage of their
+    /// own for every execution (e.g., a placement that forces a copy) when their inputs are known. When `false`, such
+    /// operations remain in the residual program, so that every execution of that program produces fresh storage. This
+    /// is what specialization (refer to [`Program::partially_evaluate`]) needs, because the residual program that it
+    /// produces is executed many times. When `true`, which is the default, such an operation folds like any other,
+    /// which is what a single evaluation (e.g., linearization) needs. Nested partial evaluations and partitions of
+    /// regions inherit this setting.
+    ///
+    /// The setting reaches every route by which known work folds. [`Self::fold_or_residualize`] enforces it for every
+    /// operation, so that rules need not check it themselves. It keeps an application whose inputs are all known
+    /// residual when its operation, or an operation in one of its executable computation regions (including the
+    /// computation regions nested within them), requires fresh storage (refer to [`Operation::requires_fresh_storage`]).
+    /// This includes the members of heterogeneous operation families and region-carrying operations (e.g., `scan`,
+    /// `rematerialize`, or a composite call) whose regions it would otherwise evaluate whole. Dormant rule regions
+    /// (e.g., the transpose region of a `linear_call`) do not run when the application runs, so they do not keep it
+    /// residual. Splits on residual demand (refer to [`Self::partition_residual_demand`]) partition their regions with
+    /// this setting as well, so they only reach regions that fold whole under it, which can therefore not contain such
+    /// work. Rules that retain partitions across partial evaluations must include this setting in their cache keys.
+    ///
+    /// This function changes only the returned context's configuration, without creating a new residual program or
+    /// changing previously emitted work. Existing clones retain their own copy-folding setting.
+    #[inline]
+    pub fn with_allow_copy_folding(mut self, allow_copy_folding: bool) -> Self {
+        Rc::make_mut(&mut self.state).allow_copy_folding = allow_copy_folding;
+        self
+    }
+
     /// Returns this context configured to place the residuals of its nested partitions according to `policy`.
     /// The split rules of region-carrying operations (e.g., `scan` and `condition`) partition their bodies through
-    /// [`PartialEvaluationDriver::partition_program`](crate::PartialEvaluationDriver::partition_program), which then
-    /// places the residuals of each such partition according to `policy` and carries `policy` into the partitions
-    /// nested within it. Refer to [`PartitionedProgram::with_residual_policy`] for how a policy places known values.
-    /// This has implications for various region-carrying operation types. For example, it means that decisions apply
-    /// per iteration of a `scan` operation and per branch of a `condition` operation, and that a `scan` operation
-    /// recomputes the changing known carries that its residual work reads from their initial values instead of saving
-    /// them on every iteration (refer to [`PartitionedProgram::with_residual_policy`]). When the residuals of an
-    /// enclosing partition are placed, the policy first classifies each demanded output. Replaying a region-carrying
-    /// operation also requires recomputation of every live value needed for that output, so that decisions of a split
-    /// rule that already placed the body's residuals are never undone. Unused sibling outputs and dormant derivative
-    /// regions do not contribute residual demand. An all-known operation whose selected region work is entirely
-    /// recomputed can therefore be replayed even when unrelated primal outputs would be saved or rejected. An all-known
-    /// operation whose replay would recompute values that the policy saves is instead split on residual demand when its
-    /// rule supports that (refer to [`PartiallyEvaluatableOperation::split_on_residual_demand`]), so that a `condition`
-    /// or a `scan` saves those values rather than its outputs. A `while` loop is an exception that saves nothing,
-    /// because its residual loop re-runs every iteration, and so its split rule partitions its regions without the
-    /// policy.
+    /// [`PartialEvaluationDriver::partition_program`], which then places the residuals of each such partition
+    /// according to `policy` and carries `policy` into the partitions nested within it. Refer to
+    /// [`PartitionedProgram::with_residual_policy`] for how a policy places known values. This has implications for
+    /// various region-carrying operation types. For example, it means that decisions apply per iteration of a `scan`
+    /// operation and per branch of a `condition` operation, and that a `scan` operation recomputes the changing known
+    /// carries that its residual work reads from their initial values instead of saving them on every iteration (refer
+    /// to [`PartitionedProgram::with_residual_policy`]). When the residuals of an enclosing partition are placed, the
+    /// policy first classifies each demanded output. Replaying a region-carrying operation also requires recomputation
+    /// of every live value needed for that output, so that decisions of a split rule that already placed the body's
+    /// residuals are never undone. Unused sibling outputs and dormant derivative regions do not contribute residual
+    /// demand. An all-known operation whose selected region work is entirely recomputed can therefore be replayed even
+    /// when unrelated primal outputs would be saved or rejected. An all-known operation whose replay would recompute
+    /// values that the policy saves is instead split on residual demand when its rule supports that (refer to
+    /// [`PartiallyEvaluatableOperation::split_on_residual_demand`]), so that a `condition` or a `scan` saves those
+    /// values rather than its outputs. A `while` loop is an exception that saves nothing, because its residual loop
+    /// re-runs every iteration, and so its split rule partitions its regions without the policy.
     ///
     /// This function changes only the returned context's configuration, without creating a new residual program
     /// or changing previously emitted work. Existing clones retain their own residual policy. The resulting partitions
@@ -303,6 +330,7 @@ impl<C: Context> PartialEvaluationContext<C> {
         Self::from_shared_parent(self.state.parent.clone())
             .with_reference_placement(self.state.reference_placement)
             .with_allow_effect_folding(false)
+            .with_allow_copy_folding(self.state.allow_copy_folding)
             .with_residual_placement(self.state.residual_placement.clone())
     }
 
@@ -328,6 +356,14 @@ impl<C: Context> PartialEvaluationContext<C> {
     #[inline]
     pub fn allow_effect_folding(&self) -> bool {
         self.state.allow_effect_folding
+    }
+
+    /// Returns whether operations whose results must have storage of their own for every execution may fold when
+    /// their inputs are known. Refer to [`with_allow_copy_folding`](Self::with_allow_copy_folding) for more
+    /// information.
+    #[inline]
+    pub fn allow_copy_folding(&self) -> bool {
+        self.state.allow_copy_folding
     }
 
     /// Returns the [`ResidualPolicyReference`] configured by [`with_residual_policy`](Self::with_residual_policy),
@@ -417,20 +453,24 @@ impl<C: Context> PartialEvaluationContext<C> {
                 "cannot import an unknown value from another partial-evaluation context".to_string(),
             )
         })?;
-        let source_key = Rc::as_ptr(&partial.materialization) as usize;
+        let source_slot = partial.materialization_slot();
+        let source_key = Rc::as_ptr(source_slot) as usize;
         if let Some((_, imported)) = self.state.imported_known_values.borrow().get(&source_key) {
             return Ok(PartialTracer::new(self.clone(), imported.clone()));
         }
-        let imported = match partial.materialization() {
+        let mut imported = match partial.materialization() {
             PartialValueMaterialization::Constant { .. } => PartialEvaluationValue::known_constant(known.clone()),
             PartialValueMaterialization::Input { .. } => PartialEvaluationValue::known_input(known.clone()),
             PartialValueMaterialization::Undecided => PartialEvaluationValue::known(known.clone()),
             PartialValueMaterialization::Variable { .. } => unreachable!("known values never name residual variables"),
         };
+        if let Some(declaration) = partial.declared_type() {
+            imported.set_declared_type(declaration)?;
+        }
         self.state
             .imported_known_values
             .borrow_mut()
-            .insert(source_key, (partial.materialization.clone(), imported.clone()));
+            .insert(source_key, (Rc::clone(source_slot), imported.clone()));
         Ok(PartialTracer::new(self.clone(), imported))
     }
 
@@ -475,12 +515,14 @@ impl<C: Context> PartialEvaluationContext<C> {
         }
     }
 
-    /// Returns whether the provided effects may execute in the known-side context at this point. Reference placement
-    /// and input knowledge impose additional constraints in [`Self::fold_or_residualize`].
+    /// Returns whether the provided effects may execute in the known-side context at this point. A retained binding
+    /// error prevents subsequent work from folding so that a later failure cannot hide it. Reference placement and
+    /// input knowledge impose additional constraints in [`Self::fold_or_residualize`].
     #[inline]
     pub fn can_fold_effects(&self, effects: EffectClasses) -> bool {
-        (self.state.allow_effect_folding || effects.is_empty())
-            && (!effects.is_ordered() || !self.state.defer_ordered_effects.get())
+        self.state.error.borrow().is_none()
+            && (self.state.allow_effect_folding || effects.is_empty())
+            && (!effects.contains_ordered_class() || !self.state.defer_ordered_effects.get())
     }
 
     /// Applies the default partial evaluation policy to the provided `operation`. When all inputs are known, the
@@ -499,6 +541,12 @@ impl<C: Context> PartialEvaluationContext<C> {
     /// transformation obligation (refer to the [Deferred Work](crate::Effects#deferred-work) section of the
     /// [`Effects`](crate::Effects) documentation). Dormant rule regions do not contribute deferred work.
     /// Rules that call this function therefore need not check deferred work themselves.
+    ///
+    /// The same holds for work that must produce storage of its own on every execution when this context does not
+    /// allow copies to fold (refer to [`Self::with_allow_copy_folding`]). An operation that requires fresh storage, or
+    /// one whose executable computation regions contain such an operation at any depth, is residualized, even when all
+    /// of its inputs are known, so that the work runs every time that the residual program runs. Dormant rule regions
+    /// are not inspected. Under the default setting, this costs a single branch per application.
     ///
     /// # Effect Placement Contract
     ///
@@ -531,38 +579,46 @@ impl<C: Context> PartialEvaluationContext<C> {
     ///     when eager execution must be retried with owned programs.
     ///   - `inputs`: Partially evaluated inputs supplied to `operation`, in [`Operation`]-defined order. Their
     ///     known-ness determines whether the operation is folded or residualized.
+    ///   - `validated_output_types`: Output types already validated for this operation's staged inputs and regions.
+    ///     Folded outputs retain these declarations. With `None`, the context infers output types as needed and
+    ///     retains them on folded outputs when an input carries a staged declaration.
     ///
     /// # Errors
     ///
     /// Returns the context's retained binding error, if any, or an error when the inputs or regions cannot be prepared
-    /// or the operation cannot be bound. Unsupported pure eager work follows the residual fallback described above.
+    /// or the operation cannot be bound, including when a folded output does not refine its declaration.
+    /// Unsupported pure eager work follows the residual fallback described above.
     #[inline]
     pub fn fold_or_residualize<'r, P: Into<C::Operation>, R: Into<AttachedRegions<'r, C::Constant, C::Operation>>>(
         &self,
         operation: P,
         regions: R,
         inputs: &[PartialEvaluationValue<C::Value>],
+        validated_output_types: Option<&[C::Type]>,
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError>
     where
         C::Constant: 'r,
         C::Operation: 'r,
     {
-        if let Some(error) = self.error() {
-            return Err(error);
-        }
-        self.fold_or_residualize_operation(operation.into(), regions.into(), inputs)
+        self.fold_or_residualize_operation(operation.into(), regions.into(), inputs, validated_output_types)
     }
 
-    /// Internal helper that folds or residualizes an already converted [`Operation`]. This is the body of
-    /// [`fold_or_residualize`](Self::fold_or_residualize), which only converts its operation and regions, so this body
-    /// is compiled once per context rather than once per input operation or region representation. Keep those type
-    /// parameters out of this body, because every closure and iterator adapter is instantiated per distinct signature.
+    // Keep the operation and region conversions outside this body, so it is compiled once per context.
     fn fold_or_residualize_operation(
         &self,
         operation: C::Operation,
         regions: AttachedRegions<'_, C::Constant, C::Operation>,
         inputs: &[PartialEvaluationValue<C::Value>],
+        validated_output_types: Option<&[C::Type]>,
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
+        if let Some(error) = self.error() {
+            return Err(error);
+        }
+
+        let preserve_output_types =
+            validated_output_types.is_some() || inputs.iter().any(|input| input.declared_type().is_some());
+        let mut output_types = validated_output_types.map(Cow::Borrowed);
+
         // Specifies whether this operation may stay in the residual program when an eager parent reports that it cannot
         // execute it (i.e., returns `ProgramError::UnsupportedOperation`), rather than failing partial evaluation. This
         // is how work that has no eager value on this backend, such as a reduction over a manual mesh axis, survives
@@ -576,24 +632,28 @@ impl<C: Context> PartialEvaluationContext<C> {
         // Reference and region applications retain their existing binding and failure-ordering paths. Local
         // regionless folds resolve before substitution: an input replacement preserves that input's shared
         // materialization slot, and a singleton replacement becomes a known constant of the inferred output type.
-        if regions.region_count() == 0 && !operation.effects().has_reference_declarations() {
+        if regions.region_count() == 0 && !operation.effects().has_reference_effects() {
             let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             if !input_types.iter().any(Type::is_reference) {
                 let replacements = (|| -> Result<_, ProgramError> {
                     operation.validate_region_interfaces(&[])?;
-                    let output_types = operation.infer_output_types(&input_types, &[])?;
-                    operation.effects().validate_application(operation.name(), &input_types, &output_types)?;
+                    if output_types.is_none() {
+                        output_types = Some(Cow::Owned(operation.infer_output_types(&input_types, &[])?));
+                    }
+                    let output_types = output_types.as_deref().unwrap();
+                    operation.effects().validate_application(operation.name(), &input_types, output_types)?;
                     can_defer_unsupported = !output_types.iter().any(Type::is_reference);
-                    Ok(operation.resolve_fold::<C::Constant>(&input_types, &[], &output_types)?)
+                    Ok(operation.resolve_fold::<C::Constant>(&input_types, &[], output_types)?)
                 })()
                 .inspect_err(|_| {
                     // A failed ordered application must not let later known effects run ahead of the failed work.
-                    if operation.effects().classes().is_ordered() {
+                    if operation.effects().classes().contains_ordered_class() {
                         self.state.defer_ordered_effects.set(true);
                     }
                 })?;
+
                 if let Some(replacements) = replacements {
-                    return replacements
+                    let outputs = replacements
                         .into_iter()
                         .map(|replacement| match replacement {
                             OperationFoldReplacement::Input(index) => Ok(inputs[index].clone()),
@@ -601,7 +661,12 @@ impl<C: Context> PartialEvaluationContext<C> {
                                 Ok(PartialEvaluationValue::known_constant(self.state.parent.lift(constant)?))
                             }
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>, ProgramError>>()?;
+                    return if preserve_output_types {
+                        PartialEvaluationValue::with_declared_output_types(outputs, output_types.as_deref().unwrap())
+                    } else {
+                        Ok(outputs)
+                    };
                 }
             }
         }
@@ -622,7 +687,7 @@ impl<C: Context> PartialEvaluationContext<C> {
             self.state.reference_placement == ReferencePlacement::Stage
                 && self.state.parent.is_eager()
                 && (inputs.iter().any(|input| input.r#type().is_reference())
-                    || operation.effects().has_reference_declarations()
+                    || operation.effects().has_reference_effects()
                     || regions.regions().enumerate().any(|(index, region)| {
                         operation.region_role(index) == Some(RegionRole::Computation)
                     // Checked reference-effect endpoints are reference-typed, so inspecting atoms covers
@@ -633,13 +698,41 @@ impl<C: Context> PartialEvaluationContext<C> {
                     }))
         };
 
+        // Under a context that does not allow copies to fold, work that must produce storage of its own on every
+        // execution remains residual, so that it runs every time that the residual program runs. Folding a
+        // region-carrying application whole would bypass the rules of the operations in its regions, so those are
+        // inspected too. Dormant rule regions do not run when this operation runs. A context that allows copies to
+        // fold evaluates its known work once (e.g., the primal of linearization), so it makes each such copy once,
+        // and neither the operation nor its regions are inspected.
+        let must_defer_copies = || {
+            !self.state.allow_copy_folding
+                && (operation.requires_fresh_storage()
+                    || regions.regions().enumerate().any(|(index, region)| {
+                        operation.region_role(index) == Some(RegionRole::Computation)
+                            && region.computation_regions().any(|region| {
+                                region
+                                    .instructions()
+                                    .iter()
+                                    .any(|instruction| instruction.operation().requires_fresh_storage())
+                            })
+                    }))
+        };
+
         // Deferred work always remains residual because folding it would discharge its transformation obligation.
         if !inputs.iter().all(PartialEvaluationValue::is_known)
             || summary.has_deferred_work()
             || !self.can_fold_effects(effects)
             || must_defer_references()
+            || must_defer_copies()
         {
             return self.residualize_with_effects(operation, regions, inputs, effects);
+        }
+
+        // Infer staged types before binding known values if the rule has not supplied them and folding must carry
+        // declarations forward. The residual builder checks and types any operation left in the residual program.
+        if preserve_output_types && output_types.is_none() {
+            let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+            output_types = Some(Cow::Owned(operation.infer_output_types(&input_types, &regions.region_interfaces())?));
         }
 
         // A region-carrying operation can be deferred like a regionless one (e.g., a loop whose body contains work that
@@ -648,13 +741,17 @@ impl<C: Context> PartialEvaluationContext<C> {
         // execution can use this fallback. Residual, staged, and effectful applications perform their ordinary
         // validation when they are bound, without the discarded output inference and closure scan of this probe.
         if self.state.parent.is_eager() && effects.is_empty() && regions.region_count() > 0 {
-            let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-            let region_interfaces = regions.region_interfaces();
-            can_defer_unsupported = !input_types.iter().any(Type::is_reference)
-                && !operation.effects().has_reference_declarations()
-                && operation
-                    .infer_output_types(&input_types, &region_interfaces)
-                    .is_ok_and(|output_types| !output_types.iter().any(Type::is_reference))
+            can_defer_unsupported = !inputs.iter().any(|input| input.r#type().is_reference())
+                && !operation.effects().has_reference_effects()
+                && match output_types.as_deref() {
+                    Some(output_types) => !output_types.iter().any(Type::is_reference),
+                    None => {
+                        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+                        operation
+                            .infer_output_types(&input_types, &regions.region_interfaces())
+                            .is_ok_and(|output_types| !output_types.iter().any(Type::is_reference))
+                    }
+                }
                 && !regions.regions().enumerate().any(|(index, region)| {
                     operation.region_role(index) == Some(RegionRole::Computation)
                         && region
@@ -677,7 +774,12 @@ impl<C: Context> PartialEvaluationContext<C> {
             self.state.parent.bind(operation, regions, &known)?
         };
 
-        Ok(outputs.into_iter().map(|value| self.known_value(value)).collect())
+        let outputs = outputs.into_iter().map(|value| self.known_value(value)).collect();
+        if preserve_output_types {
+            PartialEvaluationValue::with_declared_output_types(outputs, output_types.as_deref().unwrap())
+        } else {
+            Ok(outputs)
+        }
     }
 
     /// _Residualizes_ the provided [`Operation`] into the residual [`Program`], materializing each known input into
@@ -768,7 +870,7 @@ impl<C: Context> PartialEvaluationContext<C> {
         // Record the ordering restriction before emission, which may fail partway through. Even if binding retains that
         // failure as poisoned outputs, later ordered operations must not execute ahead of the failed work. Retaining
         // the restriction without an emitted instruction can only defer additional ordered operations.
-        if effects.is_ordered() {
+        if effects.contains_ordered_class() {
             self.state.defer_ordered_effects.set(true);
         }
 
@@ -789,9 +891,13 @@ impl<C: Context> PartialEvaluationContext<C> {
         // effect-based deferral restriction: replay can fold away effects, so that restriction is conservative.
         // Regions that need no specialization are imported as attached (e.g., shared callees are interned by `Arc`
         // identity, as when staging), so that residualized calls of one shared body keep sharing one region, while
-        // specialized regions are new programs that are moved into the residual builder.
-        let specialized = if regions.region_count() == 0 {
-            None
+        // specialized regions are new programs that are moved into the residual builder. An attached region still has
+        // its type identities instantiated at the materialized inputs wherever one structural substitution expresses
+        // them, as when staging, so that its boundary agrees with this application before the residual builder infers
+        // the output types (e.g., a residual call that receives a dimension which a known call returns under an
+        // identity of its own, while its callee declares that dimension under the identity of the source callee).
+        let (specialized, region_input_types) = if regions.region_count() == 0 {
+            (None, Vec::new())
         } else {
             let interfaces = regions.region_interfaces();
             operation.validate_region_interfaces(&interfaces)?;
@@ -808,7 +914,24 @@ impl<C: Context> PartialEvaluationContext<C> {
                     })
                     .collect::<Result<Vec<_>, _>>()?
             };
-            FlatProgram::<C>::specialize_attached_regions(&operation, &input_types, regions.regions())?
+            let specialized =
+                FlatProgram::<C>::specialize_attached_regions(&operation, &input_types, regions.regions())?;
+            let region_input_types = match &specialized {
+                Some(_) => Vec::new(),
+                None => operation
+                    .infer_region_input_types(&input_types, &interfaces)?
+                    .into_iter()
+                    .zip(interfaces.iter())
+                    .map(|(requested, interface)| match requested {
+                        Some(requested) => {
+                            Ok(FlatProgram::<C>::region_requires_specialization(interface.input_types(), &requested)?
+                                .and(Some(requested)))
+                        }
+                        None => Ok(None),
+                    })
+                    .collect::<Result<Vec<_>, TypeError>>()?,
+            };
+            (specialized, region_input_types)
         };
 
         // Specialization replays the regions, which may introduce ordered work that their original effects did not
@@ -816,10 +939,12 @@ impl<C: Context> PartialEvaluationContext<C> {
         // operations must not move ahead of it either.
         let specialized_effects_are_ordered = match &specialized {
             Some(specialized) => specialized.iter().enumerate().any(|(index, region)| {
-                operation.region_role(index) == Some(RegionRole::Computation) && region.effects().classes().is_ordered()
+                operation.region_role(index) == Some(RegionRole::Computation)
+                    && region.effects().classes().contains_ordered_class()
             }),
             None => regions.regions().enumerate().any(|(index, region)| {
-                operation.region_role(index) == Some(RegionRole::Computation) && region.effects().classes().is_ordered()
+                operation.region_role(index) == Some(RegionRole::Computation)
+                    && region.effects().classes().contains_ordered_class()
             }),
         };
         if specialized_effects_are_ordered {
@@ -832,10 +957,7 @@ impl<C: Context> PartialEvaluationContext<C> {
                 let mut builder = self.state.builder.borrow_mut();
                 specialized.into_iter().map(|region| builder.import_program(region)).collect::<Vec<_>>()
             }
-            None => {
-                let region_count = regions.region_count();
-                regions.import_into(&self.state.builder, &vec![None; region_count])?
-            }
+            None => regions.import_into(&self.state.builder, &region_input_types)?,
         };
         let output_atoms = self
             .state
@@ -854,14 +976,13 @@ impl<C: Context> PartialEvaluationContext<C> {
             .collect())
     }
 
-    /// Partitions `region` with every input known, like
-    /// [`PartialEvaluationDriver::partition_program`](crate::PartialEvaluationDriver::partition_program), except that
+    /// Partitions `region` with every input known, like [`PartialEvaluationDriver::partition_program`], except that
     /// its residual program also returns the outputs that `demanded_outputs` marks. The resulting partition reports
     /// the outputs of `region` as known, followed by one residual output per demanded output, in output order, and the
     /// residual policy of this context decides which values its known program saves for the residual program to
     /// recompute the demanded outputs from. Operations use this to split an application on residual demand
     /// (refer to [`PartiallyEvaluatableOperation::split_on_residual_demand`]). Like
-    /// [`partition_program`](crate::PartialEvaluationDriver::partition_program), it stages both programs in fresh
+    /// [`partition_program`](PartialEvaluationDriver::partition_program), it stages both programs in fresh
     /// traces with the effect-folding configuration of this context, without executing effects or changing the
     /// ordering state of this context.
     ///
@@ -887,7 +1008,12 @@ impl<C: Context> PartialEvaluationContext<C> {
                 message: "partitioning a region on residual demand requires a residual policy".to_string(),
             });
         };
-        region.partition_with_residual_demand(demanded_outputs, self.allow_effect_folding(), residual_placement)
+        region.partition_with_residual_demand(
+            demanded_outputs,
+            self.allow_effect_folding(),
+            self.allow_copy_folding(),
+            residual_placement,
+        )
     }
 
     /// Plans how residual work recomputes the values of the atoms `values` of `known_program` under the residual
@@ -1039,6 +1165,7 @@ impl<C: Context> PartialEvaluationContext<C> {
                             )?,
                             Vec::new(),
                             &guarded,
+                            None,
                         )
                     })?;
                     check_count!(
@@ -1179,7 +1306,7 @@ impl<C: Context> PartialEvaluationContext<C> {
         let known_inputs = known_input_indices.iter().map(|&index| inputs[index].clone()).collect::<Vec<_>>();
         let (known_program_operation, known_regions) = build_known_operation(known_program);
         let known_outputs =
-            self.fold_or_residualize(known_program_operation, known_regions, known_inputs.as_slice())?;
+            self.fold_or_residualize(known_program_operation, known_regions, known_inputs.as_slice(), None)?;
 
         // Emit the residual operation over its sources (i.e., original boundary inputs, fully known outputs, and the
         // residual edges, which trail the fully known outputs among the known-side operation's outputs). The emission
@@ -1286,7 +1413,7 @@ impl<C: Context> PartialEvaluationContext<C> {
         let mut residual_output_atoms: Vec<AtomId> = Vec::new();
         for output in outputs {
             let materialization = output.materialization();
-            match output.value {
+            match output.into_value() {
                 PartialValue::Known(value) => evaluation_outputs.push(PartialEvaluationOutput::Known(value)),
                 PartialValue::Unknown(_) => {
                     let PartialValueMaterialization::Variable { residual_atom } = materialization else {
@@ -1508,7 +1635,7 @@ impl<C: Context> PartialEvaluationContext<C> {
 
             // Apply the known guard, replacing only the known members whose types it changes.
             let guarded = members.iter().map(|&index| inputs[index].clone().unwrap()).collect::<Vec<_>>();
-            let narrowed = self.fold_or_residualize(guard, Vec::new(), &guarded)?;
+            let narrowed = self.fold_or_residualize(guard, Vec::new(), &guarded, None)?;
             check_count!("output", narrowed, outputs.len(), ProgramError);
             for ((index, _), output) in outputs.into_iter().zip(narrowed) {
                 if inputs[index].as_ref().unwrap().r#type() != output.r#type() {
@@ -1533,7 +1660,7 @@ impl<C: Context> PartialEvaluationContext<C> {
         let guarded = members.iter().map(|&index| inputs[index].clone()).collect::<Vec<_>>();
         let output_members =
             members.iter().copied().filter(|&index| !declared_types[index].is_reference()).collect::<Vec<_>>();
-        let outputs = self.fold_or_residualize(guard, Vec::new(), &guarded)?;
+        let outputs = self.fold_or_residualize(guard, Vec::new(), &guarded, None)?;
         check_count!("output", outputs, output_members.len(), ProgramError);
         for (index, output) in output_members.into_iter().zip(outputs) {
             if inputs[index].is_unknown() || inputs[index].r#type() != output.r#type() {
@@ -1663,7 +1790,7 @@ impl<C: Context> PartialEvaluationContext<C> {
     /// [`PartialValueMaterialization`]: an unknown is already a residual variable, a known value becomes an inline
     /// residual constant or a residual input (an [`Undecided`](PartialValueMaterialization::Undecided) value becomes
     /// an input), and the assignment is recorded in the value's shared slot so that every clone reuses it. Known values
-    /// that resolve to the same staged atom of the parent share one residual input.
+    /// with their original type that resolve to the same staged atom of the parent share one residual input.
     ///
     /// # Errors
     ///
@@ -1704,16 +1831,16 @@ impl<C: Context> PartialEvaluationContext<C> {
             }
             atom
         } else {
-            // Only input feeders deduplicate across distinct values naming the same known-side staged atom.
+            // A feeder whose type differs from its known-side atom needs its own residual input.
             let staged_atom = match self.state.parent.resolve(known) {
-                ValueResolution::Staged(atom) => Some(atom),
+                ValueResolution::Staged(atom) if value.r#type() == known.r#type() => Some(atom),
                 _ => None,
             };
             let existing = staged_atom.and_then(|staged| self.state.staged_feeders.borrow().get(&staged).copied());
             if let Some(atom) = existing {
                 atom
             } else {
-                let atom = self.state.builder.borrow_mut().add_input(known.r#type().into_owned());
+                let atom = self.state.builder.borrow_mut().add_input(value.r#type().into_owned());
                 self.state.inputs.borrow_mut().push(PartialEvaluationInput::Known(known.clone()));
                 if let Some(staged_atom) = staged_atom {
                     self.state.staged_feeders.borrow_mut().insert(staged_atom, atom);
@@ -1724,7 +1851,7 @@ impl<C: Context> PartialEvaluationContext<C> {
 
         // Record the assignment in the value's shared slot so that every clone of this value reuses the same
         // residual atom instead of materializing the value again.
-        value.materialization.set(match constant {
+        value.materialization_slot().set(match constant {
             true => PartialValueMaterialization::Constant { residual_atom: Some(atom) },
             false => PartialValueMaterialization::Input { residual_atom: Some(atom) },
         });
@@ -1771,8 +1898,7 @@ where
             Ok(input_values) => {
                 let input_values = input_values.into_iter().cloned().collect::<Vec<_>>();
                 let driver = RecursivePartialEvaluationDriver { regions: &regions, repeated_residual: false };
-                let outputs = operation.partially_evaluate(self, &driver, input_values.as_slice());
-                match outputs {
+                match operation.partially_evaluate(self, &driver, &input_values) {
                     Ok(outputs) => {
                         return Ok(outputs.into_iter().map(|value| PartialTracer::new(self.clone(), value)).collect());
                     }
@@ -1813,6 +1939,7 @@ impl<C: Context> Clone for PartialEvaluationContextState<C> {
             provenance: self.provenance.clone(),
             reference_placement: self.reference_placement,
             allow_effect_folding: self.allow_effect_folding,
+            allow_copy_folding: self.allow_copy_folding,
             defer_ordered_effects: self.defer_ordered_effects.clone(),
             residual_placement: self.residual_placement.clone(),
             error: self.error.clone(),
@@ -2005,6 +2132,12 @@ struct PartialEvaluationContextState<C: Context> {
     /// can further restrict folding.
     allow_effect_folding: bool,
 
+    /// Specifies whether operations whose results must have storage of their own for every execution (e.g., a
+    /// placement that forces a copy) may fold when their inputs are known. Specialization disables this, because it
+    /// produces a residual program that is executed many times, and folding would make the copy once and return the
+    /// same storage from every execution. A single evaluation (e.g., linearization) keeps it enabled.
+    allow_copy_folding: bool,
+
     /// Specifies whether ordered effects must remain residual to preserve execution order. Clones share this flag so
     /// that nested operations cannot move effects ahead of already deferred work. During replay with per-reference
     /// ordering, each instruction receives a separate flag initialized from its conflicts with earlier deferred work;
@@ -2012,9 +2145,9 @@ struct PartialEvaluationContextState<C: Context> {
     defer_ordered_effects: Rc<Cell<bool>>,
 
     /// Residual placement applied by partitions that split rules construct through
-    /// [`PartialEvaluationDriver::partition_program`](crate::PartialEvaluationDriver::partition_program), if a policy
-    /// was set. Use [`PartialEvaluationContext::with_residual_policy`] or
-    /// [`PartialEvaluationContext::with_rounded_residual_policy`] to configure it.
+    /// [`PartialEvaluationDriver::partition_program`], if a policy was set. Use
+    /// [`PartialEvaluationContext::with_residual_policy`] or [`PartialEvaluationContext::with_rounded_residual_policy`]
+    /// to configure it.
     residual_placement: Option<Rc<dyn ResidualPlacement<C::Constant, C::Operation>>>,
 
     /// First binding error retained for finalization, even if the failed operation has no outputs or its poisoned
@@ -2117,11 +2250,13 @@ impl<C: Context> PartialEq for PartialTracer<C> {
     fn eq(&self, other: &Self) -> bool {
         match (&self.state, &other.state) {
             (PartialTracerState::Live(left), PartialTracerState::Live(right)) => {
-                Rc::ptr_eq(&left.materialization, &right.materialization)
+                Rc::ptr_eq(left.materialization_slot(), right.materialization_slot())
             }
-            // Poisoned values never compare equal: equality answers identity questions for analyses such as the
-            // loop-invariance probes, and a deferred error has no identity to assert.
-            _ => false,
+            _ => {
+                // Poisoned values never compare equal: equality answers identity questions for analyses such as the
+                // loop-invariance probes, and a deferred error has no identity to assert.
+                false
+            }
         }
     }
 }
@@ -2175,6 +2310,15 @@ impl<C: Context> Value for PartialTracer<C> {
     fn domain(&self) -> PartialEvaluationContext<C> {
         self.context().clone()
     }
+
+    #[inline]
+    fn relocatable_type(&self) -> Option<C::Type> {
+        // Linearization can explicitly declare a known value at its relocatable type. It stays movable under that
+        // declaration. A different staged declaration constrains the value, as does a residual variable.
+        let value = self.value().ok()?;
+        let declaration = value.as_known()?.relocatable_type()?;
+        value.declared_type().is_none_or(|declared| declared == &declaration).then_some(declaration)
+    }
 }
 
 impl<C: Context, T: Type> ValueProjection<T> for PartialTracer<C>
@@ -2206,6 +2350,11 @@ where
         let r#type = <&T>::try_from(self.r#type().as_ref())?.clone();
         Ok(ProjectedValue::new(self, r#type))
     }
+
+    #[inline]
+    fn projected_relocatable_type(&self) -> Option<T> {
+        <&T>::try_from(&self.relocatable_type()?).ok().cloned()
+    }
 }
 
 #[cfg(test)]
@@ -2227,12 +2376,14 @@ mod tests {
     };
     use crate::captures::CaptureReference;
     use crate::contexts::{Context, EagerContext, StagingContext, ValueResolution};
+    use crate::interpretation::{InterpretableOperation, InterpretationDriver};
     use crate::macros::impl_guardless_operation;
     use crate::operations::{
-        AddOperation, ConditionOperation, CustomCallOperation, DimensionAddOperation, DimensionSizeOperation,
-        DimensionSubOperation, LinearCallOperation, MulOperation, NegOperation, PrintOperation,
-        ReferenceAddUpdateOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation,
-        ReferenceWriteOperation, RematerializeOperation, SubOperation, WhileOperation, Zero, ZeroOperation,
+        AddOperation, AssertOperation, CallOperation, ConditionOperation, CustomCallOperation, DimensionAddOperation,
+        DimensionSizeOperation, DimensionSubOperation, LinearCallOperation, MulOperation, NegOperation, PlaceOperation,
+        PrintOperation, ReferenceAddUpdateOperation, ReferenceNewOperation, ReferenceReadOperation,
+        ReferenceSwapOperation, ReferenceWriteOperation, RematerializeOperation, SubOperation, WhileOperation, Zero,
+        ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::evaluations::PartialEvaluation;
@@ -2250,7 +2401,7 @@ mod tests {
     use crate::programs::{
         AtomId, Concretizable, EffectClass, EffectClasses, Effects, InstructionId, Operation, ProgramBuilder,
         ProgramError, Provenance, ProvenanceScope, ReferenceError, ReferenceIdentity, ReferenceType, RegionInterface,
-        RegionSlot, TypeError, Typed, TypedProgram,
+        RegionSlot, TypeError, Typed, TypedProgram, ValueDirectDispatch,
     };
     use crate::tests::{TestArrayContext, TestArrayTracingContext, TestOrderedStateOperation, TestRegionOperation};
     use crate::tracing::TracingContext;
@@ -2284,6 +2435,7 @@ mod tests {
         let context = PartialEvaluationContext::new(TestArrayContext::new());
         assert_eq!(context.reference_placement(), ReferencePlacement::Execute);
         assert!(context.allow_effect_folding());
+        assert!(context.allow_copy_folding());
         assert!(context.state.builder.borrow().instructions().is_empty());
         assert!(context.state.inputs.borrow().is_empty());
     }
@@ -2351,12 +2503,13 @@ mod tests {
         // Enabling folding again must restore behavior, while preserving the previously created residual input.
         let initial = PartialEvaluationValue::known(TestValue::Array(Array::scalar(2.0_f32).unwrap()));
         let allocated = restored
-            .fold_or_residualize(ReferenceNewOperation::new(), Vec::new(), std::slice::from_ref(&initial))
+            .fold_or_residualize(ReferenceNewOperation::new(), Vec::new(), std::slice::from_ref(&initial), None)
             .unwrap();
         assert!(
             matches!(allocated[0].as_known(), Some(TestValue::Reference(reference)) if reference.read() == Ok(Array::scalar(2.0_f32).unwrap())),
         );
-        let deferred = configured.fold_or_residualize(ReferenceNewOperation::new(), Vec::new(), &[initial]).unwrap();
+        let deferred =
+            configured.fold_or_residualize(ReferenceNewOperation::new(), Vec::new(), &[initial], None).unwrap();
         assert!(deferred[0].is_unknown());
         drop((configured, restored));
         let evaluation = context.into_evaluation(vec![input, deferred[0].clone()]).unwrap();
@@ -2368,6 +2521,24 @@ mod tests {
         assert!(
             matches!(&outputs[1], TestValue::Reference(reference) if reference.read() == Ok(Array::scalar(2.0_f32).unwrap())),
         );
+    }
+
+    #[test]
+    fn test_partial_evaluation_context_with_allow_copy_folding() {
+        // Contexts allow copies to fold by default. A configured context keeps its setting, existing clones keep
+        // theirs, and deferred siblings inherit it.
+        let context = PartialEvaluationContext::new(EagerContext::<TestValue, TestOperation>::new());
+        let configured = context.clone().with_allow_copy_folding(false);
+        assert!(context.allow_copy_folding());
+        assert!(!configured.allow_copy_folding());
+        assert!(configured.allow_effect_folding());
+        assert!(Rc::ptr_eq(&context.state.builder, &configured.state.builder));
+        assert!(!configured.clone().allow_copy_folding());
+        assert!(!configured.deferred_sibling().allow_copy_folding());
+        assert!(context.deferred_sibling().allow_copy_folding());
+        let restored = configured.clone().with_allow_copy_folding(true);
+        assert!(restored.allow_copy_folding());
+        assert!(!configured.allow_copy_folding());
     }
 
     #[test]
@@ -2570,8 +2741,8 @@ mod tests {
         let configured = target.clone().with_reference_placement(ReferencePlacement::Stage);
         let imported_again = configured.import_known(&known).unwrap();
         assert!(Rc::ptr_eq(
-            &imported.value().unwrap().materialization,
-            &imported_again.value().unwrap().materialization,
+            imported.value().unwrap().materialization_slot(),
+            imported_again.value().unwrap().materialization_slot(),
         ));
 
         let reference = parent.input(ReferenceType::new(ArrayType::scalar(DataType::F32)).into());
@@ -2684,6 +2855,23 @@ mod tests {
     }
 
     #[test]
+    fn test_partial_evaluation_context_can_fold_effects() {
+        let context = PartialEvaluationContext::new(EagerContext::<TestValue, TestOperation>::new());
+        let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
+        assert!(context.can_fold_effects(assertion));
+        let restricted = context.clone().with_allow_effect_folding(false);
+        assert!(!restricted.can_fold_effects(assertion));
+        assert!(restricted.can_fold_effects(EffectClasses::NONE));
+
+        // A failed bind retains the error even when it produces no poisoned output to pass to the next rule.
+        let predicate = context.lift(TestValue::Array(Array::scalar(false).unwrap())).unwrap();
+        let outputs = context.bind(AssertOperation::<ArrayIrType>::new("first"), vec![], &[predicate]).unwrap();
+        assert!(outputs.is_empty());
+        assert!(!context.can_fold_effects(assertion));
+        assert!(!context.can_fold_effects(EffectClasses::NONE));
+    }
+
+    #[test]
     fn test_partial_evaluation_context_fold_or_residualize() {
         let context = PartialEvaluationContext::new(TestArrayContext::new());
         // `fold_or_residualize` folds an all-known operation through the known-side context, and so its outputs
@@ -2692,7 +2880,7 @@ mod tests {
             PartialEvaluationValue::known(Array::scalar(2.0).unwrap()),
             PartialEvaluationValue::known(Array::scalar(3.0).unwrap()),
         ];
-        let folded = context.fold_or_residualize(MulOperation::new(), Vec::new(), &inputs).unwrap();
+        let folded = context.fold_or_residualize(MulOperation::new(), Vec::new(), &inputs, None).unwrap();
         assert_eq!(folded.len(), 1);
         assert!(folded[0].is_known());
         assert!(!folded[0].is_unknown());
@@ -2702,11 +2890,220 @@ mod tests {
         assert!(matches!(folded[0].value(), PartialValue::Known(value) if *value == Array::scalar(6.0).unwrap()));
 
         let unknown = context.unknown_input(ArrayType::scalar(DataType::F64), 0);
-        let mixed = context.fold_or_residualize(NegOperation::new(), Vec::new(), &[unknown]).unwrap();
+        let mixed = context.fold_or_residualize(NegOperation::new(), Vec::new(), &[unknown], None).unwrap();
         let evaluation = context.into_evaluation(mixed).unwrap();
         assert_eq!(
             evaluation.interpret(&EagerContext::new(), &[Array::scalar(7.0).unwrap()]),
             Ok(vec![Array::scalar(-7.0).unwrap()])
+        );
+    }
+
+    #[test]
+    fn test_partial_evaluation_context_fold_preserves_declared_output_type() {
+        let context = PartialEvaluationContext::new(TestArrayContext::new());
+        let declaration = ArrayType::scalar(DataType::F32);
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let placed_type = declaration.clone().with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let mut input = PartialEvaluationValue::known(Array::from_elements(placed_type.clone(), &[2.0f32]).unwrap());
+        input.set_declared_type(&declaration).unwrap();
+
+        let outputs = context.fold_or_residualize(NegOperation::new(), Vec::new(), &[input], None).unwrap();
+        assert_eq!(outputs[0].declared_type(), Some(&declaration));
+        assert_eq!(outputs[0].as_known(), Some(&Array::from_elements(placed_type, &[-2.0f32]).unwrap()));
+
+        let mut input = PartialEvaluationValue::known(Array::scalar(2.0f32).unwrap());
+        input.set_declared_type(&declaration).unwrap();
+        assert_eq!(input.declared_type(), Some(&declaration));
+        assert_eq!(input.materialization(), PartialValueMaterialization::Undecided);
+        let outputs = context.fold_or_residualize(NegOperation::new(), Vec::new(), &[input], None).unwrap();
+        assert_eq!(outputs[0].declared_type(), Some(&declaration));
+        assert_eq!(outputs[0].as_known(), Some(&Array::scalar(-2.0f32).unwrap()));
+    }
+
+    #[test]
+    fn test_partial_evaluation_context_fold_or_residualize_requires_fresh_storage() {
+        // A copy of a known input folds under the default setting. A context that does not allow copies to fold keeps
+        // it residual, also when a heterogeneous family holds it through a projected member, while a placement whose
+        // output may share storage with its input still folds.
+        let input = Array::vector(vec![1.0f32, 2.0]).unwrap();
+        let known = PartialEvaluationValue::known(TestValue::Array(input.clone()));
+        let copy = TestOperation::Array(ArrayOperation::Place(PlaceOperation::new(None, None).with_may_alias(false)));
+        let alias = TestOperation::Array(ArrayOperation::Place(PlaceOperation::new(None, None)));
+        let context = PartialEvaluationContext::new(EagerContext::<TestValue, TestOperation>::new());
+        let outputs =
+            context.fold_or_residualize(copy.clone(), Vec::new(), std::slice::from_ref(&known), None).unwrap();
+        assert_eq!(outputs[0].as_known(), Some(&TestValue::Array(input.clone())));
+        assert!(context.state.builder.borrow().instructions().is_empty());
+        let context = context.with_allow_copy_folding(false);
+        let outputs = context.fold_or_residualize(alias, Vec::new(), std::slice::from_ref(&known), None).unwrap();
+        assert_eq!(outputs[0].as_known(), Some(&TestValue::Array(input.clone())));
+        let outputs = context.fold_or_residualize(copy, Vec::new(), std::slice::from_ref(&known), None).unwrap();
+        assert!(outputs[0].is_unknown());
+        let evaluation = context.into_evaluation(outputs).unwrap();
+        assert_eq!(
+            evaluation.program.to_string(),
+            indoc! {"
+                lambda %0:f32[2] .
+                let %1:f32[2] = place [may_alias=false] %0
+                in (%1)"
+            },
+        );
+
+        // A region-carrying application folds whole unless one of its executable computation regions copies. A copy in
+        // a dormant region (e.g., the transpose region of a `linear_call`), which a fold does not execute, does not
+        // keep it residual.
+        let region = |may_alias: bool| {
+            let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+            let input = builder.add_input(ArrayType::scalar(DataType::F32));
+            let copy = PlaceOperation::new(None, None).with_may_alias(may_alias);
+            let output = builder.add_instruction(copy, Vec::new(), vec![input], None).unwrap()[0];
+            builder.build::<Vec<Array>, Vec<Array>>(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        let input = Array::scalar(4.0f32).unwrap();
+        let known = PartialEvaluationValue::known(input.clone());
+        let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new())
+            .with_allow_copy_folding(false);
+        let outputs = context
+            .fold_or_residualize(
+                LinearCallOperation::new(0),
+                vec![region(true), region(false)],
+                std::slice::from_ref(&known),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outputs[0].as_known(), Some(&input));
+        let outputs = context
+            .fold_or_residualize(
+                LinearCallOperation::new(0),
+                vec![region(false), region(true)],
+                std::slice::from_ref(&known),
+                None,
+            )
+            .unwrap();
+        assert!(outputs[0].is_unknown());
+        let evaluation = context.into_evaluation(outputs).unwrap();
+        assert_eq!(
+            evaluation.program.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = linear_call [residual_count=0] %0 [
+                    forward={
+                        lambda %0:f32[] .
+                        let %1:f32[] = place [may_alias=false] %0
+                        in (%1)
+                    },
+                    transpose={
+                        lambda %0:f32[] .
+                        let %1:f32[] = place %0
+                        in (%1)
+                    },
+                ]
+                in (%1)"
+            },
+        );
+
+        // Under the default setting, the same application folds whole, because a single evaluation of its known inputs
+        // makes the copy of its region once.
+        let known = PartialEvaluationValue::known(input.clone());
+        let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new());
+        let outputs = context
+            .fold_or_residualize(
+                LinearCallOperation::new(0),
+                vec![region(false), region(true)],
+                std::slice::from_ref(&known),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outputs[0].as_known(), Some(&input));
+        assert!(context.state.builder.borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_partial_evaluation_context_fold_or_residualize_preserves_fresh_storage_input_requirements() {
+        #[derive(Clone, Debug)]
+        struct MovableArray(Array);
+
+        impl Display for MovableArray {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                Display::fmt(&self.0, formatter)
+            }
+        }
+
+        impl Parameter for MovableArray {}
+
+        impl Typed for MovableArray {
+            type Type = ArrayType;
+
+            fn r#type(&self) -> Cow<'_, ArrayType> {
+                self.0.r#type()
+            }
+        }
+
+        impl Value for MovableArray {
+            type Dispatch = ValueDirectDispatch;
+            type Domain = EagerContext<Self, FreshCopy>;
+
+            fn domain(&self) -> Self::Domain {
+                EagerContext::new()
+            }
+
+            fn relocatable_type(&self) -> Option<ArrayType> {
+                self.r#type().into_owned().with_sharding(None).ok()
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct FreshCopy;
+
+        impl Operation for FreshCopy {
+            type Type = ArrayType;
+
+            fn name(&self) -> &'static str {
+                "fresh_copy"
+            }
+
+            fn infer_output_types(
+                &self,
+                input_types: &[ArrayType],
+                regions: &[RegionInterface<ArrayType>],
+            ) -> Result<Vec<ArrayType>, TypeError> {
+                check_count!("input", input_types, 1, TypeError);
+                check_count!("region", regions, 0, TypeError);
+                if input_types[0].sharding().is_some() {
+                    return Err(TypeError::invalid("fresh copy requires an input without declared sharding"));
+                }
+                Ok(input_types.to_vec())
+            }
+
+            fn requires_fresh_storage(&self) -> bool {
+                true
+            }
+        }
+
+        impl_guardless_operation!(FreshCopy);
+
+        impl InterpretableOperation<EagerContext<MovableArray, FreshCopy>> for FreshCopy {
+            fn interpret<D: InterpretationDriver<EagerContext<MovableArray, FreshCopy>>>(
+                &self,
+                _context: &EagerContext<MovableArray, FreshCopy>,
+                _driver: &D,
+                inputs: &[MovableArray],
+            ) -> Result<Vec<MovableArray>, ProgramError> {
+                let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+                let [r#type] = self.infer_output_types(&types, &[])?.try_into().unwrap();
+                let data = inputs[0].0.elements::<f32>().unwrap();
+                Ok(vec![MovableArray(Array::from_elements(r#type, &data).unwrap())])
+            }
+        }
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let r#type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh, 0)).unwrap();
+        let input = MovableArray(Array::from_elements(r#type, &[1.0f32]).unwrap());
+        let context = PartialEvaluationContext::new(input.domain()).with_allow_copy_folding(false);
+        let input = context.known_value(input);
+        assert_eq!(
+            context.fold_or_residualize(FreshCopy, Vec::new(), &[input], None).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid("fresh copy requires an input without declared sharding"))),
         );
     }
 
@@ -2753,7 +3150,12 @@ mod tests {
         let input = PartialEvaluationValue::known(parent.input(scalar_type));
         let context = PartialEvaluationContext::new(parent);
         let outputs = context
-            .fold_or_residualize(CountedRegionOperation { queries: Rc::clone(&queries) }, vec![body.clone()], &[input])
+            .fold_or_residualize(
+                CountedRegionOperation { queries: Rc::clone(&queries) },
+                vec![body.clone()],
+                &[input],
+                None,
+            )
             .unwrap();
         assert_eq!(queries.get(), 1);
         let output = outputs[0].as_known().unwrap().atom_id().unwrap();
@@ -2783,7 +3185,7 @@ mod tests {
         queries.set(0);
         assert_eq!(
             context
-                .fold_or_residualize(CountedRegionOperation { queries: Rc::clone(&queries) }, vec![body], &[])
+                .fold_or_residualize(CountedRegionOperation { queries: Rc::clone(&queries) }, vec![body], &[], None)
                 .unwrap_err(),
             ProgramError::Type(TypeError::invalid("expected 1 input but got 0")),
         );
@@ -2797,7 +3199,7 @@ mod tests {
             TestOrderedStateOperation::Unavailable { error: unsupported.clone(), effects: Effects::empty().clone() };
         let inputs = [PartialEvaluationValue::known(Array::scalar(2.0_f32).unwrap())];
         let context = PartialEvaluationContext::new(EagerContext::<Array, TestOrderedStateOperation>::new());
-        let outputs = context.fold_or_residualize(operation.clone(), Vec::new(), &inputs).unwrap();
+        let outputs = context.fold_or_residualize(operation.clone(), Vec::new(), &inputs, None).unwrap();
         assert!(outputs[0].is_unknown());
         assert_eq!(outputs[0].r#type().into_owned(), ArrayType::scalar(DataType::F32));
         let evaluation = context.into_evaluation(outputs).unwrap();
@@ -2808,7 +3210,7 @@ mod tests {
         let parent = TracingContext::<Array, TestOrderedStateOperation>::new();
         let input = PartialEvaluationValue::known(parent.input(ArrayType::scalar(DataType::F32)));
         let context = PartialEvaluationContext::new(parent);
-        let outputs = context.fold_or_residualize(operation.clone(), Vec::new(), &[input]).unwrap();
+        let outputs = context.fold_or_residualize(operation.clone(), Vec::new(), &[input], None).unwrap();
         assert!(outputs[0].is_known());
         assert_eq!(outputs[0].r#type().into_owned(), ArrayType::scalar(DataType::F32));
 
@@ -2818,18 +3220,18 @@ mod tests {
             effects: Effects::new(EffectClasses::single(EffectClass::OrderedIo), Vec::new()).unwrap(),
         };
         let context = PartialEvaluationContext::new(EagerContext::<Array, TestOrderedStateOperation>::new());
-        assert_eq!(context.fold_or_residualize(effectful, Vec::new(), &inputs).unwrap_err(), unsupported);
+        assert_eq!(context.fold_or_residualize(effectful, Vec::new(), &inputs, None).unwrap_err(), unsupported);
 
         // Unsupported execution does not conceal malformed boundaries or other runtime errors.
         assert_eq!(
-            context.fold_or_residualize(operation.clone(), Vec::new(), &[]).unwrap_err(),
+            context.fold_or_residualize(operation.clone(), Vec::new(), &[], None).unwrap_err(),
             ProgramError::Type(TypeError::invalid("expected 1 input but got 0")),
         );
         let context = PartialEvaluationContext::new(EagerContext::<Array, TestOrderedStateOperation>::new());
         let invalid = ProgramError::Type(TypeError::invalid("invalid kernel input"));
         let operation =
             TestOrderedStateOperation::Unavailable { error: invalid.clone(), effects: Effects::empty().clone() };
-        assert_eq!(context.fold_or_residualize(operation, Vec::new(), &inputs).unwrap_err(), invalid);
+        assert_eq!(context.fold_or_residualize(operation, Vec::new(), &inputs, None).unwrap_err(), invalid);
     }
 
     #[test]
@@ -2855,7 +3257,7 @@ mod tests {
         ];
         let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new());
         let outputs = context
-            .fold_or_residualize(ConditionOperation::new(), vec![branch.clone(), branch], &inputs)
+            .fold_or_residualize(ConditionOperation::new(), vec![branch.clone(), branch], &inputs, None)
             .unwrap();
         assert!(outputs[0].is_unknown());
         assert_eq!(
@@ -2890,7 +3292,7 @@ mod tests {
         let context = PartialEvaluationContext::new(EagerContext::<Array, ArrayOperation<Array>>::new());
         assert_eq!(
             context
-                .fold_or_residualize(ConditionOperation::new(), vec![branch.clone(), branch], &inputs)
+                .fold_or_residualize(ConditionOperation::new(), vec![branch.clone(), branch], &inputs, None)
                 .unwrap_err(),
             ProgramError::UnsupportedOperation {
                 message: "the reference array backend cannot execute the foreign kernel `kernel`".to_string(),
@@ -2906,16 +3308,19 @@ mod tests {
         let unknown = [context.unknown_input(scalar_type, 0)];
 
         // Ordered state folds like any other all-known operation before any ordered effect has been deferred.
-        let folded = context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &known).unwrap();
+        let folded =
+            context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &known, None).unwrap();
         assert_eq!(folded[0].as_known(), Some(&Array::scalar(1.0).unwrap()));
 
         // A state access with an unknown input stages. All later ordered operations must then stage too, even with
         // known inputs and no shared reference allocation. Pure work keeps folding.
-        let staged = context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &unknown).unwrap();
+        let staged = context
+            .fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &unknown, None)
+            .unwrap();
         assert!(staged[0].is_unknown());
-        let later = context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &known).unwrap();
+        let later = context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &known, None).unwrap();
         assert!(later[0].is_unknown());
-        let pure = context.fold_or_residualize(TestOrderedStateOperation::Pure, Vec::new(), &known).unwrap();
+        let pure = context.fold_or_residualize(TestOrderedStateOperation::Pure, Vec::new(), &known, None).unwrap();
         assert_eq!(pure[0].as_known(), Some(&Array::scalar(1.0).unwrap()));
         let evaluation = context.into_evaluation(vec![later[0].clone()]).unwrap();
         assert_eq!(
@@ -2938,7 +3343,7 @@ mod tests {
         let context = PartialEvaluationContext::new(EagerContext::<Array, TestOrderedStateOperation>::new());
         let known = [PartialEvaluationValue::known(Array::scalar(1.0).unwrap())];
         context.residualize(TestOrderedStateOperation::State(0), Vec::new(), &known).unwrap();
-        let later = context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &known).unwrap();
+        let later = context.fold_or_residualize(TestOrderedStateOperation::State(0), Vec::new(), &known, None).unwrap();
         assert!(later[0].is_unknown());
     }
 
@@ -2962,16 +3367,18 @@ mod tests {
         let add_update = TestOperation::ReferenceAddUpdate(ReferenceAddUpdateOperation::new());
         assert!(
             context
-                .fold_or_residualize(add_update, Vec::new(), &[reference.clone(), update])
+                .fold_or_residualize(add_update, Vec::new(), &[reference.clone(), update], None)
                 .unwrap()
                 .is_empty(),
         );
         assert_eq!(live.read(), Ok(Array::scalar(1.0_f32).unwrap()));
         let allocation = TestOperation::ReferenceNew(ReferenceNewOperation::new());
-        let allocated = context.fold_or_residualize(allocation, Vec::new(), std::slice::from_ref(&initial)).unwrap();
+        let allocated =
+            context.fold_or_residualize(allocation, Vec::new(), std::slice::from_ref(&initial), None).unwrap();
         assert!(allocated[0].is_unknown());
         let product = TestOperation::from(ArrayOperation::from(MulOperation::new()));
-        let folded = context.fold_or_residualize(product, Vec::new(), &[initial.clone(), initial.clone()]).unwrap();
+        let folded =
+            context.fold_or_residualize(product, Vec::new(), &[initial.clone(), initial.clone()], None).unwrap();
         assert_eq!(folded[0].as_known(), Some(&TestValue::Array(Array::scalar(9.0_f32).unwrap())));
 
         // The live handle crosses into the residual program by identity as a residual reference, so replaying the
@@ -3005,11 +3412,11 @@ mod tests {
             .with_reference_placement(ReferencePlacement::Stage);
         let reference = PartialEvaluationValue::known(TestValue::Reference(frozen));
         let read = TestOperation::ReferenceRead(ReferenceReadOperation::new());
-        let output = context.fold_or_residualize(read, Vec::new(), &[reference]).unwrap();
+        let output = context.fold_or_residualize(read, Vec::new(), &[reference], None).unwrap();
         assert!(output[0].is_unknown());
         let value = PartialEvaluationValue::known(TestValue::Array(Array::scalar(42.0_f32).unwrap()));
         let print = TestOperation::from(ArrayOperation::from(PrintOperation::new("after_read")));
-        let printed = context.fold_or_residualize(print, Vec::new(), &[value]).unwrap();
+        let printed = context.fold_or_residualize(print, Vec::new(), &[value], None).unwrap();
         assert!(printed[0].is_unknown());
         let evaluation = context.into_evaluation(printed).unwrap();
         assert_eq!(
@@ -3035,11 +3442,11 @@ mod tests {
         let context = PartialEvaluationContext::new(EagerContext::<TestValue, TestOperation>::new());
         let reference = context.unknown_input(ReferenceType::new(ArrayType::scalar(DataType::F32)).into(), 0);
         let read = TestOperation::ReferenceRead(ReferenceReadOperation::new());
-        let output = context.fold_or_residualize(read, Vec::new(), &[reference]).unwrap();
+        let output = context.fold_or_residualize(read, Vec::new(), &[reference], None).unwrap();
         let target = PartialEvaluationValue::known(TestValue::Reference(other.clone()));
         let value = PartialEvaluationValue::known(TestValue::Array(Array::scalar(7.0_f32).unwrap()));
         let write = TestOperation::ReferenceWrite(ReferenceWriteOperation::new());
-        assert!(context.fold_or_residualize(write, Vec::new(), &[target, value]).unwrap().is_empty());
+        assert!(context.fold_or_residualize(write, Vec::new(), &[target, value], None).unwrap().is_empty());
         assert_eq!(other.read(), Ok(Array::scalar(2.0_f32).unwrap()));
         let evaluation = context.into_evaluation(output).unwrap();
         let error = evaluation
@@ -3062,9 +3469,9 @@ mod tests {
         let known = PartialEvaluationValue::known(outer.input(ArrayType::scalar(DataType::F32)));
         let unknown = context.unknown_input(ArrayType::scalar(DataType::F32), 0);
         let operation = TestRegionOperation::WithRegions(const { &[RegionSlot::rule("derivative")] });
-        context.fold_or_residualize(operation, vec![rule], &[unknown]).unwrap();
+        context.fold_or_residualize(operation, vec![rule], &[unknown], None).unwrap();
         let retained = context
-            .fold_or_residualize(TestRegionOperation::Effectful(EffectClass::OrderedIo), Vec::new(), &[known])
+            .fold_or_residualize(TestRegionOperation::Effectful(EffectClass::OrderedIo), Vec::new(), &[known], None)
             .unwrap();
         assert!(retained[0].is_known());
         assert_eq!(outer.builder().borrow().instructions().len(), 1);
@@ -3083,12 +3490,13 @@ mod tests {
         // Deferred work stays residual even when all inputs are known, whether the operation declares it directly
         // or carries it in an executable computation region, because folding it would discharge its obligation.
         let direct = context
-            .fold_or_residualize(TestRegionOperation::Deferred, Vec::new(), std::slice::from_ref(&known))
+            .fold_or_residualize(TestRegionOperation::Deferred, Vec::new(), std::slice::from_ref(&known), None)
             .unwrap();
         assert!(direct[0].is_unknown());
         let computation = TestRegionOperation::WithRegions(const { &[RegionSlot::computation("body")] });
-        let computation =
-            context.fold_or_residualize(computation, vec![body.clone()], std::slice::from_ref(&known)).unwrap();
+        let computation = context
+            .fold_or_residualize(computation, vec![body.clone()], std::slice::from_ref(&known), None)
+            .unwrap();
         assert!(computation[0].is_unknown());
         assert_eq!(context.state.builder.borrow().instructions().len(), 2);
         assert!(outer.builder().borrow().instructions().is_empty());
@@ -3096,7 +3504,7 @@ mod tests {
         // A dormant rule region (i.e., a registered but unselected derivative) creates no obligation,
         // so its application folds into the known-side context.
         let rule = TestRegionOperation::WithRegions(const { &[RegionSlot::rule("derivative")] });
-        let rule = context.fold_or_residualize(rule, vec![body], &[known]).unwrap();
+        let rule = context.fold_or_residualize(rule, vec![body], &[known], None).unwrap();
         assert!(rule[0].is_known());
         assert_eq!(context.state.builder.borrow().instructions().len(), 2);
         assert_eq!(outer.builder().borrow().instructions().len(), 1);
@@ -3119,7 +3527,7 @@ mod tests {
         let update = PartialEvaluationValue::known(TestValue::Array(Array::scalar(2.0_f32).unwrap()));
         assert!(
             context
-                .fold_or_residualize(add_update, Vec::new(), &[reference.clone(), update])
+                .fold_or_residualize(add_update, Vec::new(), &[reference.clone(), update], None)
                 .unwrap()
                 .is_empty(),
         );
@@ -3128,11 +3536,11 @@ mod tests {
 
         // A write of the unknown value stages and prevents later ordered effects from folding: later known reads stage
         // even on a different allocation, preserving failure and synchronization order.
-        assert!(context.fold_or_residualize(write, Vec::new(), &[reference.clone(), u]).unwrap().is_empty());
+        assert!(context.fold_or_residualize(write, Vec::new(), &[reference.clone(), u], None).unwrap().is_empty());
         assert_eq!(live.read(), Ok(Array::scalar(3.0_f32).unwrap()));
-        let staged = context.fold_or_residualize(read.clone(), Vec::new(), &[reference]).unwrap();
+        let staged = context.fold_or_residualize(read.clone(), Vec::new(), &[reference], None).unwrap();
         assert!(staged[0].is_unknown());
-        let other_read = context.fold_or_residualize(read, Vec::new(), &[other_reference]).unwrap();
+        let other_read = context.fold_or_residualize(read, Vec::new(), &[other_reference], None).unwrap();
         assert!(other_read[0].is_unknown());
     }
 
@@ -3147,13 +3555,13 @@ mod tests {
         let mismatched = context.unknown_input(ArrayType::scalar(DataType::F64).into(), 0);
         let write = TestOperation::ReferenceWrite(ReferenceWriteOperation::new());
         assert!(matches!(
-            context.fold_or_residualize(write, Vec::new(), &[reference.clone(), mismatched]),
+            context.fold_or_residualize(write, Vec::new(), &[reference.clone(), mismatched], None),
             Err(ProgramError::Type(TypeError::Invalid { message }))
                 if message == "`reference_write` replacement type `f64[]` must exactly \
                                match reference referent type `f32[]`",
         ),);
         let read = TestOperation::ReferenceRead(ReferenceReadOperation::new());
-        let staged = context.fold_or_residualize(read, Vec::new(), &[reference]).unwrap();
+        let staged = context.fold_or_residualize(read, Vec::new(), &[reference], None).unwrap();
         assert!(staged[0].is_unknown());
         assert_eq!(live.read(), Ok(Array::scalar(1.0_f32).unwrap()));
     }
@@ -3176,6 +3584,7 @@ mod tests {
                 RematerializeOperation::new(save_nothing()),
                 AttachedRegions::Callees(std::slice::from_ref(&body)),
                 &[known],
+                None,
             )
             .unwrap();
         assert_eq!(folded[0].as_known(), Some(&TestValue::Array(Array::scalar(-2f32).unwrap())));
@@ -3188,6 +3597,7 @@ mod tests {
                 RematerializeOperation::new(save_nothing()),
                 AttachedRegions::Callees(std::slice::from_ref(&body)),
                 &[input],
+                None,
             )
             .unwrap();
         let second = context
@@ -3195,6 +3605,7 @@ mod tests {
                 RematerializeOperation::new(save_nothing()),
                 AttachedRegions::Callees(std::slice::from_ref(&body)),
                 &first,
+                None,
             )
             .unwrap();
         let evaluation = context.into_evaluation(second).unwrap();
@@ -3242,7 +3653,7 @@ mod tests {
 
         // `fold_or_residualize` residualizes as soon as any input is unknown. `neg` lands in the residual program
         // over the residual variable, producing the next residual atom.
-        let mixed = context.fold_or_residualize(NegOperation::new(), Vec::new(), &[residual[0].clone()]).unwrap();
+        let mixed = context.fold_or_residualize(NegOperation::new(), Vec::new(), &[residual[0].clone()], None).unwrap();
         assert_eq!(mixed[0].materialization(), PartialValueMaterialization::Variable { residual_atom: AtomId::new(3) });
 
         // Materializing the same known value twice reuses the residual atom assigned on first materialization through
@@ -3418,6 +3829,46 @@ mod tests {
     }
 
     #[test]
+    fn test_partial_evaluation_context_residualize_instantiates_region_type_identities() {
+        // The callee declares its dimension input under one identity and receives a dimension of another identity
+        // with the same bounds, which needs no specialization. The attached callee is still instantiated at that
+        // input, so the call accepts it and returns the dimension of the caller.
+        let bounds = DimensionBounds::non_negative(Some(8)).unwrap();
+        let callee_type = ArrayIrType::Dimension(DimensionType::from(DimensionVariable::new("rows", bounds)));
+        let caller_type = ArrayIrType::Dimension(DimensionType::from(DimensionVariable::new("rows", bounds)));
+        let mut callee = ProgramBuilder::<TestValue, TestOperation>::new();
+        let dimension = callee.add_input(callee_type);
+        let callee = Arc::new(
+            callee
+                .build::<Vec<TestValue>, Vec<TestValue>>(vec![dimension], vec![Placeholder], vec![Placeholder])
+                .unwrap(),
+        );
+        let context = PartialEvaluationContext::new(EagerContext::<TestValue, TestOperation>::new());
+        let input = context.unknown_input(caller_type.clone(), 0);
+        let outputs = context
+            .residualize(
+                CallOperation::<ArrayIrType>::new(0),
+                AttachedRegions::Callees(std::slice::from_ref(&callee)),
+                &[input],
+            )
+            .unwrap();
+        assert_eq!(outputs[0].r#type().into_owned(), caller_type);
+        let evaluation = context.into_evaluation(outputs).unwrap();
+        assert_eq!(
+            evaluation.program.to_string(),
+            indoc! {"
+                lambda %0:dimension<rows ∈ [0, 8)> .
+                let %1:dimension<rows ∈ [0, 8)> = call %0 [
+                    callee={
+                        lambda %0:dimension<rows ∈ [0, 8)> .
+                        in (%0)
+                    },
+                ]
+                in (%1)"},
+        );
+    }
+
+    #[test]
     fn test_partial_evaluation_context_residualize_retains_effect_order_after_region_fold() {
         let left_type = DimensionType::new("left", DimensionBounds::new(0, Some(9)).unwrap());
         let right_type = DimensionType::new("right", DimensionBounds::new(0, Some(5)).unwrap());
@@ -3451,7 +3902,7 @@ mod tests {
         let replacement = PartialEvaluationValue::known(TestValue::Array(Array::scalar(7f32).unwrap()));
         assert!(
             context
-                .fold_or_residualize(ReferenceWriteOperation::new(), Vec::new(), &[target, replacement])
+                .fold_or_residualize(ReferenceWriteOperation::new(), Vec::new(), &[target, replacement], None)
                 .unwrap()
                 .is_empty()
         );
@@ -3463,13 +3914,13 @@ mod tests {
             evaluation.program.to_string(),
             indoc! {"
                 lambda %0:dimension<left ∈ [0, 9)>, %1:dimension<0>, %2:ref<f32[]>, %3:f32[] .
-                let () = reference_write %2 %3
-                    %4:dimension<left ∈ [0, 9)> = rematerialize [policy=\"save_nothing\"] %0 %1 [
-                        body={
-                            lambda %0:dimension<left ∈ [0, 9)>, %1:dimension<0> .
-                            in (%0)
-                        },
-                    ]
+                let %4:dimension<left ∈ [0, 9)> = rematerialize [policy=\"save_nothing\"] %0 %1 [
+                    body={
+                        lambda %0:dimension<left ∈ [0, 9)>, %1:dimension<0> .
+                        in (%0)
+                    },
+                ]
+                    () = reference_write %2 %3
                 in (%4)
             "}
             .trim_end(),
@@ -4673,6 +5124,7 @@ mod tests {
                     .with_retained_identities(vec![a.to_variable()]),
                 Vec::new(),
                 &[unknown, second.clone()],
+                None,
             )
             .unwrap();
         let outputs = context.guard_inputs(&program.input_types(), vec![first.clone(), second], false).unwrap();
@@ -4960,7 +5412,7 @@ mod tests {
         let later_reference = PartialEvaluationValue::known(TestValue::Reference(live.clone()));
         let update = PartialEvaluationValue::known(TestValue::Array(Array::scalar(3.0_f32).unwrap()));
         let error = context
-            .fold_or_residualize(ReferenceWriteOperation::new(), Vec::new(), &[later_reference, update])
+            .fold_or_residualize(ReferenceWriteOperation::new(), Vec::new(), &[later_reference, update], None)
             .unwrap_err();
         assert_eq!(error.downcast_custom::<ReferenceError>(), Some(&ReferenceError::Frozen));
         assert_eq!(live.read(), Ok(Array::scalar(2.0_f32).unwrap()));

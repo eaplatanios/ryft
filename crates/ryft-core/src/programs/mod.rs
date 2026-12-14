@@ -90,6 +90,7 @@
 //! New operations define their type inference, effects, rendering, and transform rules alongside the operation type.
 //! The program representation supplies their common structure without needing cases for individual operation variants.
 
+use std::convert::Infallible;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -104,12 +105,14 @@ pub mod builders;
 pub mod effects;
 pub mod identities;
 pub mod instructions;
+pub mod keys;
 pub mod operations;
 #[allow(clippy::module_inception)]
 pub mod programs;
 pub mod provenance;
 pub mod references;
 pub mod regions;
+pub mod serialization;
 pub mod statistics;
 pub mod transforms;
 pub mod types;
@@ -126,6 +129,7 @@ pub use identities::{
     TypeIdentitySignature,
 };
 pub use instructions::{Instruction, InstructionId};
+pub use keys::{ProgramKey, SemanticKeyEncoder, SemanticKeyOperation};
 pub use operations::{
     ErasedOperation, MemberOperation, Operation, OperationBoundaryPruning, OperationFoldOutput,
     OperationFoldReplacement, OperationFormatter, OperationPayloadProjection, OperationProjection, OperationProvider,
@@ -133,7 +137,7 @@ pub use operations::{
     prune_projected_operation_boundary, validate_projected_operation_region_interfaces,
 };
 pub use programs::{FlatProgram, Program, ProgramLiveSets, ProgramRenderingMode};
-pub use provenance::{Provenance, ProvenanceScope, ProvenanceState};
+pub use provenance::{Provenance, ProvenanceScope, ProvenanceState, SerializedProvenance};
 pub use references::{
     BatchableReferenceTransform, BoundReferenceTransform, ExternalReferenceBinding, NoReferenceTransform,
     NoReferenceTransformBinding, NoReferent, PartialReferenceDischargeResult, PreparedReferenceReplacement,
@@ -148,11 +152,11 @@ pub use references::{
     ReferenceDischargeTarget, ReferenceDischargeTargets, ReferenceDischargeValue, ReferenceDischargeableOperation,
     ReferenceDischargeableType, ReferenceError, ReferenceGeneration, ReferenceId, ReferenceIdentity,
     ReferenceMemberType, ReferenceObservation, ReferenceRegionInputBinding, ReferenceReplacementPreparation,
-    ReferenceReplacementTransaction, ReferenceRoot, ReferenceSource, ReferenceTransform, ReferenceTransformPath,
-    ReferenceTransitiveAccess, ReferenceType, ReferenceTypeRefinements, ReferenceView, ReferenceViewAnalysis,
-    ReferenceViewAnalysisError, ReferenceViewOverlap, TakenReferenceGuard, ValidatedPendingReplacementTransaction,
-    batch_reference_transforms, infer_reference_view_type, rewrite_reference_access_transforms,
-    validate_reference_boundary, validated_reference_access_descriptors,
+    ReferenceReplacementTransaction, ReferenceRoot, ReferenceSource, ReferenceTransform, ReferenceTransformIdentity,
+    ReferenceTransformPath, ReferenceTransitiveAccess, ReferenceType, ReferenceTypeRefinements, ReferenceView,
+    ReferenceViewAnalysis, ReferenceViewAnalysisError, ReferenceViewOverlap, TakenReferenceGuard,
+    ValidatedPendingReplacementTransaction, WeakReference, batch_reference_transforms, infer_reference_view_type,
+    rewrite_reference_access_transforms, validate_reference_boundary, validated_reference_access_descriptors,
 };
 pub use regions::{
     AttachedRegions, EmptyRegionDriver, InputRegionProvenance, OutputRegionProvenance, Region, RegionArena,
@@ -169,9 +173,10 @@ pub use values::{
 };
 
 pub(crate) use programs::{AttachedRegionLiveness, RegionPruningAnalysis};
+pub(crate) use serialization::{f32_bits, f32_vec_bits, f64_bits, f64_vec_bits, literal_bytes};
 
 /// Represents errors related to [`Program`]s in `ryft-core`.
-#[derive(Clone, Debug, Error, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum ProgramError {
     #[error("values used in the same operation must share the same program builder")]
     MismatchedProgramBuilders,
@@ -222,7 +227,7 @@ pub enum ProgramError {
     #[error(transparent)]
     Axis(#[from] AxisError),
 
-    #[error("{0}")]
+    #[error(transparent)]
     Custom(Arc<dyn CustomError>),
 }
 
@@ -244,6 +249,14 @@ impl ProgramError {
             ProgramError::Custom(custom) => (&**custom as &dyn std::error::Error).downcast_ref::<T>(),
             _ => None,
         }
+    }
+}
+
+// This lets fallible program code use the blanket `TryFrom` implementation of an infallible conversion.
+impl From<Infallible> for ProgramError {
+    #[inline]
+    fn from(error: Infallible) -> Self {
+        match error {}
     }
 }
 

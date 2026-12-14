@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -19,6 +19,7 @@ use thiserror::Error;
 use crate::compilation::domains::CompilationCacheDomain;
 use crate::compilation::exchange::{
     CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
+    CompilationArtifactExchangeRequirementError,
 };
 use crate::compilation::functions::accumulate_duration;
 use crate::programs::ProgramError;
@@ -176,6 +177,13 @@ pub enum CompilationStep {
         outcome: CompilationStepOutcome,
     },
 
+    /// Evicted the least recently used entries of persistent storage after a successful write brought its size above
+    /// the configured cap. Writes that leave the storage within its cap emit no such events.
+    PersistentEviction {
+        /// Completion result of the eviction. A failure leaves the written artifact in place.
+        outcome: CompilationStepOutcome,
+    },
+
     /// Invoked the backend producer to compile a program after reuse attempts were exhausted.
     BackendCompilation {
         /// Completion result of the producer invocation.
@@ -183,9 +191,9 @@ pub enum CompilationStep {
     },
 }
 
-/// Structured diagnostic event for one [`CompilationStep`] of a [`CompilationContext`]. Contexts retain recent
-/// events when configured via [`CompilationContext::with_event_capacity`] and report every event to the hook
-/// installed via [`CompilationContext::with_event_reporter`].
+/// Structured diagnostic event for one [`CompilationStep`] of a [`CompilationCache`]. Caches retain recent
+/// events when configured via [`CompilationCache::with_event_capacity`] and report every event to the hook
+/// installed via [`CompilationCache::with_event_reporter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompilationEvent {
     /// Step being reported and its result.
@@ -195,12 +203,12 @@ pub struct CompilationEvent {
     pub duration: Duration,
 }
 
-/// Snapshot of the activity of one [`CompilationContext`] across its cache lookups, artifact exchange, and backend
-/// compilation. The statistics accumulate from construction or from the latest [`CompilationContext::clear_statistics`]
-/// call and are unaffected by [`CompilationContext::clear_cache`]. Each field is read independently, so a snapshot
+/// Snapshot of the activity of one [`CompilationCache`] across its cache lookups, artifact exchange, and backend
+/// compilation. The statistics accumulate from construction or from the latest [`CompilationCache::clear_statistics`]
+/// call and are unaffected by [`CompilationCache::clear_cache`]. Each field is read independently, so a snapshot
 /// taken during concurrent compilations need not correspond to a single point in time. Every attempt of a lookup counts
 /// as exactly one of [`Self::memory_hits`], [`Self::waits`], and [`Self::misses`], and a waiter whose producer fails
-/// retries and counts again. A memory hit or wait whose program [`CompilationCacheDomain::validate_cached_program`]
+/// retries and counts again. A memory hit or wait whose program [`CompilationCacheDomain::reuse_cached_program`]
 /// rejects still counts, although it fails the compilation. Durations are host durations summed over all threads,
 /// so concurrent compilations can make them exceed the elapsed wall-clock time.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -217,7 +225,8 @@ pub struct CompilationCacheStatistics {
     /// Lookups restored from a validated persistent cache entry.
     pub persistent_hits: u64,
 
-    /// Persistent read, write, serialization, and deserialization failures, none of which fails a compilation.
+    /// Persistent read, write, eviction, serialization, and deserialization failures, none of which fails a
+    /// compilation.
     pub persistent_errors: u64,
 
     /// Lookups restored from a distributed artifact exchange.
@@ -405,8 +414,8 @@ impl<P> InFlightCompilation<P> {
 /// [`Self::finish`] (e.g., when compilation fails or panics) removes its in-flight marker and wakes its waiters,
 /// which then retry, and the first of them to miss again becomes the new producer.
 struct InFlightProducer<'o, C: CompilationCacheDomain> {
-    /// Compilation context in which this producer registered its in-flight compilation.
-    context: &'o CompilationContext<'o, C>,
+    /// Compilation cache in which this producer registered its in-flight compilation.
+    cache: &'o CompilationCache<'o, C>,
 
     /// Cache key owned by this producer, which is taken when the producer finishes.
     cache_key: Option<C::CacheKey>,
@@ -418,32 +427,26 @@ struct InFlightProducer<'o, C: CompilationCacheDomain> {
 impl<'o, C: CompilationCacheDomain> InFlightProducer<'o, C> {
     /// Creates the producer for `cache_key`.
     fn new(
-        context: &'o CompilationContext<'o, C>,
+        cache: &'o CompilationCache<'o, C>,
         cache_key: C::CacheKey,
         in_flight: Arc<InFlightCompilation<C::CompiledProgram>>,
     ) -> Self {
-        Self { context, cache_key: Some(cache_key), in_flight: Some(in_flight) }
-    }
-
-    /// Returns the cache key owned by this producer.
-    fn cache_key(&self) -> &C::CacheKey {
-        self.cache_key.as_ref().unwrap()
+        Self { cache, cache_key: Some(cache_key), in_flight: Some(in_flight) }
     }
 
     /// Publishes `program` to the in-memory tier and to every waiter, and returns the shared program.
-    fn finish(mut self, program: C::CompiledProgram) -> Arc<C::CompiledProgram> {
+    fn finish(mut self, program: Arc<C::CompiledProgram>) -> Arc<C::CompiledProgram> {
         let cache_key = self.cache_key.take().unwrap();
         let in_flight = self.in_flight.take().unwrap();
-        let program = Arc::new(program);
 
         // Publish to memory before releasing the producer slot so a racing lookup can find this program.
         // Release each lock before acquiring the next one or notifying waiters.
-        self.context
+        self.cache
             .programs
             .lock()
             .expect("compilation cache mutex should not be poisoned")
             .put(cache_key.clone(), Arc::clone(&program));
-        self.context
+        self.cache
             .in_flight
             .lock()
             .expect("in-flight cache mutex should not be poisoned")
@@ -458,7 +461,7 @@ impl<C: CompilationCacheDomain> Drop for InFlightProducer<'_, C> {
         // A producer that never finished releases its waiters so that one of them can become the new producer.
         if let (Some(cache_key), Some(in_flight)) = (self.cache_key.take(), self.in_flight.take()) {
             // Remove the marker before waking waiters so their retries can elect a new producer.
-            self.context
+            self.cache
                 .in_flight
                 .lock()
                 .expect("in-flight cache mutex should not be poisoned")
@@ -478,40 +481,45 @@ struct ActiveExchange<'o> {
     /// Persistent key bytes identifying the artifact to exchange.
     key: &'o [u8],
 
+    /// Index of the leader process of this compilation (refer to
+    /// [`CompilationCacheDomain::artifact_exchange_leader`]).
+    leader: usize,
+
     /// Follower deadline of the configured exchange policy.
     timeout: Duration,
 }
 
 impl ActiveExchange<'_> {
-    /// Returns whether this process is the exchange leader, which compiles and publishes artifacts.
+    /// Returns whether this process is the exchange leader of this compilation, which compiles and publishes its
+    /// artifact.
     fn is_leader(self) -> bool {
-        self.exchange.process_index() == 0
+        self.exchange.process_index() == self.leader
     }
 }
 
-/// Default capacity of the in-memory cache tier of a [`CompilationContext`]. Use [`CompilationContext::with_capacity`]
+/// Default capacity of the in-memory cache tier of a [`CompilationCache`]. Use [`CompilationCache::with_capacity`]
 /// when a workload needs a different bound.
 const DEFAULT_CACHE_CAPACITY: usize = 8192;
 
 /// Default number of structured compilation events retained for diagnostics, which disables retention until
-/// [`CompilationContext::with_event_capacity`] enables it.
+/// [`CompilationCache::with_event_capacity`] enables it.
 const DEFAULT_EVENT_CAPACITY: usize = 0;
 
 /// Process-local cache of compiled programs, generic over the [`CompilationCacheDomain`] backend. Construct one
-/// [`CompilationContext`] per backend handle at program start and reuse it across compilations and any backend-specific
+/// [`CompilationCache`] per backend handle at program start and reuse it across compilations and any backend-specific
 /// helpers that look up entries in the cache.
 ///
 /// The cache is keyed by the structural [`CompilationCacheDomain::CacheKey`] of the domain. Equality of keys, rather
-/// than equality of their hashes, guarantees that distinct programs never collide. On a hit, the cached program is
-/// returned without compiling anything. On a miss, persistent storage or artifact exchange restores the program, or
+/// than equality of their hashes, guarantees that distinct compilations never collide. A hit reuses the compiled
+/// artifact without compiling anything. On a miss, persistent storage or artifact exchange restores the program, or
 /// [`CompilationCacheDomain::compile_uncached`] compiles it, and the result is inserted. Every program that a request
-/// does not compile itself must pass [`CompilationCacheDomain::validate_cached_program`] for that request.
+/// does not compile itself must pass [`CompilationCacheDomain::reuse_cached_program`] for that request.
 ///
 /// The in-memory tier uses LRU eviction with a default capacity of `8192` entries, which
-/// [`CompilationContext::with_capacity`] overrides.
+/// [`CompilationCache::with_capacity`] overrides.
 ///
-/// An optional [`DiskCache`] tier is attached via [`CompilationContext::with_disk_cache`] or
-/// [`CompilationContext::with_disk_cache_from_env`]. When present, the disk tier is consulted between the
+/// An optional [`DiskCache`] tier is attached via [`CompilationCache::with_disk_cache`] or
+/// [`CompilationCache::with_disk_cache_from_env`]. When present, the disk tier is consulted between the
 /// in-memory tier and backend compilation. The cache uses [`CompilationCacheDomain::serialize_program`] and
 /// [`CompilationCacheDomain::deserialize_program`] to persist and restore programs, and it records failures of either
 /// function and of the disk itself without failing the compilation. An optional [`CompilationArtifactExchange`] may
@@ -519,7 +527,7 @@ const DEFAULT_EVENT_CAPACITY: usize = 0;
 /// [`CompilationArtifactExchangePolicy`].
 ///
 /// The attached artifact exchange and event reporter may borrow data that lives for `'o` (e.g., a backend client),
-/// so the context cannot outlive that data. A context whose exchange and reporter own all of their state can use
+/// so the cache cannot outlive that data. A cache whose exchange and reporter own all of their state can use
 /// `'static`.
 ///
 /// # Cache Resolution
@@ -530,7 +538,7 @@ const DEFAULT_EVENT_CAPACITY: usize = 0;
 /// └─────────────┬────────────┘
 ///               ▼
 /// ┌──────────────────────────┐  hit   ┌───────────────────────┐ accepted ┌────────────────────────┐
-/// │ 1. In-Memory LRU         ├───────▶│ Validate the Program  ├─────────▶│ `Arc<CompiledProgram>` │◀┐
+/// │ 1. In-Memory LRU         ├───────▶│ Reuse Cached Program  ├─────────▶│ `Arc<CompiledProgram>` │◀┐
 /// └─────────────┬────────────┘        └───────────────────┬───┘          └────────────────────────┘ │
 ///               │ miss    ▲ producer failed         ▲     └┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┐              │
 ///               ▼         └───────────────┐         │ shared program                 ▼ rejected     │
@@ -556,13 +564,13 @@ const DEFAULT_EVENT_CAPACITY: usize = 0;
 ///
 /// Misses for the same key coordinate one backend producer, while requests for different keys remain concurrent.
 /// The disk cache and the artifact exchange are skipped when they are not configured or when the domain supplies no
-/// persistent key. Programs that they restore are validated like memory hits, and rejected ones count as misses.
+/// persistent key. Their restored programs go through the same reuse hook as memory hits. A rejection counts as a miss.
 /// Every successful source publishes to memory, while persistent writes are best effort and exchange publication is
 /// controlled by the configured policy.
 ///
 /// # Example
 ///
-/// Backends own their context (e.g., one per XLA session), so users configure caching and artifact exchange when they
+/// Backends own their cache (e.g., one per XLA session), so users configure caching and artifact exchange when they
 /// construct a backend handle. The following function configures both for any caching domain. It bounds the in-memory
 /// tier, persists only compilations that take at least ten seconds in a disk cache capped at 10 GiB, and prefers
 /// artifacts that the exchange leader publishes while still allowing followers to compile locally after a miss.
@@ -573,26 +581,26 @@ const DEFAULT_EVENT_CAPACITY: usize = 0;
 /// # use std::sync::Arc;
 /// # use std::time::Duration;
 /// # use ryft_core::{
-/// #     CompilationArtifactExchange, CompilationArtifactExchangePolicy, CompilationCacheDomain, CompilationContext,
+/// #     CompilationArtifactExchange, CompilationArtifactExchangePolicy, CompilationCacheDomain, CompilationCache,
 /// #     DiskCache,
 /// # };
-/// fn compilation_context<'o, C: CompilationCacheDomain>(
+/// fn compilation_cache<'o, C: CompilationCacheDomain>(
 ///     directory: &Path,
 ///     exchange: Arc<dyn 'o + CompilationArtifactExchange>,
-/// ) -> std::io::Result<CompilationContext<'o, C>> {
+/// ) -> std::io::Result<CompilationCache<'o, C>> {
 ///     let disk_cache = DiskCache::with_max_bytes(directory, 10 << 30)?
 ///         .with_write_thresholds(Duration::from_secs(10), 0);
 ///     let policy = CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(60) };
-///     Ok(CompilationContext::with_capacity(1024)
+///     Ok(CompilationCache::with_capacity(1024)
 ///         .with_disk_cache(disk_cache)
 ///         .with_artifact_exchange(exchange, policy)
 ///         .with_event_capacity(64))
 /// }
 /// ```
 ///
-/// Contexts never read the environment on their own. Use [`CompilationContext::with_disk_cache_from_env`] to opt into
+/// Caches never read the environment on their own. Use [`CompilationCache::with_disk_cache_from_env`] to opt into
 /// the disk cache that the [`DiskCache::ENV_VAR`] and [`DiskCache::MAX_BYTES_ENV_VAR`] environment variables configure.
-pub struct CompilationContext<'o, C: CompilationCacheDomain> {
+pub struct CompilationCache<'o, C: CompilationCacheDomain> {
     /// In-memory LRU cache keyed by the structural [`CompilationCacheDomain::CacheKey`] of the domain.
     programs: Mutex<LruCache<C::CacheKey, Arc<C::CompiledProgram>>>,
 
@@ -601,7 +609,7 @@ pub struct CompilationContext<'o, C: CompilationCacheDomain> {
     in_flight: Mutex<HashMap<C::CacheKey, Arc<InFlightCompilation<C::CompiledProgram>>>>,
 
     /// Optional disk-backed persistent tier.
-    disk_cache: Option<DiskCache>,
+    disk_cache: Option<Arc<DiskCache>>,
 
     /// Optional exchange for sharing serialized programs across processes.
     artifact_exchange: Option<Arc<dyn 'o + CompilationArtifactExchange>>,
@@ -622,14 +630,14 @@ pub struct CompilationContext<'o, C: CompilationCacheDomain> {
     event_reporter: Option<Arc<dyn 'o + Fn(&CompilationEvent) + Send + Sync>>,
 }
 
-impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
-    /// Creates a [`CompilationContext`] with the default cache capacity and no persistent cache or artifact exchange.
+impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
+    /// Creates a [`CompilationCache`] with the default cache capacity and no persistent cache or artifact exchange.
     #[inline]
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_CACHE_CAPACITY)
     }
 
-    /// Creates a [`CompilationContext`] whose in-memory tier retains at most `capacity` compiled programs.
+    /// Creates a [`CompilationCache`] whose in-memory tier retains at most `capacity` compiled programs.
     /// Note that a `capacity` of zero is clamped to one entry.
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
@@ -647,19 +655,19 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         }
     }
 
-    /// Attaches `disk_cache` as a persistent tier behind the in-memory tier of this context, with its size cap and
+    /// Attaches `disk_cache` as a persistent tier behind the in-memory tier of this cache, with its size cap and
     /// write thresholds. On a memory miss, [`Self::compile`] consults the disk before compiling the program. Domains
     /// that explicitly support persistence can then serialize sufficiently expensive compilations so that future
     /// processes restart warm. Persistent read, write, and codec errors are recorded in [`Self::statistics`] and
     /// degrade to the in-memory path.
     #[inline]
     pub fn with_disk_cache(mut self, disk_cache: DiskCache) -> Self {
-        self.disk_cache = Some(disk_cache);
+        self.disk_cache = Some(Arc::new(disk_cache));
         self
     }
 
     /// Attaches the [`DiskCache`] configured by the [`DiskCache::ENV_VAR`] environment variable, if it is set,
-    /// and leaves this context unchanged otherwise.
+    /// and leaves this cache unchanged otherwise.
     ///
     /// # Errors
     ///
@@ -667,7 +675,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     #[inline]
     pub fn with_disk_cache_from_env(mut self) -> std::io::Result<Self> {
         if let Some(disk_cache) = DiskCache::from_env()? {
-            self.disk_cache = Some(disk_cache);
+            self.disk_cache = Some(Arc::new(disk_cache));
         }
         Ok(self)
     }
@@ -675,8 +683,9 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     /// Attaches a distributed exchange of compiled artifacts that is used according to `policy`. The exchange is used
     /// only when the domain supplies a key through [`CompilationCacheDomain::persistent_cache_key`] and can serialize
     /// and deserialize compiled programs. Participating processes must produce identical key bytes for the same
-    /// compilation. Process zero compiles and publishes, while follower processes receive and restore. An exchange
-    /// with a single process is ignored.
+    /// compilation. The leader of each compilation (refer to [`CompilationCacheDomain::artifact_exchange_leader`])
+    /// compiles and publishes, while the other processes that compile the same program receive and restore it. An
+    /// exchange with a single process is ignored.
     #[inline]
     pub fn with_artifact_exchange(
         mut self,
@@ -709,13 +718,27 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     /// Returns the attached [`DiskCache`], if any.
     #[inline]
     pub fn disk_cache(&self) -> Option<&DiskCache> {
-        self.disk_cache.as_ref()
+        self.disk_cache.as_deref()
+    }
+
+    /// Returns a shared handle to the attached [`DiskCache`], if any, so auxiliary subsystems (e.g., kernel schedule
+    /// tuners) can persist records alongside compiled executables without borrowing this cache.
+    #[inline]
+    pub fn shared_disk_cache(&self) -> Option<Arc<DiskCache>> {
+        self.disk_cache.as_ref().map(Arc::clone)
     }
 
     /// Returns the attached distributed artifact exchange, if any.
     #[inline]
     pub fn artifact_exchange(&self) -> Option<&(dyn 'o + CompilationArtifactExchange)> {
         self.artifact_exchange.as_deref()
+    }
+
+    /// Returns a shared handle to the attached distributed artifact exchange, if any, so backend coordination
+    /// protocols can retain the exchange across calls without borrowing this cache.
+    #[inline]
+    pub fn shared_artifact_exchange(&self) -> Option<Arc<dyn 'o + CompilationArtifactExchange>> {
+        self.artifact_exchange.as_ref().map(Arc::clone)
     }
 
     /// Returns the configured distributed artifact exchange policy.
@@ -732,7 +755,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         self.programs.lock().expect("compilation cache mutex should not be poisoned").len()
     }
 
-    /// Returns a lock-free snapshot of the activity counters of this context.
+    /// Returns a lock-free snapshot of the activity counters of this cache.
     #[inline]
     pub fn statistics(&self) -> CompilationCacheStatistics {
         self.statistics.snapshot()
@@ -768,11 +791,11 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         self.recent_events.lock().expect("compilation event mutex should not be poisoned").clear();
     }
 
-    /// Compiles `program` through the shared cache and returns the shared compiled program. This function derives the
+    /// Compiles `program` through the shared cache and returns a compiled program for this request. It derives the
     /// exact structural key of `program` through [`CompilationCacheDomain::compilation_key`] and resolves it through
     /// the in-memory tier, the persistent tier, and the artifact exchange, in that order, before it falls back to
     /// [`CompilationCacheDomain::compile_uncached`]. Every program that it does not compile for this request must pass
-    /// [`CompilationCacheDomain::validate_cached_program`] first.
+    /// [`CompilationCacheDomain::reuse_cached_program`] first.
     ///
     /// On a hit, the entry is moved to the most recently used position. On a miss, the new entry is inserted, and the
     /// least recently used entry is evicted if the cache is at capacity.
@@ -789,12 +812,13 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`CompilationCacheDomain::compilation_key`] and of
-    /// [`CompilationCacheDomain::compile_uncached`] when this caller compiles the program. It also returns the error of
-    /// [`CompilationCacheDomain::validate_cached_program`] when the domain rejects a program from the in-memory tier or
+    /// Returns errors from [`CompilationCacheDomain::compilation_key`], from
+    /// [`CompilationCacheDomain::persistent_cache_key`] when a persistent key is needed, and from
+    /// [`CompilationCacheDomain::compile_uncached`] when this caller compiles the program. It also returns the error
+    /// of [`CompilationCacheDomain::reuse_cached_program`] when the domain rejects a program from the in-memory tier or
     /// from another producer. When the artifact exchange policy requires sharing, it also returns the exchange failures
     /// that prevent this process from obtaining or publishing an artifact, including deserialization errors of
-    /// received artifacts. Persistent tier failures never fail this function.
+    /// received artifacts.
     pub fn compile(&self, domain: &C, program: &C::LoweredProgram) -> Result<Arc<C::CompiledProgram>, C::Error> {
         // Derive the exact key once so every retry after a failed producer refers to the same request.
         let cache_key = domain.compilation_key(program)?;
@@ -802,7 +826,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
             let lookup_start = Instant::now();
 
             // Lookup refreshes the LRU position. Clone the handle and release the cache lock before validation and
-            // event callbacks, which may access this context again.
+            // event callbacks, which may access this cache again.
             let cached = self
                 .programs
                 .lock()
@@ -840,9 +864,9 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
 
                 // The producer compiled for its own request. Equal keys must also serve this caller's request, and
                 // rejecting an in-memory result is an error rather than permission to compile a conflicting entry.
-                let validation = domain.validate_cached_program(program, &shared);
-                let outcome = match &validation {
-                    Ok(()) => CompilationLookupOutcome::Hit,
+                let reused = domain.reuse_cached_program(program, shared);
+                let outcome = match &reused {
+                    Ok(_) => CompilationLookupOutcome::Hit,
                     Err(error) => CompilationLookupOutcome::Failed(CompilationStepError::Incompatible {
                         message: error.to_string(),
                     }),
@@ -854,7 +878,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                     &self.statistics.memory_lookup_nanoseconds,
                 );
 
-                return validation.map(|()| shared);
+                return reused;
             }
 
             // A prior producer can insert the program after the first lookup above and remove its in-flight marker
@@ -894,12 +918,16 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                 .as_deref()
                 .zip(self.artifact_exchange_policy.timeout())
                 .filter(|(exchange, _)| exchange.process_count() != 1);
-            let persistent_key = (self.disk_cache.is_some() || configured_exchange.is_some())
-                .then(|| domain.persistent_cache_key(producer.cache_key()))
-                .flatten();
+
+            let persistent_key = if self.disk_cache.is_some() || configured_exchange.is_some() {
+                domain.persistent_cache_key(program)?
+            } else {
+                None
+            };
+
             let persistent = self
                 .disk_cache
-                .as_ref()
+                .as_deref()
                 .zip(persistent_key.as_deref())
                 .map(|(disk_cache, key)| (disk_cache, DiskCacheDigest::from_key(key)));
 
@@ -914,11 +942,15 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                         },
                         duration: Duration::ZERO,
                     });
-                    self.require_exchange_or_record_fallback("domain does not provide a persistent compilation key")?;
+                    self.require_exchange_or_record_fallback(
+                        "domain does not provide a persistent compilation key",
+                        false,
+                    )?;
                     None
                 }
                 (Some((exchange, timeout)), Some(key)) => {
-                    let exchange = ActiveExchange { exchange, key, timeout };
+                    let leader = domain.artifact_exchange_leader(program);
+                    let exchange = ActiveExchange { exchange, key, leader, timeout };
                     self.validate_exchange_compatibility(exchange)?.then_some(exchange)
                 }
             };
@@ -949,9 +981,8 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         }
     }
 
-    /// Validates the `cached` in-memory program against the requesting `program` and records the lookup that started
-    /// at `lookup_start`. A rejection fails the compilation, because equal exact keys must mean interchangeable
-    /// programs.
+    /// Reuses the `cached` in-memory program for the requesting `program` and records the lookup that started at
+    /// `lookup_start`. A rejection fails the compilation, because equal keys must share a backend compilation.
     fn accept_memory_hit(
         &self,
         domain: &C,
@@ -959,9 +990,9 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         cached: Arc<C::CompiledProgram>,
         lookup_start: Instant,
     ) -> Result<Arc<C::CompiledProgram>, C::Error> {
-        let validation = domain.validate_cached_program(program, &cached);
-        let outcome = match &validation {
-            Ok(()) => CompilationLookupOutcome::Hit,
+        let reused = domain.reuse_cached_program(program, cached);
+        let outcome = match &reused {
+            Ok(_) => CompilationLookupOutcome::Hit,
             Err(error) => {
                 CompilationLookupOutcome::Failed(CompilationStepError::Incompatible { message: error.to_string() })
             }
@@ -971,7 +1002,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
             lookup_start.elapsed(),
             &self.statistics.memory_lookup_nanoseconds,
         );
-        validation.map(|()| cached)
+        reused
     }
 
     /// Validates compatibility with `exchange` and returns whether it participates in this compilation. A validation
@@ -979,7 +1010,8 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     /// this compilation.
     fn validate_exchange_compatibility(&self, exchange: ActiveExchange<'_>) -> Result<bool, C::Error> {
         let compatibility_start = Instant::now();
-        let Err(error) = exchange.exchange.validate_compatibility(exchange.key, exchange.timeout) else {
+        let Err(error) = exchange.exchange.validate_compatibility(exchange.key, exchange.leader, exchange.timeout)
+        else {
             self.record_duration(
                 CompilationStep::ExchangeCompatibilityValidation { outcome: CompilationStepOutcome::Succeeded },
                 compatibility_start.elapsed(),
@@ -995,7 +1027,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
             CompilationArtifactExchangeError::Incompatible { .. } => {
                 (&self.statistics.exchange_errors, CompilationStepError::Incompatible { message: message.clone() })
             }
-            CompilationArtifactExchangeError::Failed { .. } => {
+            CompilationArtifactExchangeError::Failed { .. } | CompilationArtifactExchangeError::LeaderFailed { .. } => {
                 (&self.statistics.exchange_errors, CompilationStepError::ExchangeFailed { message: message.clone() })
             }
         };
@@ -1004,6 +1036,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
             CompilationStep::ExchangeCompatibilityValidation { outcome: CompilationStepOutcome::Failed(reason) },
             compatibility_start,
             message.as_str(),
+            error.is_transient(),
         )?;
         Ok(false)
     }
@@ -1017,14 +1050,14 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         program: &C::LoweredProgram,
         disk_cache: &DiskCache,
         digest: &DiskCacheDigest,
-    ) -> Option<(C::CompiledProgram, Vec<u8>)> {
+    ) -> Option<(Arc<C::CompiledProgram>, Vec<u8>)> {
         let lookup_start = Instant::now();
         let (outcome, restored) = match disk_cache.get(digest) {
-            Ok(Some(bytes)) => match domain.deserialize_program(bytes.as_slice()) {
-                Ok(Some(restored)) if domain.validate_cached_program(program, &restored).is_err() => {
-                    (CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible), None)
-                }
-                Ok(Some(restored)) => (CompilationLookupOutcome::Hit, Some((restored, bytes))),
+            Ok(Some(bytes)) => match domain.deserialize_program(program, bytes.as_slice()) {
+                Ok(Some(restored)) => match domain.reuse_cached_program(program, Arc::new(restored)) {
+                    Ok(restored) => (CompilationLookupOutcome::Hit, Some((restored, bytes))),
+                    Err(_) => (CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible), None),
+                },
                 Ok(None) => (CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible), None),
                 Err(error) => (
                     CompilationLookupOutcome::Failed(CompilationStepError::DeserializationFailed {
@@ -1064,7 +1097,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
         domain: &C,
         program: &C::LoweredProgram,
         exchange: ActiveExchange<'_>,
-    ) -> Result<Option<C::CompiledProgram>, C::Error> {
+    ) -> Result<Option<Arc<C::CompiledProgram>>, C::Error> {
         self.statistics.exchange_waits.fetch_add(1, Ordering::Relaxed);
         let exchange_start = Instant::now();
         let bytes = match exchange.exchange.receive(exchange.key, exchange.timeout) {
@@ -1077,6 +1110,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                     },
                     exchange_start,
                     "timed out waiting for a compilation artifact",
+                    true,
                 )?;
                 return Ok(None);
             }
@@ -1090,6 +1124,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                     },
                     exchange_start,
                     message.as_str(),
+                    false,
                 )?;
                 return Ok(None);
             }
@@ -1103,25 +1138,46 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                     },
                     exchange_start,
                     message.as_str(),
+                    true,
+                )?;
+                return Ok(None);
+            }
+            Err(error @ CompilationArtifactExchangeError::LeaderFailed { .. }) => {
+                // The failure that the leader published is the record for this key, so waiting again cannot help.
+                let message = error.to_string();
+                self.record_exchange_fallback(
+                    &self.statistics.exchange_errors,
+                    CompilationStep::ExchangeReceive {
+                        outcome: CompilationLookupOutcome::Failed(CompilationStepError::ReadFailed {
+                            message: message.clone(),
+                        }),
+                    },
+                    exchange_start,
+                    message.as_str(),
+                    false,
                 )?;
                 return Ok(None);
             }
         };
-        match domain.deserialize_program(bytes.as_slice()) {
+        match domain.deserialize_program(program, bytes.as_slice()) {
             Ok(Some(received)) => {
-                if let Err(error) = domain.validate_cached_program(program, &received) {
-                    self.record_duration(
-                        CompilationStep::ExchangeReceive {
-                            outcome: CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible),
-                        },
-                        exchange_start.elapsed(),
-                        &self.statistics.exchange_nanoseconds,
-                    );
-                    self.require_exchange_or_record_fallback(
-                        format!("received compilation artifact is incompatible: {error}").as_str(),
-                    )?;
-                    return Ok(None);
-                }
+                let received = match domain.reuse_cached_program(program, Arc::new(received)) {
+                    Ok(received) => received,
+                    Err(error) => {
+                        self.record_duration(
+                            CompilationStep::ExchangeReceive {
+                                outcome: CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible),
+                            },
+                            exchange_start.elapsed(),
+                            &self.statistics.exchange_nanoseconds,
+                        );
+                        self.require_exchange_or_record_fallback(
+                            format!("received compilation artifact is incompatible: {error}").as_str(),
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
+                };
                 self.statistics.exchange_hits.fetch_add(1, Ordering::Relaxed);
                 self.record_duration(
                     CompilationStep::ExchangeReceive { outcome: CompilationLookupOutcome::Hit },
@@ -1138,7 +1194,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                     exchange_start.elapsed(),
                     &self.statistics.exchange_nanoseconds,
                 );
-                self.require_exchange_or_record_fallback("received compilation artifact is incompatible")?;
+                self.require_exchange_or_record_fallback("received compilation artifact is incompatible", false)?;
                 Ok(None)
             }
             Err(error) => {
@@ -1164,7 +1220,8 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     }
 
     /// Publishes the serialized `artifact` through the exchange leader. Publication failures are fatal only when the
-    /// policy requires sharing. Publication durations deliberately stay out of the exchange duration counter, which
+    /// policy requires sharing. A failure that repeating the publication cannot lift is also published to the followers
+    /// as a terminal failure. Publication durations deliberately stay out of the exchange duration counter, which
     /// tracks time spent obtaining artifacts.
     fn publish_to_exchange(&self, exchange: ActiveExchange<'_>, artifact: &[u8]) -> Result<(), C::Error> {
         let publish_start = Instant::now();
@@ -1187,7 +1244,19 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                     },
                     duration: publish_start.elapsed(),
                 });
-                self.require_exchange_or_record_fallback(error.to_string().as_str())
+
+                // A rejection that repeating the publication cannot lift would leave the followers waiting for an
+                // artifact that never arrives, and their timeout would tell them to try again. They are told the
+                // reason instead. A failure that the exchange already holds for the key needs no second record, and
+                // a transient failure gets none, because a record for the key cannot be replaced once the leader can
+                // publish again.
+                let message = error.to_string();
+                if !error.is_transient() && !matches!(error, CompilationArtifactExchangeError::LeaderFailed { .. }) {
+                    let cause = CompilationStepError::WriteFailed { message: message.clone() };
+                    self.publish_failure_to_exchange(exchange, cause, message.as_str());
+                }
+
+                self.require_exchange_or_record_fallback(message.as_str(), error.is_transient())
             }
         }
     }
@@ -1213,8 +1282,9 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
 
     /// Compiles `program` through `domain` and publishes it to configured caches and the artifact exchange. The
     /// persistent tier is written only by the exchange leader (or by every process when no exchange is active), and
-    /// only when the compilation meets the write thresholds of the [`DiskCache`]. The exchange leader publishes the
-    /// serialized program, or a terminal failure whenever it cannot, so that followers stop waiting.
+    /// only when the compilation meets the write thresholds of the [`DiskCache`]. A successful write is followed by the
+    /// eviction of the least recently used entries when the [`DiskCache`] has a size cap. The exchange leader publishes
+    /// the serialized program, or a terminal failure whenever it cannot, so that followers stop waiting.
     fn compile_and_publish(
         &self,
         domain: &C,
@@ -1262,8 +1332,9 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
             }
             persistent => persistent,
         };
+
         if persistent.is_none() && leader_exchange.is_none() {
-            return Ok(producer.finish(program));
+            return Ok(producer.finish(Arc::new(program)));
         }
 
         let serialization_start = Instant::now();
@@ -1283,11 +1354,36 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                             }
                         }
                     };
+
+                    let stored = outcome == CompilationStepOutcome::Succeeded;
                     self.record_event(CompilationEvent {
                         step: CompilationStep::PersistentStore { outcome },
                         duration: serialization_start.elapsed(),
                     });
+
+                    // Eviction runs only after the entry is published, and its failure leaves that entry in place.
+                    if stored {
+                        let eviction_start = Instant::now();
+                        let outcome = match disk_cache.evict_to_capacity(&disk_cache.entry_path(digest)) {
+                            Ok(false) => None,
+                            Ok(true) => Some(CompilationStepOutcome::Succeeded),
+                            Err(error) => {
+                                self.statistics.persistent_errors.fetch_add(1, Ordering::Relaxed);
+                                Some(CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                                    message: error.to_string(),
+                                }))
+                            }
+                        };
+
+                        if let Some(outcome) = outcome {
+                            self.record_event(CompilationEvent {
+                                step: CompilationStep::PersistentEviction { outcome },
+                                duration: eviction_start.elapsed(),
+                            });
+                        }
+                    }
                 }
+
                 if let Some(exchange) = leader_exchange {
                     self.publish_to_exchange(exchange, bytes.as_slice())?;
                 }
@@ -1302,6 +1398,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                         duration,
                     });
                 }
+
                 if let Some(exchange) = leader_exchange {
                     let message = "domain does not support compiled program serialization";
                     self.record_event(CompilationEvent {
@@ -1311,7 +1408,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                         duration,
                     });
                     self.publish_failure_to_exchange(exchange, CompilationStepError::Unsupported, message);
-                    self.require_exchange_or_record_fallback(message)?;
+                    self.require_exchange_or_record_fallback(message, false)?;
                 }
             }
             Err(error) => {
@@ -1327,6 +1424,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                         duration,
                     });
                 }
+
                 if let Some(exchange) = leader_exchange {
                     self.statistics.exchange_errors.fetch_add(1, Ordering::Relaxed);
                     self.record_event(CompilationEvent {
@@ -1335,16 +1433,19 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
                         },
                         duration,
                     });
+
                     self.publish_failure_to_exchange(exchange, cause, message.as_str());
+
                     if !self.artifact_exchange_policy.permits_local_fallback() {
                         return Err(error);
                     }
+
                     self.statistics.exchange_fallbacks.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
 
-        Ok(producer.finish(program))
+        Ok(producer.finish(Arc::new(program)))
     }
 
     /// Records an exchange step that could not supply an artifact and then applies the fallback policy.
@@ -1355,28 +1456,32 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     ///   - `step`: Exchange step and its lookup or completion result.
     ///   - `start`: Instant at which the exchange step started.
     ///   - `message`: Description of the miss used in the error returned when the policy requires sharing.
+    ///   - `is_transient`: Whether repeating the compilation may obtain the artifact, as recorded in that error.
     fn record_exchange_fallback(
         &self,
         counter: &AtomicU64,
         step: CompilationStep,
         start: Instant,
         message: &str,
+        is_transient: bool,
     ) -> Result<(), C::Error> {
         counter.fetch_add(1, Ordering::Relaxed);
         self.record_duration(step, start.elapsed(), &self.statistics.exchange_nanoseconds);
-        self.require_exchange_or_record_fallback(message)
+        self.require_exchange_or_record_fallback(message, is_transient)
     }
 
-    /// Returns an error describing `message` when the exchange policy requires sharing,
-    /// and otherwise counts a fallback to local compilation.
-    fn require_exchange_or_record_fallback(&self, message: &str) -> Result<(), C::Error> {
+    /// Returns a [`CompilationArtifactExchangeRequirementError`] describing `message` when the exchange policy requires
+    /// sharing, and otherwise counts a fallback to local compilation. `is_transient` records in that error whether
+    /// repeating the compilation may satisfy the requirement.
+    fn require_exchange_or_record_fallback(&self, message: &str, is_transient: bool) -> Result<(), C::Error> {
         if self.artifact_exchange_policy.permits_local_fallback() {
             self.statistics.exchange_fallbacks.fetch_add(1, Ordering::Relaxed);
             Ok(())
         } else {
-            Err(ProgramError::InvalidArgument {
-                message: format!("compilation artifact exchange requirement was not satisfied: {message}"),
-            }
+            Err(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: message.to_string(),
+                is_transient,
+            })
             .into())
         }
     }
@@ -1403,7 +1508,7 @@ impl<'o, C: CompilationCacheDomain> CompilationContext<'o, C> {
     }
 }
 
-impl<C: CompilationCacheDomain> Default for CompilationContext<'_, C> {
+impl<C: CompilationCacheDomain> Default for CompilationCache<'_, C> {
     #[inline]
     fn default() -> Self {
         Self::new()
@@ -1447,10 +1552,9 @@ const DEFAULT_MINIMUM_ENTRY_SIZE: usize = 0;
 /// Directory-backed persistent cache of serialized compiled programs. A [`DiskCache`] persists serialized compiled
 /// programs across processes, similar to JAX's
 /// [persistent compilation cache](https://docs.jax.dev/en/latest/persistent_compilation_cache.html). When attached
-/// to a [`CompilationContext`], it serves as a second tier below the in-memory LRU cache. That context manages
-/// executable persistence through the serialization hooks of [`CompilationCacheDomain`], restoring programs on memory
-/// misses and persisting new compilations that meet the write thresholds configured via
-/// [`Self::with_write_thresholds`].
+/// to a [`CompilationCache`], it serves as a second tier below the in-memory LRU cache. That cache manages executable
+/// persistence through the serialization hooks of [`CompilationCacheDomain`], restoring programs on memory misses and
+/// persisting new compilations that meet the write thresholds configured via [`Self::with_write_thresholds`].
 ///
 /// Entries are stored gzip compressed as `<directory>/<sha256>.executable`. A backend opts into this tier by providing
 /// canonical bytes for the complete persistent cache key through [`CompilationCacheDomain::persistent_cache_key`].
@@ -1461,15 +1565,16 @@ const DEFAULT_MINIMUM_ENTRY_SIZE: usize = 0;
 /// (e.g., tuning results), stored as `<directory>/<sha256>.metadata` entries with the same envelope.
 ///
 /// Writes are atomic because they use the standard pattern of writing a temporary file and renaming it. Filesystem and
-/// validation failures are returned to the [`CompilationContext`], which records each failure and degrades it to a
-/// cache miss.
+/// validation failures are returned to the [`CompilationCache`], which records each failure and degrades it to a cache
+/// miss.
 ///
 /// When constructed via [`DiskCache::with_max_bytes`] or with the [`DiskCache::MAX_BYTES_ENV_VAR`] environment variable
-/// set, the cache evicts the least recently written entries after each write to keep its footprint on disk under the
-/// configured cap. Caches opened via [`DiskCache::open`] have no cap.
+/// set, the cache evicts the least recently used entries after each write to keep its footprint on disk under the
+/// configured cap. Every successful read refreshes the modification time of its entry, best effort, so that entries are
+/// evicted by their most recent read or write. Caches opened via [`DiskCache::open`] have no cap.
 ///
-/// Wire one into a [`CompilationContext`] via [`CompilationContext::with_disk_cache`] or
-/// [`CompilationContext::with_disk_cache_from_env`].
+/// Wire one into a [`CompilationCache`] via [`CompilationCache::with_disk_cache`] or
+/// [`CompilationCache::with_disk_cache_from_env`].
 pub struct DiskCache {
     /// Filesystem directory holding the cached entries.
     directory: PathBuf,
@@ -1480,8 +1585,8 @@ pub struct DiskCache {
     write_counter: AtomicU64,
 
     /// Optional cap on the size of the cached entries on disk, in bytes. [`None`] disables eviction entirely. When set,
-    /// the cache evicts the least recently written entries after each successful write to keep the total under the
-    /// cap, always preserving the entry that was just written.
+    /// the cache evicts the least recently used entries after each successful write to keep the total under the cap,
+    /// always preserving the entry that was just written.
     max_bytes: Option<u64>,
 
     /// Minimum compilation duration required before a newly compiled program is persisted.
@@ -1510,8 +1615,8 @@ impl DiskCache {
         Self::open_with_max_bytes(directory, None)
     }
 
-    /// Opens a [`DiskCache`] rooted at `directory` whose entries are evicted, least recently written first, after each
-    /// write that brings the size of the cache on disk above `max_bytes`.
+    /// Opens a [`DiskCache`] rooted at `directory` whose entries are evicted, least recently used first, after each
+    /// write that brings the size of the cache on disk above `max_bytes`. Reads and writes both count as uses.
     ///
     /// The most recently written entry is always preserved, even if it alone exceeds `max_bytes`, so that callers
     /// always observe their own writes on the immediately following read.
@@ -1529,7 +1634,7 @@ impl DiskCache {
     /// [`RYFT_COMPILATION_CACHE_MAX_BYTES`](Self::MAX_BYTES_ENV_VAR) is also set, the resulting cache is
     /// capped as if it were opened via [`Self::with_max_bytes`].
     ///
-    /// # Errors
+    /// # Error
     ///
     /// Returns an [`std::io::ErrorKind::InvalidInput`] error when the size cap variable does not hold an unsigned
     /// 64-bit integer, and the errors of [`Self::open`] when the directory cannot be opened.
@@ -1609,7 +1714,9 @@ impl DiskCache {
 
     /// Atomically writes a checksummed auxiliary payload that a backend associates with `key` in `namespace`. Payloads
     /// larger than 64 MiB are rejected. Readers observe either the prior complete entry or the new complete entry
-    /// across crashes and concurrent processes.
+    /// across crashes and concurrent processes. When a size cap is configured, the least recently used entries are then
+    /// evicted. The write succeeds once the new entry is published, so eviction failures are ignored and leave the
+    /// remaining entries for a later eviction.
     pub fn put_auxiliary(&self, namespace: &str, key: &[u8], data: &[u8]) -> std::io::Result<()> {
         if data.len() > MAXIMUM_AUXILIARY_ENTRY_SIZE {
             return Err(std::io::Error::new(
@@ -1617,8 +1724,14 @@ impl DiskCache {
                 "persistent auxiliary payload exceeds the 64 MiB limit",
             ));
         }
+
         let digest = Self::auxiliary_digest(namespace, key);
-        self.write_entry(&self.auxiliary_entry_path(&digest), &digest, AUXILIARY_EXTENSION, data)
+        let path = self.auxiliary_entry_path(&digest);
+        self.write_entry(&path, &digest, AUXILIARY_EXTENSION, data)?;
+
+        // Eviction is best effort because the published entry is already visible to readers.
+        self.evict_to_capacity(&path).ok();
+        Ok(())
     }
 
     /// Opens a [`DiskCache`] rooted at `directory` with an optional size cap and the default write thresholds.
@@ -1641,9 +1754,9 @@ impl DiskCache {
     }
 
     /// Atomically writes `data` to the cache under `digest`, so that a partial write or process crash can never leave
-    /// a half-written entry visible to other readers. After a successful write, evicts the least recently written
-    /// entries when a size cap is configured. Returns any write, synchronization, rename, cleanup, or eviction failure
-    /// explicitly. The compilation context records such failures before degrading to an in-memory result.
+    /// a half-written entry visible to other readers. Returns any write, synchronization, rename, or cleanup failure
+    /// explicitly. The compilation cache records such failures before degrading to an in-memory result, and evicts
+    /// entries via [`Self::evict_to_capacity`] after a successful write.
     fn put(&self, digest: &DiskCacheDigest, data: &[u8]) -> std::io::Result<()> {
         self.write_entry(&self.entry_path(digest), digest, EXECUTABLE_EXTENSION, data)
     }
@@ -1689,7 +1802,9 @@ impl DiskCache {
         DiskCacheDigest { bytes: hasher.finalize().into() }
     }
 
-    /// Reads and validates the entry at `path` for `digest`, returning `Ok(None)` when it does not exist.
+    /// Reads and validates the entry at `path` for `digest`, returning `Ok(None)` when it does not exist. A valid entry
+    /// then has its modification time refreshed, which marks it as recently used for eviction. That refresh is best
+    /// effort, so reads still succeed on read-only filesystems and for entries owned by other users.
     ///
     /// # Parameters
     ///
@@ -1710,11 +1825,11 @@ impl DiskCache {
         let mut envelope = Vec::new();
         match maximum_payload_size {
             None => {
-                GzDecoder::new(file).read_to_end(&mut envelope)?;
+                GzDecoder::new(&file).read_to_end(&mut envelope)?;
             }
             Some(maximum_payload_size) => {
                 let maximum_envelope_size = ENTRY_HEADER_LENGTH + maximum_payload_size;
-                GzDecoder::new(file).take(maximum_envelope_size as u64 + 1).read_to_end(&mut envelope)?;
+                GzDecoder::new(&file).take(maximum_envelope_size as u64 + 1).read_to_end(&mut envelope)?;
                 if envelope.len() > maximum_envelope_size {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1790,13 +1905,16 @@ impl DiskCache {
             ));
         }
 
+        // A failed refresh only makes this entry an earlier eviction candidate, so it never fails the read.
+        file.set_modified(SystemTime::now()).ok();
+
         Ok(Some(payload.to_vec()))
     }
 
-    /// Atomically writes `data` as the entry at `path` for `digest` and then evicts older entries when a size cap is
-    /// configured. The entry is first written gzip-compressed to an exclusively created temporary file, synchronized,
-    /// and then renamed over `path`, so that readers observe either the prior complete entry or the new complete entry.
-    /// The temporary file is removed when any step before the rename fails.
+    /// Atomically writes `data` as the entry at `path` for `digest`. The entry is first written gzip-compressed to an
+    /// exclusively created temporary file, synchronized, and then renamed over `path`, so that readers observe either
+    /// the prior complete entry or the new complete entry. The temporary file is removed when any step before the
+    /// rename fails.
     fn write_entry(&self, path: &Path, digest: &DiskCacheDigest, extension: &str, data: &[u8]) -> std::io::Result<()> {
         let (temporary_path, temporary_file) = self.temporary_entry(digest, extension)?;
         let write_result = (|| -> std::io::Result<()> {
@@ -1825,52 +1943,88 @@ impl DiskCache {
         if let Err(error) = write_result.and_then(|()| fs::rename(&temporary_path, path)) {
             return Self::remove_temporary_entry(&temporary_path, error);
         }
+        Ok(())
+    }
 
-        // Evict only after the atomic rename succeeds. Count completed executable and auxiliary entries,
-        // leaving temporary files alone because another process may still be writing them.
-        if let Some(max_bytes) = self.max_bytes {
-            let mut total_bytes = 0u64;
-            let mut candidates = Vec::new();
-            for entry in fs::read_dir(&self.directory)? {
-                let entry = entry?;
-                let entry_path = entry.path();
-                if !Self::is_entry_path(&entry_path) {
+    /// Evicts the least recently used entries until the size of the cache on disk is within its cap, always preserving
+    /// the entry at `preserved`, even when it alone exceeds the cap. Recency is the modification time of each entry,
+    /// which writes set and successful reads refresh, and ties are broken by path so that eviction stays deterministic
+    /// on filesystems with coarse timestamps. Only completed executable and auxiliary entries count, and temporary
+    /// files are left alone because another process may still be writing them.
+    ///
+    /// Returns `Ok(false)` when no cap is configured or the cache is within its cap, and `Ok(true)` when the cache
+    /// exceeded its cap and eviction completed. Candidates that disappear concurrently (e.g., because another cache
+    /// instance evicted them) are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the directory, or else the first error of inspecting or removing a candidate.
+    /// Eviction continues past failed candidates, so one entry that cannot be removed does not keep the others.
+    fn evict_to_capacity(&self, preserved: &Path) -> std::io::Result<bool> {
+        let Some(max_bytes) = self.max_bytes else {
+            return Ok(false);
+        };
+
+        let mut first_error = None;
+        let mut total_bytes = 0u64;
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    first_error.get_or_insert(error);
                     continue;
                 }
-                let metadata = entry.metadata()?;
-                total_bytes = total_bytes.saturating_add(metadata.len());
-                if entry_path != path {
-                    candidates.push((entry_path, metadata.modified()?, metadata.len()));
+            };
+
+            let entry_path = entry.path();
+            if !Self::is_entry_path(&entry_path) {
+                continue;
+            }
+
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+
+            total_bytes = total_bytes.saturating_add(metadata.len());
+            if entry_path != preserved {
+                match metadata.modified() {
+                    Ok(modified) => candidates.push((modified, entry_path, metadata.len())),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
+        }
 
-            if total_bytes <= max_bytes {
-                return Ok(());
-            }
-
-            // Evict by write time rather than read activity. This eviction pass keeps the just-published entry even
-            // when it alone exceeds the cap.
-            candidates.sort_by_key(|(_, modified, _)| *modified);
+        let exceeded = total_bytes > max_bytes;
+        if exceeded {
+            candidates.sort();
             let mut bytes_to_evict = total_bytes - max_bytes;
-            for (entry_path, _, size) in candidates {
+            for (_, entry_path, size) in candidates {
                 if bytes_to_evict == 0 {
                     break;
                 }
 
                 match fs::remove_file(&entry_path) {
-                    Ok(()) => {
-                        bytes_to_evict = bytes_to_evict.saturating_sub(size);
+                    Ok(()) => bytes_to_evict = bytes_to_evict.saturating_sub(size),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        // Another cache instance may already have removed this candidate.
-                        continue;
-                    }
-                    Err(error) => return Err(error),
                 }
             }
         }
 
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(exceeded),
+        }
     }
 
     /// Exclusively creates a temporary file for an entry without truncating the active write of another cache instance.
@@ -2013,6 +2167,9 @@ mod tests {
         /// Provides persistent keys and serialized programs, which the disk cache and artifact exchange require.
         persistent: bool,
 
+        /// Counts persistent key requests across clones of this fixture.
+        persistent_key_calls: Arc<AtomicUsize>,
+
         /// Makes serialization fail.
         serialization_fails: bool,
 
@@ -2027,6 +2184,13 @@ mod tests {
 
         /// Accepts synthetic fixture artifacts independently of the lowered output count.
         accept_all_programs: bool,
+
+        /// Distinct output count to return when a request reuses a cached program.
+        rebound_output_count: Option<usize>,
+
+        /// Index of the exchange leader of every program (refer to
+        /// [`CompilationCacheDomain::artifact_exchange_leader`]).
+        exchange_leader: usize,
 
         /// One-shot backend compiler shared by clones of this fixture domain.
         compiler: Option<Arc<Mutex<Option<TestCompiler>>>>,
@@ -2053,12 +2217,11 @@ mod tests {
         type Error = ProgramError;
 
         fn dispatch_signature(
-            inputs: DispatchInputs<'_, '_, Self::Value>,
+            inputs: DispatchInputs<'_, Self::Value>,
             _options: &Self::Options,
         ) -> Result<(Self::DispatchKey, Arc<[ArrayType]>, Option<Self::Options>), Self::Error> {
             let input_types = inputs.into_types();
-            let input_types: Arc<[ArrayType]> = input_types.into();
-            Ok((input_types.clone(), input_types, None))
+            Ok((Arc::clone(&input_types), input_types, None))
         }
 
         fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, Self::Error> {
@@ -2094,13 +2257,15 @@ mod tests {
         }
 
         // Direct compilation tests require matching output counts. Synthetic cache fixtures accept every artifact.
-        fn validate_cached_program(
+        fn reuse_cached_program(
             &self,
             program: &TestLoweredProgram,
-            compiled: &TestCompiledProgram,
-        ) -> Result<(), ProgramError> {
-            if self.accept_all_programs || compiled.0 == program.0.len() {
-                Ok(())
+            compiled: Arc<TestCompiledProgram>,
+        ) -> Result<Arc<TestCompiledProgram>, ProgramError> {
+            if let Some(count) = self.rebound_output_count {
+                Ok(Arc::new(TestCompiledProgram(count)))
+            } else if self.accept_all_programs || compiled.0 == program.0.len() {
+                Ok(compiled)
             } else {
                 Err(ProgramError::InvalidArgument {
                     message: format!("cached program {} cannot serve {} outputs", compiled.0, program.0.len()),
@@ -2108,8 +2273,13 @@ mod tests {
             }
         }
 
-        fn persistent_cache_key(&self, key: &u8) -> Option<Vec<u8>> {
-            self.persistent.then(|| vec![*key])
+        fn persistent_cache_key(&self, _program: &TestLoweredProgram) -> Result<Option<Vec<u8>>, ProgramError> {
+            self.persistent_key_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.persistent.then(|| vec![self.cache_key]))
+        }
+
+        fn artifact_exchange_leader(&self, _program: &TestLoweredProgram) -> usize {
+            self.exchange_leader
         }
 
         fn serialize_program(&self, program: &Self::CompiledProgram) -> Result<Option<Vec<u8>>, Self::Error> {
@@ -2122,7 +2292,11 @@ mod tests {
             Ok(self.persistent.then(|| program.0.to_le_bytes().to_vec()))
         }
 
-        fn deserialize_program(&self, bytes: &[u8]) -> Result<Option<Self::CompiledProgram>, Self::Error> {
+        fn deserialize_program(
+            &self,
+            _program: &TestLoweredProgram,
+            bytes: &[u8],
+        ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
             if !self.persistent || self.deserialization_incompatible {
                 return Ok(None);
             }
@@ -2133,10 +2307,10 @@ mod tests {
         }
     }
 
-    /// Compiles a synthetic cache request through [`CompilationContext::compile`] with a one-shot backend compiler.
+    /// Compiles a synthetic cache request through [`CompilationCache::compile`] with a one-shot backend compiler.
     /// Direct calls keep the fixture's output-count validation enabled.
     fn compile_with(
-        context: &CompilationContext<'_, TestDomain>,
+        context: &CompilationCache<'_, TestDomain>,
         domain: &TestDomain,
         cache_key: u8,
         compiler: impl 'static + Send + FnOnce() -> Result<TestCompiledProgram, ProgramError>,
@@ -2160,6 +2334,7 @@ mod tests {
         receive_fails: AtomicBool,
         receive_incompatible: AtomicBool,
         publish_fails: AtomicBool,
+        publish_incompatible: AtomicBool,
         failure_publish_fails: AtomicBool,
     }
 
@@ -2189,6 +2364,7 @@ mod tests {
         fn validate_compatibility(
             &self,
             _key: &[u8],
+            _leader: usize,
             _timeout: Duration,
         ) -> Result<(), CompilationArtifactExchangeError> {
             match self.state.compatibility_error.lock().unwrap().as_ref() {
@@ -2203,8 +2379,16 @@ mod tests {
                     message: "expected publish failure".to_string(),
                 });
             }
+
+            if self.state.publish_incompatible.load(Ordering::Relaxed) {
+                return Err(CompilationArtifactExchangeError::Incompatible {
+                    message: "expected publish incompatibility".to_string(),
+                });
+            }
+
             self.state.artifacts.lock().unwrap().insert(key.to_vec(), Ok(artifact.to_vec()));
             self.state.ready.notify_all();
+
             Ok(())
         }
 
@@ -2239,13 +2423,13 @@ mod tests {
             match artifacts.get(key).cloned() {
                 None => Ok(None),
                 Some(Ok(artifact)) => Ok(Some(artifact)),
-                Some(Err(message)) => Err(CompilationArtifactExchangeError::Failed { message }),
+                Some(Err(message)) => Err(CompilationArtifactExchangeError::LeaderFailed { message }),
             }
         }
     }
 
     /// Returns the steps retained by `context`, preserving their reported order.
-    fn event_steps(context: &CompilationContext<'_, TestDomain>) -> Vec<CompilationStep> {
+    fn event_steps(context: &CompilationCache<'_, TestDomain>) -> Vec<CompilationStep> {
         context.recent_events().into_iter().map(|event| event.step).collect()
     }
 
@@ -2310,8 +2494,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_new() {
-        let context = CompilationContext::<TestDomain>::new();
+    fn test_compilation_cache_new() {
+        let context = CompilationCache::<TestDomain>::new();
         assert!(context.disk_cache().is_none());
         assert!(context.artifact_exchange().is_none());
         assert_eq!(context.artifact_exchange_policy(), CompilationArtifactExchangePolicy::Disabled);
@@ -2325,8 +2509,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_capacity() {
-        let context = CompilationContext::<TestDomain>::with_capacity(1);
+    fn test_compilation_cache_with_capacity() {
+        let context = CompilationCache::<TestDomain>::with_capacity(1);
         let domain = TestDomain::default();
         let producer_calls = Arc::new(AtomicUsize::new(0));
         for key in [1, 2, 1] {
@@ -2345,24 +2529,23 @@ mod tests {
         assert_eq!(context.program_count(), 1);
 
         // A zero capacity is clamped to one entry.
-        let context = CompilationContext::<TestDomain>::with_capacity(0);
+        let context = CompilationCache::<TestDomain>::with_capacity(0);
         compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(1))).unwrap();
         compile_with(&context, &domain, 2, move || Ok(TestCompiledProgram(2))).unwrap();
         assert_eq!(context.program_count(), 1);
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache() {
+    fn test_compilation_cache_with_disk_cache() {
         let directory = tempfile::tempdir().unwrap();
         let domain = TestDomain::persistent();
         let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        let first_context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_disk_cache(disk_cache);
+        let first_context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_disk_cache(disk_cache);
         compile_with(&first_context, &domain, 3, move || Ok(TestCompiledProgram(17))).unwrap();
         assert_eq!(first_context.disk_cache().unwrap().directory(), directory.path());
 
         let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        let second_context =
-            CompilationContext::<TestDomain>::new().with_event_capacity(16).with_disk_cache(disk_cache);
+        let second_context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_disk_cache(disk_cache);
         let restored =
             compile_with(&second_context, &domain, 3, move || -> Result<TestCompiledProgram, ProgramError> {
                 panic!("persistent hit must not invoke producer")
@@ -2405,12 +2588,12 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache_lookup_failures() {
+    fn test_compilation_cache_with_disk_cache_lookup_failures() {
         // A payload that fails to deserialize is a failed lookup, which counts as a persistent error.
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::MAX, 0);
         cache.put(&DiskCacheDigest::from_key(&[1]), b"invalid payload").unwrap();
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
         let program =
             compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(17))).unwrap();
         assert_eq!(program.0, 17);
@@ -2440,7 +2623,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::MAX, 0);
         cache.put(&DiskCacheDigest::from_key(&[2]), &19usize.to_le_bytes()).unwrap();
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
         let domain = TestDomain { persistent: true, deserialization_incompatible: true, ..TestDomain::default() };
         assert_eq!(compile_with(&context, &domain, 2, move || Ok(TestCompiledProgram(23))).unwrap().0, 23);
         assert_eq!(
@@ -2467,7 +2650,7 @@ mod tests {
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::MAX, 0);
         fs::create_dir(cache.entry_path(&DiskCacheDigest::from_key(&[3]))).unwrap();
         let read_message = cache.get(&DiskCacheDigest::from_key(&[3])).unwrap_err().to_string();
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
         let program =
             compile_with(&context, &TestDomain::persistent(), 3, move || Ok(TestCompiledProgram(29))).unwrap();
         assert_eq!(program.0, 29);
@@ -2494,10 +2677,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache_unsupported_domain() {
+    fn test_compilation_cache_with_disk_cache_unsupported_domain() {
         let directory = tempfile::tempdir().unwrap();
         let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache);
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache);
         compile_with(&context, &TestDomain::default(), 1, move || Ok(TestCompiledProgram(1))).unwrap();
 
         // A domain without persistent keys skips both the persistent lookup and the store, even though the write
@@ -2517,10 +2700,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache_default_write_thresholds() {
+    fn test_compilation_cache_with_disk_cache_default_write_thresholds() {
         let directory = tempfile::tempdir().unwrap();
         let disk_cache = DiskCache::open(directory.path()).unwrap();
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache);
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache);
         let domain = TestDomain { persistent: true, serialization_fails: true, ..TestDomain::default() };
         compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(1))).unwrap();
 
@@ -2548,11 +2731,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache_below_minimum_entry_size() {
+    fn test_compilation_cache_with_disk_cache_below_minimum_entry_size() {
         // A serialized program that is smaller than the minimum entry size is skipped after serialization.
         let directory = tempfile::tempdir().unwrap();
         let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, usize::MAX);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache);
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache);
         compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(1))).unwrap();
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
         assert_eq!(context.statistics().persistent_errors, 0);
@@ -2576,10 +2759,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache_serialization_failure() {
+    fn test_compilation_cache_with_disk_cache_serialization_failure() {
         let directory = tempfile::tempdir().unwrap();
         let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(disk_cache).with_event_capacity(8);
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache).with_event_capacity(8);
         let domain = TestDomain { persistent: true, serialization_fails: true, ..TestDomain::default() };
 
         // Serialization failures degrade to an in-memory result and are recorded separately from persistent write
@@ -2610,11 +2793,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_disk_cache_write_failure() {
+    fn test_compilation_cache_with_disk_cache_write_failure() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let entry_path = cache.entry_path(&DiskCacheDigest::from_key(&[1]));
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
 
         // Create the obstruction after the lookup, so only the store fails and compilation still succeeds.
         let program = compile_with(&context, &TestDomain::persistent(), 1, move || {
@@ -2652,10 +2835,56 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange() {
+    fn test_compilation_cache_with_disk_cache_eviction_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_max_bytes(directory.path(), 1).unwrap().with_write_thresholds(Duration::ZERO, 0);
+
+        // A directory named like an entry is the oldest eviction candidate, but it cannot be removed as a file.
+        let obstruction = cache.entry_path(&DiskCacheDigest { bytes: [0; SHA256_LENGTH] });
+        fs::create_dir(&obstruction).unwrap();
+        File::open(&obstruction)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let eviction_message = fs::remove_file(&obstruction).unwrap_err().to_string();
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+
+        // The store succeeds and its entry stays readable, while the eviction failure counts as a persistent error.
+        let program = compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(3))).unwrap();
+        assert_eq!(program.0, 3);
+        assert_eq!(context.statistics().persistent_errors, 1);
+        assert_eq!(
+            context.disk_cache().unwrap().get(&DiskCacheDigest::from_key(&[1])).unwrap(),
+            Some(3usize.to_le_bytes().to_vec()),
+        );
+        assert!(obstruction.is_dir());
+        assert_eq!(
+            event_steps(&context),
+            vec![
+                CompilationStep::CacheLookup {
+                    tier: CompilationCacheTier::Memory,
+                    outcome: CompilationLookupOutcome::Miss(CompilationMissReason::NotFound),
+                },
+                CompilationStep::CacheLookup {
+                    tier: CompilationCacheTier::Persistent,
+                    outcome: CompilationLookupOutcome::Miss(CompilationMissReason::NotFound),
+                },
+                CompilationStep::BackendCompilation { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentStore { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentEviction {
+                    outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                        message: eviction_message
+                    }),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange() {
         let state = Arc::new(TestExchangeState::default());
         let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(5) };
-        let follower_context = CompilationContext::<TestDomain>::new()
+        let follower_context = CompilationCache::<TestDomain>::new()
             .with_event_capacity(16)
             .with_artifact_exchange(Arc::new(TestExchange::new(1, Arc::clone(&state))), policy);
         assert_eq!(follower_context.artifact_exchange().unwrap().process_index(), 1);
@@ -2673,7 +2902,7 @@ mod tests {
             (program.0, follower_context.statistics(), follower_context.recent_events())
         });
 
-        let leader_context = CompilationContext::<TestDomain>::new()
+        let leader_context = CompilationCache::<TestDomain>::new()
             .with_event_capacity(16)
             .with_artifact_exchange(Arc::new(TestExchange::new(0, Arc::clone(&state))), policy);
         let leader =
@@ -2717,8 +2946,46 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_borrowed_exchanges() {
-        /// Exchange that borrows another exchange, which contexts accept for as long as the borrowed exchange lives.
+    fn test_compilation_cache_with_artifact_exchange_leader_of_participating_processes() {
+        // Processes 1 and 2 of three compile a program that runs only on their devices (e.g., a reshard on a mesh of
+        // their devices), and process 0 never compiles it. The domain names process 1 as the leader of that program,
+        // so process 1 compiles and publishes it, and process 2 receives it, without waiting for process 0.
+        let state = Arc::new(TestExchangeState::default());
+        let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(5) };
+        let domain = TestDomain { exchange_leader: 1, ..TestDomain::persistent() };
+        let exchange = |process_index| TestExchange { process_index, process_count: 3, state: Arc::clone(&state) };
+        let follower_context =
+            CompilationCache::<TestDomain>::new().with_artifact_exchange(Arc::new(exchange(2)), policy);
+        let follower_domain = domain.clone();
+        let follower = thread::spawn(move || {
+            let program = compile_with(
+                &follower_context,
+                &follower_domain,
+                7,
+                move || -> Result<TestCompiledProgram, ProgramError> {
+                    panic!("process 2 must restore the artifact of process 1")
+                },
+            )
+            .unwrap();
+            (program.0, follower_context.statistics())
+        });
+
+        let leader_context =
+            CompilationCache::<TestDomain>::new().with_artifact_exchange(Arc::new(exchange(1)), policy);
+        let leader = compile_with(&leader_context, &domain, 7, move || Ok(TestCompiledProgram(29))).unwrap();
+        let (follower_value, follower_statistics) = follower.join().unwrap();
+        assert_eq!(leader.0, 29);
+        assert_eq!(follower_value, 29);
+        assert_eq!(leader_context.statistics().compilations, 1);
+        assert_eq!(leader_context.statistics().exchange_publishes, 1);
+        assert_eq!(leader_context.statistics().exchange_waits, 0);
+        assert_eq!(follower_statistics.compilations, 0);
+        assert_eq!(follower_statistics.exchange_hits, 1);
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange_borrowed_exchanges() {
+        /// Exchange that borrows another exchange, which caches accept for as long as the borrowed exchange lives.
         struct BorrowedExchange<'o>(&'o TestExchange);
 
         impl CompilationArtifactExchange for BorrowedExchange<'_> {
@@ -2733,9 +3000,10 @@ mod tests {
             fn validate_compatibility(
                 &self,
                 key: &[u8],
+                leader: usize,
                 timeout: Duration,
             ) -> Result<(), CompilationArtifactExchangeError> {
-                self.0.validate_compatibility(key, timeout)
+                self.0.validate_compatibility(key, leader, timeout)
             }
 
             fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
@@ -2760,13 +3028,13 @@ mod tests {
         let follower_exchange = TestExchange::new(1, state);
         let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(5) };
 
-        // The leader publishes before the follower looks up the key, so both contexts can borrow exchanges that live on
+        // The leader publishes before the follower looks up the key, so both caches can borrow exchanges that live on
         // this stack frame instead of owning them.
-        let leader_context = CompilationContext::<TestDomain>::new()
+        let leader_context = CompilationCache::<TestDomain>::new()
             .with_artifact_exchange(Arc::new(BorrowedExchange(&leader_exchange)), policy);
         let leader =
             compile_with(&leader_context, &TestDomain::persistent(), 7, move || Ok(TestCompiledProgram(29))).unwrap();
-        let follower_context = CompilationContext::<TestDomain>::new()
+        let follower_context = CompilationCache::<TestDomain>::new()
             .with_artifact_exchange(Arc::new(BorrowedExchange(&follower_exchange)), policy);
         let follower = compile_with(
             &follower_context,
@@ -2786,17 +3054,17 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_inactive() {
+    fn test_compilation_cache_with_artifact_exchange_inactive() {
+        let domain = TestDomain::persistent();
+
         // A disabled policy never consults the exchange, so a follower compiles without waiting for its leader.
         let state = Arc::new(TestExchangeState::default());
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(1, Arc::clone(&state))),
             CompilationArtifactExchangePolicy::Disabled,
         );
-        assert_eq!(
-            compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(3))).unwrap().0,
-            3,
-        );
+        let program = compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(3))).unwrap();
+        assert_eq!(program.0, 3);
         assert_eq!(
             event_steps(&context),
             vec![
@@ -2809,14 +3077,12 @@ mod tests {
         );
 
         // An exchange with a single process has no peers, so even a policy that requires sharing ignores it.
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange { process_index: 0, process_count: 1, state: Arc::clone(&state) }),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
         );
-        assert_eq!(
-            compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(3))).unwrap().0,
-            3,
-        );
+        let program = compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(3))).unwrap();
+        assert_eq!(program.0, 3);
         assert_eq!(
             event_steps(&context),
             vec![
@@ -2828,21 +3094,22 @@ mod tests {
             ],
         );
         assert!(state.artifacts.lock().unwrap().is_empty());
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_publishes_leader_persistent_hit() {
+    fn test_compilation_cache_with_artifact_exchange_publishes_leader_persistent_hit() {
         let directory = tempfile::tempdir().unwrap();
         let domain = TestDomain::persistent();
         let seed_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        compile_with(&CompilationContext::<TestDomain>::new().with_disk_cache(seed_cache), &domain, 8, move || {
+        compile_with(&CompilationCache::<TestDomain>::new().with_disk_cache(seed_cache), &domain, 8, move || {
             Ok(TestCompiledProgram(53))
         })
         .unwrap();
 
         let state = Arc::new(TestExchangeState::default());
         let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(5) };
-        let follower_context = CompilationContext::<TestDomain>::new()
+        let follower_context = CompilationCache::<TestDomain>::new()
             .with_artifact_exchange(Arc::new(TestExchange::new(1, Arc::clone(&state))), policy);
         let follower = thread::spawn(move || {
             compile_with(
@@ -2858,7 +3125,7 @@ mod tests {
         });
 
         let leader_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        let leader_context = CompilationContext::<TestDomain>::new()
+        let leader_context = CompilationCache::<TestDomain>::new()
             .with_event_capacity(16)
             .with_disk_cache(leader_cache)
             .with_artifact_exchange(Arc::new(TestExchange::new(0, state)), policy);
@@ -2891,10 +3158,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_publishes_leader_compilation_failure() {
+    fn test_compilation_cache_with_artifact_exchange_publishes_leader_compilation_failure() {
         let state = Arc::new(TestExchangeState::default());
         let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(30) };
-        let leader_context = CompilationContext::<TestDomain>::new()
+        let leader_context = CompilationCache::<TestDomain>::new()
             .with_event_capacity(16)
             .with_artifact_exchange(Arc::new(TestExchange::new(0, Arc::clone(&state))), policy);
         let producer_error = ProgramError::MalformedProgram("expected test failure".to_string());
@@ -2908,15 +3175,16 @@ mod tests {
         );
 
         // The follower observes the terminal failure published by the leader instead of waiting for its deadline.
-        let follower_context = CompilationContext::<TestDomain>::new()
+        let follower_context = CompilationCache::<TestDomain>::new()
             .with_event_capacity(16)
             .with_artifact_exchange(Arc::new(TestExchange::new(1, state)), policy);
         let start = Instant::now();
         assert_eq!(
             compile_with(&follower_context, &TestDomain::persistent(), 9, move || Ok(TestCompiledProgram(59))).err(),
-            Some(ProgramError::InvalidArgument {
-                message: format!("compilation artifact exchange requirement was not satisfied: {producer_error}"),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: format!("compilation artifact exchange leader failed: {producer_error}"),
+                is_transient: false,
+            })),
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(follower_context.statistics().exchange_errors, 1);
@@ -2953,9 +3221,9 @@ mod tests {
                 CompilationStep::ExchangeCompatibilityValidation { outcome: CompilationStepOutcome::Succeeded },
                 CompilationStep::ExchangeReceive {
                     outcome: CompilationLookupOutcome::Failed(CompilationStepError::ReadFailed {
-                        message:
-                            "compilation artifact exchange failed: encountered malformed program: expected test failure"
-                                .to_string()
+                        message: "compilation artifact exchange leader failed: encountered malformed program: \
+                            expected test failure"
+                            .to_string(),
                     }),
                 },
             ],
@@ -2965,10 +3233,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_failure_notification_failure() {
+    fn test_compilation_cache_with_artifact_exchange_failure_notification_failure() {
         let state = Arc::new(TestExchangeState::default());
         state.failure_publish_fails.store(true, Ordering::Relaxed);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(0, state)),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
         );
@@ -3012,9 +3280,9 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_serialization_failure_fallback() {
+    fn test_compilation_cache_with_artifact_exchange_serialization_failure_fallback() {
         let state = Arc::new(TestExchangeState::default());
-        let leader_context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
+        let leader_context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
             Arc::new(TestExchange::new(0, Arc::clone(&state))),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(30) },
         );
@@ -3056,11 +3324,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_serialization_failure_required() {
+    fn test_compilation_cache_with_artifact_exchange_serialization_failure_required() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let state = Arc::new(TestExchangeState::default());
-        let context = CompilationContext::<TestDomain>::new()
+        let context = CompilationCache::<TestDomain>::new()
             .with_disk_cache(cache)
             .with_event_capacity(8)
             .with_artifact_exchange(
@@ -3100,11 +3368,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_serialization_unsupported() {
+    fn test_compilation_cache_with_artifact_exchange_serialization_unsupported() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let state = Arc::new(TestExchangeState::default());
-        let context = CompilationContext::<TestDomain>::new()
+        let context = CompilationCache::<TestDomain>::new()
             .with_disk_cache(cache)
             .with_event_capacity(8)
             .with_artifact_exchange(
@@ -3146,10 +3414,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_receive_failure_fallback() {
+    fn test_compilation_cache_with_artifact_exchange_receive_failure_fallback() {
         let state = Arc::new(TestExchangeState::default());
         state.receive_fails.store(true, Ordering::Relaxed);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
             Arc::new(TestExchange::new(1, state)),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_millis(10) },
         );
@@ -3185,10 +3453,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_receive_incompatible() {
+    fn test_compilation_cache_with_artifact_exchange_receive_incompatible() {
         let state = Arc::new(TestExchangeState::default());
         state.receive_incompatible.store(true, Ordering::Relaxed);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(1, state)),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
@@ -3219,7 +3487,7 @@ mod tests {
         // Receiving bytes succeeds, but rejecting their backend compatibility is a lookup miss.
         let state = Arc::new(TestExchangeState::default());
         state.artifacts.lock().unwrap().insert(vec![1], Ok(5usize.to_le_bytes().to_vec()));
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(1, state)),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
@@ -3244,11 +3512,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_deserialization_failure() {
+    fn test_compilation_cache_with_artifact_exchange_deserialization_failure() {
         // A policy that requires sharing returns the deserialization error of the domain instead of compiling.
         let state = Arc::new(TestExchangeState::default());
         state.artifacts.lock().unwrap().insert(vec![1], Ok(vec![0]));
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(1, state)),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
         );
@@ -3287,7 +3555,7 @@ mod tests {
         // A policy that permits a fallback compiles locally instead.
         let state = Arc::new(TestExchangeState::default());
         state.artifacts.lock().unwrap().insert(vec![1], Ok(vec![0]));
-        let context = CompilationContext::<TestDomain>::new().with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_artifact_exchange(
             Arc::new(TestExchange::new(1, state)),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
@@ -3301,11 +3569,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_publish_failure() {
+    fn test_compilation_cache_with_artifact_exchange_publish_failure() {
         let state = Arc::new(TestExchangeState::default());
         state.publish_fails.store(true, Ordering::Relaxed);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
-            Arc::new(TestExchange::new(0, state)),
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+            Arc::new(TestExchange::new(0, Arc::clone(&state))),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
         assert_eq!(
@@ -3333,15 +3601,65 @@ mod tests {
         );
         // Exchange duration includes compatibility validation and excludes the failed publication.
         assert_eq!(context.statistics().exchange_duration, context.recent_events()[1].duration);
+        // The failure is transient, so the leader leaves the key empty for a later publication.
+        assert!(state.artifacts.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_rejects_compatibility_disagreement() {
+    fn test_compilation_cache_with_artifact_exchange_publishes_leader_publication_rejection() {
+        // The exchange rejects the artifact of the leader for good (e.g., because it exceeds a size limit), so the
+        // leader publishes the reason. Its followers then fail with that reason, which they do not retry, instead of
+        // waiting for an artifact until their deadline.
+        let state = Arc::new(TestExchangeState::default());
+        state.publish_incompatible.store(true, Ordering::Relaxed);
+        let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(30) };
+        let rejection = "compilation artifact exchange is incompatible: expected publish incompatibility";
+        let leader_context = CompilationCache::<TestDomain>::new()
+            .with_event_capacity(16)
+            .with_artifact_exchange(Arc::new(TestExchange::new(0, Arc::clone(&state))), policy);
+        assert_eq!(
+            compile_with(&leader_context, &TestDomain::persistent(), 9, move || Ok(TestCompiledProgram(59))).err(),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: rejection.to_string(),
+                is_transient: false,
+            })),
+        );
+        assert_eq!(
+            event_steps(&leader_context)[3..],
+            [
+                CompilationStep::ExchangePublish {
+                    outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                        message: rejection.to_string(),
+                    }),
+                },
+                CompilationStep::ExchangeFailureNotification {
+                    cause: CompilationStepError::WriteFailed { message: rejection.to_string() },
+                    outcome: CompilationStepOutcome::Succeeded,
+                },
+            ],
+        );
+
+        let follower_context =
+            CompilationCache::<TestDomain>::new().with_artifact_exchange(Arc::new(TestExchange::new(1, state)), policy);
+        let start = Instant::now();
+        assert_eq!(
+            compile_with(&follower_context, &TestDomain::persistent(), 9, move || Ok(TestCompiledProgram(59))).err(),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: format!("compilation artifact exchange leader failed: {rejection}"),
+                is_transient: false,
+            })),
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(follower_context.statistics().compilations, 0);
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange_rejects_compatibility_disagreement() {
         let state = Arc::new(TestExchangeState::default());
         *state.compatibility_error.lock().unwrap() = Some(CompilationArtifactExchangeError::Incompatible {
             message: "expected exchange incompatibility".to_string(),
         });
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
             Arc::new(TestExchange::new(0, state)),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
         );
@@ -3357,11 +3675,10 @@ mod tests {
 
         assert_eq!(
             result.err(),
-            Some(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: \
-                    compilation artifact exchange is incompatible: expected exchange incompatibility"
-                    .to_string(),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "compilation artifact exchange is incompatible: expected exchange incompatibility".to_string(),
+                is_transient: false,
+            })),
         );
         assert_eq!(context.statistics().exchange_errors, 1);
         assert_eq!(context.statistics().compilations, 0);
@@ -3385,12 +3702,12 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_compatibility_validation_failure() {
+    fn test_compilation_cache_with_artifact_exchange_compatibility_validation_failure() {
         // A coordination failure deactivates the exchange, so a policy that permits a fallback compiles locally.
         let state = Arc::new(TestExchangeState::default());
         *state.compatibility_error.lock().unwrap() =
             Some(CompilationArtifactExchangeError::Failed { message: "expected coordination failure".to_string() });
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(0, state)),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
@@ -3420,7 +3737,7 @@ mod tests {
         // A validation that times out counts as an exchange timeout rather than as an exchange error.
         let state = Arc::new(TestExchangeState::default());
         *state.compatibility_error.lock().unwrap() = Some(CompilationArtifactExchangeError::TimedOut);
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(0, state)),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
@@ -3447,8 +3764,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_rejects_unsupported_domain_without_waiting() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
+    fn test_compilation_cache_with_artifact_exchange_rejects_unsupported_domain_without_waiting() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
             Arc::new(TestExchange::new(1, Arc::new(TestExchangeState::default()))),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(30) },
         );
@@ -3458,11 +3775,10 @@ mod tests {
 
         assert_eq!(
             result.err(),
-            Some(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: \
-                    domain does not provide a persistent compilation key"
-                    .to_string(),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "domain does not provide a persistent compilation key".to_string(),
+                is_transient: false,
+            })),
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(context.statistics().compilations, 0);
@@ -3482,8 +3798,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_timeout_required() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
+    fn test_compilation_cache_with_artifact_exchange_timeout_required() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
             Arc::new(TestExchange::new(1, Arc::new(TestExchangeState::default()))),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_millis(1) },
         );
@@ -3499,11 +3815,10 @@ mod tests {
 
         assert_eq!(
             result.err(),
-            Some(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: \
-                    timed out waiting for a compilation artifact"
-                    .to_string(),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "timed out waiting for a compilation artifact".to_string(),
+                is_transient: true,
+            })),
         );
         assert_eq!(context.statistics().compilations, 0);
         assert_eq!(context.statistics().exchange_timeouts, 1);
@@ -3525,8 +3840,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_artifact_exchange_timeout_fallback() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
+    fn test_compilation_cache_with_artifact_exchange_timeout_fallback() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(16).with_artifact_exchange(
             Arc::new(TestExchange::new(1, Arc::new(TestExchangeState::default()))),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_millis(1) },
         );
@@ -3556,8 +3871,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_event_capacity() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(2);
+    fn test_compilation_cache_with_event_capacity() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(2);
         let domain = TestDomain::default();
         compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(43))).unwrap();
         compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(47))).unwrap();
@@ -3576,10 +3891,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_event_reporter() {
+    fn test_compilation_cache_with_event_reporter() {
         // The reporter borrows `reported`, which outlives the context.
         let reported = Mutex::new(Vec::new());
-        let context = CompilationContext::<TestDomain>::new()
+        let context = CompilationCache::<TestDomain>::new()
             .with_event_reporter(Arc::new(|event: &CompilationEvent| reported.lock().unwrap().push(event.clone())));
         compile_with(&context, &TestDomain::default(), 1, move || Ok(TestCompiledProgram(43))).unwrap();
 
@@ -3599,9 +3914,9 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_with_event_reporter_matches_retained_events() {
+    fn test_compilation_cache_with_event_reporter_matches_retained_events() {
         let reported = Mutex::new(Vec::new());
-        let context = CompilationContext::<TestDomain>::new()
+        let context = CompilationCache::<TestDomain>::new()
             .with_event_capacity(2)
             .with_event_reporter(Arc::new(|event: &CompilationEvent| reported.lock().unwrap().push(event.clone())));
         let error = ProgramError::MalformedProgram("expected reported producer failure".to_string());
@@ -3634,8 +3949,40 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_clear_cache() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8);
+    fn test_compilation_cache_shared_disk_cache() {
+        let unattached = CompilationCache::<TestDomain>::new();
+        assert!(unattached.disk_cache().is_none());
+        assert!(unattached.shared_disk_cache().is_none());
+
+        let directory = tempfile::tempdir().unwrap();
+        let attached =
+            CompilationCache::<TestDomain>::new().with_disk_cache(DiskCache::open(directory.path()).unwrap());
+        let shared = attached.shared_disk_cache().unwrap();
+        assert!(std::ptr::eq(shared.as_ref(), attached.disk_cache().unwrap()));
+        assert!(Arc::ptr_eq(&shared, &attached.shared_disk_cache().unwrap()));
+    }
+
+    #[test]
+    fn test_compilation_cache_shared_artifact_exchange() {
+        let unattached = CompilationCache::<TestDomain>::new();
+        assert!(unattached.artifact_exchange().is_none());
+        assert!(unattached.shared_artifact_exchange().is_none());
+
+        let exchange: Arc<dyn CompilationArtifactExchange> =
+            Arc::new(TestExchange::new(0, Arc::new(TestExchangeState::default())));
+        let attached = CompilationCache::<TestDomain>::new()
+            .with_artifact_exchange(Arc::clone(&exchange), CompilationArtifactExchangePolicy::Disabled);
+        let shared = attached.shared_artifact_exchange().unwrap();
+        assert!(Arc::ptr_eq(&shared, &exchange));
+        assert!(std::ptr::eq(
+            shared.as_ref() as *const _ as *const (),
+            attached.artifact_exchange().unwrap() as *const _ as *const ()
+        ));
+    }
+
+    #[test]
+    fn test_compilation_cache_clear_cache() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8);
         let domain = TestDomain::default();
         compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(1))).unwrap();
         assert_eq!(context.program_count(), 1);
@@ -3650,8 +3997,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_clear_statistics() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8);
+    fn test_compilation_cache_clear_statistics() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8);
         compile_with(&context, &TestDomain::default(), 1, move || Ok(TestCompiledProgram(1))).unwrap();
         assert_ne!(context.statistics(), CompilationCacheStatistics::default());
 
@@ -3663,8 +4010,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_clear_events() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8);
+    fn test_compilation_cache_clear_events() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8);
         let domain = TestDomain::default();
         compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(1))).unwrap();
         assert_eq!(context.recent_events().len(), 2);
@@ -3685,8 +4032,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8);
+    fn test_compilation_cache_compile() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8);
         let domain = TestDomain::default();
         let staged: StagedFunction<TestDomain, ArrayType, ArrayType> = domain
             .stage(|input: CompilationTracer<TestDomain>| input, ArrayType::scalar(DataType::F32), ())
@@ -3719,13 +4066,33 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_rejects_incompatible_memory_hits() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8);
+    fn test_compilation_cache_compile_derives_persistent_keys_on_demand() -> Result<(), ProgramError> {
+        let domain = TestDomain::persistent();
+        let program = TestLoweredProgram(vec![ArrayType::scalar(DataType::F32)]);
+
+        let memory_only = CompilationCache::<TestDomain>::new();
+        memory_only.compile(&domain, &program)?;
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 0);
+
+        let directory = tempfile::tempdir().unwrap();
+        let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        let cache = CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache);
+        let first = cache.compile(&domain, &program)?;
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 1);
+        let hit = cache.compile(&domain, &program)?;
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compilation_cache_compile_rejects_incompatible_memory_hits() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8);
         let domain = TestDomain::default();
         compile_with(&context, &domain, 0, move || Ok(TestCompiledProgram(2))).unwrap();
         context.clear_events();
 
-        // Equal exact keys must mean interchangeable programs, so a rejected in-memory program fails the compilation.
+        // Equal keys must share a backend compilation, so a rejected in-memory program fails the request.
         assert_eq!(
             context.compile(&domain, &TestLoweredProgram(vec![ArrayType::scalar(DataType::F32)])),
             Err(ProgramError::InvalidArgument { message: "cached program 2 cannot serve 1 outputs".to_string() }),
@@ -3757,8 +4124,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_rejects_incompatible_shared_programs() {
-        let context = Arc::new(CompilationContext::<TestDomain>::new().with_event_capacity(8));
+    fn test_compilation_cache_compile_rejects_incompatible_shared_programs() {
+        let context = Arc::new(CompilationCache::<TestDomain>::new().with_event_capacity(8));
         let release = Arc::new(AtomicBool::new(false));
         let producer = {
             let context = Arc::clone(&context);
@@ -3788,7 +4155,7 @@ mod tests {
         }
         release.store(true, Ordering::Release);
 
-        // The producer compiled the shared program for its own request, so the waiter validates it like a hit.
+        // The producer compiled the shared program for its own request. The waiter uses the same hook as a memory hit.
         assert_eq!(producer.join().unwrap().as_ref(), &TestCompiledProgram(2));
         assert_eq!(
             waiter.join().unwrap(),
@@ -3813,17 +4180,17 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_recompiles_incompatible_persistent_artifacts() {
+    fn test_compilation_cache_compile_recompiles_incompatible_persistent_artifacts() {
         let directory = tempfile::tempdir().unwrap();
         let domain = TestDomain::persistent();
         let disk_cache = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        compile_with(&CompilationContext::<TestDomain>::new().with_disk_cache(disk_cache()), &domain, 0, move || {
+        compile_with(&CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache()), &domain, 0, move || {
             Ok(TestCompiledProgram(2))
         })
         .unwrap();
 
         // A rejected persistent artifact is an incompatible miss, and the fresh compilation replaces it.
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache());
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_disk_cache(disk_cache());
         let lowered = TestLoweredProgram(vec![ArrayType::scalar(DataType::F32)]);
         assert_eq!(context.compile(&domain, &lowered).unwrap().as_ref(), &TestCompiledProgram(1));
         assert_eq!(context.statistics().persistent_hits, 0);
@@ -3845,18 +4212,18 @@ mod tests {
             ],
         );
 
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(disk_cache());
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache());
         assert_eq!(context.compile(&domain, &lowered).unwrap().as_ref(), &TestCompiledProgram(1));
         assert_eq!(context.statistics().persistent_hits, 1);
         assert_eq!(context.statistics().compilations, 0);
     }
 
     #[test]
-    fn test_compilation_context_compile_falls_back_from_incompatible_exchange_artifacts() {
+    fn test_compilation_cache_compile_falls_back_from_incompatible_exchange_artifacts() {
         let follower_context = |policy| {
             let state = Arc::new(TestExchangeState::default());
             state.artifacts.lock().unwrap().insert(vec![0], Ok(2usize.to_le_bytes().to_vec()));
-            CompilationContext::<TestDomain>::new()
+            CompilationCache::<TestDomain>::new()
                 .with_event_capacity(8)
                 .with_artifact_exchange(Arc::new(TestExchange::new(1, state)), policy)
         };
@@ -3890,28 +4257,28 @@ mod tests {
             follower_context(CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) });
         assert_eq!(
             context.compile(&TestDomain::persistent(), &lowered),
-            Err(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: received compilation artifact \
-                    is incompatible: cached program 2 cannot serve 1 outputs"
+            Err(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "received compilation artifact is incompatible: cached program 2 cannot serve 1 outputs"
                     .to_string(),
-            }),
+                is_transient: false,
+            })),
         );
         assert_eq!(context.statistics().compilations, 0);
     }
 
     #[test]
-    fn test_compilation_context_compile_publishes_fresh_artifacts_after_incompatible_persistent_artifacts() {
+    fn test_compilation_cache_compile_publishes_fresh_artifacts_after_incompatible_persistent_artifacts() {
         let directory = tempfile::tempdir().unwrap();
         let domain = TestDomain::persistent();
         let disk_cache = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
-        compile_with(&CompilationContext::<TestDomain>::new().with_disk_cache(disk_cache()), &domain, 0, move || {
+        compile_with(&CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache()), &domain, 0, move || {
             Ok(TestCompiledProgram(2))
         })
         .unwrap();
 
         // A leader never publishes a persistent artifact that the domain rejects, so followers receive the fresh one.
         let state = Arc::new(TestExchangeState::default());
-        let context = CompilationContext::<TestDomain>::new().with_disk_cache(disk_cache()).with_artifact_exchange(
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache()).with_artifact_exchange(
             Arc::new(TestExchange::new(0, Arc::clone(&state))),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
         );
@@ -3927,10 +4294,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_retries_after_miss_reporter_panic() {
+    fn test_compilation_cache_compile_retries_after_miss_reporter_panic() {
         let panic_on_miss = AtomicBool::new(true);
         let context =
-            CompilationContext::<TestDomain>::new().with_event_reporter(Arc::new(|event: &CompilationEvent| {
+            CompilationCache::<TestDomain>::new().with_event_reporter(Arc::new(|event: &CompilationEvent| {
                 if matches!(
                     &event.step,
                     CompilationStep::CacheLookup {
@@ -3956,8 +4323,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_retries_after_backend_error() {
-        let context = CompilationContext::<TestDomain>::new().with_event_capacity(16);
+    fn test_compilation_cache_compile_retries_after_backend_error() {
+        let context = CompilationCache::<TestDomain>::new().with_event_capacity(16);
         let domain = TestDomain::default();
 
         // Producer errors are returned to their caller and never cached.
@@ -3997,8 +4364,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_retries_after_backend_panic() {
-        let context = CompilationContext::<TestDomain>::new();
+    fn test_compilation_cache_compile_retries_after_backend_panic() {
+        let context = CompilationCache::<TestDomain>::new();
         let domain = TestDomain::default();
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4017,8 +4384,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_retries_waiters_after_producer_failure() {
-        let context = Arc::new(CompilationContext::<TestDomain>::new().with_event_capacity(8));
+    fn test_compilation_cache_compile_retries_waiters_after_producer_failure() {
+        let context = Arc::new(CompilationCache::<TestDomain>::new().with_event_capacity(8));
         let release = Arc::new(AtomicBool::new(false));
         let error = ProgramError::MalformedProgram("expected producer failure".to_string());
         let producer = {
@@ -4077,10 +4444,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_deduplicates_same_key_misses() {
+    fn test_compilation_cache_compile_deduplicates_same_key_misses() {
         const THREAD_COUNT: usize = 8;
 
-        let context = Arc::new(CompilationContext::<TestDomain>::new().with_event_capacity(16));
+        let context = Arc::new(CompilationCache::<TestDomain>::new().with_event_capacity(16));
         let start = Arc::new(Barrier::new(THREAD_COUNT + 1));
         let release = Arc::new(AtomicBool::new(false));
         let producer_calls = Arc::new(AtomicUsize::new(0));
@@ -4139,8 +4506,50 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_context_compile_compiles_unrelated_keys_concurrently() {
-        let context = Arc::new(CompilationContext::<TestDomain>::new());
+    fn test_compilation_cache_compile_rebinds_programs_for_waiters() {
+        let cache = CompilationCache::<TestDomain>::new();
+        let release = Arc::new(AtomicBool::new(false));
+        let (producer, waiter) = thread::scope(|scope| {
+            let producer_release = Arc::clone(&release);
+            let producer = scope.spawn(|| {
+                compile_with(&cache, &TestDomain::default(), 1, move || {
+                    while !producer_release.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    Ok(TestCompiledProgram(1))
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cache.statistics().misses == 0 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let waiter = scope.spawn(|| {
+                let domain = TestDomain { cache_key: 1, rebound_output_count: Some(2), ..TestDomain::default() };
+                cache.compile(&domain, &TestLoweredProgram(vec![ArrayType::scalar(DataType::F32)]))
+            });
+            while cache.statistics().waits == 0 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            release.store(true, Ordering::Release);
+            (producer.join().unwrap().unwrap(), waiter.join().unwrap().unwrap())
+        });
+
+        assert_eq!(producer.0, 1);
+        assert_eq!(waiter.0, 2);
+        let cached = cache
+            .compile(
+                &TestDomain { cache_key: 1, ..TestDomain::default() },
+                &TestLoweredProgram(vec![ArrayType::scalar(DataType::F32)]),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &producer));
+        let statistics = cache.statistics();
+        assert_eq!((statistics.compilations, statistics.waits, statistics.memory_hits), (1, 1, 1));
+    }
+
+    #[test]
+    fn test_compilation_cache_compile_compiles_unrelated_keys_concurrently() {
+        let context = Arc::new(CompilationCache::<TestDomain>::new());
         let start = Arc::new(Barrier::new(3));
         let release = Arc::new(AtomicBool::new(false));
         let (entered_sender, entered_receiver) = mpsc::channel();
@@ -4204,6 +4613,7 @@ mod tests {
         let digest = DiskCacheDigest::from_key(b"oversized");
         let payload = vec![0u8; 16 * 1024];
         cache.put(&digest, &payload).unwrap();
+        assert!(cache.evict_to_capacity(&cache.entry_path(&digest)).unwrap());
         assert_eq!(cache.get(&digest).unwrap(), Some(payload));
     }
 
@@ -4275,6 +4685,32 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_get_auxiliary_refreshes_recency() {
+        let directory = tempfile::tempdir().unwrap();
+        let uncapped = DiskCache::open(directory.path()).unwrap();
+        let keys: [&[u8]; 3] = [b"first", b"second", b"third"];
+        let paths = keys
+            .iter()
+            .map(|key| uncapped.auxiliary_entry_path(&DiskCache::auxiliary_digest("adaptive-profile", key)))
+            .collect::<Vec<_>>();
+        for index in 0..3 {
+            uncapped.put_auxiliary("adaptive-profile", keys[index], &[index as u8; 256]).unwrap();
+            let file = File::options().write(true).open(&paths[index]).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        }
+        let sizes = paths.iter().map(|path| fs::metadata(path).unwrap().len()).collect::<Vec<_>>();
+
+        // Reading the oldest entry makes it the most recently used one, so the next oldest entry is evicted instead.
+        assert_eq!(uncapped.get_auxiliary("adaptive-profile", keys[0]).unwrap(), Some(vec![0; 256]));
+        let cache = DiskCache::with_max_bytes(directory.path(), sizes[0] + sizes[2]).unwrap();
+        cache.put_auxiliary("adaptive-profile", keys[2], &[2; 256]).unwrap();
+        assert_eq!(cache.get_auxiliary("adaptive-profile", keys[0]).unwrap(), Some(vec![0; 256]));
+        assert_eq!(cache.get_auxiliary("adaptive-profile", keys[1]).unwrap(), None);
+        assert_eq!(cache.get_auxiliary("adaptive-profile", keys[2]).unwrap(), Some(vec![2; 256]));
+    }
+
+    #[test]
     fn test_disk_cache_put_auxiliary() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
@@ -4320,6 +4756,27 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_put_auxiliary_succeeds_when_eviction_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_max_bytes(directory.path(), 1).unwrap();
+
+        // A directory named like an entry is the oldest eviction candidate, but it cannot be removed as a file.
+        let obstruction = cache.entry_path(&DiskCacheDigest { bytes: [0; SHA256_LENGTH] });
+        fs::create_dir(&obstruction).unwrap();
+        File::open(&obstruction)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+
+        // The write still succeeds, because its entry was published before the eviction failed.
+        cache.put_auxiliary("adaptive-profile", b"key", b"profile").unwrap();
+        assert_eq!(cache.get_auxiliary("adaptive-profile", b"key").unwrap(), Some(b"profile".to_vec()));
+        assert!(obstruction.is_dir());
+        let path = cache.auxiliary_entry_path(&DiskCache::auxiliary_digest("adaptive-profile", b"key"));
+        assert!(cache.evict_to_capacity(&path).is_err());
+    }
+
+    #[test]
     fn test_disk_cache_get() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
@@ -4330,6 +4787,34 @@ mod tests {
         cache.put(&digest, &data).unwrap();
         assert_eq!(cache.get(&digest).unwrap(), Some(data));
         assert_eq!(cache.get(&DiskCacheDigest::from_key(b"missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn test_disk_cache_get_refreshes_recency() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        let payloads: Vec<Vec<u8>> =
+            (0..3).map(|entry| (0..256).map(|byte| (entry * 31 + byte) as u8).collect()).collect();
+        let digests: Vec<DiskCacheDigest> = (0..3).map(|index| DiskCacheDigest::from_key(&[index])).collect();
+        for index in 0..3 {
+            cache.put(&digests[index], &payloads[index]).unwrap();
+            let file = File::options().write(true).open(cache.entry_path(&digests[index])).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        }
+        let sizes = digests
+            .iter()
+            .map(|digest| fs::metadata(cache.entry_path(digest)).unwrap().len())
+            .collect::<Vec<_>>();
+
+        // Reading the oldest entry makes it the most recently used one, so the next oldest entry is evicted instead.
+        assert_eq!(cache.get(&digests[0]).unwrap(), Some(payloads[0].clone()));
+        let cache = DiskCache::with_max_bytes(directory.path(), sizes[0] + sizes[2]).unwrap();
+        cache.put(&digests[2], &payloads[2]).unwrap();
+        assert!(cache.evict_to_capacity(&cache.entry_path(&digests[2])).unwrap());
+        assert_eq!(cache.get(&digests[0]).unwrap(), Some(payloads[0].clone()));
+        assert_eq!(cache.get(&digests[1]).unwrap(), None);
+        assert_eq!(cache.get(&digests[2]).unwrap(), Some(payloads[2].clone()));
     }
 
     #[test]
@@ -4407,35 +4892,6 @@ mod tests {
 
         // Atomic publication leaves only the two complete envelope files, with no temporary write debris.
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn test_disk_cache_put_evicts_to_capacity() {
-        let directory = tempfile::tempdir().unwrap();
-        let uncapped = DiskCache::open(directory.path()).unwrap();
-        let payloads: Vec<Vec<u8>> =
-            (0..3).map(|entry| (0..256).map(|byte| (entry * 31 + byte) as u8).collect()).collect();
-        let digests: Vec<DiskCacheDigest> = (0..3).map(|index| DiskCacheDigest::from_key(&[index])).collect();
-        for index in 0..3 {
-            uncapped.put(&digests[index], &payloads[index]).unwrap();
-            let file = File::options().write(true).open(uncapped.entry_path(&digests[index])).unwrap();
-            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
-            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
-        }
-
-        let sizes = digests
-            .iter()
-            .map(|digest| fs::metadata(uncapped.entry_path(digest)).unwrap().len())
-            .collect::<Vec<_>>();
-        let capacity = sizes[1] + sizes[2];
-        let cache = DiskCache::with_max_bytes(directory.path(), capacity).unwrap();
-
-        // Rewriting the newest entry triggers eviction through the production write path and protects that entry.
-        cache.put(&digests[2], &payloads[2]).unwrap();
-        assert_eq!(cache.get(&digests[0]).unwrap(), None);
-        assert_eq!(cache.get(&digests[1]).unwrap(), Some(payloads[1].clone()));
-        assert_eq!(cache.get(&digests[2]).unwrap(), Some(payloads[2].clone()));
-        assert_eq!(cache.cache_size_bytes().unwrap(), capacity);
     }
 
     #[test]
@@ -4526,6 +4982,69 @@ mod tests {
         let error = DiskCache::read_entry(&cache.entry_path(&digest), &digest, Some(maximum_payload_size)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "persistent cache payload exceeds the 1 MiB limit");
+    }
+
+    #[test]
+    fn test_disk_cache_evict_to_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let uncapped = DiskCache::open(directory.path()).unwrap();
+        let payloads: Vec<Vec<u8>> =
+            (0..3).map(|entry| (0..256).map(|byte| (entry * 31 + byte) as u8).collect()).collect();
+        let digests: Vec<DiskCacheDigest> = (0..3).map(|index| DiskCacheDigest::from_key(&[index])).collect();
+        for index in 0..3 {
+            uncapped.put(&digests[index], &payloads[index]).unwrap();
+            let file = File::options().write(true).open(uncapped.entry_path(&digests[index])).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        }
+
+        // A cache without a cap never evicts.
+        assert!(!uncapped.evict_to_capacity(&uncapped.entry_path(&digests[2])).unwrap());
+
+        let sizes = digests
+            .iter()
+            .map(|digest| fs::metadata(uncapped.entry_path(digest)).unwrap().len())
+            .collect::<Vec<_>>();
+        let capacity = sizes[1] + sizes[2];
+        let cache = DiskCache::with_max_bytes(directory.path(), capacity).unwrap();
+
+        // Rewriting the newest entry and evicting protects that entry and removes the least recently used one.
+        cache.put(&digests[2], &payloads[2]).unwrap();
+        assert!(cache.evict_to_capacity(&cache.entry_path(&digests[2])).unwrap());
+        assert_eq!(cache.get(&digests[0]).unwrap(), None);
+        assert_eq!(cache.get(&digests[1]).unwrap(), Some(payloads[1].clone()));
+        assert_eq!(cache.get(&digests[2]).unwrap(), Some(payloads[2].clone()));
+        assert_eq!(cache.cache_size_bytes().unwrap(), capacity);
+
+        // A cache within its cap reports that it evicted nothing.
+        assert!(!cache.evict_to_capacity(&cache.entry_path(&digests[2])).unwrap());
+    }
+
+    #[test]
+    fn test_disk_cache_evict_to_capacity_continues_after_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_max_bytes(directory.path(), 1).unwrap();
+
+        // A directory named like an entry is the oldest eviction candidate, but it cannot be removed as a file.
+        let obstruction = cache.entry_path(&DiskCacheDigest { bytes: [0; SHA256_LENGTH] });
+        fs::create_dir(&obstruction).unwrap();
+        File::open(&obstruction)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let older = DiskCacheDigest::from_key(b"older");
+        cache.put(&older, b"older").unwrap();
+        let file = File::options().write(true).open(cache.entry_path(&older)).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2)).unwrap();
+        let newest = DiskCacheDigest::from_key(b"newest");
+        cache.put(&newest, b"newest").unwrap();
+
+        // The failure is reported only after the remaining candidates were evicted.
+        let message = fs::remove_file(&obstruction).unwrap_err().to_string();
+        assert_eq!(cache.evict_to_capacity(&cache.entry_path(&newest)).unwrap_err().to_string(), message);
+        assert!(obstruction.is_dir());
+        assert_eq!(cache.get(&older).unwrap(), None);
+        assert_eq!(cache.get(&newest).unwrap(), Some(b"newest".to_vec()));
     }
 
     #[test]

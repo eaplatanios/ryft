@@ -119,6 +119,10 @@ pub enum FfiBufferType {
     /// more than would be expected given the number of exponent bits (i.e., bias set to `16`).
     F8E5M2FNUZ,
 
+    /// Unsigned 8-bit floating-point values with 5 exponent bits, 3 mantissa bits, and an exponent bias of 15.
+    /// The all-ones bit pattern encodes NaN. Every other bit pattern encodes a finite nonnegative value.
+    F8E5M3FNU,
+
     /// [`FfiBufferType`] that represents 8-bit floating-point values that are represented using a
     /// [microscaling](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
     /// format with 8 exponent bits and no mantissa or sign bits. Only unsigned finite values are supported
@@ -179,6 +183,7 @@ impl FfiBufferType {
             ffi::XLA_FFI_DataType_F8E4M3B11FNUZ => Self::F8E4M3B11FNUZ,
             ffi::XLA_FFI_DataType_F8E5M2 => Self::F8E5M2,
             ffi::XLA_FFI_DataType_F8E5M2FNUZ => Self::F8E5M2FNUZ,
+            ffi::XLA_FFI_DataType_F8E5M3FNU => Self::F8E5M3FNU,
             ffi::XLA_FFI_DataType_F8E8M0FNU => Self::F8E8M0FNU,
             ffi::XLA_FFI_DataType_BF16 => Self::BF16,
             ffi::XLA_FFI_DataType_F16 => Self::F16,
@@ -219,6 +224,7 @@ impl FfiBufferType {
             Self::F8E4M3B11FNUZ => ffi::XLA_FFI_DataType_F8E4M3B11FNUZ,
             Self::F8E5M2 => ffi::XLA_FFI_DataType_F8E5M2,
             Self::F8E5M2FNUZ => ffi::XLA_FFI_DataType_F8E5M2FNUZ,
+            Self::F8E5M3FNU => ffi::XLA_FFI_DataType_F8E5M3FNU,
             Self::F8E8M0FNU => ffi::XLA_FFI_DataType_F8E8M0FNU,
             Self::BF16 => ffi::XLA_FFI_DataType_BF16,
             Self::F16 => ffi::XLA_FFI_DataType_F16,
@@ -259,6 +265,7 @@ impl FfiBufferType {
             "f8e4m3b11fnuz" => Ok(Self::F8E4M3B11FNUZ),
             "f8e5m2" => Ok(Self::F8E5M2),
             "f8e5m2fnuz" => Ok(Self::F8E5M2FNUZ),
+            "f8e5m3fnu" => Ok(Self::F8E5M3FNU),
             "f8e8m0fnu" => Ok(Self::F8E8M0FNU),
             "bf16" => Ok(Self::BF16),
             "f16" => Ok(Self::F16),
@@ -298,6 +305,7 @@ impl FfiBufferType {
             crate::protos::BufferType::F8E4M3B11FNUZ => Self::F8E4M3B11FNUZ,
             crate::protos::BufferType::F8E5M2 => Self::F8E5M2,
             crate::protos::BufferType::F8E5M2FNUZ => Self::F8E5M2FNUZ,
+            crate::protos::BufferType::F8E5M3FNU => Self::F8E5M3FNU,
             crate::protos::BufferType::F8E8M0FNU => Self::F8E8M0FNU,
             crate::protos::BufferType::BF16 => Self::BF16,
             crate::protos::BufferType::F16 => Self::F16,
@@ -337,6 +345,7 @@ impl FfiBufferType {
             Self::F8E4M3B11FNUZ => crate::protos::BufferType::F8E4M3B11FNUZ,
             Self::F8E5M2 => crate::protos::BufferType::F8E5M2,
             Self::F8E5M2FNUZ => crate::protos::BufferType::F8E5M2FNUZ,
+            Self::F8E5M3FNU => crate::protos::BufferType::F8E5M3FNU,
             Self::F8E8M0FNU => crate::protos::BufferType::F8E8M0FNU,
             Self::BF16 => crate::protos::BufferType::BF16,
             Self::F16 => crate::protos::BufferType::F16,
@@ -376,6 +385,7 @@ impl Display for FfiBufferType {
             Self::F8E4M3B11FNUZ => "f8e4m3b11fnuz",
             Self::F8E5M2 => "f8e5m2",
             Self::F8E5M2FNUZ => "f8e5m2fnuz",
+            Self::F8E5M3FNU => "f8e5m3fnu",
             Self::F8E8M0FNU => "f8e8m0fnu",
             Self::BF16 => "bf16",
             Self::F16 => "f16",
@@ -431,6 +441,54 @@ impl<'o> FfiBuffer<'o> {
         unsafe { slice_from_c_api((*self.handle).dimensions, self.rank()) }
     }
 
+    /// Returns the product of the buffer's dimension extents. A rank-0 buffer has one element, and any zero extent
+    /// makes the count zero, even when the product of the other extents would overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidArgument`] if an extent or the final element count does not fit in `usize`.
+    pub fn element_count(&self) -> Result<usize, FfiError> {
+        let mut count = Some(1usize);
+
+        for &extent in self.dimensions() {
+            let extent = usize::try_from(extent)
+                .map_err(|_| FfiError::invalid_argument(format!("invalid XLA FFI buffer extent {extent}")))?;
+
+            // A later zero extent can still make the final count zero after an intermediate overflow.
+            count = if extent == 0 { Some(0) } else { count.and_then(|count| count.checked_mul(extent)) };
+        }
+
+        count.ok_or_else(|| FfiError::invalid_argument("the XLA FFI buffer element count overflows `usize`"))
+    }
+
+    /// Checks that this buffer has the expected `element_type` and `dimensions`. Only the buffer metadata is inspected,
+    /// so the data may reside in device memory. `owner` names the handler in error messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidArgument`] if the element type, rank, or any extent differs, including when a buffer
+    /// extent cannot be represented as a `usize`.
+    pub fn validate_type_and_shape(
+        &self,
+        element_type: FfiBufferType,
+        dimensions: &[usize],
+        owner: &str,
+    ) -> Result<(), FfiError> {
+        if self.element_type() != element_type
+            || self.rank() != dimensions.len()
+            || self
+                .dimensions()
+                .iter()
+                .zip(dimensions)
+                .any(|(&actual, &expected)| usize::try_from(actual) != Ok(expected))
+        {
+            return Err(FfiError::invalid_argument(format!(
+                "{owner} buffer differs from its declared element type or shape",
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns a pointer to the underlying data of this [`FfiBuffer`].
     pub unsafe fn data(&self) -> *mut std::ffi::c_void {
         unsafe { (*self.handle).data }
@@ -472,6 +530,7 @@ pub(crate) mod ffi {
     pub const XLA_FFI_DataType_F8E4M3FNUZ: XLA_FFI_DataType = 25;
     pub const XLA_FFI_DataType_F4E2M1FN: XLA_FFI_DataType = 32;
     pub const XLA_FFI_DataType_F8E8M0FNU: XLA_FFI_DataType = 33;
+    pub const XLA_FFI_DataType_F8E5M3FNU: XLA_FFI_DataType = 37;
 
     #[repr(C)]
     pub struct XLA_FFI_Buffer {
@@ -486,7 +545,21 @@ pub(crate) mod ffi {
 
 #[cfg(test)]
 mod tests {
+    use crate::extensions::ffi::errors::FfiError;
+
     use super::{FfiBuffer, FfiBufferType, ffi};
+
+    /// Borrows `dimensions` for tests that inspect buffer metadata without accessing the data.
+    fn buffer_descriptor(dimensions: &[i64]) -> ffi::XLA_FFI_Buffer {
+        ffi::XLA_FFI_Buffer {
+            struct_size: size_of::<ffi::XLA_FFI_Buffer>(),
+            extension_start: std::ptr::null_mut(),
+            data_type: ffi::XLA_FFI_DataType_F32,
+            data: std::ptr::null_mut(),
+            rank: dimensions.len() as i64,
+            dimensions: dimensions.as_ptr(),
+        }
+    }
 
     #[test]
     fn test_ffi_buffer_type() {
@@ -516,6 +589,7 @@ mod tests {
             FfiBufferType::F8E4M3B11FNUZ,
             FfiBufferType::F8E5M2,
             FfiBufferType::F8E5M2FNUZ,
+            FfiBufferType::F8E5M3FNU,
             FfiBufferType::F8E8M0FNU,
             FfiBufferType::BF16,
             FfiBufferType::F16,
@@ -566,5 +640,61 @@ mod tests {
         assert_eq!(buffer.element_type(), FfiBufferType::F64);
         assert_eq!(buffer.rank(), 0);
         assert_eq!(buffer.dimensions(), &[] as &[i64]);
+    }
+
+    #[test]
+    fn test_ffi_buffer_element_count() {
+        let element_count = |dimensions: &[i64]| {
+            let descriptor = buffer_descriptor(dimensions);
+
+            // SAFETY: The descriptor and its dimensions outlive the view. Counting elements only uses the shape.
+            let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }?;
+            buffer.element_count()
+        };
+
+        assert_eq!(element_count(&[]), Ok(1));
+        assert_eq!(element_count(&[2, 3]), Ok(6));
+
+        // The non-zero extents fit in `usize` individually, but their product exceeds both 32-bit and 64-bit counts.
+        let large = i64::from(i32::MAX);
+        assert_eq!(element_count(&[large, large, 8, 0]), Ok(0));
+        assert!(matches!(
+            element_count(&[large, large, 8]),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "the XLA FFI buffer element count overflows `usize`",
+        ));
+        assert!(matches!(
+            element_count(&[0, -1]),
+            Err(FfiError::InvalidArgument { message, .. }) if message == "invalid XLA FFI buffer extent -1",
+        ));
+    }
+
+    #[test]
+    fn test_ffi_buffer_validate_type_and_shape() {
+        let descriptor = buffer_descriptor(&[2, 3]);
+
+        // SAFETY: The descriptor and its dimensions outlive the view. Validation only reads metadata.
+        let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }.unwrap();
+        assert_eq!(buffer.validate_type_and_shape(FfiBufferType::F32, &[2, 3], "test"), Ok(()));
+        for (element_type, dimensions) in
+            [(FfiBufferType::I32, &[2, 3][..]), (FfiBufferType::F32, &[3, 2]), (FfiBufferType::F32, &[2])]
+        {
+            assert!(matches!(
+                buffer.validate_type_and_shape(element_type, dimensions, "test"),
+                Err(FfiError::InvalidArgument { message, .. })
+                    if message == "test buffer differs from its declared element type or shape",
+            ));
+        }
+
+        // A negative extent must fail even when casting it to `usize` would match the expected extent.
+        let negative_descriptor = buffer_descriptor(&[-1, 3]);
+
+        // SAFETY: Only the live descriptor and its static dimensions are read.
+        let negative_buffer = unsafe { FfiBuffer::from_c_api(&negative_descriptor) }.unwrap();
+        assert!(matches!(
+            negative_buffer.validate_type_and_shape(FfiBufferType::F32, &[usize::MAX, 3], "test"),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "test buffer differs from its declared element type or shape",
+        ));
     }
 }

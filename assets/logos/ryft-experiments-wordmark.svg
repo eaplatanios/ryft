@@ -1,6 +1,15 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="911" height="136" viewBox="0 0 911 136">
   <title>ryft-experiments</title>
   <desc>A satin wave and two rising bubbles inside a flask. The ryft-experiments wordmark appears alongside.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#00BDDF"] { stop-color: #09DFEC; }
+      [stop-color="#FF8D6B"] { stop-color: #FFA484; }
+      [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+      [fill="#0B0B12"] { fill: #fff; }
+      [fill="#626979"] { fill: #ACB2C1; }
+    }
+  </style>
   <g transform="translate(16.93333 10.93333) scale(0.89167)">
     <g transform="translate(0 0) scale(0.5)">
       <clipPath id="experimentsbody">

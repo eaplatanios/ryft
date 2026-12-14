@@ -37,12 +37,15 @@ use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayType, ArrayTypeRefinements, DataType, Dimension,
-    DimensionRefinements, DimensionType, DimensionValue, DimensionVariable, Shape, Sharding, ShardingDimension,
+    DimensionRefinements, DimensionType, DimensionValue, DimensionVariable, SerializedArrayType, Shape, Sharding,
+    ShardingDimension,
 };
 use crate::axes::{Axes, Axis};
 use crate::batching::{
@@ -78,16 +81,17 @@ use crate::parameters::Placeholder;
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramBuilder, ProgramError, RegionInterface, Type,
-    TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
+    TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f64_bits,
 };
 use crate::tracing::{Tracer, TracingContext};
 
 /// Deterministic counter-based pseudorandom bit-generation algorithm used by an [`RngBitGeneratorOperation`].
 /// Both algorithms come from [Salmon et al. paper](https://doi.org/10.1145/2063384.2063405), and their states hold
 /// a `u64` key followed by a counter that every draw advances by the number of cipher invocations it performs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RandomAlgorithm {
     /// The 20-round ThreeFry-2x32 generator, whose `u64[2]` state holds `[key, counter]`.
     ThreeFry,
@@ -279,6 +283,27 @@ impl<T: Type> RngBitGeneratorOperation<T> {
             operation.field("algorithm", self.algorithm)?;
             operation.field("output_type", &self.output_type)
         })
+    }
+
+    /// Encodes this [`RngBitGeneratorOperation`] into its [`SerializedRngBitGeneratorOperation`] wire representation
+    /// using `encoder`.
+    pub fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedRngBitGeneratorOperation, SerializationError> {
+        Ok(SerializedRngBitGeneratorOperation {
+            algorithm: self.algorithm,
+            output_type: self.output_type.encode(encoder)?,
+        })
+    }
+
+    /// Reconstructs and validates an [`RngBitGeneratorOperation`] from its [`SerializedRngBitGeneratorOperation`] wire
+    /// representation using `decoder`.
+    pub fn decode(
+        wire: SerializedRngBitGeneratorOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        Ok(Self::new(wire.algorithm, ArrayType::decode(wire.output_type, decoder)?))
     }
 }
 
@@ -550,6 +575,20 @@ impl_non_differentiable_operation!(<T> RngBitGeneratorOperation<T> where T: Type
 
 // Random bits are discrete and therefore never form a linear map that can be transposed.
 impl_non_transposable_operation!(<T> RngBitGeneratorOperation<T> where T: Type);
+
+/// Wire representation of an [`RngBitGeneratorOperation`]. [`RngBitGeneratorOperation`] uses
+/// [`SerializedRngBitGeneratorOperation`] instead of deriving [`Serialize`] and [`Deserialize`] directly because
+/// its output [`ArrayType`] may contain symbolic [`DimensionVariable`]s that resolve through the shared
+/// [`SerializationEncoder`] and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedRngBitGeneratorOperation {
+    /// Algorithm that generates the bits.
+    algorithm: RandomAlgorithm,
+
+    /// Serialized [`ArrayType`] of the generated bits.
+    output_type: SerializedArrayType,
+}
 
 /// Represents the ability to generate deterministic, uniformly distributed random bits from a counter-based generator
 /// state, which is the primitive underlying [`Random`]. Randomness is _functional_. Specifically, the same state always
@@ -902,8 +941,8 @@ pub trait Random<T = <Self as Capability>::Universe>: Capability + Sized {
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] under the same conditions as [`Self::random_uniform`], except that `c64` and
-    /// `c128` outputs are also supported.
+    /// Returns a [`ProgramError`] under the same conditions as [`Self::random_uniform`]. Normal samples require
+    /// a signed format. Complex outputs of type `c64` and `c128` are also supported.
     fn random_normal(&self, r#type: &ArrayType) -> Result<(Self, Self), ProgramError>;
 
     /// Draws one categorical sample for every position of `logits` outside `axis`, using
@@ -984,9 +1023,11 @@ impl<
                 (DataType::U32, 32, 3, DataType::F32)
             }
             DataType::F8E3M4 => (DataType::U32, 32, 5, DataType::F32),
-            DataType::F8E4M3 | DataType::F8E4M3FN | DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ => {
-                (DataType::U32, 32, 4, DataType::F32)
-            }
+            DataType::F8E4M3
+            | DataType::F8E4M3FN
+            | DataType::F8E4M3FNUZ
+            | DataType::F8E4M3B11FNUZ
+            | DataType::F8E5M3FNU => (DataType::U32, 32, 4, DataType::F32),
             DataType::BF16 => (DataType::U32, 32, 8, DataType::F32),
             DataType::F16 => (DataType::U32, 32, 11, DataType::F32),
             DataType::F32 => (DataType::U32, 32, 24, DataType::F32),
@@ -1022,6 +1063,11 @@ impl<
 
     fn random_normal(&self, r#type: &ArrayType) -> Result<(Self, Self), ProgramError> {
         let data_type = r#type.data_type();
+        if data_type == DataType::F8E5M3FNU {
+            return Err(
+                TypeError::invalid(format!("`random_normal` does not support output data type `{data_type}`")).into()
+            );
+        }
         if data_type.is_complex() {
             let part_type = r#type.clone().with_layout(None).with_data_type(if data_type == DataType::C64 {
                 DataType::F32
@@ -1140,9 +1186,11 @@ pub const DROPOUT_OPERATION_NAME: &str = "dropout";
 /// and inputs, so that each batch item applies exactly the mask that its own state draws unbatched. This requires a
 /// statically known batch size, as for [`RngBitGeneratorOperation`]. Note also that the XLA backend lowers this
 /// operation only for statically shaped inputs, even though dynamic extents are allowed along the broadcast axes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DropoutOperation {
     /// Refer to the documentation of [`rate`](Self::rate) for more information.
+    #[serde(with = "f64_bits")]
     rate: f64,
 
     /// Refer to the documentation of [`broadcast_axes`](Self::broadcast_axes) for more information.
@@ -1417,7 +1465,7 @@ impl<C: Context<Type = ArrayType, Operation: From<DropoutOperation> + From<RngBi
         // The advanced state depends only on the state and on the number of words drawn at the mask type, so when only
         // the input is unknown, it is computed on the known side by the same `rng_bit_generator` draw, which keeps
         // later draws from that state known. The residual dropout recomputes the same state, which is then unused.
-        let mut outputs = context.fold_or_residualize(self.clone(), Vec::new(), inputs)?;
+        let mut outputs = context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)?;
         if let [input, state] = inputs
             && !input.is_known()
             && state.is_known()
@@ -1425,7 +1473,8 @@ impl<C: Context<Type = ArrayType, Operation: From<DropoutOperation> + From<RngBi
             check_count!("output", outputs, 2, ProgramError);
             let algorithm = RandomAlgorithm::from_state_type(&state.r#type())?;
             let generator = RngBitGeneratorOperation::<ArrayType>::new(algorithm, self.mask_type(&input.r#type())?);
-            let mut generated = context.fold_or_residualize(generator, Vec::new(), std::slice::from_ref(state))?;
+            let mut generated =
+                context.fold_or_residualize(generator, Vec::new(), std::slice::from_ref(state), None)?;
             check_count!("output", generated, 2, ProgramError);
             outputs[1] = generated.remove(0);
         }
@@ -2041,6 +2090,44 @@ mod tests {
         assert_eq!(operation.algorithm(), RandomAlgorithm::Philox);
         assert_eq!(operation.output_type(), &output_type);
         assert_eq!(operation.to_string(), "rng_bit_generator [algorithm=philox, output_type=u64[length]]");
+    }
+
+    #[test]
+    fn test_rng_bit_generator_encode() {
+        // The output type resolves its dimension variables through the identity table of the encoder.
+        let length = DimensionVariable::new("length", DimensionBounds::unbounded());
+        let output_type = ArrayType::new(DataType::U64, Shape::new(vec![Dimension::Dynamic(length)]));
+        let operation = RngBitGeneratorOperation::<ArrayIrType>::new(RandomAlgorithm::Philox, output_type);
+        let wire = operation.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "algorithm": "Philox",
+                "output_type": {
+                    "data_type": "U64",
+                    "shape": [{ "Dynamic": 0 }],
+                    "layout": null,
+                    "memory": "Device",
+                    "sharding": null,
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn test_rng_bit_generator_decode() {
+        let length = DimensionVariable::new("length", DimensionBounds::unbounded());
+        let output_type = ArrayType::new(DataType::U64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
+        let operation = RngBitGeneratorOperation::<ArrayIrType>::new(RandomAlgorithm::Philox, output_type);
+        let wire = operation.encode(&mut SerializationEncoder::new()).unwrap();
+        let decoder = SerializationDecoder::new(vec![length]);
+        assert_eq!(RngBitGeneratorOperation::decode(wire.clone(), &decoder), Ok(operation));
+
+        // A dimension variable outside the identity table of the decoder is rejected.
+        assert_eq!(
+            RngBitGeneratorOperation::<ArrayIrType>::decode(wire, &SerializationDecoder::new(Vec::new())),
+            Err(SerializationError::invalid("dimension identity 0 is out of bounds")),
+        );
     }
 
     #[test]
@@ -2964,6 +3051,7 @@ mod tests {
             (DataType::F8E4M3B11FNUZ, 4),
             (DataType::F8E5M2, 3),
             (DataType::F8E5M2FNUZ, 3),
+            (DataType::F8E5M3FNU, 4),
             (DataType::BF16, 8),
             (DataType::F16, 11),
             (DataType::F32, 24),
@@ -3046,6 +3134,11 @@ mod tests {
     #[test]
     fn test_random_normal_narrow_and_complex_types() {
         let state = threefry_state(42, 7);
+        assert!(matches!(
+            state.random_normal(&ArrayType::scalar(DataType::F8E5M3FNU)),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "`random_normal` does not support output data type `f8e5m3fnu`",
+        ));
         let compute_type = ArrayType::new_static(DataType::F32, [128]);
         let (expected_state, expected) = state.random_normal(&compute_type).unwrap();
         for data_type in [
@@ -3263,6 +3356,34 @@ mod tests {
         assert_eq!(
             DropoutOperation::new(0.5, [0, -2]).mask_type(&input_type),
             Err(TypeError::invalid("axes contain duplicate axis 0")),
+        );
+    }
+
+    #[test]
+    fn test_dropout_operation_serialization() {
+        // `DropoutOperation` encodes `rate` by its IEEE 754 `f64` bit pattern, preserving `-0.0`, and roundtrips
+        // signed `broadcast_axes`.
+        let negative_zero = DropoutOperation::new(-0.0, [0, -1]);
+        let encoded = serde_json::to_value(&negative_zero).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "rate": (-0.0f64).to_bits(),
+                "broadcast_axes": [0, -1],
+            }),
+        );
+        let decoded = serde_json::from_value::<DropoutOperation>(encoded).unwrap();
+        assert_eq!(decoded, negative_zero);
+        assert_eq!(decoded.rate().to_bits(), (-0.0f64).to_bits());
+        assert_ne!(decoded, DropoutOperation::new(0.0, [0, -1]));
+
+        assert!(
+            serde_json::from_value::<DropoutOperation>(serde_json::json!({
+                "rate": 0.5f64.to_bits(),
+                "broadcast_axes": [],
+                "extra": true,
+            }))
+            .is_err()
         );
     }
 

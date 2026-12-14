@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, DataType, Dimension,
     LogicalMesh, Shape, Sharding,
@@ -18,6 +20,7 @@ use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepVal
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{Operation, OperationFormatter, ProgramError, RegionInterface, TypeError};
 
 /// Canonical operation name for [`AxisIndexOperation`].
@@ -55,9 +58,11 @@ pub const AXIS_INDEX_OPERATION_NAME: &str = "axis_index";
 /// .unwrap();
 /// assert_eq!(indices.to_f64s(), vec![0.0, 1.0, 2.0]);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AxisIndexOperation {
     /// Name of the device mesh axis whose per-shard index this [`AxisIndexOperation`] produces.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     axis_name: String,
 
     /// [`LogicalMesh`] for a checked device coordinate, or `None` when manual variation is not tracked.
@@ -195,7 +200,7 @@ impl<C: Context<Type = ArrayType, Operation: From<AxisIndexOperation>>> Partiall
         // differentiated function that reads an enclosing batch axis needs. A device mesh coordinate has no eager
         // value, so an eager known side reports it as unsupported and the operation stays residual, while a staged
         // known side (e.g., a `shard_map` body) stages it like any other known work.
-        context.fold_or_residualize(self.clone(), Vec::new(), inputs)
+        context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)
     }
 }
 

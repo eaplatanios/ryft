@@ -13,6 +13,7 @@ use ryft_xla_sys::mlir::dialects::gpu::{
     mlirGpuMappingMaskAttrGetMask, mlirGpuMemorySpaceMappingAttrGet, mlirGpuMemorySpaceMappingAttrGetAddressSpace,
     mlirGpuParallelLoopDimMappingAttrGet, mlirGpuParallelLoopDimMappingAttrGetBound,
     mlirGpuParallelLoopDimMappingAttrGetMap, mlirGpuParallelLoopDimMappingAttrGetProcessor, mlirGpuSelectObjectAttrGet,
+    mlirGpuSelectObjectAttrGetPriority, mlirGpuSelectObjectAttrGetTarget, mlirGpuSelectObjectAttrGetWithPriority,
 };
 
 use crate::{
@@ -219,6 +220,23 @@ pub struct SelectObjectAttributeRef<'c, 't> {
 
     /// [`Context`] that owns this [`Attribute`].
     context: &'c Context<'t>,
+}
+
+impl<'c, 't> SelectObjectAttributeRef<'c, 't> {
+    /// Returns the object index or GPU target selected for embedding. An absent selector picks the first object.
+    pub fn target(&self) -> Result<Option<AttributeRef<'c, 't>>, Error> {
+        let handle = unsafe { mlirGpuSelectObjectAttrGetTarget(self.handle) };
+        if handle.ptr.is_null() {
+            Ok(None)
+        } else {
+            unsafe { AttributeRef::from_c_api(handle, self.context).map(Some) }
+        }
+    }
+
+    /// Returns the priority of the global constructor and destructor that load and unload the GPU object.
+    pub fn priority(&self) -> u16 {
+        unsafe { mlirGpuSelectObjectAttrGetPriority(self.handle) }
+    }
 }
 
 impl<'c, 't> Attribute<'c, 't> for SelectObjectAttributeRef<'c, 't> {
@@ -1020,13 +1038,32 @@ impl<'t> Context<'t> {
         target: Option<AttributeRef<'c, 't>>,
     ) -> Result<SelectObjectAttributeRef<'c, 't>, Error> {
         self.load_dialect(DialectHandle::gpu()?)?;
-        Ok(unsafe {
+        unsafe {
             let target = target.unwrap_or_else(|| self.null_attribute());
-            SelectObjectAttributeRef {
-                handle: mlirGpuSelectObjectAttrGet(*self.handle.borrow_mut(), target.to_c_api()),
-                context: self,
+            let handle = mlirGpuSelectObjectAttrGet(*self.handle.borrow_mut(), target.to_c_api());
+            if handle.ptr.is_null() {
+                return Err(Error::invalid_argument("invalid GPU object selector"));
             }
-        })
+            Ok(SelectObjectAttributeRef { handle, context: self })
+        }
+    }
+
+    /// Selects the GPU object identified by `target` for embedding, with the given priority for its global constructor
+    /// and destructor. A nonnegative integer target selects an object by index, and a GPU target attribute selects the
+    /// object built for that target.
+    pub fn gpu_select_object_attribute_with_priority<'c>(
+        &'c self,
+        target: AttributeRef<'c, 't>,
+        priority: u16,
+    ) -> Result<SelectObjectAttributeRef<'c, 't>, Error> {
+        self.load_dialect(DialectHandle::gpu()?)?;
+        unsafe {
+            let handle = mlirGpuSelectObjectAttrGetWithPriority(*self.handle.borrow_mut(), target.to_c_api(), priority);
+            if handle.ptr.is_null() {
+                return Err(Error::invalid_argument("invalid GPU object selector"));
+            }
+            Ok(SelectObjectAttributeRef { handle, context: self })
+        }
     }
 
     /// Creates a GPU [`ObjectAttributeRef`] owned by this [`Context`].
@@ -1170,8 +1207,23 @@ mod tests {
         test_attribute_display_and_debug(empty_kernel_table, "#gpu.kernel_table<>");
 
         let select_object = context.gpu_select_object_attribute(None).unwrap();
+        assert_eq!(select_object.target(), Ok(None));
+        assert_eq!(select_object.priority(), 123);
         test_attribute_display_and_debug(select_object, "#gpu.select_object");
         test_attribute_casting(select_object);
+    }
+
+    #[test]
+    fn test_select_object_priority() {
+        let context = Context::new();
+        let target = context.integer_attribute(context.i64_type(), 0);
+        let attribute = context.gpu_select_object_attribute_with_priority(target.as_ref(), 101).unwrap();
+        assert_eq!(attribute.target(), Ok(Some(target.as_ref())));
+        assert_eq!(attribute.priority(), 101);
+        assert_eq!(attribute.as_ref(), context.parse_attribute("#gpu.select_object<0, priority = 101>").unwrap());
+        assert!(context.gpu_select_object_attribute_with_priority(context.unit_attribute().as_ref(), 101).is_err());
+        let wide = context.integer_attribute_from_words(context.i128_type(), &[0, 1]);
+        assert!(context.gpu_select_object_attribute_with_priority(wide.as_ref(), 101).is_err());
     }
 
     #[test]

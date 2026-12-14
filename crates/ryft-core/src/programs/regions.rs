@@ -26,6 +26,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::ops::Index;
@@ -43,7 +44,7 @@ use crate::programs::identities::{TypeIdentityPosition, TypeIdentityRenaming, Ty
 use crate::programs::instructions::{Instruction, InstructionId};
 use crate::programs::operations::Operation;
 use crate::programs::programs::Program;
-use crate::programs::transforms::{RegionContentIdentity, RegionTransformCache};
+use crate::programs::transforms::{RegionContentIdentity, RegionTransformCache, Transform, TransformArtifact};
 use crate::programs::types::{Type, TypeError, Typed};
 use crate::programs::values::{LiteralIdentity, Value};
 
@@ -203,15 +204,32 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         Ok(Self::new(atoms, self.input_ids.clone(), self.output_ids.clone(), instructions))
     }
 
-    /// Derives this [`Region`]'s closed [`TypeIdentitySignature`]. A definition-position constant establishes one
-    /// immutable internal identity. A result definition whose [`TypeIdentity`](crate::TypeIdentity) occurs on an
-    /// instruction input forwards that available identity, while any other result definition establishes one fresh
-    /// internal identity. Explicit [`Operation::defined_type_identities`] can establish one shared identity across
-    /// result references and repeated intrinsic definitions. Every result reference must either forward an instruction
-    /// input identity or refer to an identity established by this instruction.
+    /// Returns the signature from [`Self::type_identities`] without its constant dependencies.
+    #[cfg(test)]
     pub(crate) fn type_identity_signature(
         &self,
     ) -> Result<TypeIdentitySignature<<V::Type as Type>::Identity>, TypeError>
+    where
+        O: Operation<Type = V::Type>,
+    {
+        self.type_identities().map(|(signature, _)| signature)
+    }
+
+    /// Derives this [`Region`]'s closed [`TypeIdentitySignature`] and [`ConstantTypeDependencies`].
+    /// [`RegionRef::type_identity_signature`] exposes the retained signature.
+    ///
+    /// A definition-position constant establishes one immutable internal identity. A result definition whose
+    /// [`TypeIdentity`](crate::TypeIdentity) occurs on an instruction input forwards that available identity, while
+    /// any other result definition establishes one fresh internal identity. An operation can explicitly share one
+    /// identity across result references and repeated intrinsic definitions via [`Operation::defined_type_identities`].
+    /// Every result reference must either forward an instruction input identity or refer to an identity established
+    /// by this instruction.
+    fn type_identities(
+        &self,
+    ) -> Result<
+        (TypeIdentitySignature<<V::Type as Type>::Identity>, ConstantTypeDependencies<<V::Type as Type>::Identity>),
+        TypeError,
+    >
     where
         O: Operation<Type = V::Type>,
     {
@@ -219,53 +237,117 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         // record each identity once even when several input types refer to the same dynamic quantity. Note that the
         // complete ordered signature is also the dominance environment while walking the region. Every identity
         // appended after `input_count` is established internally, so one vector records availability and retains
-        // the final input/internal partition without copying identities into parallel collections.
+        // the final input/internal partition without copying identities into parallel collections. Each mention is
+        // also recorded with the position of its identity, so that the inputs that establish an identity can be
+        // listed later without visiting the input types again.
         let mut identities = Vec::new();
+        let mut input_mentions = Vec::new();
         for input in &self.input_ids {
+            let first_mention = input_mentions.len();
             for (_, identity) in self.atoms[input.index()].r#type().identities() {
-                if !identities.contains(identity) {
+                let position = identities.iter().position(|candidate| candidate == identity).unwrap_or_else(|| {
                     identities.push(identity.clone());
+                    identities.len() - 1
+                });
+
+                // An input whose type mentions an identity several times is recorded once for it.
+                if !input_mentions[first_mention..].contains(&(position, *input)) {
+                    input_mentions.push((position, *input));
                 }
             }
         }
+
         let input_count = identities.len();
 
         // A definition-position occurrence on a constant establishes one immutable Single Static Assignment (SSA) value
         // just like a definition-position instruction result. Process all such definitions before constant references
         // so the atom-table order does not impose an artificial dominance relationship among constants.
-        self.atoms.iter().filter_map(Atom::as_constant).try_for_each(|value| {
+        let mut defining_constants = Vec::new();
+        self.atoms.iter().enumerate().try_for_each(|(index, atom)| {
+            let Some(value) = atom.as_constant() else {
+                return Ok(());
+            };
+
             let r#type = value.r#type();
             r#type.identities().try_for_each(|(position, identity)| {
                 if position != TypeIdentityPosition::Definition {
                     return Ok(());
                 }
+
                 if identities.contains(identity) {
                     return Err(TypeError::invalid(format!(
                         "constant type defines identity {identity} more than once in this region",
                     )));
                 }
+
                 identities.push(identity.clone());
+                defining_constants.push(AtomId::new(index));
+
                 Ok(())
             })
         })?;
 
         // Reference-position constant metadata must refer to an identity supplied by the boundary or defined by a
         // constant. Constants cannot depend on instruction results because all constants exist before execution.
-        self.atoms.iter().filter_map(Atom::as_constant).try_for_each(|value| {
+        // Each of these references is recorded as a dependency of the constant on the atoms that establish the
+        // identity, because no use of an atom expresses it. The mentions of the inputs are grouped by identity when
+        // the first constant refers to an identity of the boundary, which keeps their order within each identity.
+        let mut dependencies = ConstantTypeDependencies { references: Vec::new(), identities: Vec::new() };
+        let mut dependency_identities = Vec::new();
+        let mut input_mentions_are_grouped = false;
+        self.atoms.iter().enumerate().try_for_each(|(index, atom)| {
+            let Some(value) = atom.as_constant() else {
+                return Ok(());
+            };
+
+            let constant = AtomId::new(index);
             let r#type = value.r#type();
             r#type.identities().try_for_each(|(position, identity)| {
                 if position != TypeIdentityPosition::Reference {
                     return Ok(());
                 }
-                if identities.contains(identity) {
-                    Ok(())
-                } else {
-                    Err(TypeError::invalid(format!(
+
+                let Some(position) = identities.iter().position(|candidate| candidate == identity) else {
+                    return Err(TypeError::invalid(format!(
                         "constant type references identity {identity} which is not established by a region input",
-                    )))
+                    )));
+                };
+
+                if position >= input_count && defining_constants[position - input_count] == constant {
+                    return Ok(());
                 }
+
+                if dependency_identities.is_empty() {
+                    dependency_identities.resize(identities.len(), None);
+                }
+
+                let dependency_identity = *dependency_identities[position].get_or_insert_with(|| {
+                    let providers = if position >= input_count {
+                        vec![defining_constants[position - input_count]]
+                    } else {
+                        if !std::mem::replace(&mut input_mentions_are_grouped, true) {
+                            input_mentions.sort_by_key(|(position, _)| *position);
+                        }
+
+                        let first = input_mentions.partition_point(|(candidate, _)| *candidate < position);
+                        let count = input_mentions[first..].partition_point(|(candidate, _)| *candidate == position);
+                        input_mentions[first..first + count].iter().map(|(_, input)| *input).collect()
+                    };
+                    dependencies.identities.push((identity.clone(), providers));
+                    dependencies.identities.len() - 1
+                });
+
+                if dependencies.references.last() != Some(&(constant, dependency_identity)) {
+                    dependencies.references.push((constant, dependency_identity));
+                }
+
+                Ok(())
             })
         })?;
+
+        // The record lives as long as the sealed region, so it keeps no spare capacity.
+        dependencies.references.shrink_to_fit();
+        dependencies.identities.shrink_to_fit();
 
         // Instructions are already in evaluation order, so processing them sequentially turns availability into a
         // simple dominance check: inputs may use only identities established by the boundary or an earlier result.
@@ -363,7 +445,7 @@ impl<V: Typed + Parameter, O> Region<V, O> {
 
         // The resulting signature transfers the dominance environment directly (caller-established identities occupy
         // its prefix and identities established within the region occupy its suffix).
-        Ok(TypeIdentitySignature::new(identities, input_count))
+        Ok((TypeIdentitySignature::new(identities, input_count), dependencies))
     }
 
     /// Returns the [`RegionTransformCache`] that contains the structural transforms already derived
@@ -391,20 +473,12 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         self.transform_cache = RegionTransformCache::new();
     }
 
-    /// Returns whether output-rooted simplification emits every atom and instruction in this region in its original
-    /// position. This region must already be sealed and have no instruction retained when unused. Matching the next
-    /// expected source index proves that the emitted atom mapping and instruction order are both the identity,
-    /// without rebuilding either.
+    /// Returns whether simplification emits every atom and instruction in this region in its original position. This
+    /// region must already be sealed and have no instruction retained when unused. Simplification keeps the live
+    /// instructions in program order and numbers the inputs first, then each constant where it is first used and each
+    /// instruction output where it is defined. The rebuild is therefore the identity exactly when the atoms are
+    /// already numbered that way and every instruction is live, which this checks without rebuilding anything.
     pub(super) fn simplification_is_identity(&self) -> bool {
-        /// A source dependency visit or instruction emission in simplification's post-order walk.
-        enum Step {
-            /// Visits the next source atom, reusing any already emitted prefix atom.
-            Visit(AtomId),
-
-            /// Checks one instruction after every input has been emitted.
-            Emit(usize),
-        }
-
         let shape = RegionSimplificationShape::of(self);
         if !shape.atoms_pin_every_instruction
             || !shape.atoms_are_instruction_ordered
@@ -413,48 +487,53 @@ impl<V: Typed + Parameter, O> Region<V, O> {
             return false;
         }
 
-        let instruction_by_output = self.instruction_by_output();
-        let mut pending = Vec::new();
+        // An atom that is used was either emitted already or is the constant that the rebuild emits next.
+        let atoms = self.atoms();
         let mut next_atom = self.input_ids().len();
-        let mut next_instruction = 0;
-        for output in self.output_ids().iter().copied() {
-            pending.push(Step::Visit(output));
-            while let Some(step) = pending.pop() {
-                match step {
-                    Step::Visit(atom) if atom.index() < next_atom => {}
-                    Step::Visit(atom) => match &self.atoms()[atom.index()] {
-                        Atom::Constant(_) => {
-                            if atom.index() != next_atom {
-                                return false;
-                            }
-                            next_atom += 1;
-                        }
-                        Atom::Variable(_) => {
-                            let Some(instruction) = instruction_by_output[atom.index()] else {
-                                return false;
-                            };
-                            pending.push(Step::Emit(instruction));
-                            pending.extend(
-                                self.instructions()[instruction].inputs().iter().rev().copied().map(Step::Visit),
-                            );
-                        }
-                    },
-                    Step::Emit(instruction) => {
-                        if instruction != next_instruction {
-                            return false;
-                        }
-                        for output in self.instructions()[instruction].outputs() {
-                            if output.index() != next_atom {
-                                return false;
-                            }
-                            next_atom += 1;
-                        }
-                        next_instruction += 1;
-                    }
+        let is_emitted_at_use = |atom: AtomId, next_atom: &mut usize| {
+            if atom.index() < *next_atom {
+                return true;
+            }
+            let is_next_constant =
+                atom.index() == *next_atom && matches!(atoms.get(atom.index()), Some(Atom::Constant(_)));
+            *next_atom += usize::from(is_next_constant);
+            is_next_constant
+        };
+
+        for instruction in self.instructions() {
+            if !instruction.inputs().iter().all(|input| is_emitted_at_use(*input, &mut next_atom)) {
+                return false;
+            }
+            for output in instruction.outputs() {
+                if output.index() != next_atom {
+                    return false;
                 }
+                next_atom += 1;
             }
         }
-        next_atom == self.atoms().len() && next_instruction == self.instructions().len()
+
+        if !self.output_ids().iter().all(|output| is_emitted_at_use(*output, &mut next_atom))
+            || next_atom != atoms.len()
+        {
+            return false;
+        }
+
+        // Every atom is defined before its uses at this point, so one backward pass finds a dead instruction.
+        let mut used = vec![false; atoms.len()];
+        for output in self.output_ids() {
+            used[output.index()] = true;
+        }
+
+        for instruction in self.instructions().iter().rev() {
+            if !instruction.outputs().iter().any(|output| used[output.index()]) {
+                return false;
+            }
+            for input in instruction.inputs() {
+                used[input.index()] = true;
+            }
+        }
+
+        true
     }
 }
 
@@ -476,6 +555,9 @@ struct RegionWithMetadata<V: Typed + Parameter, O> {
 
     /// Structurally closed [`TypeIdentitySignature`] of `region`.
     type_identity_signature: TypeIdentitySignature<<V::Type as Type>::Identity>,
+
+    /// Dependencies that the types of the constants of `region` place on its other [`Atom`]s.
+    constant_type_dependencies: ConstantTypeDependencies<<V::Type as Type>::Identity>,
 
     /// Lazily derived boundary interface, shared only between faithful copies of this sealed region. Copies keep it,
     /// so only mutations that preserve the boundary and effects are allowed.
@@ -602,11 +684,12 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionWithMetadata<V, O> {
                 })?))
             },
         )?;
-        let type_identity_signature = region.type_identity_signature()?;
+        let (type_identity_signature, constant_type_dependencies) = region.type_identities()?;
         Ok(Self {
             region,
             effects,
             type_identity_signature,
+            constant_type_dependencies,
             interface: OnceLock::new(),
             simplification_is_identity: OnceLock::new(),
         })
@@ -666,6 +749,7 @@ impl<V: Typed + Parameter + Debug, O: Debug> Debug for RegionWithMetadata<V, O> 
             .field("region", &self.region)
             .field("effects", &self.effects)
             .field("type_identity_signature", &self.type_identity_signature)
+            .field("constant_type_dependencies", &self.constant_type_dependencies)
             .finish()
     }
 }
@@ -701,13 +785,12 @@ pub(super) struct RegionSimplificationShape {
     atoms_pin_every_instruction: bool,
 
     /// Boolean indicating whether the source [`Instruction`]s' first output [`Atom`] identifiers strictly increase
-    /// with instruction order. Atom evidence pins each instruction to the atoms it produces, but the rebuild emits
-    /// instructions in the order in which their outputs are reached, not in source instruction order. Those two
-    /// orders agree exactly when the source [`Region`] numbers its atoms in instruction order, which every
-    /// [`ProgramBuilder`] region does because each instruction appends its outputs to the atom table as it is added.
-    /// A hand-built region that numbers its atoms against its instruction order can instead be rebuilt with a permuted,
-    /// data-independent, instruction sequence that the mapping alone cannot distinguish from the identity, so when this
-    /// is `false`, identity recognition is refused.
+    /// with instruction order. Atom evidence pins each instruction to the atoms it produces, and the rebuild keeps
+    /// the instructions in program order and numbers their outputs in that order. Every [`ProgramBuilder`] region
+    /// already numbers its atoms that way, because each instruction appends its outputs to the atom table as it is
+    /// added. A hand-built region that numbers its atoms against its instruction order is renumbered by the rebuild,
+    /// which is not the identity, so when this is `false`, identity recognition is refused without consulting the
+    /// mapping.
     atoms_are_instruction_ordered: bool,
 }
 
@@ -863,6 +946,15 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionArena<V, O> {
         self.regions.get(id.index()).map(|region| &region.type_identity_signature)
     }
 
+    /// Returns the [`ConstantTypeDependencies`] of the [`Region`] with the provided [`RegionId`].
+    #[inline]
+    pub(crate) fn constant_type_dependencies(
+        &self,
+        id: RegionId,
+    ) -> Option<&ConstantTypeDependencies<<V::Type as Type>::Identity>> {
+        self.regions.get(id.index()).map(|region| &region.constant_type_dependencies)
+    }
+
     /// Returns the lazily derived and cached [`RegionInterface`] of the [`Region`] with the provided [`RegionId`] in
     /// this [`RegionArena`].
     #[inline]
@@ -870,7 +962,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionArena<V, O> {
         self.regions.get(id.index()).map(|region| region.interface())
     }
 
-    /// Returns whether output-rooted simplification preserves a sealed pure body exactly, without considering
+    /// Returns whether simplification preserves a sealed pure body exactly, without considering
     /// whether its descendants change or whether other arena entries become unreachable.
     #[inline]
     pub(super) fn simplification_is_identity(&self, id: RegionId) -> Option<bool> {
@@ -1276,10 +1368,10 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
     /// Returns the [`EffectsSummary`] of the [`Instruction`] at `instruction_index`, combining its operation's
     /// intrinsic summary with the recursively derived summaries of attached computation regions. Dormant rule
     /// regions are excluded according to their declared [`RegionRole`], except for the deferred work that a
-    /// [`DeferredRule`](RegionRole::DeferredRule) region with effects places on the instruction. Because the union
-    /// retains the observable-when-unused property of either side, the summary of an instruction whose intrinsic
-    /// declaration is discardable (e.g., allocation-only) still retains it when any nested computation has an
-    /// observable consequence.
+    /// [`DeferredRule`](RegionRole::DeferredRule) region with observable effects places on the instruction. Because
+    /// the union retains the observable-when-unused property of either side, the summary of an instruction whose
+    /// intrinsic declaration is discardable (e.g., allocation-only) still retains it when any nested computation
+    /// has an observable consequence.
     pub fn instruction_effects(self, instruction_index: usize) -> Result<EffectsSummary, ProgramError> {
         let instruction = self.instructions().get(instruction_index).ok_or_else(|| {
             ProgramError::MalformedProgram(format!(
@@ -1476,7 +1568,7 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
         self.contains_atom_type_in_closure(Type::is_reference)
             || self
                 .instructions_in_closure()
-                .any(|(_, instruction)| instruction.operation().effects().has_reference_declarations())
+                .any(|(_, instruction)| instruction.operation().effects().has_reference_effects())
     }
 
     /// Returns whether any [`Instruction`] in this [`Region`]'s attached region closure accesses a reference (i.e.,
@@ -1488,7 +1580,7 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
     #[inline]
     pub fn contains_reference_accesses_in_closure(self) -> bool {
         self.instructions_in_closure()
-            .any(|(_, instruction)| instruction.operation().effects().has_accesses())
+            .any(|(_, instruction)| instruction.operation().effects().has_reference_accesses())
     }
 
     /// Returns whether any [`Instruction`] in this [`Region`]'s complete attached region closure applies an
@@ -1536,20 +1628,25 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
                 // An unbound attachment cannot be inspected, so answer conservatively.
                 return true;
             };
+
             if std::mem::replace(visited, true) {
                 continue;
             }
+
             let Ok(region) = RegionRef::new(self.arena, id) else {
                 // An unbound attachment cannot be inspected, so answer conservatively.
                 return true;
             };
+
             if predicate(region) {
                 return true;
             }
+
             for instruction in region.instructions() {
                 pending.extend(instruction.regions().iter().copied());
             }
         }
+
         false
     }
 
@@ -1557,6 +1654,12 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
     #[inline]
     pub fn type_identity_signature(self) -> &'r TypeIdentitySignature<<V::Type as Type>::Identity> {
         self.arena.type_identity_signature(self.id).unwrap()
+    }
+
+    /// Returns the [`ConstantTypeDependencies`] of this [`Region`].
+    #[inline]
+    pub(crate) fn constant_type_dependencies(self) -> &'r ConstantTypeDependencies<<V::Type as Type>::Identity> {
+        self.arena.constant_type_dependencies(self.id).unwrap()
     }
 
     /// Returns the [`RegionContentIdentity`] of the sealed [`Region`] this view points at, which is the same handle
@@ -1568,8 +1671,8 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
 
     /// Returns the [`RegionTransformCache`] that contains the structural transforms already derived from this
     /// [`Region`]'s contents. The cache is shared with every content-preserving copy of the sealed region this view
-    /// points at, enabling all [`Transform`](crate::Transform) markers to reuse their independently retained artifacts
-    /// through [`RegionRef::transform`].
+    /// points at, enabling all [`Transform`] markers to reuse their independently retained artifacts through
+    /// [`RegionRef::transform`].
     #[inline]
     pub(crate) fn transform_cache(self) -> &'r RegionTransformCache<V, O> {
         self.arena.transform_cache(self.id).unwrap()
@@ -1621,6 +1724,40 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
         )
         .unwrap()
     }
+
+    /// Returns this [`Region`] and its complete reachable region closure as a shared [`Program`], for supplying through
+    /// [`AttachedRegions::Callees`] when an operation or transform rule binds this region again unchanged. This is the
+    /// shared callee recorded for this root when there is one (i.e., [`Self::interned_callee`]), and otherwise a copy
+    /// of this region (via [`Self::to_program`]) that the transform cache of this region retains, so that every call
+    /// of this function on one region returns the same [`Arc`]. Instructions that bind the result therefore share one
+    /// region, and a backend that deduplicates callees by allocation identity sees one callee, where binding the result
+    /// of [`Self::to_program`] would give each instruction a copy of its own.
+    ///
+    /// The first call for a region without a recorded shared callee takes time and space proportional to the size
+    /// of its reachable region graph, and later calls only look the copy up. The retained copy lives as long as the
+    /// regions that share the transform cache of this region. As for [`Self::interned_callee`], the allocation identity
+    /// of the result does not establish semantic equivalence with other programs.
+    pub fn to_shared_program(self) -> Arc<Program<V, O, Vec<V>, Vec<V>>> {
+        /// [`Transform`] marker under which a region retains the shared copy of itself.
+        struct SharedProgram;
+
+        impl<V: Value, O: Operation<Type = V::Type>> Transform<Region<V, O>> for SharedProgram {
+            type Arguments = ();
+            type Artifact = TransformArtifact<V, O, ()>;
+
+            const DEFAULT_CACHE_CAPACITY: usize = 1;
+        }
+
+        if let Some(program) = self.interned_callee() {
+            return program.clone();
+        }
+
+        let Ok(artifact) = self.transform::<SharedProgram, _, Infallible>((), |region, _| {
+            Ok(TransformArtifact::new(vec![Arc::new(region.to_program())], ()))
+        });
+
+        artifact.programs()[0].clone()
+    }
 }
 
 impl<'r, V: Value, O: Operation<Type = V::Type>> Copy for RegionRef<'r, V, O> {}
@@ -1650,9 +1787,11 @@ pub enum RegionRole {
     /// (e.g., the attached rule of a [`CompositeTransposeOperation`](crate::CompositeTransposeOperation), which
     /// transposition replays). Like a [`Rule`](Self::Rule) region, it does not execute during ordinary
     /// interpretation, so its [`EffectClasses`] do not belong to the owning computation. Unlike a [`Rule`](Self::Rule)
-    /// region though, a region with effects or deferred work makes the owning operation carry
+    /// region though, a region that is retained when unused (i.e., one with deferred work, or with effects that are
+    /// observable even when nothing uses its results) makes the owning operation carry
     /// [deferred work](crate::Effects#deferred-work), so that transforms retain the operation (e.g., dead code
     /// elimination keeps it even when its outputs are unused) until the transform that executes the region replaces it.
+    /// Other effects of the region (e.g., an allocation) place no obligation on the operation.
     DeferredRule,
 }
 
@@ -3078,6 +3217,88 @@ struct RenamedRegionSource<V: Value, O: Operation<Type = V::Type>> {
     arena: RegionArena<V, O>,
 }
 
+/// Dependencies that the types of the constants of a sealed [`Region`] place on its other [`Atom`]s. The type of a
+/// constant can refer to a [`TypeIdentity`](crate::TypeIdentity) that another constant defines or that inputs of the
+/// region establish (e.g., a captured array whose extent is a captured dimension). Nothing reads the value of such an
+/// atom for the constant, so following the uses of atoms alone drops it, and a region that is rebuilt without it is
+/// rejected when it is sealed. This is the only record of those dependencies. Whatever decides which atoms of a
+/// region survive (i.e., simplification, boundary pruning, replay, filtering, and residual placement) applies it
+/// with [`Self::mark_live`] once the atoms that are used are known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConstantTypeDependencies<I> {
+    /// Each constant whose type refers to an identity, paired with the position of that identity in `identities`.
+    /// The pairs are ordered by constant.
+    references: Vec<(AtomId, usize)>,
+
+    /// Identities to which the types of constants refer, each with the atoms that establish it, any one of which
+    /// satisfies the dependency. Those atoms are the one constant whose type defines the identity, or the inputs
+    /// of the region whose types mention it, in input order.
+    identities: Vec<(I, Vec<AtomId>)>,
+}
+
+impl<I> ConstantTypeDependencies<I> {
+    /// Returns whether no constant of the region has a type that refers to an identity.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.references.is_empty()
+    }
+
+    /// Returns the atoms that establish the identities to which the types of constants refer.
+    pub(crate) fn providers(&self) -> impl Iterator<Item = AtomId> {
+        self.identities.iter().flat_map(|(_, providers)| providers.iter().copied())
+    }
+
+    /// Marks the atoms that live constants need for their types and returns the newly marked atoms in atom order.
+    /// `live` holds one flag per [`Atom`] of the sealed [`Region`] that owns these dependencies. A live atom that
+    /// establishes an identity satisfies its dependency. Otherwise, `establish` receives that identity and the atoms
+    /// of the region that establish it, and returns the atom to mark, if any. A rebuild within the boundary of the
+    /// region marks the first of those atoms. A rebuild into another boundary marks nothing for an identity that the
+    /// inputs of that boundary establish, because an identity has one definition. Each identity is offered at most
+    /// once, and a worklist follows the dependencies of newly marked constants regardless of atom order.
+    pub(crate) fn mark_live<'d>(
+        &'d self,
+        live: &mut [bool],
+        mut establish: impl FnMut(&'d I, &'d [AtomId]) -> Option<AtomId>,
+    ) -> Vec<AtomId> {
+        let mut marked = Vec::new();
+        if self.is_empty() {
+            return marked;
+        }
+
+        let mut satisfied = vec![false; self.identities.len()];
+        let mut pending = Vec::new();
+        let mut satisfy = |identity: usize, live: &mut [bool], pending: &mut Vec<AtomId>| {
+            if std::mem::replace(&mut satisfied[identity], true) {
+                return;
+            }
+
+            let (identity, providers) = &self.identities[identity];
+            if !providers.iter().any(|provider| live[provider.index()])
+                && let Some(atom) = establish(identity, providers.as_slice())
+            {
+                live[atom.index()] = true;
+                marked.push(atom);
+                pending.push(atom);
+            }
+        };
+
+        for (constant, identity) in &self.references {
+            if live[constant.index()] {
+                satisfy(*identity, live, &mut pending);
+            }
+        }
+
+        while let Some(constant) = pending.pop() {
+            let first = self.references.partition_point(|(candidate, _)| candidate.index() < constant.index());
+            for (_, identity) in self.references[first..].iter().take_while(|(candidate, _)| *candidate == constant) {
+                satisfy(*identity, live, &mut pending);
+            }
+        }
+
+        marked.sort_unstable_by_key(|atom| atom.index());
+        marked
+    }
+}
+
 /// Returns a boolean mask over `region_count` [`Region`]s that represent which regions are reachable when walking
 /// attached region edges from `seeds` with `region_fn` resolving each visited [`RegionId`]. Attachments form a Directed
 /// Acyclic Graph (DAG) in which one shared region can be reachable through many paths, so this is an iterative worklist
@@ -4077,6 +4298,129 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_region_arena_constant_type_dependencies() {
+        // The constants refer, in this order, to an identity that the first two inputs establish, to one that
+        // another constant defines, and to one that only the first input establishes. An input that mentions an
+        // identity more than once is listed once, and the last constant refers to nothing.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let internal = StructuralIdentity::new("internal");
+        let region: Region<StructuralType, StructuralOperation> = Region::new(
+            vec![
+                Atom::Variable(StructuralType::new(Vec::new(), vec![second.clone(), first.clone()])),
+                Atom::Variable(StructuralType::new(Vec::new(), vec![first.clone(), first.clone()])),
+                Atom::Variable(StructuralType::new(Vec::new(), Vec::new())),
+                Atom::Constant(StructuralType::reference(first.clone())),
+                Atom::Constant(StructuralType::reference(internal.clone())),
+                Atom::Constant(StructuralType::definition(internal.clone())),
+                Atom::Constant(StructuralType::reference(second.clone())),
+                Atom::Constant(StructuralType::definition(StructuralIdentity::new("unrelated"))),
+            ],
+            vec![AtomId::new(0), AtomId::new(1), AtomId::new(2)],
+            vec![AtomId::new(3), AtomId::new(4), AtomId::new(6)],
+            Vec::new(),
+        );
+        let arena = RegionArena::from_regions(vec![region]).unwrap();
+        let dependencies = arena.constant_type_dependencies(RegionId::new(0)).unwrap();
+        assert_eq!(
+            dependencies,
+            &ConstantTypeDependencies {
+                references: vec![(AtomId::new(3), 0), (AtomId::new(4), 1), (AtomId::new(6), 2)],
+                identities: vec![
+                    (first, vec![AtomId::new(0), AtomId::new(1)]),
+                    (internal, vec![AtomId::new(5)]),
+                    (second, vec![AtomId::new(0)]),
+                ],
+            },
+        );
+        assert!(!dependencies.is_empty());
+        assert_eq!(
+            dependencies.providers().collect::<Vec<_>>(),
+            vec![AtomId::new(0), AtomId::new(1), AtomId::new(5), AtomId::new(0)],
+        );
+
+        // The record is kept with the sealed region, so it holds no spare capacity.
+        assert_eq!(dependencies.references.capacity(), 3);
+        assert_eq!(dependencies.identities.capacity(), 3);
+        assert_eq!(
+            dependencies.identities.iter().map(|(_, providers)| providers.capacity()).collect::<Vec<_>>(),
+            vec![2, 1, 1],
+        );
+        assert!(arena.constant_type_dependencies(RegionId::new(1)).is_none());
+    }
+
+    #[test]
+    fn test_constant_type_dependencies_mark_live() {
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let dependencies = ConstantTypeDependencies {
+            references: vec![(AtomId::new(2), 0), (AtomId::new(3), 1)],
+            identities: vec![
+                (first.clone(), vec![AtomId::new(0), AtomId::new(1)]),
+                (second.clone(), vec![AtomId::new(4)]),
+            ],
+        };
+
+        // Only the dependencies of live constants are marked, and the first atom that establishes an identity is
+        // marked when none of them is live.
+        let mut live = vec![false, false, false, true, false];
+        assert_eq!(
+            dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])),
+            vec![AtomId::new(4)]
+        );
+        assert_eq!(live, vec![false, false, false, true, true]);
+        let mut live = vec![false, false, true, false, false];
+        assert_eq!(
+            dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])),
+            vec![AtomId::new(0)]
+        );
+        assert_eq!(live, vec![true, false, true, false, false]);
+
+        // An atom that already establishes the identity satisfies the dependency, whichever one it is.
+        let mut live = vec![false, true, true, false, false];
+        assert_eq!(dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])), Vec::new());
+        assert_eq!(live, vec![false, true, true, false, false]);
+
+        // The caller decides what is marked for an identity that no live atom establishes. It is asked once for
+        // each such identity, and nothing is marked when it returns nothing.
+        let mut offered = Vec::new();
+        let mut live = vec![false, false, true, true, false];
+        let marked = dependencies.mark_live(live.as_mut_slice(), |identity, providers| {
+            offered.push((identity.clone(), providers.to_vec()));
+            (providers.len() == 1).then_some(providers[0])
+        });
+        assert_eq!(marked, vec![AtomId::new(4)]);
+        assert_eq!(live, vec![false, false, true, true, true]);
+        assert_eq!(
+            offered,
+            vec![(first.clone(), vec![AtomId::new(0), AtomId::new(1)]), (second.clone(), vec![AtomId::new(4)])],
+        );
+
+        // A constant that is marked can have dependencies of its own, whatever the order of the atoms.
+        for references in
+            [vec![(AtomId::new(0), 0), (AtomId::new(1), 1)], vec![(AtomId::new(1), 1), (AtomId::new(2), 0)]]
+        {
+            let ascending = references[0].0 == AtomId::new(0);
+            let providers = if ascending { [AtomId::new(1), AtomId::new(2)] } else { [AtomId::new(1), AtomId::new(0)] };
+            let dependencies = ConstantTypeDependencies {
+                references,
+                identities: vec![(first.clone(), vec![providers[0]]), (second.clone(), vec![providers[1]])],
+            };
+            let mut live = if ascending { vec![true, false, false] } else { vec![false, false, true] };
+            assert_eq!(
+                dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])),
+                if ascending { vec![AtomId::new(1), AtomId::new(2)] } else { vec![AtomId::new(0), AtomId::new(1)] },
+            );
+            assert_eq!(live, vec![true, true, true]);
+        }
+
+        let dependencies =
+            ConstantTypeDependencies::<StructuralIdentity> { references: Vec::new(), identities: Vec::new() };
+        assert!(dependencies.is_empty());
+        assert_eq!(dependencies.mark_live(&mut [], |_, providers| Some(providers[0])), Vec::new());
+    }
+
+    #[test]
     fn test_region_arena_retains_derived_metadata() {
         let mut body_builder = ProgramBuilder::<Array, TestRegionOperation>::new();
         let body_input = body_builder.add_input(ArrayType::scalar(DataType::F64));
@@ -4847,6 +5191,35 @@ pub(crate) mod tests {
         assert_eq!(materialized.instructions()[0].regions(), materialized.instructions()[1].regions());
         assert_eq!(materialized.input_types(), vec![ArrayType::scalar(DataType::F64)]);
         assert_eq!(materialized.output_types(), vec![ArrayType::scalar(DataType::F64)]);
+    }
+
+    #[test]
+    fn test_region_ref_to_shared_program() {
+        // A region that was not interned from a shared program retains one copy of itself, so every request returns
+        // the same program, also through a clone of the owning program, while an independently built program with
+        // identical contents retains a copy of its own.
+        let identity_program = || {
+            let mut builder = ProgramBuilder::<Array, TestRegionOperation>::new();
+            let input = builder.add_input(ArrayType::scalar(DataType::F64));
+            builder.build::<Vec<Array>, Vec<Array>>(vec![input], vec![Placeholder], vec![Placeholder]).unwrap()
+        };
+        let program = identity_program();
+        let shared = program.entry_region_ref().to_shared_program();
+        assert!(Arc::ptr_eq(&shared, &program.entry_region_ref().to_shared_program()));
+        assert!(Arc::ptr_eq(&shared, &program.clone().entry_region_ref().to_shared_program()));
+        assert!(!Arc::ptr_eq(&shared, &identity_program().entry_region_ref().to_shared_program()));
+        assert_eq!(shared.to_string(), program.to_string());
+
+        // A region that was interned from a shared program returns that program.
+        let callee = Arc::new(identity_program());
+        let mut builder = ProgramBuilder::<Array, TestRegionOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F64));
+        let region = builder.intern_callee(&callee, None).unwrap();
+        let outputs = builder.add_instruction(TestRegionOperation::Call, vec![region], vec![input], None).unwrap();
+        let outputs = outputs.to_vec();
+        let caller = builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder], vec![Placeholder]).unwrap();
+        let region = caller.instructions()[0].regions()[0];
+        assert!(Arc::ptr_eq(&caller.region_ref(region).unwrap().to_shared_program(), &callee));
     }
 
     #[test]

@@ -1,6 +1,16 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="680" height="136" viewBox="0 0 680 136">
   <title>ryft-macros</title>
   <desc>Two folded angle brackets. The ryft-macros wordmark appears alongside.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+      [stop-color="#00BCEA"] { stop-color: #00D6FA; }
+      [stop-color="#00C4E6"] { stop-color: #00F0F5; }
+      [stop-color="#FF966F"] { stop-color: #FFB689; }
+      [fill="#0B0B12"] { fill: #fff; }
+      [fill="#626979"] { fill: #ACB2C1; }
+    }
+  </style>
   <g transform="translate(14.8 8.8) scale(0.925)">
     <g transform="translate(3.04762 3.04762) scale(0.47619)">
       <defs>

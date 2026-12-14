@@ -16,9 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   per-device `done` event.
 - Added `ExecutionFence::on_ready` for notification with the joined execution result. Callbacks run inline when the
   fence is already complete, and registered callbacks survive dropping every public fence handle.
+- Added `LoadedExecutable::submit` to distinguish a rejected launch from an accepted launch with malformed output
+  handles. The latter returns the execution fence so callers can account for donated inputs and effects.
 - Added the asynchronous `ExecutionFence::ready` for awaiting the joined execution result without parking the calling
   thread, in contrast to `ExecutionFence::block_until_ready`. A pending fence suspends the task and wakes it from
   the thread that completes the last participating event.
+- Added `Plugin::initialize` for initializing a plugin explicitly and observing an initialization failure as an `Error`.
+  The other `Plugin` functions still initialize the plugin on first use and panic if that fails, so call this function
+  first to handle the failure (e.g., to fall back to another plugin).
+- Added `PartialEq` and `Eq` implementations for `Plugin`, under which two plugins are equal when they refer to the same
+  PJRT API (e.g., when they were loaded from the same shared library).
 - Added support for the new `PJRT_Buffer_Bitcast` C API function.
 - Added support for the new `PJRT_Device_ClearMemoryStats` C API function.
 - Added support for the new `PJRT_Error_ForEachPayload` C API function and for providing payload-aware safe Rust
@@ -49,8 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Plugin::clear_xla_transform` for the new `PJRT_Clear_Xla_Transform` extension function.
 - Added `XlaTransformExtension::hlo_pass_pipeline_trace` to run the HLO pass pipeline on a serialized `HloModuleProto`
   and return an owned serialized `HloModuleMetadataProto` trace, releasing the plugin-owned trace storage.
-- Added adapters from CUDA PJRT clients and XLA FFI streams/buffers to the producer-neutral `ryft-cuda` artifact
-  launcher behind the `cuda-12` and `cuda-13` features.
 - Added `Error::MissingFunction`.
 - Added `HostDestination` and `HostDestinationSlice`, a host allocation that several concurrent device-to-host copies
   fill in place through disjoint owned slices (e.g., every shard of an array copied directly into its range of the
@@ -64,14 +69,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added live task incarnation snapshots to cross-host send/receive APIs and explicit cancellation notifier admission
   to the deprecated receive API. Deprecated sends now provide the native descriptor destructor and keep descriptor
   data alive independently from completion callback state.
+- Added `Client::host_to_device_transfer_manager_with_default_layouts`, which creates a `HostToDeviceTransferManager`
+  whose buffers use the default device layouts of the PJRT plugin.
+- Added `HostToDeviceTransferManager::supports_transfer_data` and
+  `HostToDeviceTransferManager::supports_transfer_literal` for checking whether the PJRT plugin provides the
+  corresponding transfer functions before any data is transferred.
+- Added a `Send` implementation for `HostToDeviceTransferManager`, so that a transfer manager can be created on one
+  thread and moved to another thread that transfers its data. It is deliberately not `Sync`.
+- Added the unsigned `F8E5M3FNU` type to PJRT buffers and XLA FFI buffers and attributes.
+- Added `Client::borrowed_on_device_buffer_with_mutability` for explicitly permitting in-place donation of a borrowed
+  device buffer. The existing constructor requests the default read-only view.
+- Added the reserved `EXECUTION_CONTEXT_OPTION` execute option, which marks an execution that carries an
+  `ExecutionContext` so that XLA FFI handlers may look up user data. `LoadedExecutable::execute` rejects the option when
+  no context is supplied.
+- Added the unsafe `FfiExecutionContext::user_data_unchecked` for integrations that guarantee a live execution context
+  themselves, without the `EXECUTION_CONTEXT_OPTION` marker.
+- Added `FfiBuffer::validate_type_and_shape` to check an XLA FFI buffer's element type and dimensions without
+  accessing its data.
 
 ### Changed
 
-- Updated our PJRT C API bindings for version `0.117` and XLA FFI bindings for version `0.5`, including
+- Updated our PJRT C API bindings for version `0.120` and XLA FFI bindings for version `0.5`, including
   GPU handler traits, the recording stage, invocation extensions, and preservation of native FFI error codes.
   FFI state access now rejects both execution and recording stages before calling native code, and invocation
   extensions validate their generic header before exposing borrowed backend data. `FfiHandlerBundle::new` now requires
   a `record` argument, and `GpuCustomCallTypedHandler::new` now requires a `traits` argument.
+- Updated the StableHLO version expectations to 1.27.2 for the new OpenXLA pin.
 - Updated ROCm support to version 10 with the `rocm-10` feature and `load_rocm_10_plugin` loader.
 - Renamed `GpuClientOptions::use_tfrt_gpu_client` to `use_async_dispatch` to reflect upstream's asynchronous host
   dispatch behavior in the Stream Executor client. The serialized native option key remains `use_tfrt_gpu_client`.
@@ -117,6 +140,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   device completes, instead of releasing per-device callbacks as each device completes. Executions that supply an
   execution context or callbacks now require native `PJRT_Event_OnReady` or `PJRT_Event_Await` support and return
   `Error::MissingFunction` before submission when neither is available.
+- Changed `HostToDeviceTransferManager` to validate its calls before they reach the PJRT plugin, which only checks
+  them in debug builds or aborts the process. Buffer indices must be in range, each buffer can be retrieved once, a
+  buffer accepts nothing after its last transfer or an error, a buffer accepts either raw data transfers or one
+  literal transfer but not both, and `HostToDeviceTransferManager::transfer_data` rejects data that does not fit in
+  the buffer. `Client::host_to_device_transfer_manager` rejects invalid element types and shapes whose dimensions or
+  size in bytes overflow a signed 64-bit integer.
+- Changed `HostToDeviceTransferManager::transfer_literal` to require a literal that matches the element type and the
+  dimensions of the buffer that it is transferred into, a dense layout whose minor-to-major order is a valid
+  permutation (i.e., strided and tiled layouts are rejected), and data of exactly the size in bytes of that literal.
+  Token literals must be empty.
+- Removed `FfiAttribute::String`. Every native string attribute is now an `FfiAttribute::Bytes` holding its raw payload,
+  and the new `FfiAttribute::string` accessor decodes that payload as UTF-8 on request. Reading an attribute therefore
+  no longer validates its payload, and the variant no longer depends on the payload's contents.
+- Changed `FfiExecutionContext::user_data` to return an `InvalidArgument` error unless the execution carries the
+  `EXECUTION_CONTEXT_OPTION` execute option. The native lookup dereferences the PJRT execution context without checking
+  it, so a handler invoked by an execution without a context previously crashed the process. Callers that submit an
+  `ExecutionContext` with user data must now also pass this option.
 
 ### Fixed
 
@@ -143,6 +183,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   an error instead of passing an undersized destination to PJRT.
 - Fixed `LoadedExecutable::execute` releasing launch resources early when a failure occurred after successful native
   submission. It now waits for every participating device to complete before returning the error.
+- Fixed out-of-bounds reads of host data in `HostToDeviceTransferManager::transfer_literal`, which passed the data to
+  PJRT without checking it against the size of the literal, and out-of-bounds accesses for invalid buffer indices in
+  the other `HostToDeviceTransferManager` functions.
+- Fixed process aborts in `HostToDeviceTransferManager` for sequences of calls that the PJRT plugin enforces with fatal
+  checks (e.g., setting an error twice, transferring data after an error, or transferring a literal after a partial
+  raw data transfer), which now return an `Error` instead.
+- Fixed `DistributedRuntimeClient::blocking_key_value_get` and `DistributedRuntimeClient::key_value_try_get` leaking
+  the native copy of every value that they returned, which also affected `DistributedKeyValueStore`. They now release
+  it with the deleter that the native lookup returns, which requires native archives that include this fix.
+- Fixed XLA FFI string attributes with a zero length and a null data pointer being rejected. They now decode as empty
+  strings.
+- Fixed negative native attribute counts being converted to large unsigned lengths in `FfiAttributes` and in
+  `FfiCallFrame::attribute_count` and `FfiCallFrame::attribute`. They are now read as empty.
 
 ### Removed
 

@@ -79,6 +79,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::types::dimensions::{DimensionComparison, DimensionRefinementFact};
@@ -106,6 +108,9 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFoldOutput, OperationFormatter,
     OperationProvider, ProgramError, RegionInterface, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming,
@@ -129,7 +134,8 @@ pub const CONVERT_ELEMENT_TYPE_OPERATION_NAME: &str = "convert_element_type";
 /// primal and aligns the tangent with the output's tangent type, producing a structural zero when either side has no
 /// tangent space, and transposition converts the cotangent back to the input's cotangent type. A bitcast has a
 /// structural zero derivative and cannot be transposed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct ConvertElementTypeOperation<T: ElementType> {
     /// Refer to the documentation of [`data_type`](Self::data_type) for more information.
     data_type: DataType,
@@ -138,6 +144,7 @@ pub struct ConvertElementTypeOperation<T: ElementType> {
     bitcast: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -693,7 +700,8 @@ pub const REDUCE_PRECISION_OPERATION_NAME: &str = "reduce_precision";
 /// the tangent and the cotangent are both reduced to the same precision as the primal, and symbolic zeros stay
 /// symbolic. Backends lower the operation to their precision-reduction constructs (e.g.,
 /// [`stablehlo.reduce_precision`](https://openxla.org/stablehlo/spec#reduce_precision) in the XLA backend).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct ReducePrecisionOperation<T: ElementType> {
     /// Refer to the documentation of [`exponent_bits`](Self::exponent_bits) for more information.
     exponent_bits: u32,
@@ -702,6 +710,7 @@ pub struct ReducePrecisionOperation<T: ElementType> {
     mantissa_bits: u32,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -1014,12 +1023,12 @@ pub const CAST_OPERATION_NAME: &str = "cast";
 
 /// [`Operation`] that returns its first input at a different type representation (e.g., `f32[n]` as `f32[2]`). The
 /// input and output describe the same value, with equal extents on corresponding axes. Arrays require equal element
-/// types, rank and memory space. Layout may change, as long as the requested layout addresses the output shape (refer
-/// to [`ArrayType::validate_layout`]), and so may placement over [`MeshAxisType::Explicit`] mesh axes under the rules
-/// of [`ReshardOperation`](crate::ReshardOperation): the output requests their new representation. Placement over
-/// [`MeshAxisType::Manual`] axes is preserved, since it only changes through manual collectives, and so are manual
-/// variation and reduction state. Array types never record placement over [`MeshAxisType::Auto`] axes (refer to
-/// [`ArrayType::with_sharding`]), which belongs to backend compilers and is constrained through
+/// types, rank and memory space. Layout may change, as long as the requested layout addresses each shard of the output
+/// (refer to [`ArrayType::validate_shard_layout`]), and so may placement over [`MeshAxisType::Explicit`] mesh axes
+/// under the rules of [`ReshardOperation`](crate::ReshardOperation): the output requests their new representation.
+/// Placement over [`MeshAxisType::Manual`] axes is preserved, since it only changes through manual collectives, and so
+/// are manual variation and reduction state. Array types never record placement over [`MeshAxisType::Auto`] axes (refer
+/// to [`ArrayType::with_sharding`]), which belongs to backend compilers and is constrained through
 /// [`ConstrainShardingOperation`](crate::ConstrainShardingOperation) instead. The axes that shard a dimension are
 /// ordered from major to minor, so the axes up to and including a manual axis determine which block of the dimension
 /// each of its shards holds. Each dimension therefore keeps its axes up to and including its last manual axis, and only
@@ -1442,6 +1451,40 @@ impl<T: Type> CastOperation<T> {
     }
 }
 
+impl<T: SerializableType> CastOperation<T> {
+    /// Encodes this [`CastOperation`] into its [`SerializedCastOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedCastOperation<T::Serialized>, SerializationError> {
+        encoder.reserve_records(self.input_types.len())?;
+        Ok(SerializedCastOperation {
+            output_type: self.output_type.encode(encoder)?,
+            input_types: self.input_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<_, _>>()?,
+            checked: self.checked,
+        })
+    }
+
+    /// Reconstructs and validates a [`CastOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedCastOperation<T::Serialized>,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.input_types.len())?;
+        let output_type = T::decode(wire.output_type, decoder)?;
+        let input_types = wire
+            .input_types
+            .into_iter()
+            .map(|r#type| T::decode(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(if wire.checked {
+            Self::checked(output_type, input_types)?
+        } else {
+            Self::unchecked(output_type, input_types)?
+        })
+    }
+}
+
 impl<T: CastType> Display for CastOperation<T> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1556,7 +1599,7 @@ impl<C: Context<Type: CastType, Operation: From<CastOperation<C::Type>>>> Partia
         // so normalize against them before the default rule folds or residualizes the cast: a proven cast is pure and
         // must not be ordered behind earlier assertions.
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        context.fold_or_residualize(self.clone().normalized(&input_types), driver.region_programs(), inputs)
+        context.fold_or_residualize(self.clone().normalized(&input_types), driver.region_programs(), inputs, None)
     }
 }
 
@@ -1717,6 +1760,24 @@ where
 
         accumulators[0].accumulate(context, contribution)
     }
+}
+
+/// Wire representation of a [`CastOperation`]. [`CastOperation`] uses [`SerializedCastOperation`] rather than deriving
+/// [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] and [`ArrayIrType`] fields resolve nominal
+/// [`DimensionVariable`]s through the shared [`SerializationEncoder`] and [`SerializationDecoder`] identity table,
+/// and decoding re-runs [`CastOperation::checked`] and [`CastOperation::unchecked`] validation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedCastOperation<W> {
+    /// Declared output type.
+    output_type: W,
+
+    /// Declared input types.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_types: Vec<W>,
+
+    /// Whether execution checks the cast at runtime.
+    checked: bool,
 }
 
 /// Infers the output of a [`CastOperation`] for this type family, validating the complete relationship between its
@@ -2005,11 +2066,13 @@ impl CastType for ArrayIrType {
                     }
                 }
 
-                // A requested layout must address the output shape, so that a malformed request fails here rather than
-                // only when interpretation materializes the output or a backend lowers it.
-                output.validate_layout().map_err(|error| {
-                    TypeError::invalid(format!("`{CAST_OPERATION_NAME}` output layout is invalid: {error}"))
-                })?;
+                // A requested layout must address each shard of the output, so that a malformed request fails here
+                // rather than only when interpretation materializes the output or a backend lowers it.
+                if let Some(layout) = output.layout() {
+                    output.validate_shard_layout(layout, output.sharding(), false).map_err(|error| {
+                        TypeError::invalid(format!("`{CAST_OPERATION_NAME}` output layout is invalid: {error}"))
+                    })?;
+                }
             }
             (Self::Dimension(input), Self::Dimension(output)) => {
                 if matches!((input.extent(), output.extent()), (Some(input), Some(output)) if input != output) {
@@ -2427,9 +2490,10 @@ mod tests {
     use crate::arrays::{
         Array, ArrayBatch, ArrayElement, ArrayIrBatch, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference,
         ArrayType, DataType, Dimension, DimensionBounds, DimensionError, DimensionType, DimensionValue,
-        DimensionVariable, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, Shape, Sharding,
-        ShardingDimension, ShardingError, StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind, bf16,
-        f8e4m3fn, f8e5m2, f8e8m0fnu, i4, u2, u4,
+        DimensionVariable, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType,
+        SerializedArrayIrType, SerializedArrayType, SerializedDimensionVariable, Shape, Sharding, ShardingDimension,
+        ShardingError, StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind, bf16, f8e4m3fn, f8e5m2,
+        f8e8m0fnu, i4, u2, u4,
     };
     use crate::batching::{BatchAxis, BatchedProgram, BatchingTracer, ProgramBatchingOutputAxesPolicy};
     use crate::captures::CaptureReference;
@@ -2447,6 +2511,7 @@ mod tests {
     use crate::operations::dimensions::dimension_from_scalar::DimensionFromScalarOperation;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use crate::programs::{EffectClasses, Effects, EmptyRegionDriver, ProgramBuilder, ReferenceType, Typed};
     use crate::tests::ProjectedMemberType;
 
@@ -2481,6 +2546,28 @@ mod tests {
         assert_eq!(operation.data_type(), DataType::U32);
         assert!(operation.bitcast());
         assert_eq!(operation.to_string(), "convert_element_type [data_type=u32, bitcast=true]");
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_serialization() {
+        for bitcast in [false, true] {
+            let operation = ConvertElementTypeOperation::<ArrayType>::new(DataType::BF16, bitcast);
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "data_type": "BF16",
+                    "bitcast": bitcast,
+                }),
+            );
+            assert_eq!(serde_json::from_value::<ConvertElementTypeOperation<ArrayType>>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_str::<ConvertElementTypeOperation<ArrayType>>(
+                r#"{"data_type":"F32","bitcast":false,"extra":1}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3339,6 +3426,7 @@ mod tests {
             DataType::F8E4M3B11FNUZ,
             DataType::F8E5M2,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
             DataType::F8E8M0FNU,
             DataType::BF16,
             DataType::F16,
@@ -3607,6 +3695,26 @@ mod tests {
         assert_eq!(operation.exponent_bits(), 5);
         assert_eq!(operation.mantissa_bits(), 10);
         assert_eq!(operation.to_string(), "reduce_precision [exponent_bits=5, mantissa_bits=10]");
+    }
+
+    #[test]
+    fn test_reduce_precision_operation_serialization() {
+        let operation = ReducePrecisionOperation::<ArrayType>::new(8, 7);
+        let encoded = serde_json::to_value(operation).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "exponent_bits": 8,
+                "mantissa_bits": 7,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ReducePrecisionOperation<ArrayType>>(encoded).unwrap(), operation);
+        assert!(
+            serde_json::from_str::<ReducePrecisionOperation<ArrayType>>(
+                r#"{"exponent_bits":8,"mantissa_bits":7,"extra":1}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4237,6 +4345,194 @@ mod tests {
                 .unwrap()
                 .infer_interpreted_output_type(&[ArrayType::new_static(DataType::F32, [3])], &[]),
             Err(ProgramError::Type(TypeError::invalid("dimension 3 does not refine declared dimension 2"))),
+        );
+    }
+
+    #[test]
+    fn test_cast_operation_encode() {
+        // Homogeneous `CastOperation<ArrayType>` preserves nominal `DimensionVariable` sharing across `output_type`
+        // and `input_types`, which both reference the same identity table entry.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows.clone())]));
+        let static_type = ArrayType::new_static(DataType::F32, [4]);
+        for checked in [true, false] {
+            let operation = if checked {
+                CastOperation::checked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            } else {
+                CastOperation::unchecked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            };
+            let mut encoder = SerializationEncoder::new();
+            let wire = operation.encode(&mut encoder).unwrap();
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap(),
+                serde_json::json!({
+                    "output_type": {
+                        "data_type": "F32",
+                        "shape": [{ "Dynamic": 0 }],
+                        "layout": null,
+                        "memory": "Device",
+                        "sharding": null,
+                    },
+                    "input_types": [
+                        {
+                            "data_type": "F32",
+                            "shape": [{ "Static": 4 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                        {
+                            "data_type": "F32",
+                            "shape": [{ "Dynamic": 0 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                    ],
+                    "checked": checked,
+                }),
+            );
+            assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+        }
+
+        // Mixed `CastOperation<ArrayIrType>` encodes dimension witnesses against the same identity table as arrays.
+        let mixed_cast = CastOperation::checked(
+            ArrayIrType::Array(dynamic_type),
+            vec![ArrayIrType::Array(static_type), ArrayIrType::Dimension(DimensionType::from(rows))],
+        )
+        .unwrap();
+        let mut mixed_encoder = SerializationEncoder::new();
+        let mixed_wire = mixed_cast.encode(&mut mixed_encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&mixed_wire).unwrap(),
+            serde_json::json!({
+                "output_type": {
+                    "Array": {
+                        "data_type": "F32",
+                        "shape": [{ "Dynamic": 0 }],
+                        "layout": null,
+                        "memory": "Device",
+                        "sharding": null,
+                    },
+                },
+                "input_types": [
+                    {
+                        "Array": {
+                            "data_type": "F32",
+                            "shape": [{ "Static": 4 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                    },
+                    { "Dimension": { "Dynamic": 0 } },
+                ],
+                "checked": true,
+            }),
+        );
+        assert_eq!(mixed_encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Record budgets account for `input_types.len()` plus nested shape records.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let scalar_cast = CastOperation::checked(scalar.clone(), vec![scalar]).unwrap();
+        let mut budget_encoder = SerializationEncoder::new();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        scalar_cast.encode(&mut budget_encoder).unwrap();
+        assert_eq!(
+            budget_encoder.reserve_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
+    fn test_cast_operation_decode() {
+        // Every reference to one identity table index decodes to the same `DimensionVariable`.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows.clone())]));
+        let static_type = ArrayType::new_static(DataType::F32, [4]);
+        let static_json = serde_json::json!({
+            "data_type": "F32",
+            "shape": [{ "Static": 4 }],
+            "layout": null,
+            "memory": "Device",
+            "sharding": null,
+        });
+        let dynamic_json = serde_json::json!({
+            "data_type": "F32",
+            "shape": [{ "Dynamic": 0 }],
+            "layout": null,
+            "memory": "Device",
+            "sharding": null,
+        });
+        for checked in [true, false] {
+            let wire = serde_json::from_value::<SerializedCastOperation<SerializedArrayType>>(serde_json::json!({
+                "output_type": dynamic_json.clone(),
+                "input_types": [static_json.clone(), dynamic_json.clone()],
+                "checked": checked,
+            }))
+            .unwrap();
+            let expected = if checked {
+                CastOperation::checked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            } else {
+                CastOperation::unchecked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            };
+            assert_eq!(CastOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])), Ok(expected),);
+        }
+
+        // Mixed `CastOperation<ArrayIrType>` decodes dimension witnesses through the same identity table.
+        let mixed_wire = serde_json::from_value::<SerializedCastOperation<SerializedArrayIrType>>(serde_json::json!({
+            "output_type": { "Array": dynamic_json },
+            "input_types": [{ "Array": static_json }, { "Dimension": { "Dynamic": 0 } }],
+            "checked": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            CastOperation::decode(mixed_wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(CastOperation::checked(
+                ArrayIrType::Array(dynamic_type),
+                vec![ArrayIrType::Array(static_type), ArrayIrType::Dimension(DimensionType::from(rows))],
+            )
+            .unwrap()),
+        );
+
+        // Empty `input_types` are rejected by the constructor that decode reuses, and unknown fields by serde.
+        assert_eq!(
+            CastOperation::<ArrayType>::decode(
+                SerializedCastOperation {
+                    output_type: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new()).unwrap(),
+                    input_types: Vec::new(),
+                    checked: true,
+                },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Type(TypeError::invalid(format!(
+                "`{CAST_OPERATION_NAME}` requires a declared first input type",
+            )))),
+        );
+        assert!(
+            serde_json::from_str::<SerializedCastOperation<SerializedArrayType>>(concat!(
+                r#"{"output_type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+                r#""input_types":[],"checked":true,"extra":1}"#,
+            ))
+            .is_err()
+        );
+
+        // Record budgets account for `input_types.len()` plus nested shape records.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let scalar_wire = SerializedCastOperation {
+            output_type: scalar.encode(&mut SerializationEncoder::new()).unwrap(),
+            input_types: vec![scalar.encode(&mut SerializationEncoder::new()).unwrap()],
+            checked: true,
+        };
+        let budget_decoder = SerializationDecoder::new(Vec::new());
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        assert_eq!(
+            CastOperation::decode(scalar_wire, &budget_decoder),
+            Ok(CastOperation::checked(scalar.clone(), vec![scalar]).unwrap()),
+        );
+        assert_eq!(
+            budget_decoder.reserve_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
 
@@ -5911,14 +6207,14 @@ mod tests {
         // fail before the operation can be omitted.
         let deferred = program
             .entry_region_ref()
-            .partially_evaluate_in_context(&context, &[PartialValue::Known(square.clone())], false)
+            .partially_evaluate_in_context(&context, &[PartialValue::Known(square.clone())], false, false)
             .unwrap();
         assert_eq!(deferred.program().to_string(), "lambda  .\nin ()");
         assert_eq!(deferred.interpret(&context, &[]), Ok(vec![square]));
         assert_eq!(
             program
                 .entry_region_ref()
-                .partially_evaluate_in_context(&context, &[PartialValue::Known(rectangular)], false)
+                .partially_evaluate_in_context(&context, &[PartialValue::Known(rectangular)], false, false)
                 .unwrap_err(),
             mismatch,
         );
@@ -6012,6 +6308,7 @@ mod tests {
                 &context,
                 &[PartialValue::Known(vector(2)), PartialValue::Known(vector(2))],
                 false,
+                false,
             )
             .unwrap();
         assert_eq!(deferred.program().to_string(), "lambda  .\nin ()");
@@ -6027,6 +6324,7 @@ mod tests {
                 .partially_evaluate_in_context(
                     &context,
                     &[PartialValue::Known(vector(2)), PartialValue::Known(vector(3))],
+                    false,
                     false,
                 )
                 .map(|_| ()),
@@ -6110,11 +6408,12 @@ mod tests {
         assert_eq!(residual.interpret(&context, &[unannotated]), Ok(vec![expected_value.clone(); 2]));
         let deferred_missing = program
             .entry_region_ref()
-            .partially_evaluate_in_context(&context, &unannotated_inputs, false)
+            .partially_evaluate_in_context(&context, &unannotated_inputs, false, false)
             .unwrap();
         assert_eq!(deferred_missing.program().to_string(), "lambda  .\nin ()");
         assert_eq!(deferred_missing.interpret(&context, &[]), Ok(vec![expected_value.clone(); 2]));
-        let deferred = program.entry_region_ref().partially_evaluate_in_context(&context, &known, false).unwrap();
+        let deferred =
+            program.entry_region_ref().partially_evaluate_in_context(&context, &known, false, false).unwrap();
         assert_eq!(deferred.program().to_string(), "lambda  .\nin ()");
         assert_eq!(deferred.interpret(&context, &[]), Ok(vec![expected_value; 2]));
     }
@@ -6152,7 +6451,8 @@ mod tests {
         let residual = program.to_flat_program().partially_evaluate(&[PartialValue::Unknown(plain)]).unwrap();
         assert_eq!(residual.program().to_string(), expected);
         assert_eq!(residual.interpret(&context, &[input]), Ok(vec![expected_value.clone()]));
-        let deferred = program.entry_region_ref().partially_evaluate_in_context(&context, &known, false).unwrap();
+        let deferred =
+            program.entry_region_ref().partially_evaluate_in_context(&context, &known, false, false).unwrap();
         assert_eq!(deferred.program().to_string(), "lambda  .\nin ()");
         assert_eq!(deferred.interpret(&context, &[]), Ok(vec![expected_value]));
     }

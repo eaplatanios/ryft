@@ -37,16 +37,13 @@ use crate::programs::{
 };
 use crate::tracing::TracingContext;
 
-#[cfg(doc)]
-use crate::operations::composites::operations::composite::CompositeOperation;
-
 /// Canonical operation name for [`CompositeTransposeOperation`].
 pub const COMPOSITE_TRANSPOSE_OPERATION_NAME: &str = "composite_transpose";
 
-/// Selected reverse mode carrier of a [`CompositeOperation`] with reverse mode rules, which its
-/// [`jvp_for_transpose`](DifferentiableOperation::jvp_for_transpose) rule stages in place of the call. It represents
-/// the linear map `ẋ ↦ ẏ` from the differentiated inputs' tangents to the output tangents, whose transpose `ȳ ↦ x̄` is
-/// the call's backward rule. This is the role of the `custom_lin` primitive of [JAX's automatic
+/// Selected reverse mode carrier of a [`CompositeOperation`](crate::CompositeOperation) with reverse mode rules, which
+/// its [`jvp_for_transpose`](DifferentiableOperation::jvp_for_transpose) rule stages in place of the call. It
+/// represents the linear map `ẋ ↦ ẏ` from the differentiated inputs' tangents to the output tangents, whose transpose
+/// `ȳ ↦ x̄` is the call's backward rule. This is the role of the `custom_lin` primitive of [JAX's automatic
 /// differentiation](https://github.com/jax-ml/jax/blob/main/jax/_src/interpreters/ad.py), which has no rendered
 /// documentation page and is therefore linked at its source. The map has no forward program: reverse mode rules supply
 /// only its transpose, and deriving the map itself would differentiate the primal, which the custom rules exist to
@@ -124,10 +121,10 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
 {
     /// Creates a new [`CompositeTransposeOperation`] that applies the retained backward rule of the provided rules to
     /// an unbatched, undischarged call without seed extents. This is the carrier that the
-    /// [`jvp_for_transpose`](DifferentiableOperation::jvp_for_transpose) rule of a [`CompositeOperation`] with retained
-    /// rules stages for such a call, whose dead outputs need no runtime quantities beyond those that the leading inputs
-    /// name. Carriers with seed extents, batching levels, or discharged reference state are staged only by the
-    /// transforms that produce them.
+    /// [`jvp_for_transpose`](DifferentiableOperation::jvp_for_transpose) rule of a
+    /// [`CompositeOperation`](crate::CompositeOperation) with retained rules stages for such a call, whose dead outputs
+    /// need no runtime quantities beyond those that the leading inputs name. Carriers with seed extents, batching
+    /// levels, or discharged reference state are staged only by the transforms that produce them.
     ///
     /// # Parameters
     ///
@@ -161,10 +158,10 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
 
     /// Creates a new [`CompositeTransposeOperation`] whose backward rule is its attached `"backward"` rule region,
     /// exactly as the [`jvp_for_transpose`](DifferentiableOperation::jvp_for_transpose) rule of a
-    /// [`CompositeOperation`] with attached rules stages it, except that it has no seed extents. The region maps the
-    /// leading inputs followed by one cotangent per output to one cotangent per differentiated input. When the zero
-    /// seeds of dead outputs need runtime quantities (e.g., dynamic extents) that no leading input names, the region
-    /// can receive them as additional leading inputs.
+    /// [`CompositeOperation`](crate::CompositeOperation) with attached rules stages it, except that it has no seed
+    /// extents. The region maps the leading inputs followed by one cotangent per output to one cotangent per
+    /// differentiated input. When the zero seeds of dead outputs need runtime quantities (e.g., dynamic extents) that
+    /// no leading input names, the region can receive them as additional leading inputs.
     ///
     /// # Parameters
     ///
@@ -273,7 +270,7 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
 
     /// Converts this carrier into the family `(V2, O2)`, with any source type `S2` when its backward rule is attached
     /// and with the source that `rules_fn` derives from its current source when its backward rule is retained (refer
-    /// to [`CompositeOperation::into_family`]).
+    /// to [`CompositeOperation::into_family`](crate::CompositeOperation::into_family)).
     pub fn into_family<V2, O2, S2, R, F>(
         self,
         rules_fn: F,
@@ -2856,8 +2853,9 @@ mod tests {
             );
             assert!(matches!(
                 transposed.interpret(Vec::new()),
-                Err(ProgramError::Concretization { message })
-                    if message == "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range",
+                Err(error) if error.to_string()
+                    == "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds \
+                        [0, ∞)",
             ));
         }
     }
@@ -3459,8 +3457,9 @@ mod tests {
         );
         assert!(matches!(
             transposed.interpret(Vec::new()),
-            Err(ProgramError::Concretization { message })
-                if message == "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range",
+            Err(error) if error.to_string()
+                == "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds \
+                    [0, ∞)",
         ));
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
@@ -3468,8 +3467,9 @@ mod tests {
         assert_eq!(repeated.to_string(), transposed.to_string());
         assert!(matches!(
             repeated.interpret(Vec::new()),
-            Err(ProgramError::Concretization { message })
-                if message == "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range",
+            Err(error) if error.to_string()
+                == "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds \
+                    [0, ∞)",
         ));
     }
 

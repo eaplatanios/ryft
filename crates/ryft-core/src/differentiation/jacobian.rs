@@ -292,7 +292,9 @@ where
     JacobianMode::Forward.validate_types(&output_types, holomorphic, DifferentiationParameterRole::Output)?;
 
     // A pushforward program consumes one tangent per input parameter followed by the closed-over primal residuals.
-    // Verify that the derived program still satisfies this contract before constructing its packed inputs.
+    // Verify that the derived program still satisfies this contract before constructing its packed inputs. The tangent
+    // type of a relocatable input (refer to `Value::relocatable_type`) may be refined by that of its concrete value.
+    let relocatable_inputs = pushforward.relocatable_inputs().to_vec();
     let (_, program, residuals, _, _, tangent_output_slots, _) = pushforward.into_parts();
     let program_input_types = program.input_types();
     let tangent_input_count = program_input_types.len().checked_sub(residuals.len()).ok_or_else(|| {
@@ -310,8 +312,12 @@ where
         ))
         .into());
     }
-    for (index, (program_input_type, (path, input_type))) in
-        program_input_types[..tangent_input_count].iter().zip(input_types.named_parameters()).enumerate()
+
+    for (index, ((program_input_type, (path, input_type)), &relocatable)) in program_input_types[..tangent_input_count]
+        .iter()
+        .zip(input_types.named_parameters())
+        .zip(&relocatable_inputs)
+        .enumerate()
     {
         let tangent_type = input_type.tangent()?;
         if tangent_type.is_zero_space() {
@@ -322,7 +328,7 @@ where
                 r#type: input_type.to_string(),
             });
         }
-        if program_input_type != &tangent_type {
+        if program_input_type != &tangent_type && !(relocatable && program_input_type.is_refined_by(&tangent_type)) {
             return Err(ProgramError::MalformedProgram(format!(
                 "pushforward tangent input {index} has type {program_input_type} but the differentiated input \
                 parameter has tangent type {tangent_type}",
@@ -528,6 +534,7 @@ where
     // structural zero tangent and seeds nothing, so its coordinates receive no contribution and its rows of the
     // Jacobian are zero.
     let tangent_output_slots = pullback.tangent_output_slots().to_vec();
+    let tangent_output_types = pullback.linear_program().output_types().into_owned();
     let (transposed, residuals) = pullback.into_transposed_parts()?;
     let program = transposed.program();
     let program_input_types = program.input_types();
@@ -540,6 +547,7 @@ where
     })?;
     check_count!("output", tangent_output_slots, output_types.parameter_count(), ProgramError);
     let seeded_output_count = tangent_output_slots.iter().filter(|&&has_slot| has_slot).count();
+    check_count!("output", tangent_output_types, seeded_output_count, ProgramError);
     if cotangent_input_count != seeded_output_count {
         return Err(ProgramError::MalformedProgram(format!(
             "pullback program consumes {} cotangent inputs but the differentiated output has {} leaves with tangent \
@@ -563,20 +571,24 @@ where
                 r#type: r#type.to_string(),
             });
         }
+
         if !has_slot {
             continue;
         }
-        let program_input_type = &program_input_types[packed_inputs.len()];
-        if program_input_type != &cotangent_type {
+
+        // Transposition derives each seed from the corresponding validated tangent output. The basis uses the
+        // concrete primal's cotangent type so its placement agrees with the public output.
+        let seed_index = packed_inputs.len();
+        let expected_cotangent_type = tangent_output_types[seed_index].cotangent()?;
+        let program_input_type = &program_input_types[seed_index];
+        if program_input_type != &expected_cotangent_type {
             return Err(ProgramError::MalformedProgram(format!(
-                "pullback cotangent input {} has type {} but output parameter {} has cotangent type {}",
-                packed_inputs.len(),
-                program_input_type,
-                path,
-                cotangent_type,
+                "pullback cotangent input {seed_index} has type {program_input_type} but output parameter {path} \
+                 requires staged cotangent type {expected_cotangent_type}",
             ))
             .into());
         }
+
         packed_inputs.push(C::Type::coordinate_basis(
             context,
             r#type,

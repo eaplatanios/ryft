@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
+)]
+
 #[cfg(any(
     feature = "cuda-12",
     feature = "cuda-13",
@@ -56,3 +61,7 @@ pub const XLA_COMMIT: &str = env!("RYFT_XLA_COMMIT");
 
 /// JAX source revision paired with [`XLA_COMMIT`] by this crate's native build.
 pub const JAX_COMMIT: &str = env!("RYFT_JAX_COMMIT");
+
+/// Expected Triton source revision for [`XLA_COMMIT`]. The native build verifies this pin against the OpenXLA source
+/// tree and uses the verified revision in [`triton::RYFT_XLA_Triton_Get_Versions`].
+pub const TRITON_COMMIT: &str = env!("RYFT_TRITON_COMMIT");

@@ -5,7 +5,9 @@
 //! operations that they stage. The capabilities fall into the following groups:
 //!
 //!   - **Normalization:** [`softmax`](Softmax::softmax) and [`log_softmax`](Softmax::log_softmax) normalize the
-//!     exponentials of the logits along one or more class axes into probabilities and log-probabilities.
+//!     exponentials of the logits along one or more class axes into probabilities and log-probabilities. The
+//!     [`softmax`](fn@softmax) function creates a [`SoftmaxComposite`] function that calls the same
+//!     normalization as one named composite, which an eager backend executes as one compiled unit.
 //!   - **Cross-Entropy Losses:** [`softmax_cross_entropy`](Softmax::softmax_cross_entropy) scores probability targets
 //!     and [`softmax_cross_entropy_with_integer_labels`](Softmax::softmax_cross_entropy_with_integer_labels) scores
 //!     one integer class label per row, both dropping the class axes.
@@ -35,12 +37,15 @@
 //! accumulated from the other slots rather than subtracting a rounded probability from one, and small losses and
 //! derivatives survive even when the largest probability rounds to one. This is the collapse-resistant construction
 //! of ["A Fix for Softmax and Cross-Entropy"](https://jonbarron.info/softmaxfix/), which the probabilities and both
-//! losses inherit. [`softmax_cross_entropy_with_target_logits`] additionally computes the prediction gradient from
-//! the logits' difference before rounding either distribution to probabilities, through a retained custom derivative
-//! rule that remains differentiable at higher orders, so nearly matching prediction and target distributions do not
-//! cancel. None of these functions is linear, so reverse mode transposes the linearizations of the staged operations.
-//! Probability targets are differentiable as well, whereas integer labels, masks, and target logits have
-//! structural-zero derivatives.
+//! losses inherit. [`softmax`](Softmax::softmax) exponentiates these log-probabilities before it replaces invalid rows
+//! by NaN, and [`masked_softmax`](Softmax::masked_softmax) then gives unselected classes a zero probability. The NaN
+//! of an invalid row is a constant, so the forward-mode tangents of such a row are zero.
+//! [`softmax_cross_entropy_with_target_logits`] additionally computes the prediction gradient from the logits'
+//! difference before rounding either distribution to probabilities, through a retained custom derivative rule that
+//! remains differentiable at higher orders, so nearly matching prediction and target distributions do not cancel. None
+//! of these functions is linear, so reverse mode transposes the linearizations of the staged operations. Probability
+//! targets are differentiable as well, whereas integer labels, masks, and target logits have structural-zero
+//! derivatives.
 //!
 //! # Example
 //!
@@ -68,7 +73,9 @@ use crate::operations::Capability;
 use crate::operations::arithmetic::{Abs, Mul, Neg, Sub};
 use crate::operations::collectives::parallel_vary::ManualVariationAlignment;
 use crate::operations::comparisons::Compare;
-use crate::operations::composites::{CompositeCallContext, JvpComposite, composite};
+use crate::operations::composites::builders::{Composite, CompositeCallContext, JvpComposite, composite};
+use crate::operations::composites::configurations::JvpFromPrimal;
+use crate::operations::composites::rules::definitions::{CompositeAttribute, CompositeKey};
 use crate::operations::constants::fill_like::FillLike;
 use crate::operations::constants::iota_like::IotaLike;
 use crate::operations::constants::zero_like::ZeroLike;
@@ -127,7 +134,12 @@ use crate::tracing::{DomainTracer, DomainTracingContext};
 pub trait Softmax<T = <Self as Capability>::Universe>: Capability + Sized {
     /// Returns class probabilities `qᵢ = exp(xᵢ) / ∑ⱼ exp(xⱼ)` for logits `x = self`. The indices range over the
     /// classes along `axes`; all other axes are processed independently. The output has the logits' shape and element
-    /// type, and small derivatives survive even when a probability rounds to one.
+    /// type, and small derivatives survive even when a probability rounds to one. The probabilities are the
+    /// exponentials of the log-probabilities of [`Self::log_softmax`]. A logit of negative infinity excludes its class,
+    /// which gets probability zero. A row is invalid, and consists of NaNs, if it contains NaN or positive infinity or
+    /// if all of its logits are negative infinity, and the forward-mode tangents of an invalid row are zero. Each
+    /// operation of the computation is a separate dispatch on an eager backend, so hold a [`SoftmaxComposite`] created
+    /// by [`softmax`](fn@softmax) to execute it as one compiled unit there.
     ///
     /// # Errors
     ///
@@ -262,49 +274,40 @@ impl<
         let (axes, working_type) = validate_normalization("softmax", &self.r#type(), axes.into())?;
 
         // Keep the exponential widened too as narrowing log-probabilities first would lose their small corrections.
-        self.convert_element_type(working_type)?
-            .log_softmax(axes)?
-            .exp()?
-            .convert_element_type(self.r#type().data_type())
+        // Invalid rows (i.e., those with NaN or positive infinity, or with only negative infinity) become NaN only
+        // after the exponential, because a backend that compiles the whole computation may not apply `exp` to a
+        // constant NaN reliably. The `exp` of XLA's CPU backend returned arbitrary values for one on aarch64 Linux.
+        let normalization = FlattenedLogSoftmax::new(self.convert_element_type(working_type)?, &axes)?;
+        let probabilities = normalization.log_probabilities.exp()?;
+        let output = normalization.finite.select(&probabilities, &normalization.nan)?;
+        normalization.flattened.restore(output)?.convert_element_type(self.r#type().data_type())
     }
 
     fn masked_softmax<A: Into<Axes>>(&self, mask: &Self, axes: A) -> Result<Self, ProgramError> {
         let (axes, working_type) = validate_normalization("masked_softmax", &self.r#type(), axes.into())?;
         validate_normalization_mask("masked_softmax", &self.r#type(), &mask.r#type())?;
+        let aligned = V::align_manual_variation(&[self.convert_element_type(working_type)?, mask.clone()])?;
+        let mut flattened = FlattenedClassInputs::new(aligned, &axes)?;
+        let mask = flattened.inputs.pop().unwrap();
+        let input = flattened.inputs.pop().unwrap();
 
-        // The exponential of a negative infinite log-probability is the zero probability of an unselected class.
-        self.convert_element_type(working_type)?
-            .masked_log_softmax(mask, axes)?
-            .exp()?
-            .convert_element_type(self.r#type().data_type())
+        // Unselected classes are excluded exactly like `-∞` logits, as in `masked_log_softmax`. As in `softmax`, NaN
+        // replaces the probabilities of invalid rows only after the exponential, and unselected classes then take a
+        // zero probability directly rather than the exponential of a constant `-∞`, which also turns a row without a
+        // selected class into zeros.
+        let negative_infinity = input.fill_like(f64::NEG_INFINITY)?;
+        let normalization = FlattenedLogSoftmax::new(mask.select(&input, &negative_infinity)?, &[flattened.axis])?;
+        let probabilities = normalization.log_probabilities.exp()?;
+        let probabilities = normalization.finite.select(&probabilities, &normalization.nan)?;
+        let output = mask.select(&probabilities, &normalization.zero)?;
+        flattened.restore(output)?.convert_element_type(self.r#type().data_type())
     }
 
     fn log_softmax<A: Into<Axes>>(&self, axes: A) -> Result<Self, ProgramError> {
         let (axes, working_type) = validate_normalization("log_softmax", &self.r#type(), axes.into())?;
-        let mut flattened = FlattenedClassInputs::new(vec![self.convert_element_type(working_type)?], &axes)?;
-        let input = flattened.inputs.pop().unwrap();
-        let axis = flattened.axis;
-        let pivot = input.argmax_with_index_data_type(axis, DataType::I64)?;
-        let mask = one_hot_mask(&input, &pivot, axis)?;
-        let zero = input.zero_like()?;
-        let pivot_value = mask.select(&input, &zero)?.reduce_sum(&[axis], None)?;
-        let output_axes = (0..input.r#type().rank()).filter(|&index| index != axis).collect::<Vec<_>>();
-        let pivot_value = pivot_value.broadcast_like(&input, &output_axes)?;
-
-        // The pivot must be a constant zero rather than `input[pivot] - input[pivot]`: the latter permits an automatic
-        // differentiation implementation to subtract two rounded coefficients and erase its small gradient. Selecting
-        // one index also preserves the full derivative at ties, unlike treating every maximum as a constant zero.
-        let shifted = mask.select(&zero, &input.sub(&pivot_value)?)?;
-        let tail = mask.select(&zero, &shifted.exp()?)?.reduce_sum(&[axis], None)?;
-        let correction = tail.ln_1p()?.broadcast_like(&input, &output_axes)?;
-        let output = shifted.sub(&correction)?;
-
-        // A singleton still follows the documented non-finite semantics. The finite test also propagates a NaN
-        // chosen by argmax without relying on arithmetic in an otherwise excluded slot.
-        let finite = pivot_value.sub(&pivot_value)?.equal(&zero)?;
-        let nan = input.fill_like(f64::NAN)?;
-        let output = finite.select(&output, &nan)?;
-        flattened.restore(output)?.convert_element_type(self.r#type().data_type())
+        let normalization = FlattenedLogSoftmax::new(self.convert_element_type(working_type)?, &axes)?;
+        let output = normalization.finite.select(&normalization.log_probabilities, &normalization.nan)?;
+        normalization.flattened.restore(output)?.convert_element_type(self.r#type().data_type())
     }
 
     fn masked_log_softmax<A: Into<Axes>>(&self, mask: &Self, axes: A) -> Result<Self, ProgramError> {
@@ -410,6 +413,119 @@ impl<
         cross_entropy_loss_with_integer_labels(&log_probabilities, &labels, Some(&mask), flattened.axis)?
             .convert_element_type(self.r#type().data_type())
     }
+}
+
+/// Name of the [`CompositeKey`]s of the named composites that [`softmax`] creates.
+pub const SOFTMAX_COMPOSITE_NAME: &str = "ryft.softmax";
+
+/// Version of the [`CompositeKey`]s of the named composites that [`softmax`] creates. It changes whenever the
+/// computation that a released key describes changes.
+pub const SOFTMAX_COMPOSITE_VERSION: u32 = 1;
+
+/// Softmax function created by [`softmax`], which calls [`Softmax::softmax`] along fixed class axes as one named
+/// composite. The body of the composite is the decomposition of [`Softmax::softmax`] itself, so calls have the same
+/// numerical contract and derivatives, including the documented treatment of ties, saturated rows, invalid rows, and
+/// narrow formats, and interpreting a call computes exactly what the capability computes. The two forms differ only in
+/// how their operations reach a backend:
+///
+///   - A staged program holds one `composite` instruction for each call, and the calls with equal input types share
+///     one body. A backend lowers the body, sharing one function between repeated calls.
+///   - A backend that executes eagerly (e.g., the eager XLA backend) runs a whole call as one compiled unit, where the
+///     capability dispatches each of the roughly twenty operations of its decomposition separately. The compiled unit
+///     rounds like the capability under `jit`, because a backend compiler may fuse the operations and reorder the
+///     additions of a sum (e.g., XLA on CPU changes about 1% of the `f32` probabilities of rows with 256 classes
+///     by at most 16 units in the last place, with the same error against an `f64` reference).
+///   - Differentiation and batching are derived from the body, so no rule is written by hand. Forward and reverse mode
+///     differentiate the body in the caller, and batching batches the body structurally.
+///
+/// Prefer this function where dispatch overhead matters, which mainly means eager execution, and the capability
+/// elsewhere. On the eager XLA backend on one CPU device, a call on `f32` logits of shape `[8, 16, 256, 256]` with
+/// the classes along the last axis took 5.4 ms against 11.3 ms for the capability (measured on 2026-11-16). Inside a
+/// program that is compiled as a whole (e.g., under `jit`), a call lowers to its body and gains little. The capability
+/// needs no state and applies to every value that implements it (e.g., array IR values), whereas this function is
+/// created for one domain and must be held, because its composite owns the definition and the traced bodies of its
+/// calls. For the same reason, the capability cannot route its calls through a composite, since a blanket capability
+/// implementation has nowhere to keep one. A new function traces its body again and shares no compiled unit with
+/// another one, so create it once and reuse it.
+pub struct SoftmaxComposite<D: Domain<Type = ArrayType>>
+where
+    DomainTracingContext<D>: StagingContext<Type = ArrayType, Constant = D::Constant, Operation = D::Operation>,
+{
+    /// Named composite whose body applies [`Softmax::softmax`] along the class axes of this function.
+    composite: Composite<D::Constant, D::Operation, DomainTracer<D>, DomainTracer<D>, JvpFromPrimal>,
+}
+
+impl<D: Domain<Type = ArrayType, Constant: 'static, Operation: 'static>> SoftmaxComposite<D>
+where
+    DomainTracingContext<D>: StagingContext<Type = ArrayType, Constant = D::Constant, Operation = D::Operation>,
+{
+    /// Returns the class probabilities of `logits` along the class axes of this function, as [`Softmax::softmax`]
+    /// defines them. The output has the shape and element type of `logits`.
+    ///
+    /// The domain of `logits` supplies the call context, so this function can be reused with eager and transformed
+    /// values that share its constant and operation types.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] under the same conditions as [`Softmax::softmax`], which the output type rule of the
+    /// composite checks before the call is staged, or when staging or executing the call fails.
+    #[inline]
+    pub fn call<
+        C: CompositeCallContext<Type = ArrayType, Value = V, Constant = D::Constant, Operation = D::Operation>,
+        V: Value<Type = ArrayType, Domain = C>,
+    >(
+        &self,
+        logits: V,
+    ) -> Result<V, ProgramError> {
+        self.composite.call(logits)
+    }
+}
+
+/// Creates a softmax function along `axes` for the values of the domain `D`, which calls [`Softmax::softmax`] as one
+/// named composite. `axes` accepts one axis or a list of axes, and negative axes count from the end of each input.
+/// Refer to [`SoftmaxComposite`] for what the returned function does and for when to prefer it over the [`Softmax`]
+/// capability. The [`CompositeKey`] of the composite has the name [`SOFTMAX_COMPOSITE_NAME`] and the version
+/// [`SOFTMAX_COMPOSITE_VERSION`], and its `axes` attribute lists the class axes as provided, which together
+/// with the input types determines the computation.
+///
+/// # Example
+///
+/// ```rust
+/// # use ryft_core::{Array, ArrayOperation, EagerContext, Reduce, Softmax, differentiate_at, softmax};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let function = softmax::<EagerContext<Array, ArrayOperation<Array>>>(-1);
+/// let logits = Array::vector(vec![9.0f32, -9.0, -9.0])?;
+/// assert_eq!(function.call(logits.clone())?, logits.softmax(-1)?);
+///
+/// // Derivatives are those of the capability, because they are derived from the same decomposition.
+/// let gradient = differentiate_at(logits.clone()).gradient(|logits| function.call(logits)?.reduce_max(&[0]))?;
+/// let expected = differentiate_at(logits).gradient(|logits| logits.softmax(-1)?.reduce_max(&[0]))?;
+/// assert_eq!(gradient, expected);
+/// # Ok(())
+/// # }
+/// ```
+pub fn softmax<D: Domain<Type = ArrayType, Constant: 'static, Operation: 'static>>(
+    axes: impl Into<Axes>,
+) -> SoftmaxComposite<D>
+where
+    DomainTracer<D>: Softmax,
+    DomainTracingContext<D>: StagingContext<Type = ArrayType, Constant = D::Constant, Operation = D::Operation>,
+{
+    let axes = axes.into();
+    let key = CompositeKey::new(SOFTMAX_COMPOSITE_NAME, SOFTMAX_COMPOSITE_VERSION).with_attribute(
+        "axes",
+        CompositeAttribute::Sequence(axes.iter().map(|axis| CompositeAttribute::Integer(axis.value())).collect()),
+    );
+    let body_axes = axes.clone();
+    let composite = composite(move |logits: DomainTracer<D>| logits.softmax(&body_axes))
+        .with_named_composite(key, move |logits_type: ArrayType| {
+            // The body widens and narrows the element type of its input without changing its shape or placement,
+            // so validated logits keep their type.
+            validate_normalization("softmax", &logits_type, axes.clone())?;
+            Ok(logits_type)
+        })
+        .with_jvp_from_primal();
+    SoftmaxComposite { composite }
 }
 
 /// Cross-entropy function created by [`softmax_cross_entropy_with_target_logits`]. Target logits parameterize a
@@ -546,7 +662,11 @@ where
             let CrossEntropyInputsWithTargetLogits { target_logits, logits, class_axes, axis, output_data_type } =
                 inputs;
             let log_probabilities = logits.log_softmax(axis)?;
+
+            // As in `softmax`, the NaN of invalid rows is selected again after the exponential.
             let probabilities = log_probabilities.exp()?;
+            let nan = probabilities.fill_like(f64::NAN)?;
+            let probabilities = log_probabilities.equal(&log_probabilities)?.select(&probabilities, &nan)?;
             let target_probabilities = target_logits.softmax(axis)?;
 
             // Avoid multiplying zero target probabilities by masked log-probabilities. This literal has the
@@ -684,6 +804,80 @@ impl<V: Value<Type = ArrayType> + Reshape + Transpose> FlattenedClassInputs<V> {
     }
 }
 
+/// Log-probabilities of [`Softmax::log_softmax`] along one flattened class axis before invalid rows (i.e., those
+/// that contain NaN or positive infinity, or only negative infinity) are replaced by NaN, together with what the
+/// normalizations need to finish them. [`Softmax::log_softmax`] replaces those rows right away, whereas
+/// [`Softmax::softmax`] and [`Softmax::masked_softmax`] replace them only after the exponential.
+struct FlattenedLogSoftmax<V> {
+    /// Flattened class axes of the logits, which restore the original shape and axis order of an output. Its inputs
+    /// have been taken.
+    flattened: FlattenedClassInputs<V>,
+
+    /// Log-probabilities with the flattened shape, which are meaningless in the rows where [`Self::finite`] is false.
+    log_probabilities: V,
+
+    /// Boolean array with the flattened shape that is false in every row whose logits contain NaN or positive
+    /// infinity or consist entirely of negative infinity.
+    finite: V,
+
+    /// Zero with the flattened shape and the working element type.
+    zero: V,
+
+    /// NaN with the flattened shape and the working element type.
+    nan: V,
+}
+
+impl<
+    V: Value<Type = ArrayType>
+        + ZeroLike
+        + FillLike
+        + IotaLike
+        + Sub
+        + Exp
+        + Ln1p
+        + Compare
+        + Select
+        + BroadcastLike
+        + Reshape
+        + Transpose
+        + Reduce
+        + ArgMax,
+> FlattenedLogSoftmax<V>
+{
+    /// Creates a new [`FlattenedLogSoftmax`] instance by flattening the class `axes` of `input` and normalizing it
+    /// along the flattened class axis. Callers provide logits in working precision and class axes validated by
+    /// [`validate_normalization`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if one of the staged operations fails.
+    fn new(input: V, axes: &[usize]) -> Result<Self, ProgramError> {
+        let mut flattened = FlattenedClassInputs::new(vec![input], axes)?;
+        let input = flattened.inputs.pop().unwrap();
+        let axis = flattened.axis;
+        let pivot = input.argmax_with_index_data_type(axis, DataType::I64)?;
+        let mask = one_hot_mask(&input, &pivot, axis)?;
+        let zero = input.zero_like()?;
+        let pivot_value = mask.select(&input, &zero)?.reduce_sum(&[axis], None)?;
+        let output_axes = (0..input.r#type().rank()).filter(|&index| index != axis).collect::<Vec<_>>();
+        let pivot_value = pivot_value.broadcast_like(&input, &output_axes)?;
+
+        // The pivot must be a constant zero rather than `input[pivot] - input[pivot]`: the latter permits an automatic
+        // differentiation implementation to subtract two rounded coefficients and erase its small gradient. Selecting
+        // one index also preserves the full derivative at ties, unlike treating every maximum as a constant zero.
+        let shifted = mask.select(&zero, &input.sub(&pivot_value)?)?;
+        let tail = mask.select(&zero, &shifted.exp()?)?.reduce_sum(&[axis], None)?;
+        let correction = tail.ln_1p()?.broadcast_like(&input, &output_axes)?;
+        let log_probabilities = shifted.sub(&correction)?;
+
+        // A singleton still follows the documented non-finite semantics. The finite test also propagates a NaN
+        // chosen by argmax without relying on arithmetic in an otherwise excluded slot.
+        let finite = pivot_value.sub(&pivot_value)?.equal(&zero)?;
+        let nan = input.fill_like(f64::NAN)?;
+        Ok(Self { flattened, log_probabilities, finite, zero, nan })
+    }
+}
+
 /// Validated target and prediction logits for [`softmax_cross_entropy_with_target_logits`] and its Jacobian-Vector
 /// Product (JVP). Both use `f64` for `f64` inputs and `f32` otherwise, with class axes combined into one. Original
 /// axes and element type are retained for preparing tangents and restoring the loss's element type.
@@ -757,6 +951,10 @@ fn validate_normalization(
         AxisError::DuplicateAxis { axis } => {
             TypeError::invalid(format!("`{function}` axes contain duplicate axis {axis}"))
         }
+        AxisError::DuplicateAxisName { name } => {
+            TypeError::invalid(format!("`{function}` axes contain duplicate axis name `{name}`"))
+        }
+        AxisError::EmptyAxisName => TypeError::invalid(format!("`{function}` axis name cannot be empty")),
         AxisError::UnboundAxisName { name } => {
             TypeError::invalid(format!("`{function}` axis name `{name}` is not bound by any enclosing transform"))
         }
@@ -1006,6 +1204,12 @@ mod tests {
         (mesh, varying, invariant)
     }
 
+    /// Returns the type and the logical bytes of `array`, which identify it bit for bit, unlike its [`PartialEq`]
+    /// implementation, under which NaNs compare unequal.
+    fn bits(array: &Array) -> (ArrayType, Vec<u8>) {
+        (array.r#type().into_owned(), array.logical_bytes())
+    }
+
     #[test]
     fn test_softmax() {
         let input = Array::vector(vec![1.0f64, 2.0, 3.0]).unwrap();
@@ -1179,8 +1383,8 @@ mod tests {
                 %19:bool[2] = compare [direction=Equal] %18 %6
                 %20:f32[] = constant [value=NaN]
                 %21:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %20
-                %22:f32[2] = select %19 %17 %21
-                %23:f32[2] = exp %22
+                %22:f32[2] = exp %17
+                %23:f32[2] = select %19 %22 %21
                 %24:bf16[2] = convert_element_type [data_type=bf16] %23
             in (%24)
         "}
@@ -1231,8 +1435,8 @@ mod tests {
                 %19:f32[][sharding={mesh<['d'=2:explicit]>, []}] = constant [value=NaN]
                 %20:f32[4][sharding={mesh<['d'=2:explicit]>, [{'d'}]}] = \
                     broadcast [output_type=f32[4][sharding={mesh<['d'=2:explicit]>, [{'d'}]}], output_axes=[]] %19
-                %21:f32[4][sharding={mesh<['d'=2:explicit]>, [{'d'}]}] = select %18 %16 %20
-                %22:f32[4][sharding={mesh<['d'=2:explicit]>, [{'d'}]}] = exp %21
+                %21:f32[4][sharding={mesh<['d'=2:explicit]>, [{'d'}]}] = exp %16
+                %22:f32[4][sharding={mesh<['d'=2:explicit]>, [{'d'}]}] = select %18 %21 %20
             in (%22)
         "}
             .trim_end(),
@@ -1272,10 +1476,10 @@ mod tests {
                 %20:bool[3, 4] = compare [direction=Equal] %19 %7
                 %21:f32[] = constant [value=NaN]
                 %22:f32[3, 4] = broadcast [output_type=f32[3, 4], output_axes=[]] %21
-                %23:f32[3, 4] = select %20 %18 %22
-                %24:f32[3, 2, 2] = reshape [shape=[3, 2, 2]] %23
-                %25:f32[2, 3, 2] = transpose [permutation=[1, 0, 2]] %24
-                %26:f32[2, 3, 2] = exp %25
+                %23:f32[3, 4] = exp %18
+                %24:f32[3, 4] = select %20 %23 %22
+                %25:f32[3, 2, 2] = reshape [shape=[3, 2, 2]] %24
+                %26:f32[2, 3, 2] = transpose [permutation=[1, 0, 2]] %25
             in (%26)
         "}
             .trim_end(),
@@ -1321,8 +1525,8 @@ mod tests {
                     %17:f32[batch, classes] = sub %8 %8
                     %18:bool[batch, classes] = compare [direction=Equal] %17 %5
                     %19:f32[batch, classes] = fill_like [value=NaN] %0
-                    %20:f32[batch, classes] = select %18 %16 %19
-                    %21:f32[batch, classes] = exp %20
+                    %20:f32[batch, classes] = exp %16
+                    %21:f32[batch, classes] = select %18 %20 %19
                 in (%21)
             "}
             .trim_end(),
@@ -1362,8 +1566,8 @@ mod tests {
                     %17:f32[batch, 3] = sub %8 %8
                     %18:bool[batch, 3] = compare [direction=Equal] %17 %5
                     %19:f32[batch, 3] = fill_like [value=NaN] %0
-                    %20:f32[batch, 3] = select %18 %16 %19
-                    %21:f32[batch, 3] = exp %20
+                    %20:f32[batch, 3] = exp %16
+                    %21:f32[batch, 3] = select %18 %20 %19
                 in (%21)
             "}
             .trim_end(),
@@ -1562,18 +1766,18 @@ mod tests {
                 %7:f64[3] = select %6 %0 %2
                 %8:f64[] = reduce [kind=sum, axes=[0]] %7
                 %9:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %8
-                %10:f64[3] = sub %9 %9
-                %11:bool[3] = compare [direction=Equal] %10 %2
-                %12:f64[3] = sub %0 %9
+                %10:f64[3] = sub %0 %9
+                %11:f64[3] = select %6 %2 %10
+                %12:f64[3] = exp %11
                 %13:f64[3] = select %6 %2 %12
-                %14:f64[3] = exp %13
-                %15:f64[3] = select %6 %2 %14
-                %16:f64[] = reduce [kind=sum, axes=[0]] %15
-                %17:f64[] = ln_1p %16
-                %18:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %17
-                %19:f64[3] = sub %13 %18
-                %20:f64[3] = select %11 %19 %3
-                %21:f64[3] = exp %20
+                %14:f64[] = reduce [kind=sum, axes=[0]] %13
+                %15:f64[] = ln_1p %14
+                %16:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %15
+                %17:f64[3] = sub %11 %16
+                %18:f64[3] = sub %9 %9
+                %19:bool[3] = compare [direction=Equal] %18 %2
+                %20:f64[3] = exp %17
+                %21:f64[3] = select %19 %20 %3
             in (%21)
         "}
             .trim_end(),
@@ -1630,6 +1834,26 @@ mod tests {
         assert_abs_diff_eq!(tangent[0], 2.0 / 9.0, epsilon = 1e-15);
         assert_abs_diff_eq!(tangent[1], -1.0 / 9.0, epsilon = 1e-15);
         assert_abs_diff_eq!(tangent[2], -1.0 / 9.0, epsilon = 1e-15);
+    }
+
+    #[test]
+    fn test_softmax_differentiation_invalid_rows() {
+        // The NaN of a row that contains NaN or positive infinity, or only negative infinity, is a constant,
+        // and so the forward-mode tangents of such a row are zero rather than NaN.
+        for logits in [vec![f64::INFINITY, 0.0], vec![f64::NAN, 0.0], vec![f64::NEG_INFINITY, f64::NEG_INFINITY]] {
+            let (output, tangent) = differentiate_at(Array::vector(logits).unwrap())
+                .jvp(Array::vector(vec![1.0f64, 0.0]).unwrap(), |input| input.softmax(0))
+                .unwrap();
+            assert!(output.elements::<f64>().unwrap().iter().all(|probability| probability.is_nan()));
+            assert_eq!(tangent, Array::vector(vec![0.0f64, 0.0]).unwrap());
+        }
+
+        // An excluded class does not make its row invalid.
+        let (output, tangent) = differentiate_at(Array::vector(vec![f64::NEG_INFINITY, 0.0]).unwrap())
+            .jvp(Array::vector(vec![1.0f64, 0.0]).unwrap(), |input| input.softmax(0))
+            .unwrap();
+        assert_eq!(output, Array::vector(vec![0.0f64, 1.0]).unwrap());
+        assert_eq!(tangent, Array::vector(vec![0.0f64, 0.0]).unwrap());
     }
 
     #[test]
@@ -1730,6 +1954,56 @@ mod tests {
             Array::vector(vec![1i32, 0]).unwrap().masked_softmax(&Array::vector(vec![true, true]).unwrap(), 0),
             Err(ProgramError::Type(TypeError::invalid("`masked_softmax` requires real floating-point logits"))),
         );
+    }
+
+    #[test]
+    fn test_masked_softmax_staging() {
+        // Unselected classes enter the normalization as `-∞` logits and leave it as zero probabilities. The NaN of
+        // rows with non-finite logits and the zero of unselected classes are selected after the exponential, so that
+        // no exponential applies to a constant.
+        let (_, program) = ArrayContext::trace(
+            |(logits, mask): (_, _)| logits.masked_softmax(&mask, 0),
+            (ArrayType::new_static(DataType::F32, [2]), ArrayType::new_static(DataType::Boolean, [2])),
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+            lambda %0:f32[2], %1:bool[2] .
+            let %2:f32[] = constant [value=-inf]
+                %3:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %2
+                %4:f32[2] = select %1 %0 %3
+                %5:i64[] = argmax [axis=0, index_data_type=i64] %4
+                %6:i64[2] = iota [type=i64[2], dimension=0]
+                %7:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %5
+                %8:bool[2] = compare [direction=Equal] %6 %7
+                %9:f32[2] = zero [type=f32[2]]
+                %10:f32[2] = select %8 %4 %9
+                %11:f32[] = reduce [kind=sum, axes=[0]] %10
+                %12:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %11
+                %13:f32[2] = sub %4 %12
+                %14:f32[2] = select %8 %9 %13
+                %15:f32[2] = exp %14
+                %16:f32[2] = select %8 %9 %15
+                %17:f32[] = reduce [kind=sum, axes=[0]] %16
+                %18:f32[] = ln_1p %17
+                %19:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %18
+                %20:f32[2] = sub %14 %19
+                %21:f32[2] = sub %12 %12
+                %22:bool[2] = compare [direction=Equal] %21 %9
+                %23:f32[] = constant [value=NaN]
+                %24:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %23
+                %25:f32[2] = exp %20
+                %26:f32[2] = select %22 %25 %24
+                %27:f32[2] = select %1 %26 %9
+            in (%27)
+        "}
+            .trim_end(),
+        );
+        let logits = Array::vector(vec![9.0f32, -9.0]).unwrap();
+        let mask = Array::vector(vec![false, true]).unwrap();
+        assert_eq!(program.interpret((logits.clone(), mask.clone())), Ok(Array::vector(vec![0.0f32, 1.0]).unwrap()));
+        assert_eq!(logits.masked_softmax(&mask, 0), Ok(Array::vector(vec![0.0f32, 1.0]).unwrap()));
     }
 
     #[test]
@@ -2003,17 +2277,17 @@ mod tests {
                 %7:f32[2] = select %6 %0 %2
                 %8:f32[] = reduce [kind=sum, axes=[0]] %7
                 %9:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %8
-                %10:f32[2] = sub %9 %9
-                %11:bool[2] = compare [direction=Equal] %10 %2
-                %12:f32[2] = sub %0 %9
+                %10:f32[2] = sub %0 %9
+                %11:f32[2] = select %6 %2 %10
+                %12:f32[2] = exp %11
                 %13:f32[2] = select %6 %2 %12
-                %14:f32[2] = exp %13
-                %15:f32[2] = select %6 %2 %14
-                %16:f32[] = reduce [kind=sum, axes=[0]] %15
-                %17:f32[] = ln_1p %16
-                %18:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %17
-                %19:f32[2] = sub %13 %18
-                %20:f32[2] = select %11 %19 %3
+                %14:f32[] = reduce [kind=sum, axes=[0]] %13
+                %15:f32[] = ln_1p %14
+                %16:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %15
+                %17:f32[2] = sub %11 %16
+                %18:f32[2] = sub %9 %9
+                %19:bool[2] = compare [direction=Equal] %18 %2
+                %20:f32[2] = select %19 %17 %3
             in (%20)
         "}
             .trim_end(),
@@ -3287,17 +3561,17 @@ mod tests {
                 %11:f32[2] = select %10 %0 %2
                 %12:f32[] = reduce [kind=sum, axes=[0]] %11
                 %13:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %12
-                %14:f32[2] = sub %13 %13
-                %15:bool[2] = compare [direction=Equal] %14 %2
-                %16:f32[2] = sub %0 %13
+                %14:f32[2] = sub %0 %13
+                %15:f32[2] = select %10 %2 %14
+                %16:f32[2] = exp %15
                 %17:f32[2] = select %10 %2 %16
-                %18:f32[2] = exp %17
-                %19:f32[2] = select %10 %2 %18
-                %20:f32[] = reduce [kind=sum, axes=[0]] %19
-                %21:f32[] = ln_1p %20
-                %22:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %21
-                %23:f32[2] = sub %17 %22
-                %24:f32[2] = select %15 %23 %3
+                %18:f32[] = reduce [kind=sum, axes=[0]] %17
+                %19:f32[] = ln_1p %18
+                %20:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %19
+                %21:f32[2] = sub %15 %20
+                %22:f32[2] = sub %13 %13
+                %23:bool[2] = compare [direction=Equal] %22 %2
+                %24:f32[2] = select %23 %21 %3
                 %25:f32[2] = select %4 %24 %5
                 %26:f32[] = reduce [kind=sum, axes=[0]] %25
                 %27:f32[] = neg %26
@@ -3494,6 +3768,221 @@ mod tests {
             },),
             Ok((Array::scalar(0.0f64).unwrap(), Array::vector(vec![0.0f64; 3]).unwrap())),
         );
+    }
+
+    #[test]
+    fn test_softmax_composite_call() {
+        // Calls compute what the capability computes bit for bit, including rows with NaN, with positive infinity,
+        // with only excluded classes, with ties, with one excluded class, and with a saturated maximum.
+        let function = softmax::<ArrayContext>(-1);
+        let (nan, infinity) = (f32::NAN, f32::INFINITY);
+        let logits = Array::matrix(
+            6,
+            3,
+            vec![
+                nan, 0.0, 1.0, infinity, 0.0, 1.0, -infinity, -infinity, -infinity, 0.0, 0.0, 0.0, -infinity, 0.0, 1.0,
+                9.0, -9.0, -9.0,
+            ],
+        )
+        .unwrap();
+        let output = function.call(logits.clone()).unwrap();
+        assert_eq!(bits(&output), bits(&logits.softmax(-1).unwrap()));
+        let output = output.elements::<f32>().unwrap();
+        assert!(output[..9].iter().all(|probability| probability.is_nan()));
+        assert_eq!(output[12], 0.0);
+        assert_eq!(output[15], (-(2.0 * (-18.0f64).exp()).ln_1p()).exp() as f32);
+
+        // The same function serves inputs of other types, including narrow, singleton, empty, and varying inputs.
+        let narrow = Array::vector(vec![f16::from_f32(4.0), f16::from_f32(-4.0)]).unwrap();
+        assert_eq!(function.call(narrow.clone()), narrow.softmax(-1));
+        assert_eq!(function.call(Array::vector(vec![1.0f32]).unwrap()), Ok(Array::vector(vec![1.0f32]).unwrap()));
+        let empty = Array::matrix(0, 2, Vec::<f32>::new()).unwrap();
+        assert_eq!(function.call(empty.clone()), Ok(empty));
+        let (_, varying, _) = manual_types(ArrayType::new_static(DataType::F32, [2]));
+        let input = Array::from_elements(varying.clone(), &[0.0f32, 0.0]).unwrap();
+        assert_eq!(function.call(input), Ok(Array::from_elements(varying, &[0.5f32, 0.5]).unwrap()));
+
+        // Several class axes normalize jointly, as in the capability.
+        let values = (0..12).map(|index| (index as f64) * 0.3 - 1.0).collect::<Vec<_>>();
+        let input = Array::from_elements(ArrayType::new_static(DataType::F64, [2, 3, 2]), &values).unwrap();
+        assert_eq!(softmax::<ArrayContext>([0, 2]).call(input.clone()), input.softmax([0, 2]));
+    }
+
+    #[test]
+    fn test_softmax_composite_call_validation() {
+        // The output type rule of the composite rejects the inputs that the capability rejects, with its diagnostics.
+        let function = softmax::<ArrayContext>(0);
+        assert_eq!(
+            function.call(Array::vector(vec![1i32]).unwrap()),
+            Err(ProgramError::Type(TypeError::invalid("`softmax` requires real floating-point logits"))),
+        );
+        assert_eq!(
+            function.call(Array::vector(Vec::<f32>::new()).unwrap()),
+            Err(ProgramError::Type(TypeError::invalid("`softmax` requires a non-empty class axis"))),
+        );
+        assert_eq!(
+            softmax::<ArrayContext>(1).call(Array::vector(vec![1.0f32]).unwrap()),
+            Err(ProgramError::Type(TypeError::invalid("`softmax` axis 1 is out of bounds for rank 1"))),
+        );
+        assert_eq!(
+            softmax::<ArrayContext>([0, 0]).call(Array::matrix(2, 2, vec![0.0f32; 4]).unwrap()),
+            Err(ProgramError::Type(TypeError::invalid("`softmax` axes contain duplicate axis 0"))),
+        );
+        let (mesh, _, _) = manual_types(ArrayType::new_static(DataType::F32, [2]));
+        let reduced = ArrayType::new_static(DataType::F32, [2])
+            .with_sharding(Sharding::replicated(mesh, 1).with_reduced_axes(["x"]).unwrap())
+            .unwrap();
+        assert_eq!(
+            ArrayContext::trace(|input| function.call(input), reduced).map(|(output_type, _)| output_type),
+            Err(ProgramError::Type(TypeError::invalid("`softmax` does not support unreduced or reduced inputs"))),
+        );
+    }
+
+    #[test]
+    fn test_softmax_composite_call_staging() {
+        // Each call stages one named composite whose body is the decomposition of the capability, and calls with
+        // equal input types share one body.
+        let function = softmax::<ArrayContext>(0);
+        let (_, program) = ArrayContext::trace(
+            |input: DomainTracer<ArrayContext>| function.call(function.call(input)?),
+            ArrayType::new_static(DataType::F32, [2]),
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:f32[2] .
+                let %1:f32[2] = composite [key=\"ryft.softmax.v1 {axes = [0]}\"] %0 [
+                    primal=^0={
+                        lambda %0:f32[2] .
+                        let %1:i64[] = argmax [axis=0, index_data_type=i64] %0
+                            %2:i64[2] = iota [type=i64[2], dimension=0]
+                            %3:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %1
+                            %4:bool[2] = compare [direction=Equal] %2 %3
+                            %5:f32[2] = zero [type=f32[2]]
+                            %6:f32[2] = select %4 %0 %5
+                            %7:f32[] = reduce [kind=sum, axes=[0]] %6
+                            %8:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %7
+                            %9:f32[2] = sub %0 %8
+                            %10:f32[2] = select %4 %5 %9
+                            %11:f32[2] = exp %10
+                            %12:f32[2] = select %4 %5 %11
+                            %13:f32[] = reduce [kind=sum, axes=[0]] %12
+                            %14:f32[] = ln_1p %13
+                            %15:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %14
+                            %16:f32[2] = sub %10 %15
+                            %17:f32[2] = sub %8 %8
+                            %18:bool[2] = compare [direction=Equal] %17 %5
+                            %19:f32[] = constant [value=NaN]
+                            %20:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %19
+                            %21:f32[2] = exp %16
+                            %22:f32[2] = select %18 %21 %20
+                        in (%22)
+                    },
+                ]
+                    %2:f32[2] = composite [key=\"ryft.softmax.v1 {axes = [0]}\"] %1 [
+                        primal=^0,
+                    ]
+                in (%2)
+            "}
+            .trim_end(),
+        );
+        let input = Array::vector(vec![1.0f32, -2.0]).unwrap();
+        assert_eq!(program.interpret(input.clone()), input.softmax(0).unwrap().softmax(0));
+
+        // Dynamic extents pass through the body, whose output type is that of its input.
+        let batch = DimensionVariable::new("batch", DimensionBounds::non_negative(Some(8)).unwrap());
+        let r#type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(batch), 3.into()]));
+        let function = softmax::<ArrayContext>(1);
+        let (output_type, program) = ArrayContext::trace(|input| function.call(input), r#type.clone()).unwrap();
+        assert_eq!(output_type, r#type);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:f32[batch, 3] .
+                let %1:f32[batch, 3] = composite [key=\"ryft.softmax.v1 {axes = [1]}\"] %0 [
+                    primal={
+                        lambda %0:f32[batch, 3] .
+                        let %1:i64[batch] = argmax [axis=1, index_data_type=i64] %0
+                            %2:i64[batch, 3] = iota_like [dimension=1, data_type=i64] %0
+                            %3:i64[batch, 3] = broadcast [output_type=i64[batch, 3], output_axes=[0]] %1
+                            %4:bool[batch, 3] = compare [direction=Equal] %2 %3
+                            %5:f32[batch, 3] = zero_like %0
+                            %6:f32[batch, 3] = select %4 %0 %5
+                            %7:f32[batch] = reduce [kind=sum, axes=[1]] %6
+                            %8:f32[batch, 3] = broadcast [output_type=f32[batch, 3], output_axes=[0]] %7
+                            %9:f32[batch, 3] = sub %0 %8
+                            %10:f32[batch, 3] = select %4 %5 %9
+                            %11:f32[batch, 3] = exp %10
+                            %12:f32[batch, 3] = select %4 %5 %11
+                            %13:f32[batch] = reduce [kind=sum, axes=[1]] %12
+                            %14:f32[batch] = ln_1p %13
+                            %15:f32[batch, 3] = broadcast [output_type=f32[batch, 3], output_axes=[0]] %14
+                            %16:f32[batch, 3] = sub %10 %15
+                            %17:f32[batch, 3] = sub %8 %8
+                            %18:bool[batch, 3] = compare [direction=Equal] %17 %5
+                            %19:f32[batch, 3] = fill_like [value=NaN] %0
+                            %20:f32[batch, 3] = exp %16
+                            %21:f32[batch, 3] = select %18 %20 %19
+                        in (%21)
+                    },
+                ]
+                in (%1)
+            "}
+            .trim_end(),
+        );
+        let input = Array::matrix(2, 3, vec![1.0f32, 2.0, 3.0, -1.0, 0.0, 4.0]).unwrap();
+        assert_eq!(program.interpret(input.clone()), input.softmax(1));
+    }
+
+    #[test]
+    fn test_softmax_composite_call_batching() {
+        // Batching batches the body structurally, so every batch item is normalized like the capability does it.
+        let function = softmax::<ArrayContext>(0);
+        let input = Array::matrix(2, 3, vec![0.0f64, 0.0, 0.0, 9.0, -9.0, f64::NEG_INFINITY]).unwrap();
+        let output =
+            batch(|input| function.call(input), input.clone(), BatchAxis::new(0), BatchAxis::new(0), 2).unwrap();
+        assert_eq!(output, input.softmax(1).unwrap());
+    }
+
+    #[test]
+    fn test_softmax_composite_call_differentiation() {
+        check_gradient!(
+            |input, weights| softmax::<ArrayContext>(0).call(input)?.mul(&weights)?.reduce_sum(&[0], None),
+            at = Array::vector(vec![-0.2f64, 0.5, 1.2]).unwrap(),
+            with = Array::vector(vec![0.3f64, -1.0, 2.0]).unwrap(),
+            step = 1e-5,
+            tolerance = 1e-8,
+        );
+
+        // Forward mode keeps the full derivative of the selected maximum at ties, exactly like the capability.
+        let function = softmax::<ArrayContext>(0);
+        let input = Array::vector(vec![0.0f64, 0.0, 0.0]).unwrap();
+        let tangent = Array::vector(vec![1.0f64, 0.0, 0.0]).unwrap();
+        assert_eq!(
+            differentiate_at(input.clone()).jvp(tangent.clone(), |input| function.call(input)).unwrap(),
+            differentiate_at(input).jvp(tangent, |input| input.softmax(0)).unwrap(),
+        );
+
+        // Reverse mode keeps the small gradient of a saturated maximum, exactly like the capability, and so do the
+        // derivatives of a row that contains NaN.
+        let cotangent = Array::vector(vec![1.0f32, 0.0, 0.0]).unwrap();
+        for input in [vec![9.0f32, -9.0, -9.0], vec![f32::NAN, 0.0, 1.0]] {
+            let input = Array::vector(input).unwrap();
+            let (output, pullback) = differentiate_at(input.clone()).vjp(|input| function.call(input)).unwrap();
+            let (expected_output, expected_pullback) = differentiate_at(input).vjp(|input| input.softmax(0)).unwrap();
+            assert_eq!(bits(&output), bits(&expected_output));
+            assert_eq!(
+                bits(&pullback.apply_materialized(cotangent.clone()).unwrap()),
+                bits(&expected_pullback.apply_materialized(cotangent.clone()).unwrap()),
+            );
+        }
+        let (_, pullback) = differentiate_at(Array::vector(vec![9.0f32, -9.0, -9.0]).unwrap())
+            .vjp(|input| function.call(input))
+            .unwrap();
+        let gradient = pullback.apply_materialized(cotangent).unwrap().elements::<f32>().unwrap();
+        assert!(gradient[0] > 0.0);
+        assert_eq!(gradient[0], -(gradient[1] + gradient[2]));
     }
 
     #[test]
@@ -3742,8 +4231,8 @@ mod tests {
                             %19:bool[2] = compare [direction=Equal] %18 %6
                             %20:f32[] = constant [value=NaN]
                             %21:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %20
-                            %22:f32[2] = select %19 %17 %21
-                            %23:f32[2] = exp %22
+                            %22:f32[2] = exp %17
+                            %23:f32[2] = select %19 %22 %21
                             %24:i64[] = argmax [axis=0, index_data_type=i64] %1
                             %25:i64[2] = iota [type=i64[2], dimension=0]
                             %26:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %24
@@ -3846,8 +4335,8 @@ mod tests {
                                 output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                                 output_axes=[],
                             ] %20
-                            %22:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %19 %17 %21
-                            %23:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %22
+                            %22:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %17
+                            %23:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %19 %22 %21
                             %24:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = argmax [axis=0, index_data_type=i64] %1
                             %25:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = iota [
                                 type=i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
@@ -3924,179 +4413,189 @@ mod tests {
             lambda %0:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}], %1:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] .
             let %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = stop_gradient %1
                 %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = parallel_vary [axis_name=\"x\"] %0
-                %4:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = iota [
+                %4:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = argmax [axis=0, index_data_type=i64] %3
+                %5:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = iota [
                     type=i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     dimension=0,
                 ]
-                %5:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = argmax [axis=0, index_data_type=i64] %2
                 %6:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %5
-                %7:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %4 %6
+                ] %4
+                %7:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %5 %6
                 %8:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
                     zero [type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]]
-                %9:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %7 %2 %8
+                %9:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %7 %3 %8
                 %10:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %9
                 %11:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
                 ] %10
-                %12:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %11 %11
-                %13:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %12 %8
-                %14:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %2 %11
+                %12:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %3 %11
+                %13:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %7 %8 %12
+                %14:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %13
                 %15:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %7 %8 %14
-                %16:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %15
-                %17:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %7 %8 %16
-                %18:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %17
-                %19:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = ln_1p %18
-                %20:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                %16:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %15
+                %17:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = ln_1p %16
+                %18:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %19
-                %21:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %15 %20
+                ] %17
+                %19:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %13 %18
+                %20:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %11 %11
+                %21:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %20 %8
                 %22:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=NaN]
                 %23:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
                 ] %22
-                %24:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %13 %21 %23
+                %24:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %21 %19 %23
                 %25:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %24
-                %26:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=0.0]
+                %26:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=NaN]
                 %27:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
                 ] %26
-                %28:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %25 %27
-                %29:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = iota [
+                %28:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %24 %24
+                %29:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %28 %25 %27
+                %30:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = argmax [axis=0, index_data_type=i64] %2
+                %31:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = iota [
                     type=i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     dimension=0,
                 ]
-                %30:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = argmax [axis=0, index_data_type=i64] %3
-                %31:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                %32:i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=i64[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
                 ] %30
-                %32:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %29 %31
-                %33:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
+                %33:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %31 %32
+                %34:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
                     zero [type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]]
-                %34:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %32 %3 %33
-                %35:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %34
-                %36:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                %35:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %33 %2 %34
+                %36:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %35
+                %37:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %35
-                %37:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %36 %36
-                %38:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %37 %33
-                %39:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %3 %36
-                %40:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %32 %33 %39
-                %41:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %40
-                %42:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %32 %33 %41
-                %43:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %42
-                %44:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = ln_1p %43
-                %45:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %36
+                %38:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %2 %37
+                %39:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %33 %34 %38
+                %40:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %39
+                %41:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %33 %34 %40
+                %42:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %41
+                %43:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = ln_1p %42
+                %44:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %44
-                %46:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %40 %45
-                %47:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=NaN]
-                %48:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %43
+                %45:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %39 %44
+                %46:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %37 %37
+                %47:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %46 %34
+                %48:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=NaN]
+                %49:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %47
-                %49:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %38 %46 %48
-                %50:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %28 %27 %49
-                %51:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %25 %50
-                %52:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %51
-                %53:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = neg %52
-                %54:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=-inf]
-                %55:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %48
+                %50:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %45
+                %51:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %47 %50 %49
+                %52:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=0.0]
+                %53:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %54
-                %56:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %2 %55
-                %57:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %3 %55
-                %58:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = and %56 %57
-                %59:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %3 %2
-                %60:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = abs %59
-                %61:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=inf]
+                ] %52
+                %54:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %51 %53
+                %55:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %54 %53 %24
+                %56:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %51 %55
+                %57:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %56
+                %58:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = neg %57
+                %59:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=0.0]
+                %60:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                    output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
+                    output_axes=[],
+                ] %59
+                %61:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=1.0]
                 %62:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
                 ] %61
-                %63:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=LessThan] %60 %62
-                %64:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %63 %59 %55
-                %65:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=max, axes=[0]] %64
-                %66:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = abs %65
-                %67:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=inf]
-                %68:bool[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = compare [direction=LessThan] %66 %67
-                %69:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=0.0]
-                %70:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = select %68 %65 %69
-                %71:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                %63:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=inf]
+                %64:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %70
-                %72:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %59 %71
-                %73:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=0.0]
-                %74:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %63
+                %65:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=-inf]
+                %66:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %73
-                %75:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %63 %72 %74
-                %76:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %25 %75
-                %77:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %76
-                %78:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %65
+                %67:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=Equal] %2 %66
+                %68:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
+                    compare [direction=Equal] %3 %66
+                %69:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = and %67 %68
+                %70:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %3 %2
+                %71:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = abs %70
+                %72:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=LessThan] %71 %64
+                %73:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %72 %70 %66
+                %74:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=max, axes=[0]] %73
+                %75:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = abs %74
+                %76:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=inf]
+                %77:bool[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = compare [direction=LessThan] %75 %76
+                %78:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=0.0]
+                %79:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = select %77 %74 %78
+                %80:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %77
-                %79:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %75 %78
-                %80:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = abs %79
-                %81:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = constant [value=1.0]
-                %82:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %79
+                %81:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %70 %80
+                %82:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %72 %81 %60
+                %83:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %51 %82
+                %84:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %83
+                %85:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %81
-                %83:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=LessThan] %80 %82
-                %84:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = and %63 %83
-                %85:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = or %58 %84
-                %86:bool[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=all, axes=[0]] %85
-                %87:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %84
+                %86:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %82 %85
+                %87:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = abs %86
+                %88:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=LessThan] %87 %62
+                %89:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = and %72 %88
+                %90:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = or %69 %89
+                %91:bool[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=all, axes=[0]] %90
+                %92:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %86
-                %88:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %87 %79 %74
-                %89:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp_m1 %88
-                %90:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %25 %89
-                %91:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %90
-                %92:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = ln_1p %91
-                %93:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                ] %91
+                %93:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %92 %86 %60
+                %94:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp_m1 %93
+                %95:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %51 %94
+                %96:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %95
+                %97:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = ln_1p %96
+                %98:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
-                ] %92
-                %94:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %88 %93
-                %95:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = abs %94
-                %96:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=LessThan] %95 %82
-                %97:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = and %87 %96
-                %98:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp_m1 %94
-                %99:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %25 %98
-                %100:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp %49
-                %101:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %100 %25
-                %102:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %97 %99 %101
-                %103:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %102
-                %104:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
-                    output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
-                    output_axes=[],
-                ] %103
-                %105:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %100 %104
-                %106:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %102 %105
-                %107:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = one [type=f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}]]
+                ] %97
+                %99:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %93 %98
+                %100:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = exp_m1 %99
+                %101:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %51 %100
+                %102:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %29 %51
+                %103:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = abs %99
+                %104:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = compare [direction=LessThan] %103 %62
+                %105:bool[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = and %92 %104
+                %106:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = select %105 %101 %102
+                %107:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %106
                 %108:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
                     output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
                     output_axes=[],
                 ] %107
-                %109:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %106 %108
-                %110:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}] = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %109
-            in (%110)
+                %109:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %29 %108
+                %110:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = sub %106 %109
+                %111:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = \
+                    one [type=f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}]]
+                %112:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = broadcast [
+                    output_type=f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}],
+                    output_axes=[],
+                ] %111
+                %113:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %110 %112
+                %114:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}] = \
+                    parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %113
+            in (%114)
         "}
             .trim_end(),
         );
@@ -4195,53 +4694,53 @@ mod tests {
             let %2:f64[] = composite [name=\"softmax_cross_entropy_with_target_logits\", non_differentiated_count=1] %1 %0 [
                 primal={
                     lambda %0:f64[2], %1:f64[2] .
-                    let %2:i64[2] = iota [type=i64[2], dimension=0]
-                        %3:i64[] = argmax [axis=0, index_data_type=i64] %0
-                        %4:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %3
-                        %5:bool[2] = compare [direction=Equal] %2 %4
+                    let %2:i64[] = argmax [axis=0, index_data_type=i64] %0
+                        %3:i64[2] = iota [type=i64[2], dimension=0]
+                        %4:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %2
+                        %5:bool[2] = compare [direction=Equal] %3 %4
                         %6:f64[2] = zero [type=f64[2]]
                         %7:f64[2] = select %5 %0 %6
                         %8:f64[] = reduce [kind=sum, axes=[0]] %7
                         %9:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %8
-                        %10:f64[2] = sub %9 %9
-                        %11:bool[2] = compare [direction=Equal] %10 %6
-                        %12:f64[2] = sub %0 %9
+                        %10:f64[2] = sub %0 %9
+                        %11:f64[2] = select %5 %6 %10
+                        %12:f64[2] = exp %11
                         %13:f64[2] = select %5 %6 %12
-                        %14:f64[2] = exp %13
-                        %15:f64[2] = select %5 %6 %14
-                        %16:f64[] = reduce [kind=sum, axes=[0]] %15
-                        %17:f64[] = ln_1p %16
-                        %18:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %17
-                        %19:f64[2] = sub %13 %18
+                        %14:f64[] = reduce [kind=sum, axes=[0]] %13
+                        %15:f64[] = ln_1p %14
+                        %16:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %15
+                        %17:f64[2] = sub %11 %16
+                        %18:f64[2] = sub %9 %9
+                        %19:bool[2] = compare [direction=Equal] %18 %6
                         %20:f64[] = constant [value=NaN]
                         %21:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %20
-                        %22:f64[2] = select %11 %19 %21
-                        %23:f64[2] = exp %22
-                        %24:f64[] = constant [value=0.0]
-                        %25:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %24
-                        %26:bool[2] = compare [direction=Equal] %23 %25
-                        %27:i64[2] = iota [type=i64[2], dimension=0]
-                        %28:i64[] = argmax [axis=0, index_data_type=i64] %1
-                        %29:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %28
-                        %30:bool[2] = compare [direction=Equal] %27 %29
-                        %31:f64[2] = zero [type=f64[2]]
-                        %32:f64[2] = select %30 %1 %31
-                        %33:f64[] = reduce [kind=sum, axes=[0]] %32
-                        %34:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %33
-                        %35:f64[2] = sub %34 %34
-                        %36:bool[2] = compare [direction=Equal] %35 %31
-                        %37:f64[2] = sub %1 %34
-                        %38:f64[2] = select %30 %31 %37
-                        %39:f64[2] = exp %38
-                        %40:f64[2] = select %30 %31 %39
-                        %41:f64[] = reduce [kind=sum, axes=[0]] %40
-                        %42:f64[] = ln_1p %41
+                        %22:f64[2] = exp %17
+                        %23:f64[2] = select %19 %22 %21
+                        %24:i64[] = argmax [axis=0, index_data_type=i64] %1
+                        %25:i64[2] = iota [type=i64[2], dimension=0]
+                        %26:i64[2] = broadcast [output_type=i64[2], output_axes=[]] %24
+                        %27:bool[2] = compare [direction=Equal] %25 %26
+                        %28:f64[2] = zero [type=f64[2]]
+                        %29:f64[2] = select %27 %1 %28
+                        %30:f64[] = reduce [kind=sum, axes=[0]] %29
+                        %31:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %30
+                        %32:f64[2] = sub %1 %31
+                        %33:f64[2] = select %27 %28 %32
+                        %34:f64[2] = exp %33
+                        %35:f64[2] = select %27 %28 %34
+                        %36:f64[] = reduce [kind=sum, axes=[0]] %35
+                        %37:f64[] = ln_1p %36
+                        %38:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %37
+                        %39:f64[2] = sub %33 %38
+                        %40:f64[2] = sub %31 %31
+                        %41:bool[2] = compare [direction=Equal] %40 %28
+                        %42:f64[] = constant [value=NaN]
                         %43:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %42
-                        %44:f64[2] = sub %38 %43
-                        %45:f64[] = constant [value=NaN]
+                        %44:f64[2] = select %41 %39 %43
+                        %45:f64[] = constant [value=0.0]
                         %46:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %45
-                        %47:f64[2] = select %36 %44 %46
-                        %48:f64[2] = select %26 %25 %47
+                        %47:bool[2] = compare [direction=Equal] %23 %46
+                        %48:f64[2] = select %47 %46 %44
                         %49:f64[2] = mul %23 %48
                         %50:f64[] = reduce [kind=sum, axes=[0]] %49
                         %51:f64[] = neg %50
