@@ -115,6 +115,41 @@ faster kernel cannot handle. Selection never compiles or retries work. The selec
 compiled modules. A submitted call keeps that program alive through completion even when the catalog changes.
 Discarding a result waits for completion and cannot undo writes to shared storage.
 
+Use `KernelProfileTarget::Interpreter` for host interpretation. For a device, supply the ordered device mesh and the
+runtime and compiler configuration keys in `KernelProfileTarget::Device`. With XLA, obtain those keys from
+`KernelExecutionFacts::configuration_key()` and `KernelCompilerBinding::configuration()`.
+
+Choose `KernelNumerics::Exact` for bitwise agreement or `KernelNumerics::Approximate` with a checked
+`ryft_core::Tolerance`. When a kernel writes a cache and returns attention, use `KernelNumerics::PerOutput` to require
+exact cache bits and allow a relative error on attention. A zero absolute tolerance and zero ULP allowance require
+numerical equality at zero. Use `KernelNumerics::Custom` for a versioned application policy. The publisher checks
+the results before publication. The catalog compares the declared contracts for equality.
+
+### Sending Changing Inputs Together
+
+Add `batch(key, value, queries, lengths)` to the [kernel attribute](../ryft-macros/src/lib.rs) to declare
+one transfer for those read-only inputs. Specialize with unplaced, dense logical types for the batched fields.
+Use `binder.batch().packed_type()` as the input type of the enclosing program. Inside that program,
+`let (key, value, queries, lengths) = binder.unpack(&packet)?;` recovers the typed arguments in the declared order.
+At each invocation, upload `binder.pack(&key, &value, &queries, &lengths)?` once. Ordinary kernel calls still take
+the original arguments.
+
+Use [`KernelInputBatch`](src/inputs.rs) directly for inputs shared across several kernels. The vector contains only the
+concatenated bytes, so both ends must use the same ordered signature. Keep large resident arrays separate. Packing costs
+a host copy and unpacking can add device work. Measure both before adopting it for a workload.
+
+### Publishing Independent Pages
+
+Use [`KernelPagePool`](src/pages.rs) to own state in independently replaceable groups of arrays. For example, one page
+can contain both the keys and the values for a block of tokens. Pass `Read` for the shared prefix and `Replace` for the
+private tail, each with its expected page generation. The pool binds the old arrays in access order ahead of the
+remaining inputs. Other calls can read that prefix and reserve different tails concurrently.
+
+Treat all bound pages as immutable. Have the kernel return a complete new tail in private outputs. After
+`submission.r#await()?`, check the result and call `update.commit(vec![[keys, values]])?` to publish it. Dropping
+the update rejects it. Cancelling the submission drains the backend before releasing the reservations. The program
+generation and each page generation advance independently.
+
 ## How a Kernel Works
 
 ### One Program per Tile
@@ -352,9 +387,9 @@ You can inspect or serialize the definition and call your own function with thos
 of output and `inout` values to `finish` in declaration order. It checks the count and placed types and returns the same
 result type as the ordinary call.
 
-To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. Use the
-[staging functions][xla-staging] for kernels that generate only a definition, such as kernels with a custom operation
-family.
+To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. For kernels
+that generate only a definition, such as kernels with a custom operation family, use the methods of
+[`ryft_xla::KernelStagingContext`][xla-staging].
 
 ### Choosing a Loop
 
@@ -409,7 +444,7 @@ each reference must still identify the same allocation.
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
 - To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. This form
   generates only `name::definition`. Verify the resulting `KernelDefinition<E>` and compile it with a compatible
-  adapter. For XLA, use [`stage_kernel` and `KernelCompilerBinding::new_with_extensions`][xla-staging].
+  adapter. For XLA, use [`context.stage_kernel` and `KernelCompilerBinding::new_with_extensions`][xla-staging].
   The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
   nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
   of `tmem_matmul` only in the entry region on a supported architecture. Use `with_tmem_accumulator` to sum several

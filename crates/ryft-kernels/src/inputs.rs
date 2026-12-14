@@ -125,8 +125,8 @@ impl KernelInputBatch {
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] for an incorrect input count or any input whose type differs from the corresponding
-    /// entry of [`Self::input_types`]. All types are checked before allocating the result.
+    /// Returns a [`ProgramError`] for an incorrect input count or any input whose type or storage size differs from
+    /// the corresponding entry of [`Self::input_types`]. All inputs are checked before allocating the result.
     pub fn pack(&self, inputs: &[&Array]) -> Result<Array, ProgramError> {
         check_count!("input", inputs, self.input_types.len(), ProgramError);
         for (index, (array, expected)) in inputs.iter().zip(&self.input_types).enumerate() {
@@ -137,15 +137,27 @@ impl KernelInputBatch {
                 ))
                 .into());
             }
+
+            if array.storage_bytes().len() != self.ranges[index].len() {
+                return Err(TypeError::invalid(format!(
+                    "kernel input batch expected {} bytes for input {} but got {}",
+                    self.ranges[index].len(),
+                    index,
+                    array.storage_bytes().len(),
+                ))
+                .into());
+            }
         }
 
-        // With the default dense layout, physical bytes are already in logical order.
-        let mut bytes = Vec::with_capacity(self.ranges.last().map_or(0, |range| range.end));
-        for input in inputs {
-            bytes.extend_from_slice(input.storage_bytes());
+        // The ranges partition a dense U8 vector. Every bit pattern is valid, so assembling the packet directly avoids
+        // validating its contents again one byte at a time.
+        let mut packet = Array::uninitialized(self.packed_type.clone())?;
+        let bytes = packet.storage_bytes_mut();
+        for (input, range) in inputs.iter().zip(&self.ranges) {
+            bytes[range.clone()].copy_from_slice(input.storage_bytes());
         }
 
-        Array::new(self.packed_type.clone(), bytes)
+        Ok(packet)
     }
 
     /// Recovers the typed inputs using ordinary array operations, eagerly or while staging a program.
@@ -332,6 +344,20 @@ mod tests {
                 )))),
             );
         }
+    }
+
+    #[test]
+    fn test_kernel_input_batch_pack_storage_size() {
+        let scalar = ArrayType::scalar(DataType::U32);
+        let batch = KernelInputBatch::new(vec![scalar.clone(), scalar.clone()]).unwrap();
+
+        // The total size is correct but neither field has the required byte count.
+        let short = Array::new_unchecked(scalar.clone(), vec![0; 3].into());
+        let long = Array::new_unchecked(scalar, vec![0; 5].into());
+        assert_eq!(
+            batch.pack(&[&short, &long]),
+            Err(ProgramError::Type(TypeError::invalid("kernel input batch expected 4 bytes for input 0 but got 3"))),
+        );
     }
 
     #[test]
