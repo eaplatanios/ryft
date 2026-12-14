@@ -928,8 +928,6 @@ impl Debug for SessionKernelTuningRunner {
     }
 }
 
-// TODO(eaplatanios): Review this module.
-
 /// Private persistence record, decoded only through validation against the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -990,7 +988,9 @@ impl SessionKernelTuningRunnerState {
         if self.seed_inputs.is_some() {
             return Ok(());
         }
+
         let placed = self.session.with_device_mesh(self.compilation_options.mesh().clone());
+
         let seeds = match self.seed_generator.as_mut() {
             Some(generator) => generator(&placed).map_err(map_execution_error)?,
             None => {
@@ -1007,27 +1007,34 @@ impl SessionKernelTuningRunnerState {
                 defaults
             }
         };
+
         if seeds.len() != self.input_types.len() {
             return Err(KernelTuningError::Invalid {
                 message: format!("expected {} seed input array(s), got {}", self.input_types.len(), seeds.len()),
             });
         }
+
         for (declared, actual) in self.input_types.iter().zip(&seeds) {
             if !std::ptr::eq(actual.client(), self.session.client()) {
                 return Err(KernelTuningError::Invalid {
                     message: "seed input array belongs to a different PJRT client than the tuning session".into(),
                 });
             }
+
             if actual.mesh() != self.compilation_options.mesh() {
                 return Err(KernelTuningError::Invalid {
                     message: "seed input array mesh differs from the tuning compilation options mesh".into(),
                 });
             }
+
             validate_input_type(declared, &actual.r#type())
                 .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+
             actual.block_until_ready().map_err(map_execution_error)?;
         }
+
         self.seed_inputs = Some(seeds);
+
         Ok(())
     }
 
@@ -1044,12 +1051,16 @@ impl SessionKernelTuningRunnerState {
         cancelled: &AtomicBool,
     ) -> Result<(), KernelTuningError> {
         self.prepared_program = None;
+
         let Some(candidate_index) = request.candidates.iter().position(|candidate| candidate == schedule) else {
             return Err(KernelTuningError::Invalid { message: "schedule is not part of this tuning request".into() });
         };
+
         let maximum_time = request.budget.maximum_time;
+
         self.ensure_seed_inputs()?;
         validate_tuning_progress(cancelled, started, maximum_time)?;
+
         let binding = (self.binding_factory)(schedule, self.maximum_programs)?;
         if !binding.matches_configuration_components(
             &request.compiler_configurations[candidate_index],
@@ -1062,8 +1073,8 @@ impl SessionKernelTuningRunnerState {
             }
             .into());
         }
-        // Constructing the binding queries the compiler and adapter again. Check the budget before starting
-        // lowering, which can invoke external compiler processes.
+        // Constructing the binding queries the compiler and adapter again. Check the budget before starting lowering,
+        // which can invoke external compiler processes.
         validate_tuning_progress(cancelled, started, maximum_time)?;
         let candidate_options = self
             .compilation_options
@@ -1073,22 +1084,25 @@ impl SessionKernelTuningRunnerState {
         let lowered = self.session.lower_program(&self.staged_program, 0, &candidate_options).map_err(map_xla_error)?;
         validate_tuning_progress(cancelled, started, maximum_time)?;
         self.prepared_program = Some(self.session.compile_program(&lowered).map_err(map_xla_error)?);
+
         Ok(())
     }
 
-    /// Submits one asynchronous trial of the currently prepared candidate, retaining input and output buffers until the
-    /// whole invocation [`ExecutionFence`] completes.
+    /// Submits one asynchronous trial of the currently prepared candidate, retaining input and output buffers
+    /// until the whole invocation [`ExecutionFence`] completes.
     fn execute_candidate(&mut self) -> Execution<(), KernelTuningError> {
         let Some(program) = self.prepared_program.as_ref() else {
             return Execution::ready(Err(KernelTuningError::Invalid {
                 message: "no candidate executable has been prepared".into(),
             }));
         };
+
         let Some(seeds) = self.seed_inputs.as_ref() else {
             return Execution::ready(Err(KernelTuningError::Invalid {
                 message: "seed input arrays have not been initialized".into(),
             }));
         };
+
         match self.session.execute_async_using_arrays(program, seeds.clone()) {
             Ok(execution) => {
                 let (outputs, fence) = execution.into_parts();
@@ -1121,10 +1135,12 @@ struct SessionKernelTuningRunnerAdapter<'o> {
 }
 
 impl KernelTuningRunner for SessionKernelTuningRunnerAdapter<'_> {
+    #[inline]
     fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError> {
         self.state.prepare_candidate(self.request, schedule, self.started, self.cancelled)
     }
 
+    #[inline]
     fn execute(&mut self) -> Execution<(), KernelTuningError> {
         self.state.execute_candidate()
     }
@@ -1140,10 +1156,12 @@ struct TrialCompletion {
 }
 
 impl ReferenceCompletionBackend for TrialCompletion {
+    #[inline]
     fn r#await(&self) -> Result<(), Arc<str>> {
         self.fence.block_until_ready().map_err(|error| Arc::from(error.to_string()))
     }
 
+    #[inline]
     fn is_ready(&self) -> Result<bool, Arc<str>> {
         self.fence.is_ready().map_err(|error| Arc::from(error.to_string()))
     }
@@ -1162,6 +1180,7 @@ where
     type Output = Compiler::Output;
     type Error = Compiler::Error;
 
+    #[inline]
     fn configuration_key(
         &self,
         target: &Self::Target,
@@ -1171,6 +1190,7 @@ where
         self.0.configuration_key(target, options, schedule)
     }
 
+    #[inline]
     fn admit(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -1181,6 +1201,7 @@ where
         self.0.admit(kernel, target, options, schedule)
     }
 
+    #[inline]
     fn compile(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -1191,6 +1212,8 @@ where
         self.0.compile(kernel, target, options, schedule)
     }
 }
+
+// TODO(eaplatanios): Review this module.
 
 /// Returns the upper median of a non-empty wall time sample slice.
 fn upper_median(samples: &[Duration]) -> Duration {
