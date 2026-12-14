@@ -94,9 +94,13 @@ to check the additional storage. Omit `--mini "$mini"` for the reduced model.
 )
 ```
 
-To isolate gate and up, replace `--compare-projections` with `--compare-gate-up` in both runs. This
-requires a single row. It runs just `ordinary` and `direct_shared` and skips vocabulary preparation.
-In addition to the state checks below, every F32 logit must match the ordinary step bit for bit,
+For a single row, replace `--compare-projections` in both runs with one of the following options.
+
+- `--compare-gate-up` runs `ordinary` and `direct_shared`.
+- `--compare-down` also runs `direct_grouped`. Compare its `total_ns` with `direct_shared` to isolate
+  the cost of direct down. Compare it with `ordinary` to measure the combined change.
+
+Both comparisons skip vocabulary preparation. Every F32 logit must match the ordinary step bit for bit,
 including the sign of zero. Inspect `ordinary_comparison.mismatched_logits`, `first_mismatch` and
 `largest_mismatch` in each variant. On Mini, `--skip-reference` skips the separate full-sequence
 diagnostic. The comparison to the ordinary step always runs.
@@ -105,11 +109,15 @@ Each process imports the weights once. The `projection_order` field gives the or
 series in `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the
 model's usual contractions. For eligible single rows, [direct_shared](src/inkling2_decode/experts.rs)
 reads the resident BF16 gate and up matrices in the contraction. `direct_grouped` extends this through
-the down projection. Both accumulate in F32 and store BF16. For the measured Spark configurations the
-gate and up kernel matches the product precision and addition order of the corresponding XLA program.
-Mini uses 32 interleaved partial sums per row. The tiny and reduced programs round products to BF16
-before summing adjacent groups. Other shapes, devices or compiler and library choices can change the
-reduction order and affect later routing. Packed batches keep the original dense projector.
+the down projection, where each selected slot has a separate activation vector. Both projections
+accumulate in F32 and store BF16.
+
+The direct kernels follow the product precision and addition order observed on the Spark. Mini gate
+and up uses 32 interleaved partial sums per row. Mini down rounds each product to BF16 and accumulates
+four adjacent products at a time in each of 96 partial sums. It reduces three groups of 32 separately,
+then adds the first and third totals before the second. The tiny and reduced profiles also round products
+to BF16, with a single group per row. Other shapes, devices or compiler and library choices can change
+the reduction order and affect later routing. Packed batches keep the original dense projector.
 
 The independent `prepared_vocabulary` control uses ordinary routing. It retains the F32 master and stores
 only the usable rows in a separate BF16 matrix. Refresh that matrix when replacing the decoder. Charge
@@ -127,9 +135,9 @@ timing orders and the control workloads separately before accepting a speedup.
 For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the following with the same
 assembler and command buffer settings. Each case uses two runtime routes, four warmup pairs and 32
 measured pairs with alternating order. The first test checks both outputs against an exact integer
-contraction. The second compares BF16 bits against the ordinary projector for cancellation triples and
-dense products on the reduced and Mini shapes. Both verify that weights, activations and indices remain
-unchanged.
+contraction. The other two compare BF16 bits against the ordinary projector for cancellation triples
+and dense products on the reduced and Mini shapes. All three check that weights, activations and
+indices remain unchanged.
 
 ```sh
 export XLA_FLAGS=--xla_gpu_enable_command_buffer=
@@ -138,6 +146,9 @@ RYFT_INKLING2_COMPARE_PROJECTIONS=1 timeout 600 cargo test --locked --release -p
   --nocapture --test-threads=1
 RYFT_INKLING2_COMPARE_GATE_UP=1 timeout 600 cargo test --locked --release -p ryft-experiments \
   --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_gate_up_on_cuda \
+  --nocapture --test-threads=1
+RYFT_INKLING2_COMPARE_DOWN=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_down_on_cuda \
   --nocapture --test-threads=1
 ```
 

@@ -15,8 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   full-sequence evaluation and optionally checks a cuTile KV update against the ordinary implementation.
 - `inkling2_decode --compare-projections` compares direct cuTile reads of selected expert weights and a
   prepared vocabulary projection with the ordinary step. It checks the entire cache and times cancellation.
-  Use `--compare-gate-up` to isolate the single-row gate and up projection and require bitwise agreement
-  with the ordinary step on logits, prefix and returned state.
+  Use `--compare-gate-up` to isolate the single-row gate and up projection or `--compare-down` to also
+  measure direct grouped down. Both require bitwise agreement with the ordinary step on logits, prefix
+  and returned state.
 - Checkpoints of the Inkling 2 training state through the training checkpointer of `ryft-checkpoints`
   (`Inkling2Trainer::save` and `Inkling2Trainer::load`), with leaves that move directly between the device and
   storage, and checkpointing and resuming options in the `inkling2_training` binary.

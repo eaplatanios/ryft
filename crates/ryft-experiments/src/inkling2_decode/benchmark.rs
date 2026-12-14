@@ -2,9 +2,10 @@
 //!
 //! For a dedicated CUDA run, configure `RYFT_CUTILE_TILEIRAS`
 //! and disable command buffers with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`. Run
-//! `test_projections_on_cuda` with `RYFT_INKLING2_COMPARE_PROJECTIONS=1` for the integer controls or
-//! `test_gate_up_on_cuda` with `RYFT_INKLING2_COMPARE_GATE_UP=1` for the rounding probes,
-//! each in isolation with `--nocapture`. Each shape emits one JSON record in execution order.
+//! `test_projections_on_cuda` with `RYFT_INKLING2_COMPARE_PROJECTIONS=1` for the integer controls.
+//! For the rounding probes, run `test_gate_up_on_cuda` with `RYFT_INKLING2_COMPARE_GATE_UP=1` or
+//! `test_down_on_cuda` with `RYFT_INKLING2_COMPARE_DOWN=1`. Run each in isolation with `--nocapture`.
+//! Each shape emits one JSON record in execution order.
 
 use std::error::Error;
 use std::time::Instant;
@@ -24,12 +25,13 @@ use serde_json::json;
 
 use super::{DirectExpertProjector, binding};
 
-/// Shared and grouped integer controls and the separate shared projection rounding test.
+/// Shared and grouped integer controls followed by the corresponding rounding probes.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Fixture {
     Shared,
     Grouped,
     GateUp,
+    Down,
 }
 
 /// The ordinary GPU dot can round products to BF16 before reducing them. Keep every product
@@ -50,10 +52,14 @@ fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayComp
 }
 
 /// Even rows have three terms whose sum depends on the order of F32 additions. Rotate their
-/// positions through the columns whose activation is one, skipping every fourth column. Vary the
-/// spacing in powers of two so that the three terms can fall in one, two or three accumulator lanes.
+/// positions through columns whose activation is one. Vary the spacing in powers of two so that
+/// the three terms can fall in one, two or three accumulator lanes.
 /// Odd rows have mixed signs, fractional products and a wider range of exponents on alternate pairs.
-fn gate_up_weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayCompilationTracer, ProgramError> {
+fn rounding_weights(
+    seed: &ArrayCompilationTracer,
+    shape: [usize; 3],
+    grouped: bool,
+) -> Result<ArrayCompilationTracer, ProgramError> {
     let [experts, rows, depth] = shape;
     let domain = seed.domain();
     let row = domain.iota(&ArrayType::new_static(DataType::I32, [experts * rows, 1]), 0)?;
@@ -61,24 +67,40 @@ fn gate_up_weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<A
     let scalar = |value: i32| seed.fill_like(value);
     let pair = row.div(&scalar(2)?)?;
     let start = pair.mul(&scalar(103)?)?.add(seed)?;
-    let index = start.rem(&scalar((3 * depth / 4) as i32)?)?;
-    let first = index.add(&index.div(&scalar(3)?)?)?;
-    let choices = depth.ilog2() as i32 - 3;
+    let minimum = if grouped { 1 } else { 4 };
+    let choices = (depth / minimum).ilog2() as i32 - 1;
     let choice = pair.rem(&scalar(choices)?)?;
-    let mut step = scalar(4)?;
+    let cycle = pair.div(&scalar(choices)?)?;
+    let first = if grouped {
+        // Start at column zero or one of an eight-column group. All three terms then skip the
+        // two fractional inputs at the end of each group, even at spacings one and two.
+        let group = start.rem(&scalar((depth / 8) as i32)?)?.mul(&scalar(8)?)?;
+        group.add(&cycle.div(&scalar(3)?)?.rem(&scalar(2)?)?)?
+    } else {
+        let index = start.rem(&scalar((3 * depth / 4) as i32)?)?;
+        index.add(&index.div(&scalar(3)?)?)?
+    };
+    let mut step = scalar(minimum as i32)?;
     for i in 1..choices {
-        step = choice.equal(&scalar(i)?)?.select(&scalar(4 << i)?, &step)?;
+        step = choice.equal(&scalar(i)?)?.select(&scalar((minimum << i) as i32)?, &step)?;
     }
     let term = |multiple, value| {
         let target = first.add(&step.mul(&scalar(multiple)?)?)?.rem(&scalar(depth as i32)?)?;
         column.equal(&target)?.select(&scalar(value)?, &scalar(0)?)
     };
-    // Alternate which of the last two terms cancels the first so both outcomes occur even
-    // when each lane processes a contiguous group of products.
-    let swap = pair.div(&scalar(choices)?)?.rem(&scalar(2)?)?.equal(&scalar(1)?)?;
+    // The down projection also puts the unit before both large terms. In columns 1, 2, 3 this
+    // distinguishes left-to-right addition from adding adjacent pairs within a four-element vector.
+    let order = cycle.rem(&scalar(if grouped { 3 } else { 2 })?)?;
+    let swap = order.equal(&scalar(1)?)?;
     let second = swap.select(&term(1, 1)?, &term(1, -(1 << 30))?)?;
     let third = swap.select(&term(2, -(1 << 30))?, &term(2, 1)?)?;
     let sparse = term(0, 1 << 30)?.add(&second)?.add(&third)?;
+    let sparse = if grouped {
+        let leading = term(0, 1)?.add(&term(1, 1 << 30)?)?.add(&term(2, -(1 << 30))?)?;
+        order.equal(&scalar(2)?)?.select(&leading, &sparse)?
+    } else {
+        sparse
+    };
     let dense = column.mul(&column.add(&pair)?)?.add(&start)?.rem(&scalar(509)?)?.sub(&scalar(254)?)?;
     let scale = column.rem(&scalar(7)?)?.equal(&scalar(0)?)?.select(&scalar(1 << 14)?, &scalar(1)?)?;
     let dense = pair.rem(&scalar(2)?)?.equal(&scalar(0)?)?.select(&dense.mul(&scale)?, &dense)?;
@@ -91,7 +113,7 @@ fn gate_up_weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<A
 
 /// Compares both routes to the ordinary projector bit for bit. Report each kind of row independently
 /// so a difference in the product precision cannot hide a difference in the addition order.
-fn gate_up_differences(
+fn rounding_differences(
     [ordinary, direct]: &[Vec<bf16>; 2],
     indices: &[Vec<i32>; 2],
     rows: usize,
@@ -159,9 +181,11 @@ fn compare(
     fixture: Fixture,
     cuda: bool,
 ) -> Result<usize, Box<dyn Error>> {
-    let grouped = fixture == Fixture::Grouped;
-    let sensitive = fixture == Fixture::GateUp;
-    let weights = if sensitive { gate_up_weights } else { weights };
+    let grouped = matches!(fixture, Fixture::Grouped | Fixture::Down);
+    let sensitive = matches!(fixture, Fixture::GateUp | Fixture::Down);
+    let make_weights = |seed: &ArrayCompilationTracer, shape| {
+        if sensitive { rounding_weights(seed, shape, grouped) } else { weights(seed, shape) }
+    };
     let experts = configuration.expert_count();
     let selected = configuration.experts_per_token();
     let hidden = configuration.hidden_size();
@@ -174,7 +198,7 @@ fn compare(
     };
     let seed = upload(&HostArray::scalar(1i32)?)?;
     let stack = CompiledFunction::<ArrayType, ArrayType>::compile(
-        |_, _, seed| Ok(weights(&seed, shape)?),
+        |_, _, seed| Ok(make_weights(&seed, shape)?),
         vec![],
         ArrayType::scalar(DataType::I32),
         session,
@@ -187,13 +211,20 @@ fn compare(
     let dimensions = if grouped { vec![1, selected, depth] } else { vec![1, depth] };
     let input = (0..dimensions.iter().product::<usize>())
         .map(|i| {
-            if sensitive {
-                if i % 4 == 3 { bf16::from_f32((129 + 19 * i % 127) as f32 / 128.0) } else { bf16::ONE }
-            } else {
-                bf16::from_f32((7 * i % 17) as f32 - 8.0)
+            // The fractional sequence runs across slot boundaries, giving each slot its own vector.
+            match fixture {
+                Fixture::Shared | Fixture::Grouped => bf16::from_f32((7 * i % 17) as f32 - 8.0),
+                Fixture::GateUp if i % 4 != 3 => bf16::ONE,
+                Fixture::Down if i % 8 < 6 => bf16::ONE,
+                _ => bf16::from_f32((129 + 19 * i % 127) as f32 / 128.0),
             }
         })
         .collect::<Vec<_>>();
+    if fixture == Fixture::Down {
+        for (slot, vector) in input.chunks_exact(depth).enumerate() {
+            assert!(!input[..slot * depth].chunks_exact(depth).any(|previous| previous == vector));
+        }
+    }
     let activations = HostArray::from_elements(ArrayType::new_static(DataType::BF16, dimensions), &input)?;
     let resident = upload(&activations)?;
     let stride = experts / selected;
@@ -289,20 +320,20 @@ fn compare(
             "direct_ns": times[1],
         });
         if sensitive {
-            mismatches = gate_up_differences(&outputs, &indices, rows, &mut report);
+            mismatches = rounding_differences(&outputs, &indices, rows, &mut report);
         }
         eprintln!("{report}");
     } else {
         let output = ordinary.execute_async(session, arguments(1)).r#await()?;
         check(&output, 0, 1)?;
-        if sensitive {
-            let mut triples = outputs[0].iter().step_by(2);
-            assert!(triples.all(|value| *value == bf16::ZERO || *value == bf16::ONE));
-            let dense = outputs[0].iter().skip(1).step_by(2);
-            assert!(dense.clone().all(|value| value.is_finite()));
-            assert!(dense.clone().any(|value| *value < bf16::ZERO));
-            assert!(dense.clone().any(|value| *value > bf16::ZERO));
-        }
+    }
+    if sensitive {
+        let mut triples = outputs[0].iter().step_by(2);
+        assert!(triples.all(|value| *value == bf16::ZERO || *value == bf16::ONE));
+        let dense = outputs[0].iter().skip(1).step_by(2);
+        assert!(dense.clone().all(|value| value.is_finite()));
+        assert!(dense.clone().any(|value| *value < bf16::ZERO));
+        assert!(dense.clone().any(|value| *value > bf16::ZERO));
     }
 
     assert_eq!(resident.copy_to_host_bytes()?, activations.logical_bytes());
@@ -311,7 +342,7 @@ fn compare(
     }
     let unchanged = CompiledFunction::<(ArrayType, ArrayType), ArrayType>::compile(
         |_, _, (seed, stack)| {
-            let expected = weights(&seed, shape)?.bitcast_element_type(DataType::U16)?;
+            let expected = make_weights(&seed, shape)?.bitcast_element_type(DataType::U16)?;
             Ok(stack.bitcast_element_type(DataType::U16)?.equal(&expected)?.reduce_all(&[0, 1, 2])?)
         },
         vec![],
@@ -344,16 +375,16 @@ fn cuda_session() -> Result<Session, Box<dyn Error>> {
 }
 
 #[test]
-fn test_gate_up_differences() {
+fn test_rounding_differences() {
     let routes = [vec![0, 2], vec![1, 3]];
     let mut values = [vec![bf16::ZERO; 8], vec![bf16::ZERO; 8]];
     let mut report = json!({});
-    assert_eq!(gate_up_differences(&values, &routes, 2, &mut report), 0);
+    assert_eq!(rounding_differences(&values, &routes, 2, &mut report), 0);
     assert_eq!(report["triples"], json!({"compared": 4, "mismatches": 0, "first": null}));
     values[1][2] = bf16::from_f32(-0.0);
     values[1][4] = bf16::ONE;
     values[0][7] = bf16::ONE;
-    assert_eq!(gate_up_differences(&values, &routes, 2, &mut report), 3);
+    assert_eq!(rounding_differences(&values, &routes, 2, &mut report), 3);
     assert_eq!(report["triples"]["mismatches"], 2);
     assert_eq!(
         report["triples"]["first"],
@@ -369,7 +400,7 @@ fn test_gate_up_differences() {
 fn test_projection_reference() -> Result<(), Box<dyn Error>> {
     let session = Session::builder().platform(Platform::Cpu).build()?;
     let session = session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?);
-    for fixture in [Fixture::Shared, Fixture::Grouped, Fixture::GateUp] {
+    for fixture in [Fixture::Shared, Fixture::Grouped, Fixture::GateUp, Fixture::Down] {
         compare(&session, &Inkling2Configuration::reduced(), fixture, false)?;
     }
     Ok(())
@@ -397,6 +428,20 @@ fn test_gate_up_on_cuda() -> Result<(), Box<dyn Error>> {
     let mut mismatches = 0;
     for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
         mismatches += compare(&session, &configuration, Fixture::GateUp, true)?;
+    }
+    assert_eq!(mismatches, 0);
+    Ok(())
+}
+
+#[test]
+fn test_down_on_cuda() -> Result<(), Box<dyn Error>> {
+    if std::env::var("RYFT_INKLING2_COMPARE_DOWN").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let session = cuda_session()?;
+    let mut mismatches = 0;
+    for configuration in [Inkling2Configuration::reduced(), Inkling2Configuration::inkling_2_mini()] {
+        mismatches += compare(&session, &configuration, Fixture::Down, true)?;
     }
     assert_eq!(mismatches, 0);
     Ok(())

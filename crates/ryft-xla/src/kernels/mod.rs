@@ -15,10 +15,12 @@
 //! Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
 //! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
 //!
-//! Differentiation requires an explicit [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], or pure
-//! [`stage_kernel_with_fallback`] contract, or custom derivative rules retained with [`stage_kernel_with_rules`].
-//! Specialize scalar prefetch values with [`KernelDefinition::specialize_prefetch`] before XLA staging, because
-//! transforms never read captured device buffers back to the host.
+//! Wrap an ordinary kernel in [`composite`](ryft_core::composite) to give its call a derivative or batching rule on
+//! [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. Plain calls have no implicit
+//! derivative. For rules traced immediately, attach the programs with [`stage_kernel_with_jvp`],
+//! [`stage_kernel_with_vjp`] or [`stage_kernel_with_fallback`]. A registered rule source can be attached with
+//! [`stage_kernel_with_rules`]. Specialize scalar prefetch values with [`KernelDefinition::specialize_prefetch`]
+//! before XLA staging, because transforms never read captured device buffers back to the host.
 //!
 //! Per-shard compilation retains the full sharding metadata and requires inputs to be local to the device. Each axis
 //! that an input is sharded over or varies along must be manual and bound by an enclosing shard map with the same
@@ -141,13 +143,11 @@ use crate::{CompilationOptions, FromPjrt, Type};
 
 pub mod compilation;
 pub mod distributed;
-pub mod rules;
 pub mod staging;
 pub mod tuning;
 
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
-pub use rules::KernelRules;
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
     stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,

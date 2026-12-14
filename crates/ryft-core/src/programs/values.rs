@@ -466,12 +466,13 @@ pub struct ProjectedValue<T: Type, V> {
     /// Original value, kept intact so the program identity it carries is preserved.
     value: V,
 
-    /// Member [`Type`] validated against `value` at construction.
+    /// Member [`Type`] reported by this view.
     r#type: T,
 }
 
 impl<T: Type, V> ProjectedValue<T, V> {
-    /// Creates a new [`ProjectedValue`] after the caller has validated `type` against `value`.
+    /// Creates a new [`ProjectedValue`] after the caller has validated `type` against `value`. Use
+    /// [`Self::validate_type`] to check a view received from another caller before discarding its member type.
     #[inline]
     pub fn new(value: V, r#type: T) -> Self {
         Self { value, r#type }
@@ -481,6 +482,22 @@ impl<T: Type, V> ProjectedValue<T, V> {
     #[inline]
     pub fn value(&self) -> &V {
         &self.value
+    }
+
+    /// Checks that the member type reported by this view matches the one obtained by projecting the wrapped value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] if the value cannot be projected onto `T` or if the two member types differ.
+    #[inline]
+    pub fn validate_type(&self) -> Result<(), TypeError>
+    where
+        V: ValueProjection<T>,
+    {
+        if self.value.projected()?.r#type().as_ref() != &self.r#type {
+            return Err(TypeError::invalid("inconsistent projected member type"));
+        }
+        Ok(())
     }
 
     /// Consumes this [`ProjectedValue`] and returns the original value.
@@ -761,6 +778,23 @@ mod tests {
     }
 
     #[test]
+    fn test_projected_value_validate_type() {
+        let value = ArrayIrValue::Array(Array::scalar(1.0f32).unwrap());
+        let scalar = ArrayType::scalar(DataType::F32);
+        assert_eq!(ProjectedValue::new(value.clone(), scalar.clone()).validate_type(), Ok(()));
+        assert_eq!(
+            ProjectedValue::new(value, ArrayType::scalar(DataType::I32)).validate_type(),
+            Err(TypeError::invalid("inconsistent projected member type")),
+        );
+
+        let dimension = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
+        assert_eq!(
+            ProjectedValue::new(dimension, scalar).validate_type(),
+            Err(TypeError::invalid("expected array type but got dimension type")),
+        );
+    }
+
+    #[test]
     fn test_projected_value_synthesizes_member_type() {
         // The parent has its own type and constructs member metadata from scratch.
         type Parent = SyntheticProjectionParent;
@@ -824,6 +858,7 @@ mod tests {
         }
 
         let projected = View(7).into_projected().unwrap();
+        assert_eq!(projected.validate_type(), Ok(()));
         assert_eq!(projected.r#type().into_owned(), ProjectedMemberType::<3>);
         assert_eq!(Value::relocatable_type(&projected), None);
         let _: ProjectedContext<ViewDomain, Member> = projected.domain();

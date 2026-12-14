@@ -1,12 +1,7 @@
 <h1 align="center">
-  <picture>
-    <source
-      media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-wordmark-dark.svg">
-    <img
-      src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-wordmark.svg"
-      alt="ryft-xla" width="338">
-  </picture>
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-wordmark.svg"
+    alt="ryft-xla" width="338">
 </h1>
 
 `ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla).
@@ -180,70 +175,94 @@ Exclude graph capture in shared contexts during launch and module cleanup, inclu
 
 ## Kernel Rules
 
-Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis
-to that call. Differentiation requires an explicit rule. Use the generated `call_with` function to supply one for a
-particular call without changing the kernel or its behavior in an ordinary forward pass.
+Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
+the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
+The ordinary forward pass still runs the kernel.
 
-The directional derivative of `x²` in direction `dx` is `2 × x × dx`. In the [kernel rules example][example], `square`
-is a scalar kernel. The following lines trace a call to it and print the program that computes both the value and the
-derivative.
+In the [kernel rules example][example], `square` is a scalar kernel. The directional derivative of `x²` in direction
+`dx` is `2 × x × dx`. A Jacobian-vector product (JVP) computes both the value and the directional derivative.
 
 ```rust
-use ryft::xla::{ArrayTracer, KernelRules, trace_with_context};
-use ryft::{ArrayType, DataType};
+use ryft::xla::{ArrayTracer, trace_with_context};
+use ryft::{ArrayType, DataType, composite};
 
-let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| {
-    Ok((x.clone() * x.clone(), (x.clone() + x) * dx))
-});
-let program = trace_with_context(|_, x| square::call_with(&rule, &x), ArrayType::scalar(DataType::F32))?;
+let function = composite(|x: ArrayTracer| square(&x))
+    .with_jvp(|x, dx| Ok((x.clone() * x.clone(), (x.clone() + x) * dx)));
+let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
+
 println!("{}", program.into_flat_program().jvp()?);
 ```
 
-Run the full example with `cargo run -p ryft --example kernel_rules` from a Ryft checkout. It needs the default `xla`
-feature and [native libraries][xla-sys-example]. Tracing and printing the program require no GPU. The printed program
-multiplies `x` by itself for the primal value and multiplies `x + x` by `dx` for the tangent. With `x = 3` and `dx = 2`,
-those two results would be 9 and 12.
+Run `cargo run -p ryft --example kernel_rules` from a Ryft checkout. It needs the default `xla` feature and
+[native libraries][xla-sys-example]. The example checks the value 9 and tangent 12 for `x = 3` and `dx = 2` on the host
+and prints the differentiated program. It needs no GPU.
 
 ### Choosing a Rule
 
-Start with [`KernelRules::new()`][kernel-rules] to use the first argument's tracing context. Choose one of the following
-functions and pass its result to `call_with`. Borrow it with `&rule` to reuse it.
+Ryft can transpose a linear tangent calculation to obtain a reverse rule. To specify a vector-Jacobian product (VJP)
+directly, supply a forward and a backward function. The forward function returns the output and any values the backward
+function needs, called _residuals_. Here the only residual is `x`. The backward function multiplies the incoming
+cotangent by `2 × x`. A VJP alone supports reverse mode only.
 
-- `stage()` stages the native call with ordinary batching and no derivative.
-- `jvp(rule)` supplies a Jacobian-vector product. The rule receives inputs and tangents and returns outputs and their
-  tangents. Ryft can transpose a linear tangent calculation to obtain a reverse rule.
-- `vjp(forward, backward)` supplies a vector-Jacobian product for reverse mode. The forward rule returns the outputs and
-  any intermediate values needed later, called _residuals_. The backward rule receives those residuals and the output
-  cotangents and returns one cotangent per input. For `square` you can save `x` as the only residual. A VJP alone
-  supports reverse mode only.
-- `fallback(function)` differentiates a pure computation you guarantee is equivalent to the kernel. Ryft traces it with
-  the call's placed inputs, preserving variation across manual axes. Ryft checks the signature and rejects observable
-  effects such as ordered assertions. The fallback cannot use references. An ordinary forward pass still calls the
-  kernel.
-- `batching(rule)` overrides how the kernel handles a batch. The rule receives inputs, their axes and the batch extent.
-  A shared input has a replicated axis. Return the batched outputs together with their axes. Ryft checks these when the
-  transform first requests the rule for that signature.
-- `custom(source)` accepts a custom rule source. Use a `CustomRuleRegistration` to combine a derivative and a batching
-  rule for one call. Retain the registration to reuse cached specializations.
+```rust
+let function = composite(|x: ArrayTracer| square(&x))
+    .with_vjp(|x| Ok((square(&x)?, x)), |x, dy| Ok((x.clone() + x) * dy));
+```
 
-### Matching the Kernel Signature
+Use `with_batching` to override batching. A rule receives the inputs, their batch axes and the batch extent. It returns
+outputs and their axes. For example, a batch of scalar squares can be computed by one array multiplication.
 
-Pass the arguments to `call_with` in the same order as for a normal call. The rule receives inputs and `inout` values in
-declaration order followed by prefetched scalars. One value arrives directly as an `ArrayTracer`, several as a tuple and
-none as `()`. Return outputs and `inout` values in declaration order. Keep every tangent or cotangent slot, including
-those for inputs with a zero differential space. Use the rule arguments and constants created in its own trace.
-Capturing a tracer from another trace is invalid.
+```rust
+let function = composite(|x: ArrayTracer| square(&x))
+    .with_batching(|x, axis, _| Ok((x.clone() * x, axis)));
+```
 
-For a kernel with no inputs, stage the primal inside `trace_with_context` using
-`one::call_with(KernelRules::in_context(context).stage())`. The explicit context belongs to that call. A JVP, fallback
-or VJP forward callback would receive only `()` arguments, so it cannot recover a tracer in its own context to construct
-results. Supply a separately traced program to `stage_kernel_with_jvp`, `stage_kernel_with_fallback` or
-`stage_kernel_with_vjp` in this case.
+Each rule sees the input structure you choose for the composite. A tuple or a derived structure can group inputs,
+mutable state and prefetched indices. Keep every tangent or cotangent slot, even for integer inputs. Use arguments
+and constants from the rule's own trace. Capturing a tracer from an enclosing trace is invalid.
 
-For a [definition without a callable][kernel-definition], use the [staging functions][kernel-staging] directly. For
-example, `stage_kernel_with_fallback` accepts a program that matches the complete placed signature of the call. If you
-supply a program matching the unplaced kernel declaration, Ryft stages it again on the placed inputs. Use the placed
-signature directly for inputs that vary across manual axes.
+### Tracing a Rule Immediately
+
+Composites retain their rules and specialize them on demand. If a rule borrows local state or you need its program
+attached to a kernel instruction, trace it inside the call's context. For example, this JVP can borrow `calls`.
+
+```rust
+use std::cell::Cell;
+
+use ryft::ParameterProjection;
+use ryft::xla::stage_kernel_with_jvp;
+
+let calls = Cell::new(0);
+let program = trace_with_context(
+    |context, x| {
+        let (definition, x, finish) = square::prepare(&x)?;
+        let jvp = context.trace_projected_jvp(&x, |x, dx| {
+            calls.set(calls.get() + 1);
+            Ok((x.clone() * x.clone(), (x.clone() + x) * dx))
+        })?;
+        let outputs = stage_kernel_with_jvp(context, &definition, &jvp, &[x.into_value()])?;
+        finish(outputs.project_parameters::<ArrayType>()?)
+    },
+    ArrayType::scalar(DataType::F32),
+)?;
+
+assert_eq!(calls.get(), 1);
+```
+
+For reverse mode, `context.trace_projected_vjp` takes the inputs, the number of primal outputs and the two functions.
+Pass its programs to `stage_kernel_with_vjp`. Use `stage_kernel_with_rules` for an existing native or lifted rule
+source. Retain the registration to reuse cached specializations.
+
+For a [definition without a callable][kernel-definition], use the [staging functions][kernel-staging] directly.
+A kernel with no inputs needs an explicit context. With `ryft::kernels::KernelCallContext` in scope, use
+`context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs,
+use the fresh context supplied by `context.trace_projected` and attach the program explicitly.
+
+Use `context.trace_projected` and `stage_kernel_with_fallback` to differentiate a pure computation you guarantee is
+equivalent to the kernel. A placed signature preserves variation across manual axes. Ryft can also retrace a program
+matching the unplaced declaration on compatible placed inputs. It checks signatures and rejects references and
+observable effects such as ordered assertions. The fallback supplies derivatives. A failure to compile the
+native kernel still fails the call.
 
 ### Compiling and Tuning
 
@@ -280,7 +299,7 @@ cannot win. The [schedule comparison][schedules] shows how to measure execution 
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
 [kernel-definition]: https://crates.io/crates/ryft-macros#choosing-what-to-specialize
 [kernel-example]: https://crates.io/crates/ryft-kernels#example
-[kernel-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/rules.rs
+[composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/projections.rs
 [kernel-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
 [mlir-example]: https://crates.io/crates/ryft-mlir#example

@@ -323,15 +323,16 @@ Keep the ordinary body for differentiation, other precisions and unsupported sha
 
 The first implementation projected eight rows of a matrix selected by a runtime route in each block.
 It accumulated 128 partial sums per row in F32 across successive tiles, reduced within each row and
-rounded each output once to BF16. The [revised gate and up kernel](#matching-the-ordinary-gate-and-up-projection)
-uses a different reduction. Both versions retain the same interface. The shared projection uses one
+rounded each output once to BF16. The revised [gate and up](#matching-the-ordinary-gate-and-up-projection)
+and [down](#matching-the-ordinary-grouped-down-projection) reductions retain the same interface.
+The shared projection uses one
 activation vector. The grouped projection uses one per selected slot.
 The original activation, routing weights and final expert sum remain in the model. No host routing,
 packing, input donation or waiting between blocks is required.
 
 For Mini the eight selected gate and up matrices contain 81 MiB, and the down matrices 40.5 MiB per
 visit. Over 48 visits that is 3.797 and 1.898 GiB respectively. The 384 route IDs occupy 1,536 bytes.
-Each direct projection has 2,304 blocks reading an ID and reusing the input tile across eight rows.
+Each original direct projection had 2,304 blocks reading an ID and reusing the input tile across eight rows.
 Logical size omits repeated reads, caching and transaction granularity. Removing the gather still
 requires reading the selected weights. Hardware counters remain unavailable.
 
@@ -450,8 +451,8 @@ For the tiny and reduced profiles XLA fused the multiply and reduction. It round
 products to BF16, then accumulated groups of two or four adjacent products from left to right in
 F32. Copying just the product precision matched a reduced decode step but failed 437 cancellation
 rows in an earlier probe. The [kernel](crates/ryft-experiments/src/inkling2_decode/experts.rs)
-now specializes on the number of selected experts, output rows and input columns. Other shapes and
-the grouped projection retain the original schedule.
+specializes on the number of selected experts, output rows and input columns. This comparison kept
+the ordinary grouped projection.
 
 On Mini, four rows per block and four consecutive loads per iteration preserved the addition order
 and improved on the first exact kernel. A separate Nsight Systems run measured **379.66 µs** for
@@ -488,6 +489,31 @@ Both runs passed the 10% median and 100 ms p95 screens. The greedy token matched
 preserved the prefix. The direct step took 40.30 and 38.09 s to compile versus 29.87 and 34.05 s
 for ordinary. These resident timings exclude compilation. The agreement applies to the measured
 checkpoint, input and compiled algorithms. Repeat the checks before reusing the profile elsewhere.
+
+#### Matching the ordinary grouped down projection
+
+Use [`--compare-down`](crates/ryft-experiments/README.md#comparing-projections) to run three variants.
+`ordinary` supplies the reference bits. `direct_shared` replaces only gate and up. `direct_grouped`
+also replaces down. Comparing the last two isolates the effect of the down kernel. All three keep
+the original vocabulary and use one activation vector per selected slot for down.
+
+XLA fused the grouped gather, BF16 multiply and F32 reduction on the Spark. Rounding each product to
+BF16 is necessary. The order of the F32 additions matters too. Moving a unit past two cancelling
+terms identified the following order for all 301 pairs of columns tested on Mini.
+
+1. Assign four adjacent products to each of 96 partial sums. Add them from left to right, then
+   continue the same sum 384 and 768 columns later. This covers all 1,152 columns.
+2. Reduce three groups of 32 partial sums independently. Pair lanes at distances 16, 8, 4, 2 and 1.
+3. Add the first and third group totals, then the second. Round the result to BF16.
+
+The tiny and reduced profiles need one group. Tiny assigns one product per lane and reduced assigns
+four, with the unused lanes zeroed. The same probe matched 119 and 126 pairs respectively.
+These groups describe the addition order. cuTile chooses the physical thread layout.
+
+As a negative control, the original Mini reduction differed from the ordinary result on 8,366 of
+18,432 cancellation rows and 5,838 of 18,432 dense rows. The revised reduction matched at one,
+two, four and eight rows per block. In a preliminary trace their median GPU durations were 184.48,
+181.60, 216.56 and 184.80 µs. Two rows gave the shortest time in this sweep.
 
 #### Paged attention and output projection
 

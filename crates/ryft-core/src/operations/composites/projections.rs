@@ -15,7 +15,7 @@ use crate::contexts::StagingContext;
 use crate::differentiation::{CotangentAccumulator, DifferentiableType, TranspositionContext};
 use crate::macros::check_builders;
 use crate::operations::collectives::CollectiveOperation;
-use crate::operations::composites::builders::{Composite, CompositeCallContext, composite, sealed};
+use crate::operations::composites::builders::{Composite, CompositeCallContext, CompositeLeaf, composite, sealed};
 use crate::operations::composites::configurations::{
     AccumulatingVjp, BroadcastInvariantBatching, BroadcastSensitiveBatching, CompositeBatching, CompositeJvp,
     CompositeVjp, DefaultBatching, DefaultJvp, DefaultVjp, ExplicitJvp, ExplicitVjp, JvpFromPrimal, SequentialBatching,
@@ -173,8 +173,12 @@ where
             + CompositeVjp<Vjp, CustomRuleTracer<V, O>, Input, Output>
             + CompositeBatching<Batching, CustomRuleTracer<V, O>, Input, Output>,
     {
-        let outputs = self.composite.call::<A, _, C>(lift(input)?)?;
-        project::<T, A, _>(outputs.parameter_structure(), outputs.into_parameters())
+        input.parameters().try_for_each(ProjectedValue::validate_type)?;
+        let outputs = self.composite.call::<A, _, C>(input.lift_parameters::<A>()?)?;
+        Ok(Output::To::<ProjectedValue<T, A>>::from_parameters(
+            outputs.parameter_structure(),
+            outputs.into_parameters().map(A::into_projected).collect::<Result<Vec<_>, _>>()?,
+        )?)
     }
 }
 
@@ -201,8 +205,9 @@ where
         + Sync,
     ) -> ProjectedComposite<T, V, O, Input, Output, ExplicitJvp<Input, Output>, Vjp, Batching> {
         ProjectedComposite::new(self.composite.with_jvp(move |x, dx| {
-            let (y, dy) = jvp(x.project_parameters::<T>()?, dx.project_parameters::<T>()?)?;
-            Ok((lift(y)?, lift(dy)?))
+            let outputs = jvp(x.project_parameters::<T>()?, dx.project_parameters::<T>()?)?;
+            outputs.parameters().try_for_each(ProjectedValue::validate_type)?;
+            outputs.lift_parameters::<CustomRuleTracer<V, O>>()
         }))
     }
 
@@ -241,8 +246,19 @@ where
             >,
     {
         ProjectedComposite::new(self.composite.with_symbolic_zero_jvp(move |x, dx| {
-            let (y, dy) = jvp(x.project_parameters::<T>()?, dx.try_map_parameters(project_zero::<T, V, O>)?)?;
-            Ok((lift(y)?, dy.try_map_parameters(lift_zero::<T, V, O>)?))
+            let x = x.project_parameters::<T>()?;
+            let dx = dx.try_map_parameters(|value| value.project::<T>().map_err(ProgramError::from))?;
+            let (y, dy) = jvp(x, dx)?;
+            y.parameters().try_for_each(ProjectedValue::validate_type)?;
+            let y = y.lift_parameters::<CustomRuleTracer<V, O>>()?;
+            let dy = dy.try_map_parameters::<_, ProgramError, _>(|value| match value {
+                MaybeZero::Zero(r#type) => Ok(MaybeZero::Zero(r#type.into())),
+                MaybeZero::Value(value) => {
+                    value.validate_type()?;
+                    Ok(MaybeZero::Value(CustomRuleTracer::<V, O>::from_projected(value)))
+                }
+            })?;
+            Ok((y, dy))
         }))
     }
 }
@@ -287,11 +303,17 @@ where
         ProjectedComposite::new(self.composite.with_vjp(
             move |x| {
                 let (y, residual) = forward(x.project_parameters::<T>()?)?;
-                Ok((lift(y)?, lift(residual)?))
+                y.parameters().chain(residual.parameters()).try_for_each(ProjectedValue::validate_type)?;
+                Ok((
+                    y.lift_parameters::<CustomRuleTracer<V, O>>()?,
+                    residual.lift_parameters::<CustomRuleTracer<V, O>>()?,
+                ))
             },
             move |residual: Residual::To<CustomRuleTracer<V, O>>, dy| {
                 let residual = residual.project_parameters::<T>()?;
-                lift(backward(residual, dy.project_parameters::<T>()?)?)
+                let dx = backward(residual, dy.project_parameters::<T>()?)?;
+                dx.parameters().try_for_each(ProjectedValue::validate_type)?;
+                dx.lift_parameters::<CustomRuleTracer<V, O>>()
             },
         ))
     }
@@ -343,12 +365,22 @@ where
         ProjectedComposite::new(self.composite.with_symbolic_zero_vjp(
             move |x| {
                 let (y, residual) = forward(x.project_parameters::<T>()?)?;
-                Ok((lift(y)?, lift(residual)?))
+                y.parameters().chain(residual.parameters()).try_for_each(ProjectedValue::validate_type)?;
+                Ok((
+                    y.lift_parameters::<CustomRuleTracer<V, O>>()?,
+                    residual.lift_parameters::<CustomRuleTracer<V, O>>()?,
+                ))
             },
             move |residual: Residual::To<CustomRuleTracer<V, O>>, dy| {
                 let residual = residual.project_parameters::<T>()?;
-                let dy = dy.try_map_parameters(project_zero::<T, V, O>)?;
-                backward(residual, dy)?.try_map_parameters(lift_zero::<T, V, O>)
+                let dy = dy.try_map_parameters(|value| value.project::<T>().map_err(ProgramError::from))?;
+                backward(residual, dy)?.try_map_parameters(|value| match value {
+                    MaybeZero::Zero(r#type) => Ok(MaybeZero::Zero(r#type.into())),
+                    MaybeZero::Value(value) => {
+                        value.validate_type()?;
+                        Ok(MaybeZero::Value(CustomRuleTracer::<V, O>::from_projected(value)))
+                    }
+                })
             },
         ))
     }
@@ -396,11 +428,15 @@ where
         ProjectedComposite::new(self.composite.with_accumulating_vjp(
             move |x| {
                 let (y, residual) = forward(x.project_parameters::<T>()?)?;
-                Ok((lift(y)?, lift(residual)?))
+                y.parameters().chain(residual.parameters()).try_for_each(ProjectedValue::validate_type)?;
+                Ok((
+                    y.lift_parameters::<CustomRuleTracer<V, O>>()?,
+                    residual.lift_parameters::<CustomRuleTracer<V, O>>()?,
+                ))
             },
             move |context, residual: Residual::To<CustomRuleTracer<V, O>>, dy, accumulators| {
                 let residual = residual.project_parameters::<T>()?;
-                let dy = dy.try_map_parameters(project_zero::<T, V, O>)?;
+                let dy = dy.try_map_parameters(|value| value.project::<T>().map_err(ProgramError::from))?;
                 backward(context, residual, dy, accumulators)
             },
         ))
@@ -482,7 +518,8 @@ where
     {
         ProjectedComposite::new(self.composite.with_batching(move |x, axes, extent| {
             let (y, axes) = rule(x.project_parameters::<T>()?, axes, extent)?;
-            Ok((lift(y)?, axes))
+            y.parameters().try_for_each(ProjectedValue::validate_type)?;
+            Ok((y.lift_parameters::<CustomRuleTracer<V, O>>()?, axes))
         }))
     }
 
@@ -505,7 +542,8 @@ where
     {
         ProjectedComposite::new(self.composite.with_broadcast_sensitive_batching(move |x, axes, extent| {
             let (y, axes) = rule(x.project_parameters::<T>()?, axes, extent)?;
-            Ok((lift(y)?, axes))
+            y.parameters().try_for_each(ProjectedValue::validate_type)?;
+            Ok((y.lift_parameters::<CustomRuleTracer<V, O>>()?, axes))
         }))
     }
 
@@ -525,7 +563,7 @@ where
 /// A tracer viewed as the member of type `T` in the enclosing operation family.
 type Member<T, V, O> = ProjectedValue<T, CustomRuleTracer<V, O>>;
 
-impl<T: Type, V: Value, O: Operation<Type = V::Type>, Input, Output> sealed::Build<V, O, Input, Output>
+impl<T: Type, V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeLeaf<V, O, Input, Output>
     for Member<T, V, O>
 where
     TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
@@ -534,12 +572,17 @@ where
     Input::To<CustomRuleTracer<V, O>>: Parameterized<CustomRuleTracer<V, O>, To<Self> = Input>,
     Output: Parameterized<Self, Family: ParameterizedFamily<CustomRuleTracer<V, O>>>,
 {
-    type Function = ProjectedComposite<T, V, O, Input::To<CustomRuleTracer<V, O>>, Output::To<CustomRuleTracer<V, O>>>;
+    type Builder = ProjectedComposite<T, V, O, Input::To<CustomRuleTracer<V, O>>, Output::To<CustomRuleTracer<V, O>>>;
 
     #[inline]
-    fn build(primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync) -> Self::Function {
+    fn build(
+        _: sealed::Token,
+        primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    ) -> Self::Builder {
         ProjectedComposite::new(composite(move |input: Input::To<CustomRuleTracer<V, O>>| {
-            lift(primal(input.project_parameters::<T>()?)?)
+            let output = primal(input.project_parameters::<T>()?)?;
+            output.parameters().try_for_each(ProjectedValue::validate_type)?;
+            output.lift_parameters::<CustomRuleTracer<V, O>>()
         }))
     }
 }
@@ -569,8 +612,14 @@ where
         let types = self.projected_input_types(inputs)?;
         let (_, program) = Self::trace_with_context_in_scope(
             |context, values| {
-                let inputs = project(inputs.parameter_structure(), values)?;
-                flatten(function(context, inputs)?)
+                let inputs = Input::from_parameters(inputs.parameter_structure(), values.project_parameters::<T>()?)?;
+                function(context, inputs)?
+                    .into_parameters()
+                    .map(|value| {
+                        value.validate_type()?;
+                        Ok(Tracer::<Self>::from_projected(value))
+                    })
+                    .collect::<Result<Vec<_>, ProgramError>>()
             },
             types,
             TracingScope::from_context(self),
@@ -601,11 +650,19 @@ where
         let structure = inputs.parameter_structure();
         let (_, program) = Self::trace_in_scope(
             |(x, dx)| {
-                let (y, dy) = rule(project(structure.clone(), x)?, project(structure, dx)?)?;
+                let x = Input::from_parameters(structure.clone(), x.project_parameters::<T>()?)?;
+                let dx = Input::from_parameters(structure, dx.project_parameters::<T>()?)?;
+                let (y, dy) = rule(x, dx)?;
                 if y.parameter_structure() != dy.parameter_structure() {
                     return Err(TypeError::invalid("JVP outputs and tangents must have the same structure").into());
                 }
-                Ok((flatten(y)?, flatten(dy)?))
+                let into_tracer = |value: ProjectedValue<T, Tracer<Self>>| -> Result<_, ProgramError> {
+                    value.validate_type()?;
+                    Ok(Tracer::<Self>::from_projected(value))
+                };
+                let y = y.into_parameters().map(into_tracer).collect::<Result<Vec<_>, _>>()?;
+                let dy = dy.into_parameters().map(into_tracer).collect::<Result<Vec<_>, _>>()?;
+                Ok((y, dy))
             },
             (types, tangents),
             TracingScope::from_context(self),
@@ -641,11 +698,18 @@ where
         let types = self.projected_input_types(inputs)?;
         let scope = TracingScope::from_context(self);
         let mut boundary = None;
+        let into_tracer = |value: ProjectedValue<T, Tracer<Self>>| -> Result<_, ProgramError> {
+            value.validate_type()?;
+            Ok(Tracer::<Self>::from_projected(value))
+        };
         let ((outputs, residuals), forward) = Self::trace_in_scope(
             |x| {
-                let (y, residual) = forward(project(structure.clone(), x)?)?;
+                let x = Input::from_parameters(structure.clone(), x.project_parameters::<T>()?)?;
+                let (y, residual) = forward(x)?;
                 boundary = Some((y.parameter_structure(), residual.parameter_structure()));
-                Ok((flatten(y)?, flatten(residual)?))
+                let y = y.into_parameters().map(into_tracer).collect::<Result<Vec<_>, _>>()?;
+                let residual = residual.into_parameters().map(into_tracer).collect::<Result<Vec<_>, _>>()?;
+                Ok((y, residual))
             },
             types,
             scope.clone(),
@@ -660,11 +724,13 @@ where
         let cotangents = outputs.iter().map(DifferentiableType::cotangent).collect::<Result<Vec<_>, _>>()?;
         let (_, backward) = Self::trace_in_scope(
             |(residual, dy)| {
-                let dx = backward(project(residual_structure, residual)?, project(output_structure, dy)?)?;
+                let residual = Residual::from_parameters(residual_structure, residual.project_parameters::<T>()?)?;
+                let dy = Output::from_parameters(output_structure, dy.project_parameters::<T>()?)?;
+                let dx = backward(residual, dy)?;
                 if dx.parameter_structure() != structure {
                     return Err(TypeError::invalid("VJP cotangents must match the input structure").into());
                 }
-                flatten(dx)
+                dx.into_parameters().map(into_tracer).collect::<Result<Vec<_>, _>>()
             },
             (residuals, cotangents),
             scope,
@@ -682,82 +748,14 @@ where
         Tracer<Self>: ValueProjection<T, Projected = ProjectedValue<T, Tracer<Self>>>,
     {
         check_builders!(self.builder(), [inputs.parameters().map(|input| input.value().builder())])?;
-        inputs.parameters().map(|input| Ok(lift_value(input.clone())?.r#type().into_owned())).collect()
+        inputs
+            .parameters()
+            .map(|input| {
+                input.validate_type()?;
+                Ok(input.value().r#type().into_owned())
+            })
+            .collect()
     }
-}
-
-// TODO(eaplatanios): Review from here onwards.
-
-/// Checks the member metadata before discarding the view. A manually constructed view can report a type
-/// different from the one on the underlying value.
-#[inline]
-fn lift_value<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>>(
-    value: ProjectedValue<T, V>,
-) -> Result<V, ProgramError> {
-    if value.value().projected()?.r#type() != value.r#type() {
-        return Err(TypeError::invalid("projected composite value has inconsistent member type").into());
-    }
-    Ok(V::from_projected(value))
-}
-
-/// Lifts a projected tree without changing its structure or the identity of any value.
-#[inline]
-fn lift<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>, Input>(
-    input: Input,
-) -> Result<Input::To<V>, ProgramError>
-where
-    Input: Parameterized<ProjectedValue<T, V>, Family: ParameterizedFamily<V>>,
-{
-    input.try_map_parameters(lift_value)
-}
-
-/// Projects the type of a structural zero and the value of a present tangent.
-#[inline]
-fn project_zero<T: Type, V: Value, O: Operation<Type = V::Type>>(
-    value: MaybeZero<CustomRuleTracer<V, O>>,
-) -> Result<MaybeZero<Member<T, V, O>>, ProgramError>
-where
-    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
-    for<'t> &'t T: TryFrom<&'t V::Type, Error = TypeError>,
-{
-    Ok(value.project::<T>()?)
-}
-
-/// Lifts a structural zero without constructing a constant.
-#[inline]
-fn lift_zero<T: Type, V: Value, O: Operation<Type = V::Type>>(
-    value: MaybeZero<Member<T, V, O>>,
-) -> Result<MaybeZero<CustomRuleTracer<V, O>>, ProgramError>
-where
-    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
-    CustomRuleTracer<V, O>: ValueProjection<T, Projected = Member<T, V, O>>,
-    V::Type: From<T>,
-{
-    Ok(match value {
-        MaybeZero::Zero(r#type) => MaybeZero::Zero(r#type.into()),
-        MaybeZero::Value(value) => MaybeZero::Value(lift_value(value)?),
-    })
-}
-
-/// Rebuilds a projected tree in parameter order, including the results returned to the caller.
-#[inline]
-fn project<
-    T: Type,
-    V: ValueProjection<T, Projected = ProjectedValue<T, V>>,
-    Output: Parameterized<ProjectedValue<T, V>>,
->(
-    structure: Output::ParameterStructure,
-    values: impl IntoIterator<Item = V>,
-) -> Result<Output, ProgramError> {
-    Ok(Output::from_parameters(structure, values.into_iter().map(V::into_projected).collect::<Result<Vec<_>, _>>()?)?)
-}
-
-/// Checks the projected metadata and keeps the program's flat value order.
-#[inline]
-fn flatten<T: Type, V: ValueProjection<T, Projected = ProjectedValue<T, V>>>(
-    values: impl Parameterized<ProjectedValue<T, V>>,
-) -> Result<Vec<V>, ProgramError> {
-    values.into_parameters().map(lift_value).collect()
 }
 
 #[cfg(test)]
@@ -775,7 +773,7 @@ mod tests {
     use crate::axes::NamedAxis;
     use crate::batching::{BatchedProgram, ProgramBatchingOutputAxesPolicy};
     use crate::contexts::Context;
-    use crate::differentiation::differentiate_at;
+    use crate::differentiation::{DifferentiationError, differentiate_at};
     use crate::programs::{FlatProgram, TypedProgram};
 
     use super::*;
@@ -937,7 +935,7 @@ mod tests {
         let x = context.input(scalar(0.0).r#type().into_owned());
         let wrong = ProjectedValue::new(x.clone(), ArrayType::scalar(DataType::I32));
         let function = composite(|x: ArrayTracer| Ok(x));
-        let error = ProgramError::Type(TypeError::invalid("projected composite value has inconsistent member type"));
+        let error = ProgramError::Type(TypeError::invalid("inconsistent projected member type"));
         assert_eq!(function.call(wrong).unwrap_err(), error);
         let function =
             composite(|x: ArrayTracer| Ok(ProjectedValue::new(x.into_value(), ArrayType::scalar(DataType::I32))));
@@ -976,6 +974,17 @@ mod tests {
         drop(function);
         assert_eq!(program.jvp().unwrap().to_string(), pushforward.to_string());
         assert_eq!(traces.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_projected_composite_with_jvp_invalid_tangent() {
+        let function = composite(|x: ArrayTracer| Ok(x))
+            .with_jvp(|x, dx| Ok((x, ProjectedValue::new(dx.into_value(), ArrayType::scalar(DataType::I32)))));
+        let program = trace(|x| function.call(x));
+        assert_eq!(
+            program.jvp().unwrap_err(),
+            DifferentiationError::Program(ProgramError::Type(TypeError::invalid("inconsistent projected member type"))),
+        );
     }
 
     #[test]
@@ -1257,7 +1266,7 @@ mod tests {
         let invalid = ProjectedValue::new(x.into_value(), ArrayType::scalar(DataType::I32));
         assert_eq!(
             context.trace_projected::<_, _, ArrayTracer>(&invalid, |_, _| unreachable!()).unwrap_err(),
-            ProgramError::Type(TypeError::invalid("projected composite value has inconsistent member type")),
+            ProgramError::Type(TypeError::invalid("inconsistent projected member type")),
         );
     }
 

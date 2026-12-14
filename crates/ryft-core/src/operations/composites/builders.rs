@@ -1846,8 +1846,69 @@ pub type VjpComposite<V, O, Input, Output, Residual> =
 pub type BatchedComposite<V, O, Input, Output> =
     Composite<V, O, Input, Output, DefaultJvp, DefaultVjp, BroadcastInvariantBatching<V, O, Input, Output>>;
 
-/// Creates a [`Composite`] from a primal closure `x ↦ y = f(x)` over values of [`DomainTracer`](crate::DomainTracer)s,
-/// without any custom rule. It is the one entry point for custom rules of every transform, and its configuration
+/// A tracer that can serve as the leaf of a [`composite`] function's inputs and outputs. The leaf determines whether
+/// its primal and rules receive full tracers or projections onto one member of the operation family. This trait is
+/// sealed. User-defined input and output trees participate through [`Parameterized`].
+///
+/// Generic callers must use [`composite`] to construct the builder.
+///
+/// ```compile_fail,E0061
+/// # use ryft_core::{Array, ArrayOperation, CompositeLeaf};
+/// fn identity<Leaf: 'static + CompositeLeaf<Array, ArrayOperation<Array>, Leaf, Leaf>>() -> Leaf::Builder {
+///     Leaf::build(Ok)
+/// }
+/// ```
+pub trait CompositeLeaf<V: Value, O: Operation<Type = V::Type>, Input, Output>: Parameter {
+    /// The [`Composite`] or [`ProjectedComposite`](super::ProjectedComposite) built for this leaf type.
+    type Builder;
+
+    /// Wraps the primal before any custom rules have been configured.
+    #[doc(hidden)]
+    fn build(
+        token: sealed::Token,
+        primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    ) -> Self::Builder;
+}
+
+impl<V: Value, O: Operation<Type = V::Type>, Input, Output> CompositeLeaf<V, O, Input, Output>
+    for CustomRuleTracer<V, O>
+where
+    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
+    Input: Parameterized<Self>,
+    Output: Parameterized<Self>,
+{
+    type Builder = Composite<V, O, Input, Output>;
+
+    #[inline]
+    fn build(
+        _: sealed::Token,
+        primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    ) -> Self::Builder {
+        Composite {
+            named_configuration: None,
+            primal: Arc::new(primal),
+            jvp: DefaultJvp,
+            vjp: DefaultVjp,
+            batching: DefaultBatching,
+            batched_output_axes: None,
+            rule_axes: None,
+            rule_validator: None,
+            non_differentiated_count: 0,
+            name: Cow::Borrowed(COMPOSITE_OPERATION_NAME),
+            registrations: CompositeRegistrations::default(),
+        }
+    }
+}
+
+/// Restricts implementations of [`CompositeLeaf`] to the `composites` module.
+pub(super) mod sealed {
+    /// [`composite`](super::composite) supplies this token to the selected builder.
+    pub struct Token;
+}
+
+/// Creates a composite function from a primal closure `x ↦ y = f(x)`. A full tracer selects [`Composite`], while
+/// a projected tracer selects [`ProjectedComposite`](super::ProjectedComposite). Both builders start without
+/// custom rules. This is the one entry point for custom rules of every transform, and its configuration
 /// functions add them, where each configuration is the Ryft analogue of one JAX entry point: [`Composite::with_jvp`]
 /// of [`jax.custom_jvp`](https://docs.jax.dev/en/latest/_autosummary/jax.custom_jvp.html), [`Composite::with_vjp`]
 /// of [`jax.custom_vjp`](https://docs.jax.dev/en/latest/_autosummary/jax.custom_vjp.html),
@@ -1925,14 +1986,19 @@ pub type BatchedComposite<V, O, Input, Output> =
 ///
 /// # Calling Convention
 ///
-/// All closures operate on [`Parameterized`] values of [`DomainTracer`](crate::DomainTracer)s (i.e., Ryft's analogue
-/// of JAX pytrees), so inputs, outputs, and residuals may each be a single tracer, a tuple, or any other parameterized
-/// structure. Tangents and cotangents have the parameter structures of their primal values. Because this function
-/// builds a reusable function before any input is known, the primal closure must annotate the tracer type of its input
-/// (e.g., `|x: DomainTracer<C>| ...`), from which the composite's operation family `(V, O)` is inferred and which fixes
-/// the input types of the rule closures. Static configuration should be captured by the closures, while a dynamic value
-/// should remain an explicit input, either as a non-differentiated input (see below) or as an ordinary input whose
-/// derivative the rules treat as zero.
+/// The primal and its rules operate on [`Parameterized`] trees. Each input, output, or residual may be a single
+/// tracer, a tuple, or another parameterized structure. Tangents and cotangents have the structures of their primal
+/// values. A full [`DomainTracer`](crate::DomainTracer) can represent different types within a tree. A
+/// [`ProjectedValue`](crate::ProjectedValue) uses a single member type throughout the tree and keeps the enclosing
+/// operation family available to the primal and rules.
+///
+/// Annotate the primal input (e.g., `|x: DomainTracer<C>| ...`) so that Rust can infer the leaf, the operation
+/// family `(V, O)`, and the rule inputs. A builder type annotation alone may leave the leaf ambiguous. When
+/// specifying generic arguments explicitly, the fifth argument names the tracer leaf (e.g.,
+/// `composite::<V, O, Input, Output, _>(primal)` infers it from `primal`).
+///
+/// Capture static configuration in the closures. Keep dynamic values as explicit inputs, either as non-differentiated
+/// inputs (see below) or as ordinary inputs whose derivative the rules treat as zero.
 ///
 /// # Non-Differentiated Inputs
 ///
@@ -2023,28 +2089,13 @@ pub type BatchedComposite<V, O, Input, Output> =
 pub fn composite<
     V: Value,
     O: Operation<Type = V::Type>,
-    Input: Parameterized<CustomRuleTracer<V, O>>,
-    Output: Parameterized<CustomRuleTracer<V, O>>,
-    Primal: 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+    Input: Parameterized<Leaf>,
+    Output: Parameterized<Leaf>,
+    Leaf: CompositeLeaf<V, O, Input, Output>,
 >(
-    primal: Primal,
-) -> Composite<V, O, Input, Output>
-where
-    TracingContext<V, O>: StagingContext<Type = V::Type, Constant = V, Operation = O>,
-{
-    Composite {
-        named_configuration: None,
-        primal: Arc::new(primal),
-        jvp: DefaultJvp,
-        vjp: DefaultVjp,
-        batching: DefaultBatching,
-        batched_output_axes: None,
-        rule_axes: None,
-        rule_validator: None,
-        non_differentiated_count: 0,
-        name: Cow::Borrowed(COMPOSITE_OPERATION_NAME),
-        registrations: CompositeRegistrations::default(),
-    }
+    primal: impl 'static + Fn(Input) -> Result<Output, ProgramError> + Send + Sync,
+) -> Leaf::Builder {
+    Leaf::build(sealed::Token, primal)
 }
 
 #[cfg(test)]
@@ -7139,6 +7190,18 @@ mod tests {
             ),
             Ok(Array::vector(vec![1.0f64.sin(), 2.0f64.sin()]).unwrap()),
         );
+    }
+
+    #[test]
+    fn test_composite_explicit_leaf() {
+        let identity: fn(ArrayTracer) -> Result<ArrayTracer, ProgramError> = Ok;
+        let inferred = composite::<Array, ArrayOperation<Array>, ArrayTracer, ArrayTracer, _>(identity);
+        let explicit = composite::<Array, ArrayOperation<Array>, _, _, ArrayTracer>(|x: ArrayTracer| Ok(x));
+        let functions: [Composite<Array, ArrayOperation<Array>, ArrayTracer, ArrayTracer>; 2] = [inferred, explicit];
+        let x = Array::scalar(2.0f64).unwrap();
+        for function in functions {
+            assert_eq!(function.call(x.clone()), Ok(x.clone()));
+        }
     }
 
     #[test]

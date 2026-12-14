@@ -2262,16 +2262,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ADD_OPERATION_NAME, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayReference,
-        ArrayReferenceDischarge, ArrayType, AssertOperation, AttachedRegions, CallOperation, CompilationDomain,
-        CompilationTracer, CompositeKey, ConditionOperation, CotangentDestinationKind, CustomRuleDefinition,
-        CustomRuleRegistration, DataType, Device, DimensionBounds, DimensionFromScalarOperation, DimensionType,
-        DimensionValue, EffectClasses, EmptyRegionDriver, Error as CoreError, InstructionId, LiftedCustomRules, Memory,
-        MeshAxis, MulOperation, NamedComposite, NothingSavable, PartialEvaluation, PartitionedProgram, PrintOperation,
-        RecursiveBatchingDriver, RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
-        ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot,
-        ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation,
-        ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation,
-        StagedFunction, StagedProgram, StagingContext, TransferToMemoryOperation, WhileOperation,
+        ArrayReferenceDischarge, ArrayType, AssertOperation, AttachedRegions, BatchedProgram, BatchingLevelExtent,
+        CallOperation, CompilationDomain, CompilationTracer, CompositeKey, ConditionOperation,
+        CotangentDestinationKind, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DimensionBounds,
+        DimensionFromScalarOperation, DimensionType, DimensionValue, EffectClasses, EmptyRegionDriver,
+        Error as CoreError, InstructionId, LiftedCustomRules, Memory, MeshAxis, MulOperation, NamedComposite,
+        NothingSavable, ParameterProjection, PartialEvaluation, PartitionedProgram, PrintOperation,
+        ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, RecursiveReferenceDischargeDriver,
+        ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead,
+        ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
+        RegionDriver, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate,
+        SCAN_OPERATION_NAME, ScanOperation, StagedFunction, StagedProgram, StagingContext, TransferToMemoryOperation,
+        ValueProjection, WhileOperation, composite,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
@@ -2279,9 +2281,9 @@ mod tests {
         KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation,
         VerifiedKernel,
     };
+    use ryft_macros::kernel;
     use sha2::{Digest, Sha256};
 
-    use crate::kernels::rules::KernelRules;
     use crate::kernels::tests::{
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding, cpu_binding, definition,
         mapping_assertion_definition,
@@ -2738,6 +2740,65 @@ mod tests {
         let count = types.len();
         let inputs = types.into_iter().map(|r#type| builder.add_input(r#type)).collect();
         builder.build(inputs, vec![Placeholder; count], vec![Placeholder; count]).unwrap()
+    }
+
+    /// Passes a floating-point scalar through the native kernel.
+    #[kernel(crate = "ryft_kernels")]
+    fn identity(#[inout(data_type = F32, rank = 0)] x: &mut Array) {
+        x.store(x.load());
+    }
+
+    /// Passes through one integer and one float.
+    #[kernel(crate = "ryft_kernels")]
+    fn pair(#[inout(data_type = I32, rank = 0)] index: &mut Array, #[inout(data_type = F32, rank = 0)] x: &mut Array) {
+        index.store(index.load());
+        x.store(x.load());
+    }
+
+    /// Adds two scalars.
+    #[kernel(crate = "ryft_kernels")]
+    fn add(
+        #[input(data_type = F32, rank = 0)] x: &Array,
+        #[input(data_type = F32, rank = 0)] y: &Array,
+        #[output(data_type = F32, shape = [])] z: &mut Array,
+    ) {
+        z.store(x.load() + y.load());
+    }
+
+    /// Produces a constant.
+    #[kernel(crate = "ryft_kernels")]
+    fn one(#[output(data_type = F32, shape = [])] output: &mut Array) {
+        output.store(ones::<f32>([]));
+    }
+
+    /// Stages one scalar call with a user-supplied rule program in the input's trace.
+    fn trace_identity(
+        stage: impl FnOnce(&TestContext, &KernelDefinition, ArrayTracer) -> Result<Vec<TestTracer>, ProgramError>,
+    ) -> Result<FlatProgram<Session>, ProgramError> {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let definition = identity::definition(&scalar).unwrap();
+        let (_, program) = TestContext::trace(
+            |x: TestTracer| {
+                let x = ValueProjection::<ArrayType>::into_projected(x)?;
+                stage(x.value().context(), &definition, x.clone())
+            },
+            Type::Array(scalar),
+        )?;
+        Ok(program.into_flat_program())
+    }
+
+    /// Batches a program over two elements, threading the extent as a leading dimension.
+    fn batch(
+        program: &FlatProgram<Session>,
+        axes: &[BatchAxis],
+    ) -> Result<(FlatProgram<Session>, Vec<BatchAxis>), BatchingError> {
+        let batched = program.batched_with_threaded_extent(
+            DimensionValue::constant(2).unwrap().r#type().into_owned(),
+            ShardingDimension::replicated(),
+            axes,
+            ProgramBatchingOutputAxesPolicy::Natural,
+        )?;
+        Ok(batched.into_parts())
     }
 
     /// Stages a kernel and its fallback with the caller's actual input types, including any placement.
@@ -5240,6 +5301,269 @@ mod tests {
     }
 
     #[test]
+    fn test_stage_kernel_projected_no_inputs() {
+        assert_eq!(
+            one::<ArrayTracer>().unwrap_err(),
+            ProgramError::Type(TypeError::invalid(
+                "symbolic zero-input kernel calls require an explicit context and definition binding",
+            )),
+        );
+        let context = TestContext::new();
+        let definition = one::definition().unwrap();
+        let outputs = context.call_projected_kernel(&definition, &[]).unwrap();
+        assert_eq!(outputs[0].r#type().as_ref(), &ArrayType::scalar(DataType::F32));
+        let copy = identity::definition(&outputs[0].r#type()).unwrap();
+        assert_eq!(
+            TestContext::new().call_projected_kernel(&copy, &outputs).unwrap_err(),
+            ProgramError::MismatchedProgramBuilders,
+        );
+        let program =
+            trace_identity(|context, definition, x| stage_kernel(context, definition, &[x.into_value()])).unwrap();
+        let direct = trace_with_context(|_, x| identity(&x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(program.to_string(), direct.to_string());
+        assert_eq!(
+            program.jvp().unwrap_err(),
+            DifferentiationError::from(ProgramError::MalformedProgram(
+                "unselected kernel operation `kernel_call` has no differentiation rule".to_owned(),
+            )),
+        );
+    }
+
+    #[test]
+    fn test_stage_kernel_with_rules_no_inputs() {
+        // An explicit context stages the primal. The threaded batch extent supplies the fresh rule context.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let definition = one::definition().unwrap();
+        let rules =
+            CustomRuleDefinition::<Constant, Operation>::new("one").with_batching_support().with_batching_rule({
+                let calls = calls.clone();
+                let definition = definition.clone();
+                move |inputs, axes, _, boundary| {
+                    assert!(inputs.is_empty());
+                    assert!(axes.is_empty());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let outputs = stage_kernel(boundary[0].context(), &definition, &[])?;
+                    Ok((outputs, vec![BatchAxis::replicated()]))
+                }
+            });
+        let registration = CustomRuleRegistration::new(rules);
+        let program = trace_with_context(
+            |context, ()| {
+                stage_kernel_with_rules(context, &definition, registration.reference(), &[])?
+                    .project_parameters::<ArrayType>()
+            },
+            (),
+        )
+        .unwrap()
+        .into_flat_program();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let (_, axes) = batch(&program, &[]).unwrap();
+        assert_eq!(axes, vec![BatchAxis::replicated()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_jvp() {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let inputs = (ArrayType::scalar(DataType::I32), scalar.clone());
+        let function = composite(|(i, x): (ArrayTracer, ArrayTracer)| pair(&i, &x)).with_jvp(|inputs, tangents| {
+            assert_eq!(tangents.0.r#type().as_ref(), &ArrayType::scalar(DataType::Zero));
+            Ok((inputs, tangents))
+        });
+        let staged = trace_with_context(|_, inputs| function.call(inputs), inputs.clone()).unwrap();
+        let other = trace_with_context(
+            |context, (i, x)| {
+                let (definition, inputs, finish) = pair::prepare(&i, &x)?;
+                let fallback = context.trace_projected(&inputs, |_, inputs| Ok(inputs))?;
+                let (i, x) = inputs;
+                let values =
+                    stage_kernel_with_fallback(context, &definition, &fallback, &[i.into_value(), x.into_value()])?;
+                finish(values.project_parameters::<ArrayType>()?)
+            },
+            inputs.clone(),
+        )
+        .unwrap();
+        let derivative = staged.into_flat_program().jvp().unwrap().into_simplified().unwrap();
+        let derived = other.into_flat_program().jvp().unwrap().into_simplified().unwrap();
+        assert_eq!(derivative.to_string(), derived.to_string());
+        let expected = [Type::Array(inputs.0), Type::Array(inputs.1), Type::Array(scalar)];
+        assert_eq!(derivative.input_types().as_ref(), &expected);
+        assert_eq!(derivative.output_types().as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_jvp_inactive_input() {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let inputs = (scalar.clone(), scalar.clone());
+        let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| add(&x, &y))
+            .with_jvp(|(x, y), (dx, dy)| Ok((x + y, dx + dy)));
+        let program = trace_with_context(|_, inputs| function.call(inputs), inputs.clone()).unwrap();
+        let other = trace_with_context(
+            |context, (x, y)| {
+                let (definition, inputs, finish) = add::prepare(&x, &y)?;
+                let fallback = context.trace_projected(&inputs, |_, (x, y)| Ok(x + y))?;
+                let (x, y) = inputs;
+                let values =
+                    stage_kernel_with_fallback(context, &definition, &fallback, &[x.into_value(), y.into_value()])?;
+                finish(values.project_parameters::<ArrayType>()?)
+            },
+            inputs,
+        )
+        .unwrap();
+        let (program, other) = (program.into_flat_program(), other.into_flat_program());
+        for index in [0, 1] {
+            let derivative = program.jvp_with_respect_to(&[index]).unwrap();
+            let derived = other.jvp_with_respect_to(&[index]).unwrap();
+            assert_eq!(derivative.to_string(), derived.to_string());
+            assert_eq!(derivative.input_types().as_ref(), vec![Type::Array(scalar.clone()); 3]);
+        }
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_vjp() {
+        let function = composite(|x: ArrayTracer| identity(&x)).with_vjp(
+            |x| Ok((x.clone(), (x.clone(), vec![x]))),
+            |(first, rest), dy| {
+                assert_eq!(rest.len(), 1);
+                Ok((first - rest[0].clone()) * dy.clone() + dy)
+            },
+        );
+        let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))
+            .unwrap()
+            .into_flat_program();
+        let scalar = Type::Array(ArrayType::scalar(DataType::F32));
+        let context = TestContext::new();
+        let (_, pullback) = context
+            .vjp(
+                |input, ()| program.interpret_in_context(input.context(), vec![input.clone()]),
+                context.input(scalar.clone()),
+                (),
+            )
+            .unwrap();
+        let backward = pullback.transposed_program(&[CotangentDestinationKind::Return]).unwrap().into_program();
+        assert_eq!(backward.output_types().as_ref(), &[scalar]);
+        assert_eq!(
+            backward.to_string(),
+            indoc! {"
+                lambda %0:f32[], %1:f32[] .
+                let %2:f32[] = sub %1 %1
+                    %3:f32[] = mul %2 %0
+                    %4:f32[] = add %3 %0
+                in (%4)
+            "}
+            .trim_end(),
+        );
+        assert_eq!(
+            program.jvp().unwrap_err(),
+            DifferentiationError::Program(ProgramError::UnsupportedOperation {
+                message: "cannot apply forward mode differentiation to a `composite` call that has only reverse mode \
+                          rules; it supports only reverse mode differentiation (e.g., `vjp`, `value_and_gradient`, or \
+                          `jacobian_reverse`)"
+                    .to_owned(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_fallback() {
+        let program = trace_identity(|context, definition, x| {
+            let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
+            stage_kernel_with_fallback(context, definition, &fallback, &[x.into_value()])
+        })
+        .unwrap();
+        let context = TestContext::new();
+        let unknown = PartialValue::Unknown(program.input_types()[0].clone());
+        let residual = program.partially_evaluate_in_context(&context, &[unknown]).unwrap();
+        assert_eq!(residual.program().to_string(), program.to_string());
+
+        let axis = BatchAxis::new(0);
+        let (batched, axes) = batch(&program, &[axis]).unwrap();
+        assert_eq!(axes, vec![axis]);
+        let (derivative, axes) = batch(&program.jvp().unwrap(), &[axis, axis]).unwrap();
+        assert_eq!(axes, vec![axis, axis]);
+        assert_eq!(batched.jvp().unwrap().to_string(), derivative.to_string());
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_fallback_invalid_signature() {
+        let program = trace_identity(|context, definition, x| {
+            let fallback = context.trace_projected(&x, |_, x| Ok((x.clone(), x)))?;
+            stage_kernel_with_fallback(context, definition, &fallback, &[x.into_value()])
+        });
+        assert_eq!(
+            program.unwrap_err(),
+            ProgramError::Type(TypeError::invalid("pure kernel fallback must preserve the complete signature")),
+        );
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_custom() {
+        let source = CustomRuleDefinition::<Constant, Operation>::new("identity")
+            .with_jvp(|x, dx| Ok((x.to_vec(), dx.to_vec())));
+        let registration = CustomRuleRegistration::new(source);
+        let program = trace_identity(|context, definition, x| {
+            stage_kernel_with_rules(context, definition, registration.reference(), &[x.into_value()])
+        })
+        .unwrap();
+        let direct = trace_identity(|context, definition, x| {
+            let jvp = context.trace_projected_jvp(&x, |x, dx| Ok((x, dx)))?;
+            stage_kernel_with_jvp(context, definition, &jvp, &[x.into_value()])
+        })
+        .unwrap();
+        assert_eq!(program.jvp().unwrap().to_string(), direct.jvp().unwrap().to_string());
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_batching() {
+        let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| add(&x, &y))
+            .with_name("kernel_batch")
+            .with_batching(|(x, y), axes, extent| {
+                assert_eq!(axes, (BatchAxis::new(0), BatchAxis::replicated()));
+                assert!(matches!(extent, BatchingLevelExtent::Dynamic(_)));
+                Ok((x + y, BatchAxis::new(0)))
+            });
+        let scalar = ArrayType::scalar(DataType::F32);
+        let program = trace_with_context(|_, inputs| function.call(inputs), (scalar.clone(), scalar)).unwrap();
+        let (batched, axes) =
+            batch(&program.into_flat_program(), &[BatchAxis::new(0), BatchAxis::replicated()]).unwrap();
+        assert_eq!(axes, vec![BatchAxis::new(0)]);
+        assert_eq!(
+            batched.to_string(),
+            indoc! {r#"
+                lambda %0:dimension<2>, %1:f32[2], %2:f32[] .
+                let %3:f32[2] = composite [
+                    name="kernel_batch",
+                    non_differentiated_count=1,
+                    batching=[(extent=dimension<2>, input_axes=[axis 0, replicated], output_axes=[axis 0])],
+                ] %0 %1 %2 [
+                    primal={
+                        lambda %0:dimension<2>, %1:f32[2], %2:f32[] .
+                        let %3:f32[2] = add %1 %2
+                        in (%3)
+                    },
+                ]
+                in (%0, %3)
+            "#}
+            .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_stage_kernel_projected_batching_invalid_axes() {
+        let function =
+            composite(|x: ArrayTracer| Ok(vec![identity(&x)?])).with_batching(|x, _, _| Ok((vec![x], vec![])));
+        let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(
+            batch(&program.into_flat_program(), &[BatchAxis::new(0)]).unwrap_err(),
+            BatchingError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`composite` batching rule output axis structure mismatch: expected {:?} but got {:?}",
+                [Placeholder],
+                Vec::<Placeholder>::new(),
+            )))),
+        );
+    }
+
+    #[test]
     fn test_stage_kernel() {
         let program = program();
         assert_eq!(
@@ -5288,10 +5612,10 @@ mod tests {
     }
 
     #[test]
-    fn test_session_call_kernel_generated_rules() {
+    fn test_session_call_composite_projected_inputs() {
         let vector = ArrayType::new_static(DataType::F32, [2]);
-        let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| Ok((add_one(&x)?, dx)));
-        let program = trace_with_context(|_, x| add_one::call_with(rule, &x), vector).unwrap().into_flat_program();
+        let function = composite(|x: ArrayTracer| add_one(&x)).with_jvp(|x, dx| Ok((add_one(&x)?, dx)));
+        let program = trace_with_context(|_, x| function.call(x), vector).unwrap().into_flat_program();
         let execute =
             |session: &Session| program.interpret_in_context(session, vec![Value::Array(add_one_input(session))]);
         let (session, mesh) = add_one_session();
@@ -5474,8 +5798,14 @@ mod tests {
             "}
             .trim_end(),
         );
-        let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| Ok((x, dx.clone() + dx)));
-        let typed = trace_with_context(|_, x| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        let typed = trace_with_context(
+            |context, x: ArrayTracer| {
+                let jvp = context.trace_projected_jvp(&x, |x, dx| Ok((x, dx.clone() + dx)))?;
+                stage_kernel_with_jvp(context, &definition, &jvp, &[x.into_value()])?.project_parameters::<ArrayType>()
+            },
+            ArrayType::scalar(DataType::F32),
+        )
+        .unwrap();
         assert_eq!(typed.to_string(), program.to_string());
         for program in [program, typed.into_flat_program()] {
             assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 8.0]);
@@ -5554,8 +5884,20 @@ mod tests {
             "}
             .trim_end(),
         );
-        let rule = KernelRules::new().vjp(|x: ArrayTracer| Ok((x, ())), |(), dy| Ok(dy.clone() + dy.clone() + dy));
-        let typed = trace_with_context(|_, x| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        let typed = trace_with_context(
+            |context, x: ArrayTracer| {
+                let (forward, backward) = context.trace_projected_vjp(
+                    &x,
+                    definition.operation().parameter_output_types().count(),
+                    |x| Ok((x, ())),
+                    |(), dy| Ok(dy.clone() + dy.clone() + dy),
+                )?;
+                stage_kernel_with_vjp(context, &definition, &forward, &backward, &[x.into_value()])?
+                    .project_parameters::<ArrayType>()
+            },
+            ArrayType::scalar(DataType::F32),
+        )
+        .unwrap();
         assert_eq!(typed.to_string(), program.to_string());
         for program in [program, typed.into_flat_program()] {
             let context = TestContext::new();
@@ -5612,9 +5954,14 @@ mod tests {
         // operation variants distinguish the definition registered in this family from the lifted member definition.
         assert!(matches!(native_program.instructions()[0].operation(), Operation::Composite(_)));
         assert!(matches!(member_program.instructions()[0].operation(), Operation::LiftedComposite(_)));
-        let rule = KernelRules::new().custom(native.reference());
-        let typed =
-            trace_with_context(|_, x: ArrayTracer| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        let typed = trace_with_context(
+            |context, x: ArrayTracer| {
+                stage_kernel_with_rules(context, &definition, native.reference(), &[x.into_value()])?
+                    .project_parameters::<ArrayType>()
+            },
+            ArrayType::scalar(DataType::F32),
+        )
+        .unwrap();
         assert_eq!(typed.to_string(), native_program.to_string());
         for program in [native_program, member_program] {
             assert_eq!(
@@ -5689,8 +6036,15 @@ mod tests {
             "}
             .trim_end(),
         );
-        let rule = KernelRules::new().fallback(|x: ArrayTracer| Ok(x));
-        let typed = trace_with_context(|_, x| rule(&definition, x), ArrayType::scalar(DataType::F32)).unwrap();
+        let typed = trace_with_context(
+            |context, x: ArrayTracer| {
+                let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
+                stage_kernel_with_fallback(context, &definition, &fallback, &[x.into_value()])?
+                    .project_parameters::<ArrayType>()
+            },
+            ArrayType::scalar(DataType::F32),
+        )
+        .unwrap();
         assert_eq!(typed.to_string(), program.to_string());
         for program in [program, typed.into_flat_program()] {
             assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 4.0]);
@@ -5737,9 +6091,16 @@ mod tests {
             .trim_end(),
         );
         let fallback_program = trace_fallback(&definition, &fallback, vec![placed.clone()]).unwrap();
-        let rule = KernelRules::new().fallback(|x: ArrayTracer| Ok(x));
         let Type::Array(array) = placed.clone() else { unreachable!() };
-        let typed = trace_with_context(|_, x| rule(&definition, x), array).unwrap();
+        let typed = trace_with_context(
+            |context, x: ArrayTracer| {
+                let fallback = context.trace_projected(&x, |_, x| Ok(x))?;
+                stage_kernel_with_fallback(context, &definition, &fallback, &[x.into_value()])?
+                    .project_parameters::<ArrayType>()
+            },
+            array,
+        )
+        .unwrap();
         assert_eq!(typed.to_string(), fallback_program.to_string());
         assert_eq!(fallback_program.output_types().as_ref(), &[placed]);
         assert_eq!(
@@ -6151,11 +6512,12 @@ mod tests {
                 KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
             let types = vec![Type::Array(vector)];
             let fallback = identity_program(types.clone());
-            let rule = KernelRules::new().fallback(|x: ArrayTracer| Ok(x));
             let typed = TestContext::trace(
                 |input: TestTracer| {
                     let array = ryft_core::ValueProjection::<ArrayType>::into_projected(input)?;
-                    let _ = rule(&definition, array)?;
+                    let context = array.value().context();
+                    let fallback = context.trace_projected(&array, |_, x| Ok(x))?;
+                    stage_kernel_with_fallback(context, &definition, &fallback, &[array.value().clone()])?;
                     Ok(())
                 },
                 types[0].clone(),

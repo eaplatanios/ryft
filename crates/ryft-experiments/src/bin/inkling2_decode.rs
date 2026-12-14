@@ -45,6 +45,7 @@ usage: inkling2_decode [options]
   --append-kernel              use the cuTile cache update (requires cutile and CUDA)
   --compare-projections        compare expert and vocabulary projections (requires cutile and CUDA)
   --compare-gate-up            require bitwise agreement on one row with direct gate and up (requires cutile and CUDA)
+  --compare-down               compare both direct variants bit for bit on one row (requires cutile and CUDA)
   --reverse                    reverse the projection comparison order
   --skip-reference             omit the full-sequence comparison on memory-limited Mini runs
   --memory-budget-mib <count>  budget for parameters and live cache storage in MiB (default: 65536)
@@ -82,12 +83,14 @@ impl Variant {
     }
 }
 
-/// The full comparison measures independent candidates. The gate and up pair isolates one change and
-/// requires bitwise agreement with the ordinary step on every logit.
+/// The full comparison measures independent candidates. The two expert comparisons require bitwise agreement
+/// with the ordinary step on every logit. The shared projection alone controls for its contribution to the
+/// timing of the grouped down variant.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ProjectionComparison {
     All,
     GateUp,
+    Down,
 }
 
 impl ProjectionComparison {
@@ -100,6 +103,8 @@ impl ProjectionComparison {
             Self::All => vec![Variant::Ordinary, Variant::PreparedVocabulary],
             Self::GateUp if direct => vec![Variant::Ordinary, Variant::DirectShared],
             Self::GateUp => return Err("option `--compare-gate-up` requires a supported single-row decoder".into()),
+            Self::Down if direct => vec![Variant::Ordinary, Variant::DirectShared, Variant::DirectGrouped],
+            Self::Down => return Err("option `--compare-down` requires a supported single-row decoder".into()),
         };
         if reverse {
             variants.reverse();
@@ -598,7 +603,7 @@ fn measure(
 /// Compares every variant even if the ordinary executable ran last or a previous candidate failed.
 /// The full sequence may have a different reduction order. Its comparison is diagnostic. Acceptance requires
 /// finite, repeatable outputs, unchanged inputs, ordinary cache bytes and agreement on every greedy token.
-/// The gate and up comparison additionally requires identical logit bits.
+/// Both focused expert comparisons additionally require identical logit bits.
 fn compare_projections(
     mode: ProjectionComparison,
     observations: &[Observation],
@@ -620,7 +625,7 @@ fn compare_projections(
                 .unwrap_or_else(|error| json!({"error": error.to_string()}))
         };
         entry["ordinary_comparison"] = compare(&ordinary.logits);
-        let logits_match = mode != ProjectionComparison::GateUp
+        let logits_match = mode == ProjectionComparison::All
             || exact_logits(&observation.logits, &ordinary.logits, &mut entry["ordinary_comparison"]);
         if let Some(reference) = reference {
             entry["reference_comparison"] = compare(reference);
@@ -714,14 +719,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--seed" => seed = parse(&argument, arguments.next())?,
             "--samples" => samples = parse(&argument, arguments.next())?,
             "--append-kernel" => append_kernel = true,
-            "--compare-projections" | "--compare-gate-up" => {
-                let mode = if argument == "--compare-gate-up" {
-                    ProjectionComparison::GateUp
-                } else {
-                    ProjectionComparison::All
+            "--compare-projections" | "--compare-gate-up" | "--compare-down" => {
+                let mode = match argument.as_str() {
+                    "--compare-gate-up" => ProjectionComparison::GateUp,
+                    "--compare-down" => ProjectionComparison::Down,
+                    _ => ProjectionComparison::All,
                 };
                 if projections.is_some_and(|previous| previous != mode) {
-                    return Err("options `--compare-projections` and `--compare-gate-up` require separate runs".into());
+                    return Err(
+                        "choose only one of `--compare-projections`, `--compare-gate-up` and `--compare-down`".into()
+                    );
                 }
                 projections = Some(mode);
             }
@@ -741,7 +748,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected at least one timed sample".into());
     }
     if reverse && projections.is_none() {
-        return Err("option `--reverse` requires `--compare-projections` or `--compare-gate-up`".into());
+        return Err(
+            "option `--reverse` requires `--compare-projections`, `--compare-gate-up` or `--compare-down`".into()
+        );
     }
     if projections.is_some() && append_kernel {
         return Err("projection and append comparisons require separate runs".into());
@@ -819,7 +828,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         report["projection_order"] = json!(variants.iter().map(|variant| variant.name()).collect::<Vec<_>>());
         report["direct_eligible"] = json!(direct);
         report["prepared_vocabulary_bytes"] = json!(prepared_bytes);
-        if mode == ProjectionComparison::GateUp {
+        if mode != ProjectionComparison::All {
             report["require_exact_logits"] = json!(true);
         } else {
             report["prepared_vocabulary_shape"] = json!([vocabulary, configuration.hidden_size()]);
@@ -1038,6 +1047,16 @@ mod tests {
         assert_eq!(
             pair.variants(false, false).unwrap_err().to_string(),
             "option `--compare-gate-up` requires a supported single-row decoder",
+        );
+        let down = ProjectionComparison::Down;
+        assert_eq!(down.variants(true, false).unwrap(), order[..3]);
+        assert_eq!(
+            down.variants(true, true).unwrap(),
+            [Variant::DirectGrouped, Variant::DirectShared, Variant::Ordinary]
+        );
+        assert_eq!(
+            down.variants(false, false).unwrap_err().to_string(),
+            "option `--compare-down` requires a supported single-row decoder",
         );
     }
 
@@ -1281,5 +1300,25 @@ mod tests {
         pair[0].next.parameters_mut().last().unwrap().storage_bytes_mut()[0] = 1;
         assert!(!compare_projections(mode, &pair, None, &[0], 2, &mut report).unwrap());
         assert_eq!(report["variants"]["direct_shared"]["ordinary_state_equal"], false);
+    }
+
+    #[test]
+    fn test_compare_projections_down() {
+        let mode = ProjectionComparison::Down;
+        let mut rows = observations(mode);
+        let mut report = json!({});
+        assert!(compare_projections(mode, &rows, None, &[0], 2, &mut report).unwrap());
+        for name in ["direct_grouped", "direct_shared", "ordinary"] {
+            assert_eq!(report["variants"][name]["ordinary_comparison"]["mismatched_logits"], 0);
+        }
+        rows[0].logits[0] = -0.0;
+        assert!(!compare_projections(mode, &rows, None, &[0], 2, &mut report).unwrap());
+        assert_eq!(report["variants"]["direct_grouped"]["ordinary_comparison"]["mismatched_logits"], 1);
+        assert_eq!(report["variants"]["direct_shared"]["valid"], true);
+        rows[0].logits[0] = 0.0;
+        rows[1].report["cancellation_preserved_prefix"] = json!(false);
+        assert!(!compare_projections(mode, &rows, None, &[0], 2, &mut report).unwrap());
+        assert_eq!(report["variants"]["direct_grouped"]["valid"], true);
+        assert_eq!(report["variants"]["direct_shared"]["valid"], false);
     }
 }
