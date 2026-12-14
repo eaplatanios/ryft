@@ -8,6 +8,8 @@
   A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation
 </p>
 
+---
+
 Ryft is a Rust framework for numerical computing and machine learning inspired by
 [JAX](https://docs.jax.dev/en/latest/). Write a function using array operations. Ryft can run it directly,
 trace it into a reusable program, compute its derivatives, or apply it to a batch of inputs.
@@ -81,60 +83,61 @@ individual crates directly or add libraries for [models and training](#models-an
 
 ### Programs and Transformations
 
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft`](#feature-flags)
-  re-exports the core APIs and macros, with XLA enabled by default.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-core`][ryft-core]
-  provides CPU arrays, tracing, automatic differentiation, and batching.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft`](#feature-flags) re-exports the core APIs and macros, with XLA enabled by default.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-core`][ryft-core] provides CPU arrays, tracing, automatic differentiation, and batching.
 - [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
     alt="" width="20" height="20" align="absmiddle"> `ryft-macros`][ryft-macros]
   generates Rust code for parameter traversal, operation dispatch, and kernels.
 
 ### Compilation and Execution
 
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-xla`][ryft-xla]
-  compiles traced programs with XLA and manages arrays on CPUs and accelerators.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-mlir`][ryft-mlir]
-  lets you build and transform MLIR programs in dialects such as StableHLO.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-pjrt`][ryft-pjrt]
-  uses device plugins to compile programs, manage buffers, and run executables.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-xla-sys`][ryft-xla-sys]
-  provides the native libraries and C API bindings for MLIR and PJRT.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-xla`][ryft-xla] compiles traced programs with XLA and manages arrays on CPUs and accelerators.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-mlir`][ryft-mlir] lets you build and transform MLIR programs in dialects such as StableHLO.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-pjrt`][ryft-pjrt] uses device plugins to compile programs, manage buffers, and run executables.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-xla-sys`][ryft-xla-sys] provides the native libraries and C API bindings for MLIR and PJRT.
 
 ### Custom Kernels
 
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-kernels`][ryft-kernels]
-  verifies portable kernels and provides a reference interpreter and a compiler interface.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-cuda`][ryft-cuda]
-  loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-mosaic`][ryft-mosaic]
-  provides an experimental compiler adapter for Mosaic GPU.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-triton`][ryft-triton]
-  compiles Ryft kernels for NVIDIA and AMD GPUs through Triton.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-rocm`][ryft-rocm]
-  loads AMD GPU kernels and launches them through HIP.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-kernels`][ryft-kernels] verifies portable kernels and provides a reference interpreter and a compiler
+  interface.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mosaic.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-mosaic`][ryft-mosaic] provides an experimental compiler adapter for Mosaic GPU.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-triton`][ryft-triton] compiles Ryft kernels for NVIDIA and AMD GPUs through Triton.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-rocm`][ryft-rocm] loads AMD GPU kernels and launches them through HIP.
 
 ### Models and Training
 
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-models`][ryft-models]
-  provides neural networks, tokenizers, and importers for pretrained weights.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-optimizers`][ryft-optimizers]
-  computes parameter updates from gradients and tracks optimizer state.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-checkpoints`][ryft-checkpoints]
-  saves and restores model parameters and training state.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-models`][ryft-models] provides neural networks, tokenizers, and importers for pretrained weights.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-optimizers`][ryft-optimizers] computes parameter updates from gradients and tracks optimizer state.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-checkpoints`][ryft-checkpoints] saves and restores model parameters and training state.
 
 ## Feature Flags
 
