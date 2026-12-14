@@ -198,18 +198,27 @@ where
             }
 
             // Both factors and every resulting absolute index fit in the source's checked leading extent.
-            let width = nested.lift(ArrayIrValue::Array(Array::scalar(width as i64)?))?;
-            let multiply = ArrayIrOperation::Array(ArrayOperation::Mul(MulOperation::new()));
-            let base = nested.bind(multiply, vec![], &[step, width])?.remove(0);
+            let base = if width == 1 {
+                step
+            } else {
+                let width = nested.lift(ArrayIrValue::Array(Array::scalar(width as i64)?))?;
+                let multiply = ArrayIrOperation::Array(ArrayOperation::Mul(MulOperation::new()));
+                nested.bind(multiply, vec![], &[step, width])?.remove(0)
+            };
+
             pipeline_window(
                 &nested,
                 tile.clone(),
                 length,
                 stages,
                 |offset, slot: &Tracer<NestedTracingContext<C>>| {
-                    let offset = nested.lift(ArrayIrValue::Array(Array::scalar(offset as i64)?))?;
-                    let add = ArrayIrOperation::from(AddOperation::new());
-                    let index = nested.bind(add, vec![], &[base.clone(), offset])?.remove(0);
+                    let index = if offset == 0 {
+                        base.clone()
+                    } else {
+                        let offset = nested.lift(ArrayIrValue::Array(Array::scalar(offset as i64)?))?;
+                        let add = ArrayIrOperation::from(AddOperation::new());
+                        nested.bind(add, vec![], &[base.clone(), offset])?.remove(0)
+                    };
                     let token = nested.async_copy(&source.clone().dynamic_index(0, &index)?, slot)?;
                     Ok((index, token))
                 },
@@ -325,6 +334,7 @@ mod tests {
     use crate::calls::{KernelCallOperation, KernelDefinition, KernelParameter};
     use crate::grids::Grid;
     use crate::initialization::KernelInitializationError;
+    use crate::operations::KernelOperation;
     use crate::validation::KernelParameterAccess;
 
     use super::*;
@@ -486,6 +496,28 @@ mod tests {
         );
         let input = Array::vector(vec![13i32, 17, 23]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
+    }
+
+    #[test]
+    fn test_tile_pipeline_loop_index() {
+        let rows = ReferenceType::new(ArrayType::new_static(DataType::I32, [4]));
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<_>| {
+                let source = &inputs[0];
+                with_kernel_unroll_budget(|| {
+                    source.context().tile_pipeline_loop(source, 4, 1, 1, vec![], |_, _, state| Ok(state))
+                })
+            },
+            vec![ArrayIrType::Reference(rows)],
+        )
+        .unwrap();
+        // With one tile per window the original induction value selects the tile directly.
+        let (id, copy) = program
+            .entry_region_ref()
+            .instructions_in_closure()
+            .find(|(_, instruction)| matches!(instruction.operation(), KernelOperation::AsyncCopy(_)))
+            .unwrap();
+        assert_eq!(copy.inputs()[2], program.region(id.region()).unwrap().input_ids()[0]);
     }
 
     #[test]

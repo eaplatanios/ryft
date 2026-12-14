@@ -45,13 +45,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, EffectClass,
-    EffectClasses, Effects, EffectsSummary, InstructionId, Operation, ProgramError, Provenance,
+    ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex,
+    Atom, ComparisonDirection, Concretizable, DataType, EffectClass, EffectClasses, Effects, EffectsSummary,
+    InstructionId, Operation, ProgramError, Provenance, Typed, ValueId,
 };
 use ryft_macros::sources_sha256;
 
@@ -64,10 +66,10 @@ use crate::memory::ScratchOperation;
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
-/// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::private_scratch`], the
-/// [block mapping proofs](crate::BlockMapping) and their memory, reference and initialization contracts. Compilers
-/// relying on these analyses should include this digest in their [configuration key](KernelCompiler::configuration_key)
-/// alongside their own lowering revision.
+/// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::counted_loop`],
+/// [`VerifiedKernel::private_scratch`], the [block mapping proofs](crate::BlockMapping) and their memory,
+/// reference and initialization contracts. Compilers relying on these analyses should include this digest in
+/// their [configuration key](KernelCompiler::configuration_key) alongside their own lowering revision.
 pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
     include_str!("compilation.rs"),
     include_str!("memory.rs"),
@@ -610,6 +612,92 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
         (initialized && pending.is_none()).then_some(scratch)
     }
 
+    /// Returns the zero-based position of a counted loop's induction variable and the exact range it visits.
+    /// The exclusive end is also the final value of that carry, including for an empty range or a loop shortened by its
+    /// iteration bound. Compilers must preserve the other carries and all body effects.
+    ///
+    /// Recognizes the form emitted by [`for_loop`](crate::KernelContextExtension::for_loop). The selected carry starts
+    /// at a non-negative scalar `I64` constant, the pure condition tests it against a non-negative constant with a
+    /// strict less-than comparison, and the body adds one to it. The condition may only materialize its limit and
+    /// perform the comparison. Returns [`None`] for other instructions or when this cannot be proved. Include
+    /// [`PRIVATE_SCRATCH_SHA256`] in the compiler's configuration key when relying on this result.
+    pub fn counted_loop(&self, instruction: InstructionId) -> Option<(usize, Range<usize>)> {
+        let program = self.definition.body();
+        let parent = instruction.region();
+        let instruction = program.instruction(instruction).ok()?;
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+            return None;
+        };
+
+        let [condition, body] = instruction.regions() else { return None };
+        let condition = program.region_ref(*condition).ok()?;
+        let body = program.region_ref(*body).ok()?;
+        if !condition.effects().is_pure() {
+            return None;
+        }
+
+        let producer = |id| {
+            let producer = program.instruction(program.producer(id).ok()??).ok()?;
+            let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = producer.operation() else {
+                return None;
+            };
+            Some((operation, producer.inputs()))
+        };
+
+        let constant = |id: ValueId| -> Option<usize> {
+            let array = match &program.region(id.region()).ok()?.atoms()[id.atom().index()] {
+                Atom::Constant(ArrayIrValue::Array(array)) => array,
+                _ => {
+                    let (ArrayOperation::Constant(constant), []) = producer(id)? else { return None };
+                    constant.value()
+                }
+            };
+            if array.r#type().data_type() != DataType::I64 || array.r#type().rank() != 0 {
+                return None;
+            }
+            array.concretize().ok()
+        };
+
+        let (ArrayOperation::Compare(comparison), [index, limit]) =
+            producer(ValueId::new(condition.id(), *condition.output_ids().first()?))?
+        else {
+            return None;
+        };
+
+        if comparison.direction() != ComparisonDirection::LessThan {
+            return None;
+        }
+
+        // A bounded while loop can capture references or other values before its induction variable.
+        let position = condition.input_ids().iter().position(|input| input == index)?;
+
+        // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only
+        // the comparison and the instruction for the limit when it is not already a constant atom.
+        let limit = ValueId::new(condition.id(), *limit);
+        let limit_instructions = usize::from(condition.atoms()[limit.atom().index()].is_variable());
+        if condition.instructions().len() != 1 + limit_instructions {
+            return None;
+        }
+
+        let (ArrayOperation::Add(_), [index, step]) =
+            producer(ValueId::new(body.id(), *body.output_ids().get(position)?))?
+        else {
+            return None;
+        };
+
+        if index != body.input_ids().get(position)? || constant(ValueId::new(body.id(), *step))? != 1 {
+            return None;
+        }
+
+        let start = constant(ValueId::new(parent, *instruction.inputs().get(position)?))?;
+        let limit = constant(limit)?;
+
+        // Clip the trip count before adding it. Even the last increment then fits the signed index domain.
+        let count = limit.saturating_sub(start).min(operation.iteration_bound()?);
+
+        Some((position, start..start + count))
+    }
+
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
     /// [`KernelCompiler::compile`]. The execution integration handles caching, native loading, and execution.
     ///
@@ -774,8 +862,8 @@ mod tests {
     use serde_json::error::Category;
 
     use ryft_core::{
-        Array, ArrayType, Context, DataType, PrintOperation, ProgramError, ProvenanceScope, ReferenceRead,
-        ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
+        AddOperation, Array, ArrayType, AssertOperation, CompareOperation, Context, PrintOperation, ProgramError,
+        ProvenanceScope, ReferenceRead, ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
     };
 
     use crate::authoring::{KernelContextExtension, KernelReferenceTarget, MappingExpression, ParameterWindow};
@@ -1536,6 +1624,90 @@ mod tests {
                  consumed",
             ))),
         );
+    }
+
+    #[test]
+    fn test_verified_kernel_counted_loop() {
+        for range in [2..5, 3..3] {
+            let call = copy_call(ArrayType::scalar(DataType::I64));
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let initial = references[0].read()?;
+                let values = context.for_loop(range.clone(), vec![initial], |index, _| Ok(vec![index]))?;
+                references[1].write(&values[0])
+            })
+            .unwrap();
+            let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+            for definition in [&definition, &restored] {
+                let kernel = definition.verify().unwrap();
+                let entry = definition.body().entry_region_ref();
+                let ranges = entry.instructions_in_closure().filter_map(|(id, _)| kernel.counted_loop(id));
+                assert_eq!(ranges.collect::<Vec<_>>(), vec![(0, range.clone())]);
+                assert_eq!(kernel.counted_loop(InstructionId::new(entry.id(), entry.instructions().len())), None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_verified_kernel_counted_loop_bounds() {
+        let analyze = |start: Option<i64>, limit: i64, step: i64, direction, checked: bool| {
+            let call = copy_call(ArrayType::scalar(DataType::I64));
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let initial = match start {
+                    Some(start) => context.lift(ArrayIrValue::Array(Array::scalar(start)?))?,
+                    None => references[0].read()?,
+                };
+                let values = context.while_loop(
+                    3,
+                    vec![references[0].read()?, initial],
+                    |condition, inputs| {
+                        let limit = condition.lift(ArrayIrValue::Array(Array::scalar(limit)?))?;
+                        let compare = ArrayOperation::Compare(CompareOperation::new(direction));
+                        let predicate =
+                            condition.bind(ArrayIrOperation::from(compare), vec![], &[inputs[1].clone(), limit])?;
+                        if checked {
+                            condition.bind(AssertOperation::<ArrayIrType>::new("index"), vec![], &predicate)?;
+                        }
+                        Ok(predicate[0].clone())
+                    },
+                    |body, inputs| {
+                        let step = body.lift(ArrayIrValue::Array(Array::scalar(step)?))?;
+                        let next =
+                            body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[inputs[1].clone(), step])?;
+                        // Use the first carry so that tracing retains it before the induction variable.
+                        let total = body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &inputs)?;
+                        Ok(vec![total[0].clone(), next[0].clone()])
+                    },
+                )?;
+                references[1].write(&values[0])
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            let (id, _) = entry
+                .instructions_in_closure()
+                .find(|(_, instruction)| {
+                    matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+                })
+                .unwrap();
+            kernel.counted_loop(id).map(|(position, range)| {
+                assert_eq!(position, 1);
+                range
+            })
+        };
+        let less = ComparisonDirection::LessThan;
+        assert_eq!(analyze(Some(2), 12, 1, less, false), Some(2..5));
+        assert_eq!(analyze(Some(4), 2, 1, less, false), Some(4..4));
+        if let Ok(end) = usize::try_from(i64::MAX) {
+            assert_eq!(analyze(Some(i64::MAX - 1), i64::MAX, 1, less, false), Some(end - 1..end));
+        }
+        assert_eq!(analyze(None, 3, 1, less, false), None);
+        assert_eq!(analyze(Some(-1), 3, 1, less, false), None);
+        assert_eq!(analyze(Some(0), -1, 1, less, false), None);
+        assert_eq!(analyze(Some(0), 3, 2, less, false), None);
+        assert_eq!(analyze(Some(0), 3, 1, ComparisonDirection::GreaterThan, false), None);
+        assert_eq!(analyze(Some(0), 3, 1, less, true), None);
     }
 
     #[test]

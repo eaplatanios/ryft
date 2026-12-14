@@ -397,12 +397,15 @@ Use [`KernelPagePool`][pages] to own state in independently replaceable groups o
 expected page generation. Both types come from `ryft::kernels`.
 
 Pass the catalog selection, page accesses, remaining inputs and your launch callback to `pool.submit`. Ryft prepends
-the old page arrays to the inputs in access order. Let `submission` be the resulting `KernelPageSubmission`. Other
-calls can read the same prefix and reserve different tails concurrently.
+the old page arrays in access order and checks the page generations, input count, types and placement before launch.
+The remaining inputs can come from an existing vector or any collection that yields an exact-size iterator. For a
+fixed number of inputs, an array avoids allocating a separate vector. Use `[]` when the pages supply all inputs.
 
-If the remaining inputs have a fixed count, pass an array such as `[packet, weights]` to `pool.submit_with_inputs`.
-This avoids allocating a separate vector for those arguments. Every submission still checks the page generations
-and the complete placed input signature.
+```rust
+let submission = pool.submit(selection, &accesses, [packet, weights], launch)?;
+```
+
+While this `KernelPageSubmission` is pending, other calls can read the same prefix and reserve different tails.
 
 Treat all bound pages as immutable. Suppose your callback returns the complete new tail in two private output arrays.
 Then `let ((keys, values), update) = submission.r#await()?;` gives you the new tail and Ryft's `KernelPageUpdate`.
@@ -704,6 +707,29 @@ For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes t
 closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
 order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and
 each reference must still identify the same allocation.
+
+### Accumulating Matrix Products
+
+Start with a range loop when both inputs have a leading tile axis. For example, given `BF16` inputs with shapes
+`[tiles, 8, 16]` and `[tiles, 16, 16]`, each step contributes an F32 matrix to the result:
+
+```rust,ignore
+let mut total = zeros::<f32>([8, 16]);
+for i in 0..left.shape()[0] {
+    let a = left.dynamic_index(0, i).load();
+    let b = right.dynamic_index(0, i).load();
+    total += a.dot::<f32>(b);
+}
+output.store(total);
+```
+
+Ryft traces the body once. Each dot starts from zero and the addition uses its rounded result. This ordering matters
+when large products cancel within one tile. Mosaic GPU can keep the loop index in a register and reuse the storage for
+`total` when the update is its only use. Reading the old total elsewhere in the body preserves that value.
+
+Compilers can query `VerifiedKernel::counted_loop` for the position of the induction variable and the range it visits.
+The exclusive end is the final index, even if the iteration bound cuts the loop short. If the proof fails, execute the
+original bounded loop including its predicate effects.
 
 ### Pipelining a Few Tiles
 
