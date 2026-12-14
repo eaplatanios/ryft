@@ -1,16 +1,17 @@
 //! Native global-to-shared copy groups and their emitted CTA communication contract.
 
 use ryft_core::{
-    ArrayAddressing, ArrayIrOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, Operation, Typed,
-    ValueId,
+    ArrayAddressing, ArrayIrOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, Instruction,
+    InstructionId, Operation, Typed, ValueId,
 };
 use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel,
+    ASYNC_COPY_OPERATION_NAME, Grid, KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess,
+    VerifiedKernel,
 };
 use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm, scf};
 use ryft_mlir::{Attribute, Block, DetachedBlock, TypeRef, UnknownLocationRef};
 
-use crate::kernels::gpu::lowering::{KernelValue, Lowering, Reference, append};
+use crate::kernels::gpu::lowering::{KernelValue, Lowering, Reference, Storage, append};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
@@ -49,11 +50,7 @@ pub(super) fn plan<Extension: KernelExtension>(
     }
     let body = kernel.definition().body();
     let entry = body.entry_region_ref();
-    let mut copies = Vec::new();
-    for (id, instruction) in entry.instructions_in_closure() {
-        if !matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
-            continue;
-        }
+    let plan = |id: InstructionId, instruction: &Instruction<KernelOperation<Extension>>| {
         if id.region() != entry.id() {
             return Err(tma_error("TMA copies require the entry region"));
         }
@@ -77,11 +74,17 @@ pub(super) fn plan<Extension: KernelExtension>(
         if !destination.is_some_and(|instruction| matches!(instruction.operation(), KernelOperation::Scratch(_))) {
             return Err(tma_error("TMA destination must be a full scratch allocation"));
         }
-        copies.push(TmaCopyPlan {
+        Ok(TmaCopyPlan {
             token: ValueId::new(entry.id(), instruction.outputs()[0]),
             source_parameter,
             destination: ValueId::new(entry.id(), instruction.inputs()[1]),
-        });
+        })
+    };
+    let mut copies = Vec::new();
+    for (id, instruction) in entry.instructions_in_closure() {
+        if matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
+            copies.push(plan(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?);
+        }
     }
     Ok(copies)
 }
@@ -121,42 +124,84 @@ fn tma_error(reason: &str) -> Error {
     Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason: reason.to_owned() }
 }
 
-/// Rejects instructions whose cooperative lowering would rendezvous before pending copies have been completed.
-/// Pure dimension arithmetic and transform application may occur between issue and wait; copying itself also remains
-/// asynchronous. This conservative baseline deliberately excludes overlapping unrelated cooperative array work.
-pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
-    operations: impl IntoIterator<Item = &'o KernelOperation<Extension>>,
-) -> Result<(), Error> {
-    let mut pending = false;
-    for operation in operations {
-        match operation {
-            KernelOperation::AsyncCopy(_) => pending = true,
-            KernelOperation::Wait(_) => pending = false,
-            KernelOperation::Scratch(_)
-            | KernelOperation::Portable(ArrayIrOperation::Dimension(_) | ArrayIrOperation::DimensionSize(_)) => {}
-            _ if pending => {
-                return Err(Error::Unsupported {
-                    operation: operation.name(),
-                    reason: "cooperative work between async copy and wait is outside the native baseline".to_owned(),
-                });
-            }
-            _ => {}
-        }
-    }
-    if pending {
+/// Proves each copied window is complete. A separable tiling places windows that differ on a mapped axis in
+/// disjoint intervals. Unmapped program coordinates may share the same immutable source. Each program has its
+/// own scratch. The dense global ABI and element strides preserve the alignment of each individual transfer.
+pub(super) fn validate_source_window(parameter: &KernelParameter, grid: &Grid) -> Result<(), Error> {
+    let mapping = parameter.mapping();
+    let source = parameter.r#type();
+    let complete = mapping.tiling_axes().zip(source.static_shape()).is_some_and(|(axes, shape)| {
+        axes.iter().zip(mapping.block_shape()).zip(shape.dimensions()).all(|((axis, extent), size)| {
+            let programs = match axis {
+                Some(axis) => grid.axes().get(*axis).and_then(|axis| axis.extent().value()),
+                None => Some(1),
+            };
+            programs.and_then(|count| count.checked_mul(*extent)).is_some_and(|limit| limit <= *size)
+        })
+    });
+    if !complete {
         return Err(Error::Unsupported {
             operation: ASYNC_COPY_OPERATION_NAME,
-            reason: "native async copies must be waited before region exit".to_owned(),
+            reason: "native async copies require complete statically bounded source windows".to_owned(),
         });
     }
     Ok(())
 }
 
+/// Selects one logical element from a full-rank mapped window for CTA simulation. Its all-zero program origin
+/// represents every CTA, since translating a read-only window changes neither conflicts nor element alignment.
+fn copy_element(mut index: usize, shape: &[usize]) -> ArrayReferenceTransform {
+    let mut axes = vec![ArraySliceAxis::new(0, 1, 1); shape.len()];
+    for (axis, &extent) in axes.iter_mut().zip(shape).rev() {
+        *axis = ArraySliceAxis::new(index % extent, 1, 1);
+        index /= extent;
+    }
+    ArrayReferenceTransform::Slice { axes }
+}
+
+/// Rejects instructions whose cooperative lowering would rendezvous before pending copies have been completed.
+/// Pure dimension arithmetic and transform application may occur between issue and wait; copying itself also remains
+/// asynchronous. This conservative baseline deliberately excludes overlapping unrelated cooperative array work.
+pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
+    operations: impl IntoIterator<Item = &'o KernelOperation<Extension>>,
+) -> Result<(), (usize, Error)> {
+    // Verification matches each wait to exactly one issue. Count every outstanding token here, even when
+    // a particular transport happens to drain several hardware groups at the first wait.
+    let mut pending = 0usize;
+    let mut last_issue = 0;
+    for (index, operation) in operations.into_iter().enumerate() {
+        match operation {
+            KernelOperation::AsyncCopy(_) => {
+                pending += 1;
+                last_issue = index;
+            }
+            KernelOperation::Wait(_) => pending = pending.saturating_sub(1),
+            KernelOperation::Scratch(_)
+            | KernelOperation::Portable(ArrayIrOperation::Dimension(_) | ArrayIrOperation::DimensionSize(_)) => {}
+            _ if pending != 0 => {
+                let error = Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "cooperative work between async copy and wait is outside the native baseline".to_owned(),
+                };
+                return Err((index, error));
+            }
+            _ => {}
+        }
+    }
+    if pending != 0 {
+        let error = Error::Unsupported {
+            operation: ASYNC_COPY_OPERATION_NAME,
+            reason: "native async copies must be waited before region exit".to_owned(),
+        };
+        return Err((last_issue, error));
+    }
+    Ok(())
+}
+
 impl<'c, 't> Lowering<'c, 't> {
-    /// Issues one aligned 4- or 8-byte copy per element, partitioned by CUDA thread. The initial baseline requires
-    /// whole, statically in-bounds roots with dense addressing, a global source, and a shared destination. Shared base
-    /// alignment is established by the module's outlining attributes; native input allocations must satisfy their
-    /// element alignment. No synchronous read/write replaces the asynchronous instructions.
+    /// Issues one aligned 4- or 8-byte copy per element, partitioned by CUDA thread. Admission proves the global
+    /// source window is in bounds. Singleton projections preserve its logical element order even when the mapped
+    /// axes separate consecutive elements in physical storage. The destination is a complete scratch allocation.
     pub(super) fn async_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -164,73 +209,51 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: &Reference<'c, 't>,
         token: ValueId,
     ) -> Result<CopyToken<'c, 't>, Error> {
-        if source.buffer.shared || !destination.buffer.shared {
+        if !matches!(source.buffer.storage, Storage::Global(_))
+            || !matches!(destination.buffer.storage, Storage::Shared(_))
+        {
             return Err(Error::Unsupported {
                 operation: ASYNC_COPY_OPERATION_NAME,
                 reason: "native async copies require a global source and a shared destination".to_owned(),
             });
         }
+        let count = source.shape.iter().product::<usize>();
         if !matches!(
             source.buffer.r#type.data_type(),
             DataType::I32 | DataType::U32 | DataType::F32 | DataType::I64 | DataType::U64 | DataType::F64
         ) || source.buffer.r#type.data_type() != destination.buffer.r#type.data_type()
-            || source.shape != destination.shape
+            || count != destination.shape.iter().product::<usize>()
         {
             return Err(Error::Unsupported {
                 operation: ASYNC_COPY_OPERATION_NAME,
                 reason: "native async copies require matching shapes and 4- or 8-byte elements".to_owned(),
             });
         }
-        for reference in [source, destination] {
-            let root_shape = reference.buffer.r#type.static_shape().unwrap();
-            let full_transform = ArrayReferenceTransform::Slice {
-                axes: root_shape.dimensions().iter().map(|extent| ArraySliceAxis::new(0, *extent, 1)).collect(),
-            };
-            let expected_strides = (0..reference.shape.len())
-                .map(|axis| reference.shape[axis + 1..].iter().product::<usize>())
-                .collect::<Vec<_>>();
-            if reference.shape != root_shape.dimensions()
-                || reference.static_transform.as_ref() != Some(&full_transform)
-                || reference.strides != expected_strides
-                || reference.predicate.is_some()
-            {
-                return Err(Error::Unsupported {
-                    operation: ASYNC_COPY_OPERATION_NAME,
-                    reason: "native async copies require whole statically in-bounds dense reference roots".to_owned(),
-                });
-            }
-        }
         if let Some(descriptor) = self.tma_descriptors.get(&token).copied() {
             return self.tma_copy(block, source, destination, token, descriptor);
         }
-        let count = source.buffer.r#type.element_count()?.unwrap();
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
         for thread in 0..participants {
             for index in (thread as usize..count).step_by(participants as usize) {
-                let mut remaining = index;
-                let mut axes = vec![ArraySliceAxis::new(0, 1, 1); source.shape.len()];
-                for axis in (0..axes.len()).rev() {
-                    axes[axis] = ArraySliceAxis::new(remaining % source.shape[axis], 1, 1);
-                    remaining /= source.shape[axis];
-                }
-                let transform = ArrayReferenceTransform::Slice { axes };
                 self.record_synchronization(
                     None,
                     thread,
                     SynchronizationEvent::AsyncCopy {
-                        source: (source.buffer.owner, transform.clone()),
-                        destination: (destination.buffer.owner, transform),
+                        source: (source.buffer.owner, copy_element(index, &source.shape)),
+                        destination: (destination.buffer.owner, copy_element(index, &destination.shape)),
                     },
                 )?;
             }
             self.record_synchronization(None, thread, SynchronizationEvent::CommitGroup)?;
         }
         self.distributed(block, count, |lowering, body, index| {
+            let (source_offset, _) = lowering.address(body, source, index)?;
+            let (destination_offset, _) = lowering.address(body, destination, index)?;
             body.append_operation(nvgpu::device_async_copy(
-                destination.buffer.value,
-                &[index],
-                source.buffer.value,
-                &[index],
+                destination.buffer.memref(),
+                &[destination_offset],
+                source.buffer.memref(),
+                &[source_offset],
                 1,
                 None,
                 false,
@@ -254,8 +277,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<CopyToken<'c, 't>, Error> {
         validate_tma_type(&source.buffer.r#type)?;
         let bytes = ArrayAddressing::new(source.buffer.r#type.clone())?.storage_byte_len();
-        let barrier = self.shared_pointer(block, self.storage[&owner].value)?;
-        let destination_pointer = self.shared_pointer(block, destination.buffer.value)?;
+        let barrier = self.shared_pointer(block, self.storage[&owner].memref())?;
+        let destination_pointer = self.shared_pointer(block, destination.buffer.memref())?;
         let destination_pointer = append(
             block,
             llvm::addrspacecast(destination_pointer, self.context.llvm_pointer_type(7)?, self.location)?,
@@ -452,8 +475,7 @@ mod tests {
                             token,
                             Buffer {
                                 owner: token,
-                                shared: true,
-                                value: shared[1],
+                                storage: Storage::Shared(shared[1]),
                                 r#type: ArrayType::scalar(DataType::U64),
                             },
                         )])
@@ -470,11 +492,11 @@ mod tests {
                 };
                 let source = lowering.reference(
                     block,
-                    Buffer { owner: source_id, shared: false, value: globals[0], r#type: r#type.clone() },
+                    Buffer { owner: source_id, storage: Storage::Global(globals[0]), r#type: r#type.clone() },
                 )?;
                 let destination = lowering.reference(
                     block,
-                    Buffer { owner: destination_id, shared: true, value: shared[0], r#type: r#type.clone() },
+                    Buffer { owner: destination_id, storage: Storage::Shared(shared[0]), r#type: r#type.clone() },
                 )?;
                 body(&mut lowering, block, &source, &destination)
             },
@@ -489,11 +511,16 @@ mod tests {
             ConstantOperation::new(Array::vector(vec![1i32]).unwrap()),
         )));
         assert!(validate_async_copies([&compute, &copy, &wait, &compute]).is_ok());
+        assert!(validate_async_copies([&copy, &copy, &wait, &wait, &compute]).is_ok());
+        assert!(matches!(
+            validate_async_copies([&copy, &copy, &wait, &compute, &wait]),
+            Err((3, Error::Unsupported { operation: "constant", .. }))
+        ));
         assert!(matches!(validate_async_copies([&copy, &compute, &wait]),
-            Err(Error::Unsupported { operation: "constant", reason })
+            Err((1, Error::Unsupported { operation: "constant", reason }))
                 if reason == "cooperative work between async copy and wait is outside the native baseline"));
         assert!(matches!(validate_async_copies([&copy]),
-            Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
+            Err((0, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason }))
                 if reason == "native async copies must be waited before region exit"));
     }
 

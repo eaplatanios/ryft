@@ -11,6 +11,13 @@
 - Promote whole private F32 scratch windows to local values and support waited copies from read-only inputs.
 - Order a masked swap with a workgroup barrier when its old value goes directly to a separate output window.
 - Lower F32 exponentials and explicit F64 accumulation for sum reductions, masking physical padding before the sum.
+- Support BF16, I32 and U32 device parameters and typed loads and stores alongside F32.
+- Lower F32 `argmax` with I32 results, selecting the first NaN or first maximum.
+- Support masked, indirect page loads, F32 maximum and reciprocal square root, and BF16 matrix products with F32
+  accumulation, including the four-row tiles in the paged attention example.
+- Lower provably disjoint, clipped tile stores through dynamically indexed read-write windows.
+- Preserve source strides when copying from a read-only window projected along singleton batch axes.
+- Identify rejected instructions and their source scopes in compiler diagnostics when available.
 - XLA integration in `ryft_triton::xla` behind the `xla` feature, including `TritonCustomCallAdapter`, which moved from
   `ryft-xla` (whose `triton` feature was removed). It adapts ROCm artifacts through `ryft_rocm::xla`.
 

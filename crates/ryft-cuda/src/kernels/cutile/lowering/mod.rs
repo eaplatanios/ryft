@@ -2,7 +2,8 @@
 //!
 //! Global windows use bounds-checked element loads, stores, and atomic updates, including completely empty edge
 //! windows. Tile values use power-of-two physical shapes. Reductions and prefix scans mask logical padding with the
-//! operator identity before combining elements.
+//! operator identity before combining elements. The F32 argmax returns an I32 index. It selects the lowest index
+//! among valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
 //!
 //! The validity mask of a window excludes its logical tile padding, its elements beyond the enclosing window, and, for
 //! a window with [`BoundaryPolicy::Masked`], its elements beyond the end of the array. Reads, writes, and additive
@@ -20,17 +21,20 @@
 //! when its old value is live. The verifier classifies a swap whose old value is dead as a store, including a swap
 //! that initializes its output.
 //!
+//! Dynamic reference indices are relative to the current view. Signed indices below zero first add that axis's
+//! extent once. The resulting index is then clamped to the view. Checked tile coordinates follow a separate rule.
 //! The host rejects an in-bounds tile load or store whose window leaves its view and any tile load or store whose
 //! window limit exceeds the canonical dimension width, and the generated kernel cannot report such a failure at run
 //! time. Admission therefore requires the start bounds of every tile load and store to rule it out, so an admitted
 //! in-bounds access touches only valid elements and lowers like a masked one. Scalar dimension decoding requires
-//! either the input type or the bounds of a counted loop to prove the result lies in its declared range. A native
+//! the input type, a constant or the bounds of a counted loop to prove the result lies in its declared range. A native
 //! assertion can leave its failing block running, so unproved conversions and standalone assertions require a
 //! qualified failure path.
 //!
 //! Whole private scratch slots proven by [`VerifiedKernel::private_scratch`] hold immutable tiles. A copy reads its
-//! source under the usual mask at issue and publishes the tile at the matching wait. Promotion requests no explicit
-//! device allocation and makes no guarantee of hardware overlap.
+//! source under the usual mask at issue and publishes the tile at the matching wait. Projecting a singleton batch
+//! axis retains the source's offsets and strides. Promotion requests no explicit device allocation and makes no
+//! guarantee of hardware overlap.
 //!
 //! A dot lowers to one rank-2 or batched rank-3 matrix multiply-accumulate after permuting its batching, result, and
 //! contracting axes into canonical order and flattening power-of-two axis groups. Narrow floating-point contractions
@@ -86,12 +90,11 @@ use std::ops::{Range, RangeInclusive};
 
 use cutile_ir::ir::ScalarType;
 use ryft_core::{
-    Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, CONSTANT_OPERATION_NAME,
-    ComparisonDirection, CumulativeKind, CumulativeOperation, DataType, DimensionOperation, DimensionValue,
+    Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
+    AtomId, CONSTANT_OPERATION_NAME, ComparisonDirection, Concretizable, DataType, DimensionOperation, DimensionValue,
     DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClass, Instruction, InstructionId, Memory,
-    Operation, ProgramError, ReduceOperation, ReductionKind, ReferenceAccessOperation, RegionRef, TypeError, Typed,
-    WhileType, bf16, f16, validated_reference_access_descriptors,
+    Operation, ProgramError, ReferenceAccessOperation, RegionRef, TypeError, Typed, WhileType, bf16, f16,
+    validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelOperation, KernelSchedule,
@@ -99,10 +102,12 @@ use ryft_kernels::{
 };
 
 use crate::kernels::cutile::tiles::{
-    Function, Reduction, Signedness, Value as TileValue, bytecode, common_shape, element_type, pointer, tile,
-    validate_module,
+    Function, Signedness, Value as TileValue, bytecode, element_type, pointer, tile, validate_module,
 };
 use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, validate_local_sharding};
+
+mod memory;
+mod reductions;
 
 // TODO(eaplatanios): Review this module.
 
@@ -158,6 +163,7 @@ impl TileIr {
 /// Returns [`Error::Invalid`] when construction exceeds the instruction budget in `options` or violates a Tile IR
 /// module invariant, [`Error::Unsupported`] when the kernel, schedule, or `target` uses capabilities outside the
 /// admitted cuTile subset, and [`Error::Program`] or [`Error::Type`] when canonical program or type queries fail.
+/// Failures while lowering an instruction are wrapped in [`Error::Instruction`] with its source location.
 pub(super) fn lower(
     kernel: &VerifiedKernel<'_, NoKernelExtension>,
     target: Target,
@@ -494,8 +500,8 @@ impl<'r> ScalarFacts<'r> {
         Some((operation, producer.inputs()))
     }
 
-    /// Extracts a signed scalar constant without interpreting any nonconstant instruction.
-    fn constant(&self, value: AtomId) -> Option<i64> {
+    /// Extracts an integer scalar constant without interpreting any nonconstant instruction.
+    fn integer(&self, value: AtomId) -> Option<i128> {
         let array = match &self.region.atoms()[value.index()] {
             Atom::Constant(ArrayIrValue::Array(array)) => array,
             _ => {
@@ -503,10 +509,16 @@ impl<'r> ScalarFacts<'r> {
                 operation.value()
             }
         };
-        if array.r#type().rank() != 0 || array.r#type().data_type() != DataType::I64 {
+        array.concretize().ok()
+    }
+
+    /// Extracts a constant of the exact type of the canonical counted loop index.
+    fn constant(&self, value: AtomId) -> Option<i64> {
+        let r#type = self.region.atoms()[value.index()].r#type();
+        if !matches!(r#type.as_ref(), ArrayIrType::Array(array) if array.data_type() == DataType::I64) {
             return None;
         }
-        array.elements::<i64>().ok()?.first().copied()
+        i64::try_from(self.integer(value)?).ok()
     }
 
     /// Recognizes a constant initial value, a strict upper bound and a unit increment of the same first carry.
@@ -531,29 +543,32 @@ impl<'r> ScalarFacts<'r> {
         Some(start..start.checked_add(i64::try_from(bound).ok()?)?.min(end))
     }
 
-    /// Checks the induction value or its monotone clamp `select(i < limit, i, limit)` at both reachable extremes.
+    /// Checks a constant or both reachable extremes of the induction value, including the monotone clamp
+    /// `select(i < limit, i, limit)` inserted by tile indexing. Mixed-type comparisons require a separate proof
+    /// of the effects of promotion.
     fn proves_extent(&self, input: AtomId, induction: Option<&Range<i64>>, range: &RangeInclusive<usize>) -> bool {
-        let Some(induction) = induction else { return false };
-        let index = self.region.input_ids()[0];
-        let maximum = if input == index {
-            i64::MAX
-        } else {
-            let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) else {
-                return false;
-            };
+        let (index, maximum) = if let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) {
             let Some((ArrayOperation::Compare(compare), operands)) = self.array(*predicate) else {
                 return false;
             };
-            if *left != index || compare.direction() != ComparisonDirection::LessThan || operands != [index, *right] {
+            if compare.direction() != ComparisonDirection::LessThan
+                || operands != [*left, *right]
+                || self.region.atoms()[left.index()].r#type() != self.region.atoms()[right.index()].r#type()
+            {
                 return false;
             }
-            let Some(limit) = self.constant(*right) else { return false };
-            limit
+            let Some(limit) = self.integer(*right) else { return false };
+            (*left, limit)
+        } else {
+            (input, i128::MAX)
         };
-        induction.is_empty()
-            || [induction.start, induction.end - 1]
-                .into_iter()
-                .all(|value| usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent)))
+        let valid = |value: i128| usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent));
+        if let Some(value) = self.integer(index) {
+            return valid(value);
+        }
+        let Some(induction) = induction else { return false };
+        self.region.input_ids().first() == Some(&index)
+            && (induction.is_empty() || (valid(induction.start.into()) && valid((induction.end - 1).into())))
     }
 }
 
@@ -743,25 +758,34 @@ impl Lowering {
                 }));
             }
         }
-        for (index, instruction) in region.instructions().iter().enumerate() {
+        let mut lower = |index: usize| {
+            let instruction = &region.instructions()[index];
             self.charge(1)?;
             let mut inputs =
                 instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
             let operation = instruction.operation();
-            let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
-            for (input_index, descriptor) in descriptors.iter().enumerate() {
-                for transform in descriptor.iter().flat_map(|descriptor| descriptor.transforms()) {
-                    self.apply_transform(&mut inputs[input_index], transform, operation.name())?;
-                }
-            }
-            if descriptors.iter().any(Option::is_some) {
-                inputs.truncate(operation.base_input_count());
-            }
             let types = instruction
                 .inputs()
                 .iter()
                 .map(|id| region.atoms()[id.index()].r#type().into_owned())
                 .collect::<Vec<_>>();
+            let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
+            if descriptors.iter().any(Option::is_some) {
+                let count = operation.base_input_count();
+                let (base, bindings) = inputs.split_at_mut(count);
+                for (reference, descriptor) in base.iter_mut().zip(&descriptors) {
+                    let Some(descriptor) = descriptor else { continue };
+                    let range = descriptor.bindings();
+                    self.apply_transforms(
+                        operation.name(),
+                        reference,
+                        descriptor.transforms(),
+                        &bindings[range.start - count..range.end - count],
+                        &types[range],
+                    )?;
+                }
+                inputs.truncate(count);
+            }
             let output_types = instruction
                 .outputs()
                 .iter()
@@ -1129,6 +1153,8 @@ impl Lowering {
                     vec![]
                 }
                 KernelOperation::AsyncCopy(operation) if matches!(inputs[1], Value::Scratch(_)) => {
+                    // Read the projected window with its original parameter strides at issue. Only the matching wait
+                    // makes this program's snapshot visible to reads of its private scratch slot.
                     let snapshot = self.read(operation.name(), &inputs[0], None)?;
                     vec![Value::PendingCopy { destination: instruction.inputs()[1], snapshot }]
                 }
@@ -1200,9 +1226,13 @@ impl Lowering {
                 }
                 KernelOperation::WindowMask(operation) => {
                     let mut reference = inputs[0].clone();
-                    for transform in operation.transforms() {
-                        self.apply_transform(&mut reference, transform, operation.name())?;
-                    }
+                    self.apply_transforms(
+                        operation.name(),
+                        &mut reference,
+                        operation.transforms(),
+                        &inputs[1..],
+                        &types[1..],
+                    )?;
                     let Value::Reference { shape, .. } = &reference else { unreachable!() };
                     let shape = physical_shape(shape);
                     let (_, _, mask) = self.window(operation.name(), &reference)?;
@@ -1220,6 +1250,11 @@ impl Lowering {
             for (id, result) in instruction.outputs().iter().zip(results) {
                 values[id.index()] = Some(result);
             }
+            Ok(())
+        };
+        for (index, instruction) in region.instructions().iter().enumerate() {
+            let id = InstructionId::new(region.id(), index);
+            lower(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
     }
@@ -1431,262 +1466,6 @@ impl Lowering {
             let maximum = self.function.scalar(to, u64::MAX)?;
             self.function.select(too_high, maximum, converted)
         }
-    }
-
-    /// Applies one supported [`ArrayReferenceTransform`] while preserving enclosing window bounds.
-    fn apply_transform(
-        &mut self,
-        reference: &mut Value,
-        transform: &ArrayReferenceTransform,
-        operation: &'static str,
-    ) -> Result<(), Error> {
-        self.charge(1)?;
-        let Value::Reference { starts, shape, limits, axes, fixed, validity, .. } = reference else {
-            return Err(unsupported(operation, "expected a global reference"));
-        };
-        match transform {
-            ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(index) } => {
-                let coordinate = Expression::add(starts.remove(*axis), Expression::dimension(*index));
-                let coordinate = Expression::Tile(self.emit(&coordinate)?);
-                validity.push(Expression::less_than(coordinate.clone(), limits.remove(*axis)));
-                fixed[axes.remove(*axis)] = Some(coordinate);
-                shape.remove(*axis);
-            }
-            ArrayReferenceTransform::Index { axis: _, index: ArrayReferenceTransformIndex::Dynamic } => {
-                return Err(unsupported(operation, "dynamic reference transforms are unsupported"));
-            }
-            ArrayReferenceTransform::Slice { axes: selections } => {
-                if selections.iter().any(|selection| selection.stride() != 1) {
-                    return Err(unsupported(operation, "strided reference transforms are unsupported"));
-                }
-                for (axis, selection) in selections.iter().enumerate() {
-                    let start = Expression::add(starts[axis].clone(), Expression::dimension(selection.start()));
-                    starts[axis] = Expression::Tile(self.emit(&start)?);
-                    let end = Expression::add(starts[axis].clone(), Expression::dimension(selection.size()));
-                    let limit = Expression::minimum(limits[axis].clone(), end);
-                    limits[axis] = Expression::Tile(self.emit(&limit)?);
-                    shape[axis] = selection.size();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns the mask of the logical elements of an intermediate tile with the logical `shape`, which excludes its
-    /// physical padding.
-    fn shape_mask(&mut self, shape: &[usize]) -> Result<Expression, Error> {
-        let mut mask = None;
-        for (axis, &extent) in shape.iter().enumerate() {
-            let mut dimensions = vec![1; shape.len()];
-            dimensions[axis] = extent.max(1).next_power_of_two() as i64;
-            let index = self.function.iota(dimensions[axis], ScalarType::I32)?;
-            let index = self.function.reshape(index, &dimensions)?;
-            let valid =
-                Expression::less_than(Expression::Tile(index), Expression::Scalar(ScalarType::I32, extent as u64));
-            mask = Some(match mask {
-                Some(mask) => Expression::and(mask, valid),
-                None => valid,
-            });
-        }
-        Ok(mask.unwrap_or(Expression::TRUE))
-    }
-
-    /// Returns the parameter of a global window, its global element indices along the physical parameter axes, and its
-    /// validity mask, which excludes logical tile padding, elements beyond the enclosing window, and indexed axis
-    /// coordinates outside their window. A window into a rank-0 parameter selects its only element, which is always
-    /// valid.
-    fn window(
-        &mut self,
-        operation: &'static str,
-        reference: &Value,
-    ) -> Result<(usize, Vec<Expression>, Expression), Error> {
-        let Value::Reference { parameter, starts, shape, limits, axes, fixed, validity } = reference else {
-            unreachable!()
-        };
-        validate_tile(operation, shape)?;
-        if fixed.is_empty() {
-            return Ok((*parameter, vec![Expression::dimension(0)], Expression::TRUE));
-        }
-        let mut indices = fixed.clone();
-        let mut mask = None;
-        for (axis, ((&extent, start), limit)) in shape.iter().zip(starts).zip(limits).enumerate() {
-            let mut dimensions = vec![1; shape.len()];
-            dimensions[axis] = extent.max(1).next_power_of_two() as i64;
-            let local = self.function.iota(dimensions[axis], ScalarType::I64)?;
-            let local = self.function.reshape(local, &dimensions)?;
-            let start = self.emit(start)?;
-            let index = Expression::Tile(self.function.add(start, local)?);
-            let valid = Expression::and(
-                Expression::less_than(Expression::Tile(local), Expression::dimension(extent)),
-                Expression::less_than(index.clone(), limit.clone()),
-            );
-            mask = Some(match mask {
-                Some(mask) => Expression::and(mask, valid),
-                None => valid,
-            });
-            indices[axes[axis]] = Some(index);
-        }
-        for condition in validity {
-            mask = Some(match mask {
-                Some(mask) => Expression::and(mask, condition.clone()),
-                None => condition.clone(),
-            });
-        }
-        Ok((*parameter, indices.into_iter().map(Option::unwrap).collect(), mask.unwrap_or(Expression::TRUE)))
-    }
-
-    /// Returns the parameter and global element indices of a global window together with the intersection of its
-    /// validity mask with the explicit Boolean tile `mask`.
-    fn masked_window(
-        &mut self,
-        operation: &'static str,
-        reference: &Value,
-        mask: &Expression,
-    ) -> Result<(usize, Vec<Expression>, TileValue), Error> {
-        let (parameter, indices, validity) = self.window(operation, reference)?;
-        let mask = if validity == Expression::TRUE { mask.clone() } else { Expression::and(validity, mask.clone()) };
-        Ok((parameter, indices, self.emit(&mask)?))
-    }
-
-    /// Computes the parameter index, element pointers, and validity mask bounded by the runtime extents of `reference`
-    /// once so read-modify-write and atomic updates do not emit address and bounds expressions twice.
-    fn window_pointers(
-        &mut self,
-        operation: &'static str,
-        reference: &Value,
-    ) -> Result<(usize, TileValue, TileValue), Error> {
-        let (parameter, indices, mask) = self.window(operation, reference)?;
-        let indices = self.emit_all(&indices)?;
-        let mask = self.emit(&mask)?;
-        let (pointers, mask) = self.element_pointers(parameter, &indices, mask)?;
-        Ok((parameter, pointers, mask))
-    }
-
-    /// Appends the address arithmetic of an access to the elements of parameter `parameter` at `indices`, which has
-    /// one index tile per physical axis. Returns one pointer per element and the intersection of `mask` with the
-    /// elements whose indices lie inside the runtime extents of the parameter. The `i32` extents are sign-extended and
-    /// compared as unsigned integers, so one comparison rejects negative and out-of-bounds indices.
-    fn element_pointers(
-        &mut self,
-        parameter: usize,
-        indices: &[TileValue],
-        mask: TileValue,
-    ) -> Result<(TileValue, TileValue), Error> {
-        let mut shape = Vec::new();
-        for &index in indices {
-            shape = common_shape(&shape, self.function.shape(index)?)?;
-        }
-        let mut bounds = None;
-        let mut offset = None;
-        for (axis, &index) in indices.iter().enumerate() {
-            let index = self.function.broadcast(index, &shape)?;
-            let extent = self.globals[parameter].extents[axis];
-            let extent = self.function.extend(extent, ScalarType::I64, Signedness::Signed)?;
-            let inside = self.function.compare(ComparisonDirection::LessThan, index, extent, Signedness::Unsigned)?;
-            bounds = Some(match bounds {
-                Some(bounds) => self.function.and(bounds, inside)?,
-                None => inside,
-            });
-            let stride = self.globals[parameter].strides[axis];
-            let scaled = if stride == 1 {
-                index
-            } else {
-                let stride = self.function.scalar(ScalarType::I64, stride as u64)?;
-                self.function.multiply(index, stride)?
-            };
-            offset = Some(match offset {
-                Some(offset) => self.function.add(offset, scaled)?,
-                None => scaled,
-            });
-        }
-        // Every parameter has at least one physical axis.
-        let pointers = self.function.offset(self.globals[parameter].pointer, offset.unwrap())?;
-        let mask = self.function.broadcast(mask, &shape)?;
-        let mask = self.function.and(bounds.unwrap(), mask)?;
-        Ok((pointers, mask))
-    }
-
-    /// Appends the load of the elements of parameter `parameter` at `indices` that `mask` selects. Every other element
-    /// of the result is the corresponding element of `other`, or zero without it.
-    fn gather(
-        &mut self,
-        operation: &'static str,
-        parameter: usize,
-        indices: &[Expression],
-        mask: &Expression,
-        other: Option<&Expression>,
-    ) -> Result<TileValue, Error> {
-        let indices = self.emit_all(indices)?;
-        let mask = self.emit(mask)?;
-        let other = other.map(|other| self.emit(other)).transpose()?;
-        let (pointers, mask) = self.element_pointers(parameter, &indices, mask)?;
-        let padding = match other {
-            Some(other) => other,
-            None => self.function.scalar(element(operation, self.globals[parameter].data_type)?, 0)?,
-        };
-        self.function.load_pointers(pointers, mask, padding)
-    }
-
-    /// Appends the store of the elements of `value` that `mask` selects to parameter `parameter` at `indices`.
-    fn scatter(
-        &mut self,
-        parameter: usize,
-        indices: &[Expression],
-        value: &Expression,
-        mask: &Expression,
-    ) -> Result<(), Error> {
-        let indices = self.emit_all(indices)?;
-        let value = self.emit(value)?;
-        let mask = self.emit(mask)?;
-        let (pointers, mask) = self.element_pointers(parameter, &indices, mask)?;
-        self.function.store_pointers(pointers, value, mask)
-    }
-
-    /// Appends the load of the elements that `mask` selects and takes the corresponding element of `other` for every
-    /// other element. Selecting explicitly preserves a non-uniform fallback tile.
-    fn masked_gather(
-        &mut self,
-        operation: &'static str,
-        parameter: usize,
-        indices: &[Expression],
-        mask: TileValue,
-        other: &Expression,
-    ) -> Result<TileValue, Error> {
-        let loaded = self.gather(operation, parameter, indices, &Expression::Tile(mask), None)?;
-        let other = self.emit(other)?;
-        self.function.select(mask, loaded, other)
-    }
-
-    /// Appends the load of a clipped global window, whose invalid elements are those of `other`, or zero without it.
-    fn read(
-        &mut self,
-        operation: &'static str,
-        reference: &Value,
-        other: Option<&Expression>,
-    ) -> Result<TileValue, Error> {
-        let (parameter, indices, mask) = self.window(operation, reference)?;
-        if matches!(reference, Value::Reference { fixed, .. } if fixed.is_empty()) {
-            // A rank-0 parameter has one physical element, which is the only tile of a partition view with one element
-            // per tile.
-            let index = self.function.scalar(ScalarType::I32, 0)?;
-            let view = self.function.partition_view(self.globals[parameter].view, &[1], None)?;
-            let element = self.function.load(view, &[index])?;
-            return self.function.reshape(element, &[]);
-        }
-        self.gather(operation, parameter, &indices, &mask, other)
-    }
-
-    /// Appends the store of `value` to the valid elements of a global window.
-    fn write(&mut self, operation: &'static str, reference: &Value, value: &Expression) -> Result<(), Error> {
-        let (parameter, indices, mask) = self.window(operation, reference)?;
-        if matches!(reference, Value::Reference { fixed, .. } if fixed.is_empty()) {
-            let index = self.function.scalar(ScalarType::I32, 0)?;
-            let value = self.emit(value)?;
-            let element = self.function.reshape(value, &[1])?;
-            let view = self.function.partition_view(self.globals[parameter].view, &[1], None)?;
-            return self.function.store(view, &[index], element);
-        }
-        self.scatter(parameter, &indices, value, &mask)
     }
 
     /// Lowers an ordinary [`ArrayOperation`], retaining its canonical logical output type.
@@ -1904,6 +1683,7 @@ impl Lowering {
             ArrayOperation::Reduce(reduce) => {
                 self.reduce_array(operation.name(), reduce, inputs[0], &types[0], sources[0], data_type)?
             }
+            ArrayOperation::ArgMax(argmax) => self.argmax_array(argmax, inputs[0], &types[0])?,
             ArrayOperation::Cumulative(cumulative) => self.cumulative_array(
                 operation.name(),
                 cumulative,
@@ -2182,159 +1962,6 @@ impl Lowering {
         let denominator = self.function.add(one, exp_term)?;
         let result = self.function.divide(numerator, denominator)?;
         self.function.float_to_float(result, target)
-    }
-
-    /// Appends the [`ReduceOperation`] `reduce` over `input`, masking physical padding with the operator identity and
-    /// propagating floating-point NaNs across extrema.
-    fn reduce_array(
-        &mut self,
-        operation: &'static str,
-        reduce: &ReduceOperation,
-        input: &Expression,
-        input_type: &ArrayType,
-        source: DataType,
-        data_type: DataType,
-    ) -> Result<TileValue, Error> {
-        if reduce.output_sharding().is_some() {
-            return Err(unsupported(operation, "output shardings are unsupported"));
-        }
-        match reduce.kind() {
-            ReductionKind::Sum | ReductionKind::Product => {}
-            ReductionKind::Mean | ReductionKind::LogSumExp => {
-                return Err(unsupported(operation, "reduction kind is outside the cuTile subset"));
-            }
-            ReductionKind::Max | ReductionKind::Min | ReductionKind::Any | ReductionKind::All => {}
-        }
-        if is_fp8(source) {
-            return Err(unsupported(operation, "FP8 reductions require explicit widening"));
-        }
-        if matches!(reduce.kind(), ReductionKind::Any | ReductionKind::All) && source != DataType::Boolean {
-            return Err(unsupported(operation, "Boolean reductions require Boolean inputs"));
-        }
-        if matches!(reduce.kind(), ReductionKind::Sum | ReductionKind::Product) && source == DataType::Boolean {
-            return Err(unsupported(operation, "numeric reductions reject Boolean inputs"));
-        }
-        if reduce.axes().is_empty() {
-            return self.emit(input);
-        }
-        let input_shape = validate_shape(operation, input_type)?;
-        // Narrow sums and products accumulate in `f32` and round once to the output element type.
-        let accumulated = if matches!(reduce.kind(), ReductionKind::Sum | ReductionKind::Product)
-            && matches!(source, DataType::BF16 | DataType::F16)
-        {
-            DataType::F32
-        } else {
-            source
-        };
-        let accumulated_scalar = element(operation, accumulated)?;
-        let (reduction, identity_bits) = match reduce.kind() {
-            ReductionKind::Sum => (Reduction::Sum, 0),
-            ReductionKind::Product => (Reduction::Product, one_bits(accumulated_scalar)),
-            ReductionKind::Mean | ReductionKind::LogSumExp => unreachable!(),
-            ReductionKind::Max if accumulated == DataType::Boolean => (Reduction::Or, 0),
-            ReductionKind::Max => (Reduction::Maximum, min_bound_bits(accumulated)),
-            ReductionKind::Min if accumulated == DataType::Boolean => (Reduction::And, 1),
-            ReductionKind::Min => (Reduction::Minimum, max_bound_bits(accumulated)),
-            ReductionKind::Any => (Reduction::Or, 0),
-            ReductionKind::All => (Reduction::And, 1),
-        };
-        let mask = self.shape_mask(&input_shape)?;
-        let valid = self.emit(&mask)?;
-        let argument = self.converted(operation, input, source, accumulated)?;
-        let identity = self.function.scalar(accumulated_scalar, identity_bits)?;
-        let mut result = self.function.select(valid, argument, identity)?;
-        // Tile IR extrema ignore NaN, whereas canonical extrema yield NaN whenever any valid reduced element is NaN.
-        let mut any_nan = if accumulated.is_floating_point()
-            && matches!(reduce.kind(), ReductionKind::Max | ReductionKind::Min)
-        {
-            let nan = self.function.compare(ComparisonDirection::NotEqual, argument, argument, Signedness::Signed)?;
-            Some(self.function.and(valid, nan)?)
-        } else {
-            None
-        };
-        let mut axes = reduce.axes().to_vec();
-        axes.sort_unstable_by(|left, right| right.cmp(left));
-        for axis in axes {
-            self.enter(operation)?;
-            result = self.function.reduce(reduction, result, axis, signedness(accumulated))?;
-            self.depth -= 1;
-            if let Some(any_nan) = &mut any_nan {
-                self.enter(operation)?;
-                *any_nan = self.function.reduce(Reduction::Or, *any_nan, axis, Signedness::Unsigned)?;
-                self.depth -= 1;
-            }
-        }
-        if let Some(any_nan) = any_nan {
-            let nan = self.function.scalar(accumulated_scalar, nan_bits(accumulated))?;
-            result = self.function.select(any_nan, nan, result)?;
-        }
-        self.convert(operation, result, accumulated, data_type)
-    }
-
-    /// Appends the inclusive [`CumulativeOperation`] `cumulative` over one axis of `input`, masking physical padding
-    /// along the scanned axis with the operator identity when that axis is not a power of two and propagating
-    /// floating-point NaNs.
-    #[allow(clippy::too_many_arguments)]
-    fn cumulative_array(
-        &mut self,
-        operation: &'static str,
-        cumulative: &CumulativeOperation,
-        input: &Expression,
-        input_type: &ArrayType,
-        source: DataType,
-        data_type: DataType,
-        physical: &[i64],
-    ) -> Result<TileValue, Error> {
-        let target = element(operation, data_type)?;
-        let (reduction, identity_bits) = match cumulative.kind() {
-            CumulativeKind::Sum => {
-                // Pad invalid lanes with `-0.0` to preserve negative zero tail sums while `Function::scan` records
-                // `0.0` as the scan region identity attribute.
-                let negative_zero = if data_type.is_floating_point() { 1u64 << (data_type.bit_width() - 1) } else { 0 };
-                (Reduction::Sum, negative_zero)
-            }
-            CumulativeKind::Product => (Reduction::Product, one_bits(target)),
-            CumulativeKind::LogSumExp => {
-                return Err(unsupported(operation, "cumulative `log_sum_exp` is outside the cuTile subset"));
-            }
-            CumulativeKind::Max => (Reduction::Maximum, min_bound_bits(data_type)),
-            CumulativeKind::Min => (Reduction::Minimum, max_bound_bits(data_type)),
-        };
-        if is_fp8(data_type) {
-            return Err(unsupported(operation, "FP8 cumulative scans require explicit widening"));
-        }
-        let input_shape = validate_shape(operation, input_type)?;
-        let axis = cumulative.axis();
-        let reverse = cumulative.reverse();
-        let value = self.converted(operation, input, source, data_type)?;
-        let (padded, valid_axis) = if input_shape[axis].is_power_of_two() {
-            (value, None)
-        } else {
-            let mut dimensions = vec![1; input_shape.len()];
-            dimensions[axis] = physical[axis];
-            let local = self.function.iota(physical[axis], ScalarType::I32)?;
-            let local = self.function.reshape(local, &dimensions)?;
-            let extent = self.function.scalar(ScalarType::I32, input_shape[axis] as u64)?;
-            let valid = self.function.compare(ComparisonDirection::LessThan, local, extent, Signedness::Signed)?;
-            let identity = self.function.scalar(target, identity_bits)?;
-            (self.function.select(valid, value, identity)?, Some(valid))
-        };
-        self.enter(operation)?;
-        let scanned = self.function.scan(reduction, padded, axis, reverse, signedness(data_type))?;
-        self.depth -= 1;
-        if data_type.is_floating_point() && matches!(cumulative.kind(), CumulativeKind::Max | CumulativeKind::Min) {
-            let mut is_nan = self.function.compare(ComparisonDirection::NotEqual, value, value, Signedness::Signed)?;
-            if let Some(valid) = valid_axis {
-                is_nan = self.function.and(valid, is_nan)?;
-            }
-            self.enter(operation)?;
-            let prefix_nan = self.function.scan(Reduction::Or, is_nan, axis, reverse, Signedness::Unsigned)?;
-            self.depth -= 1;
-            let nan = self.function.scalar(target, nan_bits(data_type))?;
-            self.function.select(prefix_nan, nan, scanned)
-        } else {
-            Ok(scanned)
-        }
     }
 
     /// Appends a generalized floating-point [`DotOperation`] `dot` lowered to one rank-2 or batched rank-3 `mmaf`
@@ -2696,22 +2323,23 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AbsOperation, AddOperation, AndOperation, ArraySliceAxis, AssertOperation, Atan2Operation,
-        BroadcastLikeOperation, BroadcastOperation, CeilOperation, ClampOperation, CompareOperation, Condition,
-        ConditionOperation, ConstantOperation, Context, ConvertElementTypeOperation, CosOperation, Dimension,
-        DimensionAddOperation, DimensionBounds, DimensionDivOperation, DimensionFromScalarOperation,
-        DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionPowOperation,
-        DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation,
-        DimensionType, DimensionVariable, DivOperation, Dot, DotAlgorithm, DotDimensionNumbers, ExpM1Operation,
-        ExpOperation, FillLikeOperation, FloorOperation, IotaLikeOperation, IotaOperation, Ln1pOperation, LogOperation,
-        LogicalMesh, LogisticOperation, MAX_DIMENSION_EXTENT, MaxOperation, MeshAxis, MeshAxisType, MinOperation,
-        MulOperation, Neg, NegOperation, NestedTracingContext, NotOperation, OneLikeOperation, OneOperation,
-        OrOperation, Placeholder, PowOperation, ProgramBuilder, ReferenceAtomicAddUpdateOperation, ReferenceRead,
-        ReferenceReadOperation, ReferenceSwap, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RemOperation,
-        ReshapeOperation, RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, SelectOperation, Shape, Sharding,
-        ShardingDimension, SignOperation, SinOperation, SqrtOperation, SubOperation, TanOperation, TanhOperation,
-        Tolerance, Tracer, TracingContext, TransposeOperation, WhileOperation, XorOperation, ZeroLikeOperation,
-        ZeroOperation, f8e4m3fn,
+        AbsOperation, AddOperation, AndOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex,
+        ArraySliceAxis, AssertOperation, Atan2Operation, BroadcastLikeOperation, BroadcastOperation, CeilOperation,
+        ClampOperation, CompareOperation, Condition, ConditionOperation, ConstantOperation, Context,
+        ConvertElementTypeOperation, CosOperation, Dimension, DimensionAddOperation, DimensionBounds,
+        DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
+        DimensionMulOperation, DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation,
+        DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionVariable, DivOperation, Dot,
+        DotAlgorithm, DotDimensionNumbers, ExpM1Operation, ExpOperation, FillLikeOperation, FloorOperation,
+        IotaLikeOperation, IotaOperation, Ln1pOperation, LogOperation, LogicalMesh, LogisticOperation,
+        MAX_DIMENSION_EXTENT, MaxOperation, MeshAxis, MeshAxisType, MinOperation, MulOperation, Neg, NegOperation,
+        NestedTracingContext, NotOperation, OneLikeOperation, OneOperation, OrOperation, Placeholder, PowOperation,
+        ProgramBuilder, Provenance, ProvenanceScope, ReduceOperation, ReductionKind, ReferenceAtomicAddUpdateOperation,
+        ReferenceRead, ReferenceReadOperation, ReferenceSwap, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
+        RemOperation, ReshapeOperation, RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, SelectOperation,
+        Shape, Sharding, ShardingDimension, SignOperation, SinOperation, SqrtOperation, SubOperation, TanOperation,
+        TanhOperation, Tolerance, Tracer, TracingContext, TransposeOperation, WhileOperation, XorOperation,
+        ZeroLikeOperation, ZeroOperation, f8e4m3fn,
     };
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelInitializationError,
@@ -2758,19 +2386,22 @@ mod tests {
     }
 
     /// Verifies and lowers `definition` on `sm_121` with the default options and schedule.
-    fn lowered(definition: &KernelDefinition) -> TileIr {
+    pub(super) fn lowered(definition: &KernelDefinition) -> TileIr {
         let kernel = definition.verify().unwrap();
         lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default()).unwrap()
     }
 
     /// Returns a whole array parameter of `r#type` with the access `access`.
-    fn whole(r#type: &ArrayType, access: KernelParameterAccess) -> (ArrayType, KernelParameterAccess, ParameterWindow) {
+    pub(super) fn whole(
+        r#type: &ArrayType,
+        access: KernelParameterAccess,
+    ) -> (ArrayType, KernelParameterAccess, ParameterWindow) {
         (r#type.clone(), access, ParameterWindow::WholeArray)
     }
 
     /// Returns a lowering without global parameters whose entry function has no arguments and whose instruction budget
     /// is `remaining`.
-    fn empty_lowering(remaining: usize) -> Lowering {
+    pub(super) fn empty_lowering(remaining: usize) -> Lowering {
         Lowering {
             function: Function::new(vec![]).0,
             globals: Vec::new(),
@@ -2803,9 +2434,10 @@ mod tests {
     }
 
     /// Returns the operation and reason of the admission failure of `definition` on `sm_121`.
-    fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
+    pub(super) fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
         let kernel = definition.verify().unwrap();
-        match lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default()) {
+        let result = lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default());
+        match result.map_err(Error::into_cause) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
             Ok(_) => panic!("expected an admission failure"),
@@ -2904,7 +2536,7 @@ mod tests {
 
     /// Builds the kernel that reads one whole input per type in `types`, applies `operation`, and writes its result of
     /// type `output`, or returns `None` when the canonical kernel does not admit it.
-    fn fragment_definition(
+    pub(super) fn fragment_definition(
         operation: &ArrayOperation<Array>,
         types: &[ArrayType],
         output: &ArrayType,
@@ -2936,13 +2568,14 @@ mod tests {
         let output = operation.infer_output_types(types, &[]).unwrap().remove(0);
         let definition = fragment_definition(&operation, types, &output).unwrap();
         let kernel = definition.verify().unwrap();
-        let lowered = lower(&kernel, target, &Options::default(), &KernelSchedule::default())?;
+        let lowered =
+            lower(&kernel, target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause)?;
         Ok(slice_body(lowered.text(), output.rank()))
     }
 
     /// Lowers [`fragment_definition`] for `operation` over `types` on `sm_121` and returns the canonicalized operation
     /// body or the lowering failure.
-    fn array_body(operation: ArrayOperation<Array>, types: &[ArrayType]) -> Result<String, Error> {
+    pub(super) fn array_body(operation: ArrayOperation<Array>, types: &[ArrayType]) -> Result<String, Error> {
         array_body_on(operation, types, default_target())
     }
 
@@ -2979,7 +2612,8 @@ mod tests {
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let kernel = definition.verify().unwrap();
-        let lowered = lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default())?;
+        let lowered = lower(&kernel, default_target(), &Options::default(), &KernelSchedule::default())
+            .map_err(Error::into_cause)?;
         Ok(slice_body(lowered.text(), 0))
     }
 
@@ -5372,7 +5006,8 @@ mod tests {
                 &[Value::Expression(Expression::TRUE), reference_window(0), reference_window(1)],
                 &empty_kernel,
                 None,
-            ),
+            )
+            .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "condition", reason })
                 if reason == "branch reference outputs must denote the same window",
         ));
@@ -5399,7 +5034,8 @@ mod tests {
                 &[Value::Expression(Expression::TRUE)],
                 &empty_kernel,
                 None,
-            ),
+            )
+            .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "condition", reason })
                 if reason == "batched predicates require per item masking",
         ));
@@ -5780,7 +5416,8 @@ mod tests {
                 &[Value::Expression(Expression::TRUE)],
                 &empty_kernel,
                 None,
-            ),
+            )
+            .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "while", reason }) if reason == "a finite iteration bound is required",
         ));
 
@@ -5791,7 +5428,8 @@ mod tests {
                 &[Value::Expression(Expression::TRUE)],
                 &empty_kernel,
                 None,
-            ),
+            )
+            .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "while", reason })
                 if reason == "iteration bound exceeds signed 32-bit indexing",
         ));
@@ -5849,7 +5487,8 @@ mod tests {
                 &[reference_window(0), reference_window(1)],
                 &empty_kernel,
                 None,
-            ),
+            )
+            .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "while", reason })
                 if reason == "loop-carried reference windows must remain unchanged",
         ));
@@ -6774,6 +6413,60 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_instruction_location() {
+        let parameter =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::BF16), KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let destination = builder.add_input(call.body_input_types()[0].clone());
+        let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(bf16::from_f32(1.0)).unwrap()));
+        let origin = Provenance::scope(ProvenanceScope::new("helper.rs:7:3"), Provenance::unknown());
+        let provenance = Provenance::scope(ProvenanceScope::new("kernel.rs:11:5"), origin);
+        builder
+            .add_instruction(
+                ReferenceAtomicAddUpdateOperation::new(),
+                vec![],
+                vec![destination, update],
+                Some(provenance.clone()),
+            )
+            .unwrap();
+        let definition =
+            KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(8, 0).unwrap();
+        let error = lower(&kernel, target, &Options::default(), &KernelSchedule::default()).err().unwrap();
+        let Error::Instruction { location, source } = &error else { panic!("{error:?}") };
+        assert_eq!(location.instruction(), InstructionId::new(definition.body().entry_region_ref().id(), 0));
+        assert_eq!(location.provenance(), &provenance);
+        assert_eq!(location.to_string(), r#"^0[0] ("kernel.rs:11:5"::"helper.rs:7:3")"#);
+        assert!(matches!(
+            source.as_ref(),
+            Error::Unsupported { operation: "reference_atomic_add_update", reason }
+                if reason == "`bf16` atomic addition requires CUDA target `sm_90` or newer",
+        ));
+        #[cfg(feature = "cutile-compiler")]
+        {
+            let expected = location.clone();
+            let error = ryft_kernels::KernelCompilationError::from(error);
+            assert!(matches!(
+                error,
+                ryft_kernels::KernelCompilationError::Unsupported {
+                    owner,
+                    operation: "reference_atomic_add_update",
+                    capability,
+                    requested,
+                    location: Some(location),
+                    source: Some(source),
+                } if owner == "ryft_cuda::kernels::cutile"
+                    && capability == "cuTile lowering"
+                    && requested == "`bf16` atomic addition requires CUDA target `sm_90` or newer"
+                    && *location == expected
+                    && matches!(*source, Error::Unsupported { .. }),
+            ));
+        }
+    }
+
+    #[test]
     fn test_lower_atomic_add_updates() {
         // `ReferenceAtomicAddUpdateOperation` promotes a scalar `u32` update to `i64` and emits a masked device-scoped
         // acquire-release `atomic_rmw_tko` with `AtomicRMWMode::Add` (i.e., `mode = 3`).
@@ -6955,7 +6648,8 @@ mod tests {
             "},
         );
         assert!(matches!(
-            lower(&bf16_kernel, Target::new(8, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+            lower(&bf16_kernel, Target::new(8, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "reference_atomic_add_update", reason })
                 if reason == "`bf16` atomic addition requires CUDA target `sm_90` or newer",
         ));
@@ -6979,7 +6673,8 @@ mod tests {
             KernelDefinition::new(bf16_masked_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let bf16_masked_kernel = bf16_masked_definition.verify().unwrap();
         assert!(matches!(
-            lower(&bf16_masked_kernel, Target::new(8, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+            lower(&bf16_masked_kernel, Target::new(8, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "masked_atomic_add_update", reason })
                 if reason == "`bf16` atomic addition requires CUDA target `sm_90` or newer",
         ));
@@ -7361,259 +7056,6 @@ mod tests {
         assert_eq!(
             rejection(&broadcast_definition),
             ("broadcast", "tile exceeds rank 4 or 1048576 physical elements".to_owned()),
-        );
-    }
-
-    #[test]
-    fn test_lowering_apply_transform() {
-        let mut lowering = empty_lowering(10);
-        let mut reference = Value::Reference {
-            parameter: 0,
-            starts: vec![Expression::dimension(8)],
-            shape: vec![4],
-            limits: vec![Expression::dimension(12)],
-            axes: vec![0],
-            fixed: vec![None],
-            validity: vec![],
-        };
-
-        // A slice appends its start and its limit once, and an index then materializes the coordinate of the removed
-        // axis once and retains its validity.
-        lowering
-            .apply_transform(
-                &mut reference,
-                &ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
-                "reference_read",
-            )
-            .unwrap();
-        let Value::Reference { starts, shape, limits, .. } = &reference else { unreachable!() };
-        let (Expression::Tile(start), Expression::Tile(limit)) = (&starts[0], &limits[0]) else { unreachable!() };
-        let (start, limit) = (*start, *limit);
-        assert_eq!(shape, &vec![2]);
-        assert_eq!(lowering.function.r#type(start), &tile(&[], ScalarType::I64));
-        assert_eq!(lowering.function.r#type(limit), &tile(&[], ScalarType::I64));
-        lowering
-            .apply_transform(
-                &mut reference,
-                &ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) },
-                "reference_read",
-            )
-            .unwrap();
-        let Value::Reference { starts, shape, limits, axes, fixed, validity, .. } = &reference else { unreachable!() };
-        assert_eq!((starts.len(), shape.len(), limits.len(), axes.len()), (0, 0, 0, 0));
-        let [Some(Expression::Tile(coordinate))] = fixed.as_slice() else { unreachable!() };
-        let coordinate = *coordinate;
-        assert_eq!(lowering.function.r#type(coordinate), &tile(&[], ScalarType::I64));
-        assert_eq!(fixed, &vec![Some(Expression::Tile(coordinate))]);
-        assert_eq!(validity, &vec![Expression::less_than(Expression::Tile(coordinate), Expression::Tile(limit))]);
-        assert_eq!(lowering.remaining, 8);
-
-        assert!(matches!(
-            lowering.apply_transform(
-                &mut reference,
-                &ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
-                "reference_read",
-            ),
-            Err(Error::Unsupported { operation: "reference_read", reason })
-                if reason == "dynamic reference transforms are unsupported",
-        ));
-        assert!(matches!(
-            lowering.apply_transform(
-                &mut reference,
-                &ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 2)] },
-                "reference_read",
-            ),
-            Err(Error::Unsupported { operation: "reference_read", reason })
-                if reason == "strided reference transforms are unsupported",
-        ));
-    }
-
-    #[test]
-    fn test_lowering_shape_mask() {
-        let mut lowering = empty_lowering(10);
-        assert_eq!(lowering.shape_mask(&[]).unwrap(), Expression::TRUE);
-
-        // Each axis compares one `i32` iota over its physical extent, reshaped along that axis, with its logical
-        // extent.
-        let mask = lowering.shape_mask(&[2, 3]).unwrap();
-        let Expression::And(rows, columns) = &mask else { unreachable!() };
-        let (Expression::LessThan(rows, _), Expression::LessThan(columns, _)) = (rows.as_ref(), columns.as_ref())
-        else {
-            unreachable!()
-        };
-        let (Expression::Tile(rows), Expression::Tile(columns)) = (rows.as_ref(), columns.as_ref()) else {
-            unreachable!()
-        };
-        let (rows, columns) = (*rows, *columns);
-        assert_eq!(
-            mask,
-            Expression::and(
-                Expression::less_than(Expression::Tile(rows), Expression::Scalar(ScalarType::I32, 2)),
-                Expression::less_than(Expression::Tile(columns), Expression::Scalar(ScalarType::I32, 3)),
-            ),
-        );
-        assert_eq!(lowering.function.r#type(rows), &tile(&[2, 1], ScalarType::I32));
-        assert_eq!(lowering.function.r#type(columns), &tile(&[1, 4], ScalarType::I32));
-    }
-
-    #[test]
-    fn test_lowering_window() {
-        let mut lowering = empty_lowering(10);
-        let reference = Value::Reference {
-            parameter: 0,
-            starts: vec![Expression::dimension(16)],
-            shape: vec![3],
-            limits: vec![Expression::dimension(18)],
-            axes: vec![0],
-            fixed: vec![None],
-            validity: vec![],
-        };
-        let (parameter, indices, mask) = lowering.window("reference_read", &reference).unwrap();
-        assert_eq!(parameter, 0);
-        let [Expression::Tile(index)] = indices.as_slice() else { unreachable!() };
-        let Expression::And(local, _) = &mask else { unreachable!() };
-        let Expression::LessThan(local, _) = local.as_ref() else { unreachable!() };
-        let Expression::Tile(local) = local.as_ref() else { unreachable!() };
-        let (index, local) = (*index, *local);
-        assert_eq!(
-            mask,
-            Expression::and(
-                Expression::less_than(Expression::Tile(local), Expression::dimension(3)),
-                Expression::less_than(Expression::Tile(index), Expression::dimension(18)),
-            ),
-        );
-        assert_eq!(lowering.function.r#type(local), &tile(&[4], ScalarType::I64));
-        assert_eq!(lowering.function.r#type(index), &tile(&[4], ScalarType::I64));
-    }
-
-    #[test]
-    fn test_lowering_read_indexed_reference() {
-        // The read fixes coordinate 3 of the first axis once and reads two elements from coordinate 8 of the second.
-        let input = ArrayType::new_static(DataType::F32, [4, 10]);
-        let output = ArrayType::new_static(DataType::F32, [2]);
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap(),
-                KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap(),
-            ],
-        )
-        .unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-        let read = ReferenceReadOperation::new().with_transforms(vec![
-            ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(3) },
-            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(8, 2, 1)] },
-        ]);
-        let value = builder.add_instruction(read, vec![], vec![inputs[0]], None).unwrap()[0];
-        builder
-            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], value], None)
-            .unwrap();
-        let definition =
-            KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
-        assert_eq!(
-            lowered(&definition).text(),
-            indoc! {"
-                cuda_tile.module @ryft {
-                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
-                      %4: tile<i32>, %5: tile<ptr<f32>>, %6: tile<i32>, %7: tile<i32>) {
-                    %8 = make_token : token
-                    %9 = assume div_by<4>, %1 : tile<i32>
-                    %10 = assume div_by<2>, %2 : tile<i32>
-                    %11 = assume div_by<2>, %6 : tile<i32>
-                    %12 = assume bounded<0, ?>, %9 : tile<i32>
-                    %13 = assume div_by<4>, %12 : tile<i32>
-                    %14 = assume bounded<0, ?>, %10 : tile<i32>
-                    %15 = assume div_by<2>, %14 : tile<i32>
-                    %16 = assume bounded<0, ?>, %11 : tile<i32>
-                    %17 = assume div_by<2>, %16 : tile<i32>
-                    %18 = constant <i64: 0> : tile<i64>
-                    %19 = constant <i64: 3> : tile<i64>
-                    %20 = addi %18, %19 : tile<i64>
-                    %21 = constant <i64: 0> : tile<i64>
-                    %22 = constant <i64: 8> : tile<i64>
-                    %23 = addi %21, %22 : tile<i64>
-                    %24 = constant <i64: 0> : tile<i64>
-                    %25 = constant <i64: 10> : tile<i64>
-                    %26 = addi %24, %25 : tile<i64>
-                    %27 = constant <i64: 2> : tile<i64>
-                    %28 = addi %23, %27 : tile<i64>
-                    %29 = mini %26, %28 signed : tile<i64>
-                    %30 = iota : tile<2xi64>
-                    %31 = reshape %23 : tile<i64> -> tile<1xi64>
-                    %32 = broadcast %31 : tile<1xi64> -> tile<2xi64>
-                    %33 = addi %32, %30 : tile<2xi64>
-                    %34 = constant <i64: 2> : tile<i64>
-                    %35 = reshape %34 : tile<i64> -> tile<1xi64>
-                    %36 = broadcast %35 : tile<1xi64> -> tile<2xi64>
-                    %37 = cmpi less_than %30, %36, signed : tile<2xi64> -> tile<2xi1>
-                    %38 = reshape %29 : tile<i64> -> tile<1xi64>
-                    %39 = broadcast %38 : tile<1xi64> -> tile<2xi64>
-                    %40 = cmpi less_than %33, %39, signed : tile<2xi64> -> tile<2xi1>
-                    %41 = andi %37, %40 : tile<2xi1>
-                    %42 = constant <i64: 0> : tile<i64>
-                    %43 = constant <i64: 4> : tile<i64>
-                    %44 = addi %42, %43 : tile<i64>
-                    %45 = cmpi less_than %20, %44, signed : tile<i64> -> tile<i1>
-                    %46 = reshape %45 : tile<i1> -> tile<1xi1>
-                    %47 = broadcast %46 : tile<1xi1> -> tile<2xi1>
-                    %48 = andi %41, %47 : tile<2xi1>
-                    %49 = reshape %20 : tile<i64> -> tile<1xi64>
-                    %50 = broadcast %49 : tile<1xi64> -> tile<2xi64>
-                    %51 = exti %13 signed : tile<i32> -> tile<i64>
-                    %52 = reshape %51 : tile<i64> -> tile<1xi64>
-                    %53 = broadcast %52 : tile<1xi64> -> tile<2xi64>
-                    %54 = cmpi less_than %50, %53, unsigned : tile<2xi64> -> tile<2xi1>
-                    %55 = constant <i64: 10> : tile<i64>
-                    %56 = reshape %55 : tile<i64> -> tile<1xi64>
-                    %57 = broadcast %56 : tile<1xi64> -> tile<2xi64>
-                    %58 = muli %50, %57 : tile<2xi64>
-                    %59 = exti %15 signed : tile<i32> -> tile<i64>
-                    %60 = reshape %59 : tile<i64> -> tile<1xi64>
-                    %61 = broadcast %60 : tile<1xi64> -> tile<2xi64>
-                    %62 = cmpi less_than %33, %61, unsigned : tile<2xi64> -> tile<2xi1>
-                    %63 = andi %54, %62 : tile<2xi1>
-                    %64 = addi %58, %33 : tile<2xi64>
-                    %65 = reshape %0 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                    %66 = broadcast %65 : tile<1xptr<f32>> -> tile<2xptr<f32>>
-                    %67 = offset %66, %64 : tile<2xptr<f32>>, tile<2xi64> -> tile<2xptr<f32>>
-                    %68 = andi %63, %48 : tile<2xi1>
-                    %69 = constant <f32: 0.0> : tile<f32>
-                    %70 = reshape %69 : tile<f32> -> tile<1xf32>
-                    %71 = broadcast %70 : tile<1xf32> -> tile<2xf32>
-                    %72, %73 = load_ptr_tko weak %67, %68, %71 token=%8 : \
-                        tile<2xptr<f32>>, tile<2xi1>, tile<2xf32> -> tile<2xf32>, token
-                    %74 = join_tokens %8, %73 : token
-                    %75 = iota : tile<2xi64>
-                    %76 = constant <i64: 0> : tile<i64>
-                    %77 = reshape %76 : tile<i64> -> tile<1xi64>
-                    %78 = broadcast %77 : tile<1xi64> -> tile<2xi64>
-                    %79 = addi %78, %75 : tile<2xi64>
-                    %80 = constant <i64: 2> : tile<i64>
-                    %81 = reshape %80 : tile<i64> -> tile<1xi64>
-                    %82 = broadcast %81 : tile<1xi64> -> tile<2xi64>
-                    %83 = cmpi less_than %75, %82, signed : tile<2xi64> -> tile<2xi1>
-                    %84 = constant <i64: 0> : tile<i64>
-                    %85 = constant <i64: 2> : tile<i64>
-                    %86 = addi %84, %85 : tile<i64>
-                    %87 = reshape %86 : tile<i64> -> tile<1xi64>
-                    %88 = broadcast %87 : tile<1xi64> -> tile<2xi64>
-                    %89 = cmpi less_than %79, %88, signed : tile<2xi64> -> tile<2xi1>
-                    %90 = andi %83, %89 : tile<2xi1>
-                    %91 = exti %17 signed : tile<i32> -> tile<i64>
-                    %92 = reshape %91 : tile<i64> -> tile<1xi64>
-                    %93 = broadcast %92 : tile<1xi64> -> tile<2xi64>
-                    %94 = cmpi less_than %79, %93, unsigned : tile<2xi64> -> tile<2xi1>
-                    %95 = reshape %5 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                    %96 = broadcast %95 : tile<1xptr<f32>> -> tile<2xptr<f32>>
-                    %97 = offset %96, %79 : tile<2xptr<f32>>, tile<2xi64> -> tile<2xptr<f32>>
-                    %98 = andi %94, %90 : tile<2xi1>
-                    %99 = store_ptr_tko weak %97, %72, %98 token=%74 : \
-                        tile<2xptr<f32>>, tile<2xf32>, tile<2xi1> -> token
-                    return
-                  }
-                }
-            "},
         );
     }
 
@@ -8465,384 +7907,6 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_array_reduce() {
-        for (r#type, kind) in [
-            (ArrayType::scalar(DataType::F16), ReductionKind::Sum),
-            (ArrayType::new_static(DataType::F32, [3]), ReductionKind::Max),
-            (ArrayType::scalar(DataType::I32), ReductionKind::Min),
-        ] {
-            let operation = ArrayOperation::Reduce(ReduceOperation::new(vec![], kind));
-            assert_eq!(array_body(operation, &[r#type]).unwrap(), "");
-        }
-
-        // Narrow `f16` and `bf16` sums accumulate in `f32` and round once to the output element type.
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0, 1], ReductionKind::Sum)),
-                &[ArrayType::new_static(DataType::F16, [2, 2])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<2xi32>
-                %2 = reshape %1 : tile<2xi32> -> tile<2x1xi32>
-                %3 = iota : tile<2xi32>
-                %4 = reshape %3 : tile<2xi32> -> tile<1x2xi32>
-                %5 = constant <i32: 2> : tile<i32>
-                %6 = reshape %5 : tile<i32> -> tile<1x1xi32>
-                %7 = broadcast %6 : tile<1x1xi32> -> tile<2x1xi32>
-                %8 = cmpi less_than %2, %7, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %9 = constant <i32: 2> : tile<i32>
-                %10 = reshape %9 : tile<i32> -> tile<1x1xi32>
-                %11 = broadcast %10 : tile<1x1xi32> -> tile<1x2xi32>
-                %12 = cmpi less_than %4, %11, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %13 = broadcast %8 : tile<2x1xi1> -> tile<2x2xi1>
-                %14 = broadcast %12 : tile<1x2xi1> -> tile<2x2xi1>
-                %15 = andi %13, %14 : tile<2x2xi1>
-                %16 = ftof %0 : tile<2x2xf16> -> tile<2x2xf32>
-                %17 = constant <f32: 0.0> : tile<f32>
-                %18 = reshape %17 : tile<f32> -> tile<1x1xf32>
-                %19 = broadcast %18 : tile<1x1xf32> -> tile<2x2xf32>
-                %20 = select %15, %16, %19 : tile<2x2xi1>, tile<2x2xf32>
-                %21 = reduce %20 dim=1 identities=[0] : tile<2x2xf32> -> tile<2xf32> {
-                ^bb0(%22: tile<f32>, %23: tile<f32>):
-                  %24 = addf %22, %23 : tile<f32>
-                  yield %24 : tile<f32>
-                }
-                %25 = reduce %21 dim=0 identities=[0] : tile<2xf32> -> tile<f32> {
-                ^bb0(%26: tile<f32>, %27: tile<f32>):
-                  %28 = addf %26, %27 : tile<f32>
-                  yield %28 : tile<f32>
-                }
-                %29 = ftof %25 : tile<f32> -> tile<f16>
-            "},
-        );
-
-        // Floating-point extrema reuse the logical mask and operand once and reduce NaN presence over `tile<...xi1>`.
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Min)),
-                &[ArrayType::new_static(DataType::F32, [3])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<4xi32>
-                %2 = constant <i32: 3> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<4xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<4xi32> -> tile<4xi1>
-                %6 = constant <f32: inf> : tile<f32>
-                %7 = reshape %6 : tile<f32> -> tile<1xf32>
-                %8 = broadcast %7 : tile<1xf32> -> tile<4xf32>
-                %9 = select %5, %0, %8 : tile<4xi1>, tile<4xf32>
-                %10 = cmpf not_equal unordered %0, %0 : tile<4xf32> -> tile<4xi1>
-                %11 = andi %5, %10 : tile<4xi1>
-                %12 = reduce %9 dim=0 identities=[inf] : tile<4xf32> -> tile<f32> {
-                ^bb0(%13: tile<f32>, %14: tile<f32>):
-                  %15 = minf %13, %14 : tile<f32>
-                  yield %15 : tile<f32>
-                }
-                %16 = reduce %11 dim=0 identities=[0] : tile<4xi1> -> tile<i1> {
-                ^bb0(%17: tile<i1>, %18: tile<i1>):
-                  %19 = ori %17, %18 : tile<i1>
-                  yield %19 : tile<i1>
-                }
-                %20 = constant <f32: nan> : tile<f32>
-                %21 = select %16, %20, %12 : tile<i1>, tile<f32>
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Product)),
-                &[ArrayType::new_static(DataType::F32, [2])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<2xi32>
-                %2 = constant <i32: 2> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<2xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<2xi32> -> tile<2xi1>
-                %6 = constant <f32: 1.0> : tile<f32>
-                %7 = reshape %6 : tile<f32> -> tile<1xf32>
-                %8 = broadcast %7 : tile<1xf32> -> tile<2xf32>
-                %9 = select %5, %0, %8 : tile<2xi1>, tile<2xf32>
-                %10 = reduce %9 dim=0 identities=[1] : tile<2xf32> -> tile<f32> {
-                ^bb0(%11: tile<f32>, %12: tile<f32>):
-                  %13 = mulf %11, %12 : tile<f32>
-                  yield %13 : tile<f32>
-                }
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Max)),
-                &[ArrayType::new_static(DataType::U16, [2])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<2xi32>
-                %2 = constant <i32: 2> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<2xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<2xi32> -> tile<2xi1>
-                %6 = constant <i16: 0> : tile<i16>
-                %7 = reshape %6 : tile<i16> -> tile<1xi16>
-                %8 = broadcast %7 : tile<1xi16> -> tile<2xi16>
-                %9 = select %5, %0, %8 : tile<2xi1>, tile<2xi16>
-                %10 = reduce %9 dim=0 identities=[0] : tile<2xi16> -> tile<i16> {
-                ^bb0(%11: tile<i16>, %12: tile<i16>):
-                  %13 = maxi %11, %12 unsigned : tile<i16>
-                  yield %13 : tile<i16>
-                }
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Min)),
-                &[ArrayType::new_static(DataType::I8, [2])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<2xi32>
-                %2 = constant <i32: 2> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<2xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<2xi32> -> tile<2xi1>
-                %6 = constant <i8: 127> : tile<i8>
-                %7 = reshape %6 : tile<i8> -> tile<1xi8>
-                %8 = broadcast %7 : tile<1xi8> -> tile<2xi8>
-                %9 = select %5, %0, %8 : tile<2xi1>, tile<2xi8>
-                %10 = reduce %9 dim=0 identities=[127] : tile<2xi8> -> tile<i8> {
-                ^bb0(%11: tile<i8>, %12: tile<i8>):
-                  %13 = mini %11, %12 signed : tile<i8>
-                  yield %13 : tile<i8>
-                }
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::All)),
-                &[ArrayType::new_static(DataType::Boolean, [2])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<2xi32>
-                %2 = constant <i32: 2> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<2xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<2xi32> -> tile<2xi1>
-                %6 = constant <i1: 1> : tile<i1>
-                %7 = reshape %6 : tile<i1> -> tile<1xi1>
-                %8 = broadcast %7 : tile<1xi1> -> tile<2xi1>
-                %9 = select %5, %0, %8 : tile<2xi1>, tile<2xi1>
-                %10 = reduce %9 dim=0 identities=[1] : tile<2xi1> -> tile<i1> {
-                ^bb0(%11: tile<i1>, %12: tile<i1>):
-                  %13 = andi %11, %12 : tile<i1>
-                  yield %13 : tile<i1>
-                }
-            "},
-        );
-
-        for (kind, input_type, expected_reason) in [
-            (
-                ReductionKind::Mean,
-                ArrayType::new_static(DataType::F32, [2]),
-                "reduction kind is outside the cuTile subset",
-            ),
-            (
-                ReductionKind::LogSumExp,
-                ArrayType::new_static(DataType::F32, [2]),
-                "reduction kind is outside the cuTile subset",
-            ),
-            (
-                ReductionKind::Max,
-                ArrayType::new_static(DataType::F8E4M3FN, [2]),
-                "FP8 reductions require explicit widening",
-            ),
-        ] {
-            let operation = ArrayOperation::Reduce(ReduceOperation::new(vec![0], kind));
-            assert!(matches!(
-                array_body(operation, &[input_type]),
-                Err(Error::Unsupported { operation: "reduce", reason }) if reason == expected_reason,
-            ));
-        }
-
-        let mesh = LogicalMesh::new(vec![]).unwrap();
-        let sharded_input = ArrayType::new_static(DataType::F32, [2])
-            .with_sharding(Sharding::replicated(mesh.clone(), 1))
-            .unwrap();
-        let requested = ArrayOperation::Reduce(
-            ReduceOperation::new(vec![0], ReductionKind::Sum)
-                .with_output_sharding(Sharding::replicated(mesh, 0))
-                .unwrap(),
-        );
-        let sharded_output = requested.infer_output_types(std::slice::from_ref(&sharded_input), &[]).unwrap().remove(0);
-        assert!(fragment_definition(&requested, std::slice::from_ref(&sharded_input), &sharded_output).is_none());
-        let dummy = Expression::dimension(0);
-        assert!(matches!(
-            empty_lowering(10).array(&requested, &[&dummy], &[sharded_input], &sharded_output),
-            Err(Error::Unsupported { operation: "reduce", reason }) if reason == "output shardings are unsupported",
-        ));
-    }
-
-    #[test]
-    fn test_lowering_array_cumulative() {
-        assert_eq!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Sum)),
-                &[ArrayType::new_static(DataType::I32, [4])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = scan %0 dim=0 reverse=false identities=[0] : tile<4xi32> -> tile<4xi32> {
-                ^bb0(%2: tile<i32>, %3: tile<i32>):
-                  %4 = addi %2, %3 : tile<i32>
-                  yield %4 : tile<i32>
-                }
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Sum)),
-                &[ArrayType::new_static(DataType::F32, [3])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<4xi32>
-                %2 = constant <i32: 3> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<4xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<4xi32> -> tile<4xi1>
-                %6 = constant <f32: -0.0> : tile<f32>
-                %7 = reshape %6 : tile<f32> -> tile<1xf32>
-                %8 = broadcast %7 : tile<1xf32> -> tile<4xf32>
-                %9 = select %5, %0, %8 : tile<4xi1>, tile<4xf32>
-                %10 = scan %9 dim=0 reverse=false identities=[0] : tile<4xf32> -> tile<4xf32> {
-                ^bb0(%11: tile<f32>, %12: tile<f32>):
-                  %13 = addf %11, %12 : tile<f32>
-                  yield %13 : tile<f32>
-                }
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Product).with_reverse(true)),
-                &[ArrayType::new_static(DataType::U16, [3])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<4xi32>
-                %2 = constant <i32: 3> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<4xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<4xi32> -> tile<4xi1>
-                %6 = constant <i16: 1> : tile<i16>
-                %7 = reshape %6 : tile<i16> -> tile<1xi16>
-                %8 = broadcast %7 : tile<1xi16> -> tile<4xi16>
-                %9 = select %5, %0, %8 : tile<4xi1>, tile<4xi16>
-                %10 = scan %9 dim=0 reverse=true identities=[1] : tile<4xi16> -> tile<4xi16> {
-                ^bb0(%11: tile<i16>, %12: tile<i16>):
-                  %13 = muli %11, %12 : tile<i16>
-                  yield %13 : tile<i16>
-                }
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Max)),
-                &[ArrayType::new_static(DataType::F32, [3])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<4xi32>
-                %2 = constant <i32: 3> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<4xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<4xi32> -> tile<4xi1>
-                %6 = constant <f32: -inf> : tile<f32>
-                %7 = reshape %6 : tile<f32> -> tile<1xf32>
-                %8 = broadcast %7 : tile<1xf32> -> tile<4xf32>
-                %9 = select %5, %0, %8 : tile<4xi1>, tile<4xf32>
-                %10 = scan %9 dim=0 reverse=false identities=[-inf] : tile<4xf32> -> tile<4xf32> {
-                ^bb0(%11: tile<f32>, %12: tile<f32>):
-                  %13 = maxf %11, %12 : tile<f32>
-                  yield %13 : tile<f32>
-                }
-                %14 = cmpf not_equal unordered %0, %0 : tile<4xf32> -> tile<4xi1>
-                %15 = andi %5, %14 : tile<4xi1>
-                %16 = scan %15 dim=0 reverse=false identities=[0] : tile<4xi1> -> tile<4xi1> {
-                ^bb0(%17: tile<i1>, %18: tile<i1>):
-                  %19 = ori %17, %18 : tile<i1>
-                  yield %19 : tile<i1>
-                }
-                %20 = constant <f32: nan> : tile<f32>
-                %21 = reshape %20 : tile<f32> -> tile<1xf32>
-                %22 = broadcast %21 : tile<1xf32> -> tile<4xf32>
-                %23 = select %16, %22, %10 : tile<4xi1>, tile<4xf32>
-            "},
-        );
-
-        assert_eq!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Min).with_reverse(true)),
-                &[ArrayType::new_static(DataType::F32, [3])],
-            )
-            .unwrap(),
-            indoc! {"
-                %1 = iota : tile<4xi32>
-                %2 = constant <i32: 3> : tile<i32>
-                %3 = reshape %2 : tile<i32> -> tile<1xi32>
-                %4 = broadcast %3 : tile<1xi32> -> tile<4xi32>
-                %5 = cmpi less_than %1, %4, signed : tile<4xi32> -> tile<4xi1>
-                %6 = constant <f32: inf> : tile<f32>
-                %7 = reshape %6 : tile<f32> -> tile<1xf32>
-                %8 = broadcast %7 : tile<1xf32> -> tile<4xf32>
-                %9 = select %5, %0, %8 : tile<4xi1>, tile<4xf32>
-                %10 = scan %9 dim=0 reverse=true identities=[inf] : tile<4xf32> -> tile<4xf32> {
-                ^bb0(%11: tile<f32>, %12: tile<f32>):
-                  %13 = minf %11, %12 : tile<f32>
-                  yield %13 : tile<f32>
-                }
-                %14 = cmpf not_equal unordered %0, %0 : tile<4xf32> -> tile<4xi1>
-                %15 = andi %5, %14 : tile<4xi1>
-                %16 = scan %15 dim=0 reverse=true identities=[0] : tile<4xi1> -> tile<4xi1> {
-                ^bb0(%17: tile<i1>, %18: tile<i1>):
-                  %19 = ori %17, %18 : tile<i1>
-                  yield %19 : tile<i1>
-                }
-                %20 = constant <f32: nan> : tile<f32>
-                %21 = reshape %20 : tile<f32> -> tile<1xf32>
-                %22 = broadcast %21 : tile<1xf32> -> tile<4xf32>
-                %23 = select %16, %22, %10 : tile<4xi1>, tile<4xf32>
-            "},
-        );
-
-        assert!(matches!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::LogSumExp)),
-                &[ArrayType::new_static(DataType::F32, [4])],
-            ),
-            Err(Error::Unsupported { operation: "cumulative", reason })
-                if reason == "cumulative `log_sum_exp` is outside the cuTile subset",
-        ));
-        assert!(matches!(
-            array_body(
-                ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Max)),
-                &[ArrayType::new_static(DataType::F8E4M3FN, [4])],
-            ),
-            Err(Error::Unsupported { operation: "cumulative", reason })
-                if reason == "FP8 cumulative scans require explicit widening",
-        ));
-    }
-
-    #[test]
     fn test_lowering_array_dot() {
         assert_eq!(
             array_body(
@@ -9466,6 +8530,26 @@ mod tests {
             Err(Error::Unsupported { operation: "dot", reason })
                 if reason == "array operation or shape is outside the cuTile subset",
         ));
+    }
+
+    #[test]
+    fn test_lowering_array_dot_paged_decode() {
+        // A group of four query heads shares one key/value page. Both the score product and the weighted value
+        // product use BF16 operands, and neither product may narrow its F32 accumulator.
+        for page in [16, 32, 64] {
+            for (contract, columns) in [(128, page), (page, 128)] {
+                let left = ArrayType::new_static(DataType::BF16, [4, contract]);
+                let right = ArrayType::new_static(DataType::BF16, [contract, columns]);
+                let dot = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
+                let body = array_body(dot, &[left, right]).unwrap();
+                assert_eq!(body.matches(" = mmaf ").count(), 1);
+                assert_eq!(body.matches(" = ftof ").count(), 0);
+                assert_eq!(
+                    body.lines().last().unwrap().split_once(" : ").unwrap().1,
+                    format!("tile<4x{contract}xbf16>, tile<{contract}x{columns}xbf16>, tile<4x{columns}xf32>"),
+                );
+            }
+        }
     }
 
     #[test]

@@ -25,7 +25,8 @@
 //!     tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
-//!     [`KernelContextExtension::for_loop`] stages a bounded range loop as a [`WhileOperation`].
+//!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
+//!     [`WhileOperation`]s with a range or an explicit predicate.
 //!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
 //!     [`KernelContextExtension::tile_store`] access tiles at dynamic offsets. [`KernelContextExtension::async_copy`]
 //!     starts a copy between references and [`KernelContextExtension::wait`] completes it.
@@ -77,6 +78,7 @@ use crate::memory::{
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
+mod control_flow;
 pub mod references;
 
 pub use references::{KernelRead, KernelWrite};
@@ -1090,7 +1092,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// the index with the end of the range through a [`CompareOperation`] and whose body increments the index through
     /// an [`AddOperation`]. The body is traced exactly once even for an empty range. Its index is an ordinary signed
     /// 64-bit scalar array, so callers use a [`DimensionFromScalarOperation`] when an indexing operation needs a
-    /// dimension value.
+    /// dimension value. A state slot that the body only forwards unchanged bypasses the loop and returns the original
+    /// tracer in the same position.
     ///
     /// # Parameters
     ///
@@ -1153,20 +1156,106 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             types,
         )?;
 
-        let mut outputs = self.bind(
-            ArrayIrOperation::<Array>::While(
-                WhileOperation::new().with_iteration_bound(range.end.saturating_sub(range.start).max(1))?,
-            ),
-            vec![condition, body],
-            &state,
-        )?;
-        check_count!("output", outputs, state.len(), ProgramError);
+        let operation = WhileOperation::new().with_iteration_bound(range.end.saturating_sub(range.start).max(1))?;
+        let mut outputs = control_flow::bind_loop(self, operation, state, condition, body)?;
 
         // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index
         // so `for_loop` returns only the caller's carried values.
         outputs.remove(0);
 
         Ok(outputs)
+    }
+
+    /// Stages a [`WhileOperation`] with a runtime predicate and a static upper bound. The predicate and body are each
+    /// traced once, in separate contexts with the same ordered state. During execution the loop evaluates the predicate
+    /// before each iteration. A false initial predicate forwards the original inputs. After `bound` iterations the loop
+    /// returns the final state without evaluating the predicate again.
+    ///
+    /// # Parameters
+    ///
+    ///   - `bound`: Maximum number of body executions, from one through [`MAX_DIMENSION_EXTENT`].
+    ///   - `inputs`: Initial loop state, which can be empty.
+    ///   - `predicate`: Receives the condition context and current state and returns a rank-0 Boolean array.
+    ///   - `function`: Receives the body context and current state and returns the next state. Each slot keeps its
+    ///     type. The body must return each reference in its original slot, even when inputs alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] for an invalid bound or predicate type. Propagates errors from tracing
+    /// either region, validating the loop state and binding the [`WhileOperation`].
+    fn while_loop<P, F>(
+        &self,
+        bound: usize,
+        inputs: Vec<Self::Value>,
+        predicate: P,
+        function: F,
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Self: StagingContext<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>>,
+        P: FnOnce(
+            NestedTracingContext<Self>,
+            Vec<Tracer<NestedTracingContext<Self>>>,
+        ) -> Result<Tracer<NestedTracingContext<Self>>, ProgramError>,
+        F: FnOnce(
+            NestedTracingContext<Self>,
+            Vec<Tracer<NestedTracingContext<Self>>>,
+        ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
+    {
+        let operation = WhileOperation::new().with_iteration_bound(bound)?;
+        let mut types = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+
+        // Nested tracing supplies its context through the input tracers. For empty state, use a temporary
+        // parameter solely to recover that context. Neither closure sees it, and it never enters the outer trace.
+        let empty = inputs.is_empty();
+        if empty {
+            types.push(ArrayIrType::Array(ArrayType::scalar(DataType::Boolean)));
+        }
+
+        let arguments = |mut values: Vec<Tracer<NestedTracingContext<Self>>>| {
+            let context = values[0].context().clone();
+            if empty {
+                values.clear();
+            }
+            (context, values)
+        };
+
+        let (_, mut condition) = NestedTracingContext::trace(
+            self.clone(),
+            |values| {
+                let (context, values) = arguments(values);
+                predicate(context, values)
+            },
+            types.clone(),
+        )?;
+
+        let predicate_type = &condition.interface().output_types()[0];
+        if !matches!(
+            predicate_type,
+            ArrayIrType::Array(array) if array.rank() == 0 && array.data_type() == DataType::Boolean
+        ) {
+            return Err(TypeError::invalid(format!(
+                "kernel `while` predicate must be a rank-0 Boolean array, but got `{predicate_type}`",
+            ))
+            .into());
+        }
+
+        let (_, mut body) = NestedTracingContext::trace(
+            self.clone(),
+            |values| {
+                let (context, values) = arguments(values);
+                function(context, values)
+            },
+            types,
+        )?;
+
+        if empty {
+            check_count!("output", body.output_ids(), 0, ProgramError);
+            condition = condition.with_boundary(&[], &[0])?;
+            body = body.with_boundary(&[], &[])?;
+        }
+
+        control_flow::bind_loop(self, operation, inputs, condition, body)
     }
 
     /// Stages a [`ScratchOperation`] that allocates logically uninitialized storage with the canonical element type of
@@ -2181,7 +2270,7 @@ mod tests {
         DotDimensionNumbers, EagerContext, EffectClasses, Effects, FlatProgram, IOTA_OPERATION_NAME, InstructionId,
         Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Provenance, ProvenanceScope,
         REFERENCE_ADD_UPDATE_OPERATION_NAME, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType, ReferenceWrite,
-        Select, Shape, TiledLayout, TracerState, TracingContext, TypedProgram, bf16, f16, i4, u4,
+        Select, Shape, TiledLayout, TracerState, TracingContext, TypedProgram, WHILE_OPERATION_NAME, bf16, f16, i4, u4,
     };
 
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
@@ -3932,21 +4021,21 @@ mod tests {
                     %14:i64[] = const 0
                     () = wait %13
                     () = reference_write [transforms=[slice(axes=[1:3])]] %2 %8
-                    %15:i64[], %16:i32[2] = while [iteration_bound=1] %14 %8 [
+                    %15:i64[] = while [iteration_bound=1] %14 [
                         condition={
-                            lambda %0:i64[], %1:i32[2] .
-                            let %2:i64[] = const 1
-                                %3:bool[] = compare [direction=LessThan] %0 %2
-                            in (%3)
+                            lambda %0:i64[] .
+                            let %1:i64[] = const 1
+                                %2:bool[] = compare [direction=LessThan] %0 %1
+                            in (%2)
                         },
                         body={
-                            lambda %0:i64[], %1:i32[2] .
-                            let %2:i64[] = const 1
-                                %3:i64[] = add %0 %2
-                            in (%3, %1)
+                            lambda %0:i64[] .
+                            let %1:i64[] = const 1
+                                %2:i64[] = add %0 %1
+                            in (%2)
                         },
                     ]
-                in (%16)"
+                in (%8)"
             },
         );
     }
@@ -4637,21 +4726,21 @@ mod tests {
             indoc! {"
                 lambda %0:i64[] .
                 let %1:i64[] = const 0
-                    %2:i64[], %3:i64[] = while [iteration_bound=1] %1 %0 [
+                    %2:i64[] = while [iteration_bound=1] %1 [
                         condition={
-                            lambda %0:i64[], %1:i64[] .
-                            let %2:i64[] = const 0
-                                %3:bool[] = compare [direction=LessThan] %0 %2
-                            in (%3)
+                            lambda %0:i64[] .
+                            let %1:i64[] = const 0
+                                %2:bool[] = compare [direction=LessThan] %0 %1
+                            in (%2)
                         },
                         body={
-                            lambda %0:i64[], %1:i64[] .
-                            let %2:i64[] = const 1
-                                %3:i64[] = add %0 %2
-                            in (%3, %1)
+                            lambda %0:i64[] .
+                            let %1:i64[] = const 1
+                                %2:i64[] = add %0 %1
+                            in (%2)
                         },
                     ]
-                in (%3)"
+                in (%0)"
             },
         );
         assert_eq!(
@@ -4673,6 +4762,143 @@ mod tests {
             ProgramError::Type(TypeError::invalid("kernel range end exceeds the signed 64-bit index domain")),
         );
         assert!(context.builder().borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_context_extension_while_loop() {
+        let predicates = Cell::new(0);
+        let bodies = Cell::new(0);
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<_>| {
+                let context = inputs[0].context().clone();
+                context.while_loop(
+                    3,
+                    inputs,
+                    |condition, values| {
+                        predicates.set(predicates.get() + 1);
+                        let end = condition.lift(ArrayIrValue::Array(Array::scalar(5i32)?))?;
+                        let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
+                        condition
+                            .bind(ArrayIrOperation::from(compare), vec![], &[values[0].clone(), end])
+                            .map(|mut values| values.remove(0))
+                    },
+                    |body, values| {
+                        bodies.set(bodies.get() + 1);
+                        let one = body.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
+                        body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[values[0].clone(), one])
+                    },
+                )
+            },
+            vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))],
+        )
+        .unwrap();
+        assert_eq!((predicates.get(), bodies.get()), (1, 1));
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[] .
+                let %1:i32[] = while [iteration_bound=3] %0 [
+                    condition={
+                        lambda %0:i32[] .
+                        let %1:i32[] = const 5
+                            %2:bool[] = compare [direction=LessThan] %0 %1
+                        in (%2)
+                    },
+                    body={
+                        lambda %0:i32[] .
+                        let %1:i32[] = const 1
+                            %2:i32[] = add %0 %1
+                        in (%2)
+                    },
+                ]
+                in (%1)"
+            },
+        );
+        for (initial, expected) in [(0i32, 3i32), (4, 5), (5, 5)] {
+            assert_eq!(
+                program.interpret(vec![TestValue::Array(Array::scalar(initial).unwrap())]),
+                Ok(vec![TestValue::Array(Array::scalar(expected).unwrap())]),
+            );
+        }
+        assert_eq!((predicates.get(), bodies.get()), (1, 1));
+    }
+
+    #[test]
+    fn test_kernel_context_extension_while_loop_empty_state() {
+        let context = TestContext::new();
+        let outputs = context
+            .while_loop(
+                1,
+                vec![],
+                |condition, values| {
+                    assert!(values.is_empty());
+                    condition.lift(ArrayIrValue::Array(Array::scalar(false)?))
+                },
+                |body, values| {
+                    assert!(values.is_empty());
+                    body.zeros::<i32>([])?;
+                    Ok(values)
+                },
+            )
+            .unwrap();
+        assert!(outputs.is_empty());
+        let builder = context.builder().borrow();
+        assert!(builder.atoms().is_empty());
+        assert!(builder.instructions()[0].inputs().is_empty());
+        assert!(builder.instructions()[0].outputs().is_empty());
+
+        let error = TestContext::new()
+            .while_loop(
+                1,
+                vec![],
+                |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(false)?)),
+                |body, _| Ok(vec![body.zeros::<i32>([])?]),
+            )
+            .unwrap_err();
+        assert_eq!(error, ProgramError::InvalidOutputCount { expected: 0, actual: 1 });
+    }
+
+    #[test]
+    fn test_kernel_context_extension_while_loop_invalid_carries() {
+        let context = TestContext::new();
+        let input = context.input(ArrayIrType::Array(ArrayType::scalar(DataType::I32)));
+        let error = context
+            .while_loop(
+                1,
+                vec![input],
+                |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(false)?)),
+                |body, _| Ok(vec![body.zeros::<f32>([])?]),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ProgramError::Type(TypeError::invalid(format!(
+                "`{WHILE_OPERATION_NAME}` body output type signature mismatch: expected [i32[]] but got [f32[]]",
+            ))),
+        );
+
+        // Matching reference types are insufficient. A loop must preserve each reference's allocation.
+        let context = TestContext::new();
+        let reference = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::I32)));
+        let inputs = vec![context.input(reference.clone()), context.input(reference)];
+        let error = context
+            .while_loop(
+                1,
+                inputs,
+                |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(false)?)),
+                |_, mut values| {
+                    values.swap(0, 1);
+                    Ok(values)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ProgramError::Type(TypeError::invalid(format!(
+                "`{WHILE_OPERATION_NAME}` body does not return carry 0 as the reference it entered with, so the loop \
+                 state has no fixed point",
+            ))),
+        );
     }
 
     #[test]

@@ -30,24 +30,202 @@ The cuTile exporter requires `cuda-tile[tileiras]==1.5.0` for the `cutile_python
 executes the exported cubin directly through the Ryft probe; recompiling its Python source through JAX would not
 verify that artifact. Worker failures and timeouts retain diagnostics without replacing previously exported files.
 
-The macro-authored Mosaic experiments in `src/kernels.rs` retain a separate source path from those handwritten ABI
-probes. They declare vector addition, a scalar sum reduction, and tiled matrix multiplication with the portable
-`#[kernel]` macro. The shared cases use partial tiles and independent scalar oracles; the portable reference interpreter
-checks the same definitions before native execution. The GPU runner uses the generated `definition`, ordinary XLA
-tracing with `stage_kernel`, and an explicit Mosaic compiler binding. Each native case has an independent test, so a
-failure does not hide the other cases. Adapter errors fail the test; GPU requests do not select a host interpreter as a
-replacement backend.
+## Portable Kernels
 
-An additional explicit-builder case copies 67 elements from an input reference into aligned scratch storage, waits
-for the copy, and publishes the result. This qualifies the adapter's asynchronous memory operations independently
-of the macro surface; it does not imply that the macro accepts asynchronous-copy syntax.
+The [shared kernels](src/kernels/mod.rs) use `#[kernel]` to express vector addition, reductions, tiled matrix
+multiplication and a copy through aligned scratch, among other operations. The reference interpreter checks the
+definitions against independent calculations. A native test stages the kernel in an XLA trace and selects a
+compiler explicitly. If the selected adapter fails, the test fails. The handwritten ABI probes above use a
+different source path and separate environment variables.
 
-Run the portable oracle cases with `cargo test -p ryft-experimental kernels::test_macro_kernels_interpretation`.
-After building the CUDA plugin, run native cases with
+The [additional cases](src/kernels/qualification.rs) cover a loop independent of private scratch, the same loop
+with a disabled branch or empty unroll, two 67-element copies in one batch, `argmax`, a dynamic cache update,
+[paged attention](../ryft/examples/paged_decode/kernels.rs) and a bounded `while` loop. The eight source cases
+have six distinct semantic keys. The attention tests compare the three F32 outputs and the final BF16 merge
+with a scalar calculation. They exercise 16, 32 and 64 tokens per page, indirect and repeated pages, empty splits
+and NaNs outside the live tokens. For the remaining cases, every output bit must match.
+
+Run the host checks from the repository root. The last command also constructs the adapter modules for compute
+capability 12.1. No CUDA device is required.
+
+```sh
+timeout 600 cargo test -p ryft-experimental --lib kernels::test_macro_kernels_interpretation
+timeout 600 cargo test -p ryft-experimental --lib kernels::qualification::
+timeout 600 cargo test -p ryft-experimental --lib --features triton,cutile,mosaic-gpu \
+  test_adapter_admission -- --nocapture
+```
+
+The admission probes verify and serialize Mosaic GPU modules. They deliberately use a missing `tileiras` to
+test cuTile lowering without running the assembler. On CPU archives a missing Triton target is reported after
+module verification. A missing TritonGPU barrier prevents lowering `extract_negatives` altogether. These probes
+cover 18 original definitions and eight additional source cases on each adapter. Keep the reported stages
+separate when [recording results](../ryft-kernels/README.md#gpu-adapter-results).
+
+### Checking GPU Results
+
+Use a CUDA 13 build of the native archive with a matching plugin and set `RYFT_CUTILE_TILEIRAS` to the real
+[assembler](../ryft-cuda/README.md#installation-and-identity). Set the environment variable for the adapter you
+want to exercise. For example, run the Triton tests with the following command.
+
+```sh
+RYFT_PJRT_RUN_TRITON_KERNELS=1 timeout 600 cargo test -p ryft-experimental --lib \
+  --features cuda-13,cutile,triton,mosaic-gpu kernels::qualification:: -- --nocapture --test-threads=1
+```
+
+Repeat with `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` and `RYFT_PJRT_RUN_CUTILE_KERNELS=1` separately. Check the
+logs for actual launches and numerical comparisons. A passing test that returned before launching because its
+device flag was absent provides no device evidence.
+
+The [runner](src/kernels/execution.rs) stages the kernel and its merge, if present, into one program. It reloads
+the serialized executable in a fresh session before comparing results. The first three sources reuse one program
+when their semantic keys and compiler configurations match. Each input in the eight cases runs twice with fresh
+buffers. The runner checks the original inputs after reading back all results, including the complete cache in
+the update test.
+
+The attention fixture uses BF16 queries of shape `[1, 32, 128]`, keys and values of shape `[8, 3, 16, 128]`, a U32
+page table of shape `[1, 2, 2]` and lengths of shape `[1, 2]`. The relative error limits are 0.00002 for F32 and
+0.0078125 for BF16. Zero and `f32::MIN` must match exactly. Additional runs vary the loop form and page size.
+Count a call to the executable separately from the individual kernels it launches. The
+[numerical results](../ryft-kernels/README.md#numerical-results) report the largest observed absolute error
+for each output across the 37 attention calls per adapter on the DGX Spark.
+
+A separate set of variations checks observable predicate effects, `argmax` on the first axis and a singleton
+axis, interior and nested batch axes, copies from a shared input, updates to two independent caches and attention
+with 19 tokens in one split. These checks and the separate merge kernels fall outside the eight source cases used
+for the admission count.
+
+### Comparing Schedules
+
+Set `RYFT_KERNEL_COMPARE_SCHEDULES=1` together with at least one adapter flag. For example, use the following
+command on a CUDA 13 system with the Triton compiler.
+
+```sh
+RYFT_KERNEL_COMPARE_SCHEDULES=1 RYFT_PJRT_RUN_TRITON_KERNELS=1 \
+  timeout 600 cargo test -p ryft-experimental --features cuda-13,cutile,triton,mosaic-gpu \
+  --lib kernels::benchmarks:: -- --nocapture --test-threads=1
+```
+
+The [comparison](src/kernels/benchmarks.rs) measures the following five workloads.
+
+- Multiply F32 matrices of shapes `[33, 35]` and `[35, 34]`, including nonzero contributions from the partial tiles.
+- Copy two distinct F32 vectors of length 67 through private scratch.
+- Update row 1 in an I32 cache of shape `[3, 6]`.
+- Run paged attention twice, once with guarded loads and once with a bounded predicate. Both use 16 tokens per
+  page, lengths `[19, 0]` and the same final merge.
+
+Each comparison starts with the default schedule. The alternatives change one setting at a time. They request
+one, two or three pipeline stages, a buffering depth of two, or a scratch budget of zero or 49,152 bytes. One
+more candidate changes the adapter settings to eight warps for Triton, optimization level two for cuTile or
+64 threads per block for Mosaic GPU. The runner reports rejected configurations and skips duplicate keys.
+
+Each accepted configuration runs twice before timing. The runner checks the outputs again in each of 11 rounds,
+reversing candidate order on alternate rounds. Both attention loops run in the same rounds, paired for each
+schedule. The runner reports the median, minimum and maximum time for upload, synchronized execution, readback
+and the whole call. Execution includes host dispatch and waiting for all results.
+The whole call includes fresh buffer allocation and transfers. Output comparisons and checks on the original
+inputs happen outside the measured intervals. The runner separately times staging, lowering, compilation and the
+combined serialization and reload step. The lowest observed median refers to synchronized execution for these
+inputs on this device. The [DGX Spark comparison](../ryft-kernels/README.md#comparing-schedules) reports the
+observed ranges for both attention loops.
+
+### Comparing Single-GPU Decode Regions
+
+The [megakernel experiment](src/kernels/megakernel.rs) compares [ordinary XLA](src/kernels/attention_xla.rs)
+with three explicit implementations of paged attention for one decode token. Each takes the same five inputs
+and returns one BF16 array of shape `[1, 32, 128]`. Four queries share each of eight key/value heads. The
+row has two splits with two page slots each.
+
+| Program      | Who processes each split                              | Where the splits are combined  |
+|--------------|-------------------------------------------------------|--------------------------------|
+| `xla`        | Ordinary array operations over all heads and splits   | XLA chooses the fusions        |
+| `parallel`   | One program per key/value head and split              | A second kernel                |
+| `sequential` | One program per key/value head visits both splits     | The same second kernel         |
+| `fused`      | One program per key/value head visits both splits     | Inside the worker before store |
+
+The three explicit implementations use bounded page loops. The [example](../ryft/examples/paged_decode/main.rs)
+retains its guarded split implementation by default. Run its fused variant on the host or on one CUDA device.
+
+```sh
+timeout 600 cargo run -p ryft --no-default-features --example paged_decode -- --fused
+timeout 600 cargo run --release -p ryft --features cutile,cuda-13 --example paged_decode -- --fused
+timeout 600 cargo test -p ryft-experimental --lib kernels::megakernel::test_implementations
+```
+
+For the timed comparison, use the CUDA 13 configuration and real assembler described under
+[Checking GPU Results](#checking-gpu-results). Each enabled adapter runs in turn. The comparison fails if
+none launches. Omit `RYFT_KERNEL_COMPARE_MEGAKERNELS` to run the numerical checks without timing.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_command_buffer= RYFT_KERNEL_COMPARE_MEGAKERNELS=1 \
+  RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 \
+  timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu \
+  --lib kernels::megakernel::test_decode_on_cuda -- --exact --nocapture --test-threads=1
+```
+
+For each adapter and page size, the runner compiles and reloads each program once. It then changes the split
+lengths between cases. Before and after timing each case, it compares every output element with an independent
+scalar calculation and checks that every input is unchanged. After four warmups per program, it records 64
+paired rounds. Each program occupies each position once per cycle of four rounds. The `decode_ns` lines preserve
+the paired samples in round order. The median and 95th percentile include host dispatch, result allocation and
+synchronization. Inputs stay on the device and readback occurs outside the timer. The runner reports staging,
+lowering, compilation and the combined serialization and reload step separately.
+
+### Timing submission and completion
+
+The [timeline test](src/kernels/timeline.rs) adds a fifth program, doubling the query tensor. The control
+produces the same number of output bytes as the attention programs. Run the following with the three adapter
+switches and uncaptured CUDA configuration above. Repeat in a fresh process with `RYFT_KERNEL_TIMELINE=reverse`
+to reverse adapter order. Keep the first log separate from profiler runs.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1
+export RYFT_KERNEL_TIMELINE=forward
+timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu \
+  --lib kernels::timeline::test_timeline_on_cuda -- --exact --nocapture --test-threads=1 > timeline.log 2>&1
+python3 crates/experimental/tools/megakernel_trace.py timeline.log > samples.csv
+```
+
+The [analysis script](tools/megakernel_trace.py) removes the first ten rounds per case, leaving 60 observations
+per program. Each program appears equally often in each position and after each other program. The host clock
+measures handle cloning, submission, callback registration, fence waiting, array readiness and release.
+The callback and waiter race, so their timestamp difference is signed. Waiting for the observer to finish
+is outside the timer. For GPU activity, run the compiled test binary with the same environment and arguments
+under `nsys profile --trace=cuda,osrt --osrt-threshold=5000 --sample=none --cpuctxsw=none --export=sqlite`.
+Pass that run's log and `--trace <export.sqlite>` to the script. It checks the five validation readbacks on
+each side, the caller thread, kernel counts and custom launch grids. It rejects a changed launch pattern.
+Driver duration, time from launch API entry to GPU start, GPU activity and host blocking can overlap.
+
+### Appending and reading a paged cache
+
+Run the [cache comparison](src/kernels/cache.rs) with the same adapter switches and disabled graph capture.
+
+```sh
+timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu \
+  --lib -- kernels::cache:: kernels::leases:: --nocapture --test-threads=1
+```
+
+Two requests share one read-only page. The host derives an exclusive append map, validates the physical
+indices and reserves the required generations before dispatch. The staged append has one worker per physical
+page and KV head. Each worker stores one token or masks its stores. The dependent attention reads the updated
+buffers. Each call checks the complete BF16 state and output against a separate scalar calculation. The test
+compares input and result addresses, retains input handles on the second invocation to force a replacement,
+and reports compiled memory and cumulative allocator counters. Address reuse alone cannot rule out internal
+copies. The [page ledger](src/kernels/leases.rs) drains cancelled work and quarantines uncertain generations.
+Dropping the only donated results retires the allocation. Overlapping submissions use separate KV allocations.
+
+The [Inkling 2 benchmark](../ryft-experiments/README.md) measures the corresponding dense cache update
+inside a complete decoder step. It keeps immutable prefixes for timing and does not use this paged pool.
+
+See the [megakernel plan](../../plan-megakernels.md) for the measured envelope, limitations and next experiments.
+
+### Mosaic GPU
+
+After building the CUDA plugin, run the original native cases with
 `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 cargo test -p ryft-experimental --features mosaic-gpu,cuda-13 kernels::gpu`.
-This native gate is distinct from `RYFT_PJRT_RUN_MOSAIC_GPU_SEAM_PROBE`, so successful handwritten ABI probes cannot
-stand in for macro-to-adapter qualification. The new reduction syntax `input.load().sum([0])` emits a canonical
-reduction operation; its axes must be integer literals, and ordinary type inference validates their bounds.
+The adapter tests use the generated definition, `stage_kernel` and an explicit Mosaic compiler binding. An
+additional explicit trace exercises asynchronous copies separately from the macro. The handwritten ABI probes
+use `RYFT_PJRT_RUN_MOSAIC_GPU_SEAM_PROBE`.
 
 The ignored assertion-failure test intentionally traps the device and must run in a separate process after the positive
 cases. It requires successful native compilation followed by a CUDA launch or illegal-instruction failure; the failed
@@ -110,6 +288,8 @@ RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 \
     )
   ```
 
+### cuTile
+
 The cuTile adapter experiments reuse the same `vector_add`, `sum`, and partial-tile `matmul` macro definitions and
 independent scalar/interpreter oracles as Mosaic. Additional cases exercise two ordered updates through one
 read-write parameter, repeated read-only arguments backed by the same device allocation, and canonical batching of
@@ -130,8 +310,8 @@ An enabled request requires an actual CUDA13 platform and propagates compiler or
 records SHA256 hashes for all three. Numerical execution through both adapters is distinct from merely passing the
 host oracle or parsing generated source. Native qualification results belong in the task evidence ledger.
 
-Because `cuTile` has no qualified device failure path for runtime assertions or checked dimension decoding, admission
-rejects those operations before launching a compiler process rather than trapping the device context. Verify those
-portable admission checks with
+The cuTile adapter must prove that a checked dimension conversion will succeed. It rejects unproved conversions and
+standalone assertions before launching a compiler process because the device cannot reliably report these failures.
+Verify the conversion and precision checks with
 `cargo test -p ryft-experimental --features cutile kernels::cutile::test_checked_dimension_admission -- --exact` and
 `cargo test -p ryft-experimental --features cutile kernels::cutile::test_highest_precision_admission -- --exact`.

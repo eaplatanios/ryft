@@ -23,9 +23,11 @@
 //! [`Inkling2Decoder::specification`] is the single description of the parameters. It names the checkpoint array and
 //! states the type of every leaf, and importers and initializers map over it.
 //!
-//! This is the dense reference implementation. Attention materializes scores for all pairs of positions, and every
-//! token evaluates every expert with a routing weight of zero for the experts that it is not routed to, so memory
-//! and time grow with the square of the sequence length and with the number of experts. It follows the pinned
+//! [Full sequences](Inkling2Decoder::logits) materialize scores for all pairs of positions. For incremental
+//! inference, [one step](Inkling2Decoder::decode_step) reads and advances an explicit [cache](Inkling2Cache),
+//! scoring one query position against the bounded history. When decoding one row, only the weights of the
+//! selected experts are gathered and projected. Batched decoding and full sequences project every expert,
+//! with a routing weight of zero for unselected experts. The full sequence path follows the pinned
 //! floating reference implementation (i.e., `tests/unit_tests/models/inkling2/reference.py` of NVIDIA NeMo AutoModel
 //! at commit `bdf1fff2e8e8ef3e4035308820495e593b7df089`) operation by operation, including the positions at which
 //! values are rounded to [`Inkling2Configuration::compute_type`].
@@ -34,8 +36,8 @@
 
 use ryft_checkpoints::ArraySpecification;
 use ryft_core::{
-    Add, And, Array, ArrayMemberType, ArrayOperations, ArrayType, DataType, Div, GatherMode, Mul, Parameter,
-    Parameterized, ProgramError, ReductionKind, Sub, TopK,
+    Add, And, Array, ArrayMemberType, ArrayOperation, ArrayOperations, ArrayType, DataType, Div, EagerContext,
+    GatherMode, Mul, Parameter, Parameterized, ProgramError, ReductionKind, SortDirection, Sub, TopK, Zero,
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
 
@@ -96,6 +98,159 @@ impl<P: Parameter> Inkling2Inputs<P> {
     pub fn valid(&self) -> &P {
         &self.valid
     }
+}
+
+/// Fixed-capacity state for [`Inkling2Decoder::decode_step`]. Each row represents one document. The lengths,
+/// cached keys and values, and four convolution histories per layer visit are all ordinary parameters. A staged
+/// step can therefore take the cache as an input and return the next cache without reading lengths on the host.
+///
+/// Every visit has independent state, even when several visits share the same layer weights. Keep a cache with
+/// the decoder, weights, configuration and projection policy that produced it. Start a new document with
+/// [`Self::zeros`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+pub struct Inkling2Cache<P: Parameter> {
+    /// Number of stored tokens for each row.
+    lengths: P,
+
+    /// State of the applications in [`Inkling2Configuration::layer_schedule`] order.
+    visits: Vec<Inkling2VisitCache<P>>,
+}
+
+impl Inkling2Cache<Array> {
+    /// Creates an empty host cache. The keys, values and convolution histories use the decoder's compute type.
+    ///
+    /// # Parameters
+    ///
+    ///   - `configuration`: Configuration of the decoder.
+    ///   - `batch`: Number of independent documents.
+    ///   - `capacity`: Maximum number of tokens in each document.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an invalid configuration, empty batch, capacity outside `1..=i32::MAX`
+    /// or an array that cannot be materialized.
+    pub fn zeros(configuration: &Inkling2Configuration, batch: usize, capacity: usize) -> Result<Self, ProgramError> {
+        configuration
+            .validate()
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+        if batch == 0 || capacity == 0 || capacity > i32::MAX as usize {
+            return Err(ProgramError::InvalidArgument {
+                message: "expected a positive batch size and a cache capacity in `1..=i32::MAX`".to_string(),
+            });
+        }
+        let context = EagerContext::<Array, ArrayOperation<Array>>::new();
+        let compute_type = configuration.compute_type();
+        let heads = configuration.key_value_head_count();
+        let size = configuration.head_size();
+        let history = |channels| {
+            context.zero(&ArrayType::new_static(compute_type, [batch, configuration.convolution_width() - 1, channels]))
+        };
+        let keys = context.zero(&ArrayType::new_static(compute_type, [batch, capacity, heads, size]))?;
+        let visit = Inkling2VisitCache {
+            keys: keys.clone(),
+            values: keys,
+            key_history: history(heads * size)?,
+            value_history: history(heads * size)?,
+            attention_history: history(configuration.hidden_size())?,
+            experts_history: history(configuration.hidden_size())?,
+        };
+        Ok(Self {
+            lengths: context.zero(&ArrayType::new_static(DataType::I32, [batch, 1]))?,
+            visits: vec![visit; configuration.layer_schedule().len()],
+        })
+    }
+}
+
+impl<P: Parameter> Inkling2Cache<P> {
+    /// Returns the number of tokens already stored in each row as an `i32` array of shape `[batch, 1]`.
+    #[inline]
+    pub fn lengths(&self) -> &P {
+        &self.lengths
+    }
+}
+
+impl<V: ArrayOperations> Inkling2Cache<V>
+where
+    V::Type: ArrayMemberType,
+{
+    /// Validates the cache before any layer can invoke the selected update with an incompatible layout.
+    fn validate(&self, configuration: &Inkling2Configuration) -> Result<(usize, usize), ProgramError> {
+        configuration
+            .validate()
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+        if self.visits.len() != configuration.layer_schedule().len() {
+            return Err(ProgramError::InvalidArgument {
+                message: "cache does not match the decoder's layer schedule".to_string(),
+            });
+        }
+        let heads = configuration.key_value_head_count();
+        let size = configuration.head_size();
+        let shape = static_shape(&self.visits[0].keys)?;
+        let &[batch, capacity, _, _] = shape.as_slice() else {
+            return Err(ProgramError::InvalidArgument { message: "expected rank-4 cached keys".to_string() });
+        };
+        if batch == 0 || capacity == 0 || capacity > i32::MAX as usize {
+            return Err(ProgramError::InvalidArgument {
+                message: "expected a positive batch size and a cache capacity in `1..=i32::MAX`".to_string(),
+            });
+        }
+        validate_decode_array(&self.lengths, "lengths", DataType::I32, &[batch, 1])?;
+        let compute_type = configuration.compute_type();
+        let lags = configuration.convolution_width() - 1;
+        let hidden = configuration.hidden_size();
+        for visit in &self.visits {
+            validate_decode_array(&visit.keys, "keys", compute_type, &[batch, capacity, heads, size])?;
+            validate_decode_array(&visit.values, "values", compute_type, &[batch, capacity, heads, size])?;
+            validate_decode_array(&visit.key_history, "key history", compute_type, &[batch, lags, heads * size])?;
+            validate_decode_array(&visit.value_history, "value history", compute_type, &[batch, lags, heads * size])?;
+            validate_decode_array(&visit.attention_history, "attention history", compute_type, &[batch, lags, hidden])?;
+            validate_decode_array(&visit.experts_history, "expert history", compute_type, &[batch, lags, hidden])?;
+        }
+        Ok((batch, capacity))
+    }
+}
+
+/// Cache of one layer visit. Histories contain pre-convolution inputs from newest to oldest. The keys
+/// and values hold the post-convolution vectors after clipping and normalization respectively.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ParameterizedDerive)]
+#[ryft(crate = "ryft_core")]
+pub struct Inkling2VisitCache<P: Parameter> {
+    /// Keys of shape `[batch, capacity, key_value_heads, head_size]`.
+    keys: P,
+
+    /// Values in the same order as the keys.
+    values: P,
+
+    /// Previous inputs to the key convolution.
+    key_history: P,
+
+    /// Previous inputs to the value convolution.
+    value_history: P,
+
+    /// Previous inputs to the attention output convolution.
+    attention_history: P,
+
+    /// Previous inputs to the expert output convolution.
+    experts_history: P,
+}
+
+/// Appends the keys and values of a single token using device lengths and an active-row mask.
+type Inkling2Append<'o, V> = dyn FnMut(&V, &V, &V, &V, &V, &V) -> Result<(V, V), ProgramError> + 'o;
+
+/// State threaded through the shared forward computation only for single-token decoding.
+struct Inkling2Step<'o, V: Parameter> {
+    /// Functional copy of the input state. Its lengths advance only after the last layer visit.
+    cache: &'o mut Inkling2Cache<V>,
+
+    /// Rows that have a token and a free slot for it.
+    active: &'o V,
+
+    /// Index into the visit schedule.
+    visit: usize,
+
+    /// Selected cache update implementation.
+    append: &'o mut Inkling2Append<'o, V>,
 }
 
 /// Intermediate values of one evaluation of an [`Inkling2Decoder`], which tests compare against a reference
@@ -190,6 +345,7 @@ where
     ///     its additional coefficients, with one group of channels per `groups`. It is ignored by a static
     ///     convolution.
     ///   - `groups`: Number of channel groups of a generated convolution.
+    ///   - `history`: In a decode step, the previous `width - 1` inputs, newest first. Active rows advance by one.
     fn forward(
         &self,
         configuration: &Inkling2Configuration,
@@ -197,6 +353,7 @@ where
         input: &V,
         generator_input: Option<&V>,
         groups: usize,
+        history: Option<&mut V>,
     ) -> Result<V, ProgramError> {
         let compute_type = configuration.compute_type();
         let width = configuration.convolution_width();
@@ -229,11 +386,21 @@ where
                     Add::add(&generated, &taps.slice_axis(0, lag, lag + 1, 1)?.reshape([1, 1, channels])?)?
                 }
             };
-            let delayed = match lag {
-                0 => input.clone(),
-                lag => Mul::mul(&delay(&input, lag)?, &masks.delays[lag - 1])?,
+            let delayed = match (lag, &history) {
+                (0, _) => input.clone(),
+                (_, Some(history)) => history.slice_axis(1, lag - 1, lag, 1)?.convert_element_type(DataType::F32)?,
+                (_, None) => Mul::mul(&delay(&input, lag)?, &masks.delays[lag - 1])?,
             };
             output = Add::add(&output, &Mul::mul(&delayed, &coefficients)?)?;
+        }
+        if let Some(history) = history
+            && width > 1
+        {
+            let next = input.convert_element_type(input_type)?.concatenate_with([&*history], 1)?;
+            *history = masks
+                .valid
+                .convert_element_type(DataType::Boolean)?
+                .select(&next.slice_axis(1, 0, width - 1, 1)?, history)?;
         }
 
         let normalizer = if generated.is_some() { 2 * width + 1 } else { width + 1 };
@@ -357,9 +524,8 @@ where
         configuration: &Inkling2Configuration,
         masks: &Inkling2Masks<V>,
         local: bool,
-        query_input: &V,
-        key_input: &V,
-        value_input: &V,
+        [query_input, key_input, value_input]: [&V; 3],
+        mut step: Option<&mut Inkling2Step<'_, V>>,
     ) -> Result<V, ProgramError> {
         let compute_type = configuration.compute_type();
         let heads = configuration.head_count();
@@ -383,6 +549,7 @@ where
             &project(key_input, &self.key)?,
             generator_input(key_input),
             key_value_heads,
+            step.as_deref_mut().map(|step| &mut step.cache.visits[step.visit].key_history),
         )?;
         let value = self.value_convolution.forward(
             configuration,
@@ -390,6 +557,7 @@ where
             &project(value_input, &self.value)?,
             generator_input(value_input),
             key_value_heads,
+            step.as_deref_mut().map(|step| &mut step.cache.visits[step.visit].value_history),
         )?;
 
         let query = clip_norm(
@@ -415,12 +583,30 @@ where
                 rounded(&Mul::mul(&rounded(&relative)?, &masks.log_scale)?)?,
             )
         };
-        let key = rounded(&key)?;
-        let value = rounded(&rms_norm(
+        let key = key.convert_element_type(compute_type)?;
+        let value = rms_norm(
             &value.reshape([batch, length, key_value_heads, head_size])?,
             None,
             configuration.normalization_epsilon(),
-        )?)?;
+        )?
+        .convert_element_type(compute_type)?;
+
+        // The current key and value participate in this token's own attention. Keep the rounded vectors in
+        // the cache and convert them to the accumulation type only when reading them.
+        let (key, value) = if let Some(step) = step {
+            let visit = &mut step.cache.visits[step.visit];
+            let (keys, values) =
+                (step.append)(&visit.keys, &visit.values, &key, &value, &step.cache.lengths, step.active)?;
+            let shape = static_shape(&visit.keys)?;
+            validate_decode_array(&keys, "updated keys", compute_type, &shape)?;
+            validate_decode_array(&values, "updated values", compute_type, &shape)?;
+            visit.keys = keys;
+            visit.values = values;
+            (visit.keys.convert_element_type(DataType::F32)?, visit.values.convert_element_type(DataType::F32)?)
+        } else {
+            (key.convert_element_type(DataType::F32)?, value.convert_element_type(DataType::F32)?)
+        };
+        let key_count = static_shape(&key)?[1];
 
         // Scores have shape `[batch, key_value_heads, group, query, key]`, with the query heads of one key and value
         // head forming a group.
@@ -437,25 +623,25 @@ where
             key_value_heads,
             group_size,
             length,
-            length,
+            key_count,
         ])?;
         let scores = Add::add(&scores, &relative_scores)?;
 
         // The sink is one additional key that is visible to every query and has a zero value.
         let sink = sink.reshape([batch, length, key_value_heads, group_size, 1])?.transpose([0, 2, 3, 1, 4])?;
         let visible = if local { &masks.local } else { &masks.global };
-        let visible = visible.reshape([batch, 1, 1, length, length])?.broadcast_to([
+        let visible = visible.reshape([batch, 1, 1, length, key_count])?.broadcast_to([
             batch,
             key_value_heads,
             group_size,
             length,
-            length,
+            key_count,
         ])?;
         let sink_visible = visible.slice_axis(4, 0, 1, 1)?.fill_like(true)?;
         let weights = scores
             .concatenate_with([&sink], 4)?
             .masked_softmax(&visible.concatenate_with([&sink_visible], 4)?, 4)?
-            .slice_axis(4, 0, length, 1)?;
+            .slice_axis(4, 0, key_count, 1)?;
 
         let context =
             V::einsum("bkgts,bskd->btkgd", [&weights, &value])?.reshape([batch, length, heads * head_size])?;
@@ -520,13 +706,14 @@ where
     /// Routes every token of `input`, which has shape `[batch, sequence, hidden]`, to
     /// [`Inkling2Configuration::experts_per_token`] experts and returns the sum of their outputs with the shape of
     /// `input` and the compute data type, together with the `f32` routing weights of shape
-    /// `[batch · sequence, experts]`.
+    /// `[batch · sequence, experts]`. When decoding one token, gather only its selected experts.
     fn forward<X: ExpertProjector<V>>(
         &self,
         configuration: &Inkling2Configuration,
         projector: &X,
         layer: usize,
         input: &V,
+        decoding: bool,
     ) -> Result<(V, V), ProgramError> {
         let compute_type = configuration.compute_type();
         let experts = configuration.expert_count();
@@ -550,18 +737,29 @@ where
         let total = selected_scores.reduce(&[1], ReductionKind::Sum)?.reshape([tokens, 1])?;
         let weights = scale(&Div::div(&selected_scores, &total)?, configuration.route_scale())?;
 
-        // Every expert is evaluated for every token, and the experts that a token is not routed to contribute an
-        // exact zero through their routing weight.
-        let gate_up = projector.project_shared(layer, &input.convert_element_type(compute_type)?, &self.gate_up)?;
+        // One token needs just its selected projections, in expert order for the final sum. With several
+        // tokens the dense contraction lets them share the weights without gathering a copy per token.
+        let (gate_up, down, routing, count) = if decoding && tokens == 1 {
+            let indices = V::sort(&[indices.reshape([selected])?], 0, SortDirection::Ascending)?.remove(0);
+            (
+                self.gate_up.gather_axis(&indices, 0, GatherMode::Clip)?,
+                self.down.gather_axis(&indices, 0, GatherMode::Clip)?,
+                weights.gather_axis(&indices, 1, GatherMode::Clip)?,
+                selected,
+            )
+        } else {
+            (self.gate_up.clone(), self.down.clone(), weights.clone(), experts)
+        };
+        let gate_up = projector.project_shared(layer, &input.convert_element_type(compute_type)?, &gate_up)?;
         let gate = gate_up.slice_axis(2, 0, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
         let up = gate_up.slice_axis(2, 1, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
         let activation = Mul::mul(
             &Mul::mul(&softcap(&gate, configuration.gate_softcap())?, &gate.logistic()?)?,
             &softcap(&up, configuration.up_softcap())?,
         )?;
-        let activation = Mul::mul(&activation, &weights.reshape([tokens, experts, 1])?)?;
+        let activation = Mul::mul(&activation, &routing.reshape([tokens, count, 1])?)?;
         let output = projector
-            .project_grouped(layer, &activation.convert_element_type(compute_type)?, &self.down)?
+            .project_grouped(layer, &activation.convert_element_type(compute_type)?, &down)?
             .convert_element_type(DataType::F32)?
             .reduce(&[1], ReductionKind::Sum)?
             .convert_element_type(compute_type)?
@@ -755,6 +953,7 @@ where
     ///   - `state`: Block states of the decoder, which this function advances.
     ///   - `messages`: Messages from the previous pass of the loop, for the applications of a core layer after the
     ///     first pass.
+    ///   - `step`: The active cache and its update policy during single-token decoding.
     fn forward<X: ExpertProjector<V>>(
         &self,
         configuration: &Inkling2Configuration,
@@ -763,6 +962,7 @@ where
         layer: usize,
         state: &mut Inkling2State<V>,
         messages: Option<&Inkling2LoopMessages<V>>,
+        mut step: Option<&mut Inkling2Step<'_, V>>,
     ) -> Result<V, ProgramError> {
         let compute_type = configuration.compute_type();
         let epsilon = configuration.normalization_epsilon();
@@ -794,8 +994,17 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let input = |index: usize| &inputs[index.min(inputs.len() - 1)];
-        let attention = self.attention.forward(configuration, masks, local, input(0), input(1), input(2))?;
-        let attention = self.attention_convolution.forward(configuration, masks, &attention, None, 1)?;
+        let attention =
+            self.attention
+                .forward(configuration, masks, local, [input(0), input(1), input(2)], step.as_deref_mut())?;
+        let attention = self.attention_convolution.forward(
+            configuration,
+            masks,
+            &attention,
+            None,
+            1,
+            step.as_deref_mut().map(|step| &mut step.cache.visits[step.visit].attention_history),
+        )?;
 
         // The first layer of a block completes the previous block and restarts the running state.
         let attention = attention.convert_element_type(DataType::F32)?;
@@ -814,8 +1023,16 @@ where
         };
         let experts_input = rms_norm(&experts_input, Some(&rounded(&self.experts_norm)?), epsilon)?
             .convert_element_type(compute_type)?;
-        let (experts, routing_weights) = self.experts.forward(configuration, projector, layer, &experts_input)?;
-        let experts = self.experts_convolution.forward(configuration, masks, &experts, None, 1)?;
+        let (experts, routing_weights) =
+            self.experts.forward(configuration, projector, layer, &experts_input, step.is_some())?;
+        let experts = self.experts_convolution.forward(
+            configuration,
+            masks,
+            &experts,
+            None,
+            1,
+            step.map(|step| &mut step.cache.visits[step.visit].experts_history),
+        )?;
         state.current =
             Add::add(&current, &experts.convert_element_type(DataType::F32)?)?.convert_element_type(compute_type)?;
         Ok(routing_weights)
@@ -844,7 +1061,7 @@ where
 }
 
 /// Masks and position dependent factors that every layer application shares, derived once from the
-/// [`Inkling2Inputs`].
+/// [`Inkling2Inputs`] or the cache lengths and the active rows of a step.
 struct Inkling2Masks<V> {
     /// Whether every position holds a token, as an `f32` array of shape `[batch, sequence, 1]`.
     valid: V,
@@ -854,7 +1071,8 @@ struct Inkling2Masks<V> {
     delays: Vec<V>,
 
     /// Whether a query position (second axis) of a global layer attends to a key position (third axis), as a Boolean
-    /// array of shape `[batch, sequence, sequence]`.
+    /// array of shape `[batch, sequence, key_count]`. In a decode step the sequence length is one and the
+    /// key count is the cache capacity.
     global: V,
 
     /// The same for a local layer.
@@ -862,11 +1080,11 @@ struct Inkling2Masks<V> {
 
     /// Backward distance from every query position to every key position, clipped to the range of the columns of the
     /// relative position table that the sequence length can reach, as an `i32` array of shape
-    /// `[batch, sequence, sequence]`.
+    /// `[batch, sequence, key_count]`.
     distances: V,
 
     /// Whether the backward distance from a query position to a key position has a relative position table entry, as
-    /// an `f32` array of shape `[batch, sequence, 1, sequence]`.
+    /// an `f32` array of shape `[batch, sequence, 1, key_count]`.
     in_band: V,
 
     /// Logarithmic position scale of the queries of global layers, as an `f32` array of shape
@@ -891,7 +1109,6 @@ where
         }
         let (batch, length) = (shape[0], shape[1]);
         let pairs = [batch, length, length];
-        let valid = inputs.valid.convert_element_type(DataType::F32)?.reshape([batch, length, 1])?;
         let delays = (1..configuration.convolution_width())
             .map(|lag| {
                 inputs
@@ -904,12 +1121,9 @@ where
 
         // Positions are within documents, so the backward distance between two positions of one document is the
         // difference of their positions, and it is below the sequence length.
-        let table_extent = configuration.relative_extent().min(length);
         let query_positions = inputs.positions.reshape([batch, length, 1])?.broadcast_to(pairs)?;
         let key_positions = inputs.positions.reshape([batch, 1, length])?.broadcast_to(pairs)?;
         let distances = Sub::sub(&query_positions, &key_positions)?;
-        let at_least = |limit: i32| distances.greater_than_or_equal(&distances.fill_like(limit)?);
-        let below = |limit: usize| distances.less_than(&distances.fill_like(limit as i32)?);
         let causal = distances
             .iota_like(1, DataType::I32)?
             .greater_than_or_equal(&distances.iota_like(2, DataType::I32)?)?;
@@ -923,12 +1137,47 @@ where
             &inputs.valid.reshape([batch, 1, length])?.broadcast_to(pairs)?,
         )?;
         let global = And::and(&And::and(&causal, &same_document)?, &both_valid)?;
+        Self::from_distances(configuration, &inputs.positions, &inputs.valid, delays, distances, global)
+    }
+
+    /// A cached row contains exactly the positions before its length. Its next token sees those positions
+    /// and its own position. There is one document per row, so inactive steps create no gaps in its history.
+    fn step(
+        configuration: &Inkling2Configuration,
+        lengths: &V,
+        active: &V,
+        capacity: usize,
+    ) -> Result<Self, ProgramError> {
+        let batch = static_shape(lengths)?[0];
+        let lengths = active.select(lengths, &lengths.zero_like()?)?;
+        let positions = lengths.reshape([batch, 1, 1])?.broadcast_to([batch, 1, capacity])?;
+        let distances = Sub::sub(&positions, &positions.iota_like(2, DataType::I32)?)?;
+        let global =
+            And::and(&active.reshape([batch, 1, 1])?, &distances.greater_than_or_equal(&distances.zero_like()?)?)?;
+        Self::from_distances(configuration, &lengths, active, Vec::new(), distances, global)
+    }
+
+    /// Builds the same position scaling, relative table indices and local window in both evaluation modes.
+    fn from_distances(
+        configuration: &Inkling2Configuration,
+        positions: &V,
+        valid: &V,
+        delays: Vec<V>,
+        distances: V,
+        global: V,
+    ) -> Result<Self, ProgramError> {
+        let shape = static_shape(&distances)?;
+        let (batch, length, key_count) = (shape[0], shape[1], shape[2]);
+        let table_extent = configuration.relative_extent().min(key_count);
+        let valid = valid.convert_element_type(DataType::F32)?.reshape([batch, length, 1])?;
+        let at_least = |limit: i32| distances.greater_than_or_equal(&distances.fill_like(limit)?);
+        let below = |limit: usize| distances.less_than(&distances.fill_like(limit as i32)?);
         let local = And::and(&global, &And::and(&at_least(0)?, &below(configuration.local_window_size())?)?)?;
         let in_band = And::and(&at_least(0)?, &below(configuration.relative_extent())?)?
             .convert_element_type(DataType::F32)?
-            .reshape([batch, length, 1, length])?;
+            .reshape([batch, length, 1, key_count])?;
 
-        let positions = inputs.positions.convert_element_type(DataType::F32)?;
+        let positions = positions.convert_element_type(DataType::F32)?;
         let scaled =
             scale(&Add::add(&positions, &positions.fill_like(1.0f32)?)?, 1.0 / configuration.log_scaling_floor())?;
         let log_scale = scale(&scaled.max(&scaled.fill_like(1.0f32)?)?.log()?, configuration.log_scaling_alpha())?;
@@ -1091,6 +1340,166 @@ where
         projector: &X,
         inputs: &Inkling2Inputs<V>,
     ) -> Result<(V, Inkling2Diagnostics<V>), ProgramError> {
+        let masks = Inkling2Masks::new(configuration, inputs)?;
+        self.forward(configuration, projector, &inputs.tokens, &masks, None)
+    }
+
+    /// Appends one token per active row to a fixed-capacity cache, using ordinary array operations. Returns
+    /// `f32` logits of shape `[batch, 1, usable_vocabulary]` and the updated cache. Inactive rows and rows whose
+    /// lengths are outside `0..capacity` return zero logits and retain every cache leaf. Callers can compare
+    /// [`Inkling2Cache::lengths`] before and after the step to identify the rows that advanced.
+    ///
+    /// # Parameters
+    ///
+    ///   - `configuration`: Configuration of the decoder.
+    ///   - `projector`: Expert projection policy, as for [`Self::logits`].
+    ///   - `tokens`: Token identifiers of shape `[batch, 1]` and type `i32`.
+    ///   - `active`: Boolean array of shape `[batch, 1]` selecting the rows with new tokens.
+    ///   - `cache`: History of the same documents under these weights, initially [`Inkling2Cache::zeros`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the input or cache types are incompatible or an operation fails.
+    ///
+    /// # Example
+    ///
+    /// Pass the returned cache into the next step to continue the same document.
+    ///
+    /// ```no_run
+    /// # use ryft_core::{Array, ArrayType, DataType, ProgramError};
+    /// # use ryft_models::{FloatingExpertProjector, Inkling2Cache, Inkling2Configuration, Inkling2Decoder};
+    /// let configuration = Inkling2Configuration::reduced();
+    /// let decoder = Inkling2Decoder::random(&configuration, 7)?;
+    /// let projector = FloatingExpertProjector::new(configuration.compute_type());
+    /// let mut cache = Inkling2Cache::zeros(&configuration, 1, 128)?;
+    /// let active = Array::from_elements(ArrayType::new_static(DataType::Boolean, [1, 1]), &[true])?;
+    /// for token in [11i32, 42, 7] {
+    ///     let tokens = Array::from_elements(ArrayType::new_static(DataType::I32, [1, 1]), &[token])?;
+    ///     let (logits, next) = decoder.decode_step(&configuration, &projector, &tokens, &active, &cache)?;
+    ///     cache = next;
+    /// }
+    /// # Ok::<(), ProgramError>(())
+    /// ```
+    pub fn decode_step<X: ExpertProjector<V>>(
+        &self,
+        configuration: &Inkling2Configuration,
+        projector: &X,
+        tokens: &V,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+        self.decode_step_with_append(
+            configuration,
+            projector,
+            tokens,
+            active,
+            cache,
+            |keys, values, key, value, lengths, active| {
+                let shape = static_shape(keys)?;
+                let (batch, capacity) = (shape[0], shape[1]);
+                // A single document updates a contiguous token. Keep the selection at token width instead
+                // of broadcasting the freshly normalized values across the entire cache before selecting.
+                if batch == 1 {
+                    let zero = lengths.zero_like()?.reshape([])?;
+                    let offset = active.select(lengths, &lengths.zero_like()?)?.reshape([])?;
+                    let start = [zero.clone(), offset, zero.clone(), zero];
+                    let size = static_shape(key)?;
+                    let update = |cache: &V, token: &V| {
+                        let previous = cache.dynamic_slice(&start, &size)?;
+                        cache.dynamic_update_slice(&active.select(token, &previous)?, &start)
+                    };
+                    return Ok((update(keys, key)?, update(values, value)?));
+                }
+                let positions = lengths.broadcast_to([batch, capacity])?;
+                let slots = positions.equal(&positions.iota_like(1, DataType::I32)?)?;
+                let write = And::and(&slots, active)?.reshape([batch, capacity, 1, 1])?;
+                Ok((write.select(key, keys)?, write.select(value, values)?))
+            },
+        )
+    }
+
+    /// Performs [`Self::decode_step`] with an explicit key and value update. The caller supplies this operation
+    /// when building the program. All projections, convolutions, attention and routing use the same model body.
+    ///
+    /// # Parameters
+    ///
+    ///   - `configuration`: Configuration of the decoder.
+    ///   - `projector`: Expert projection policy.
+    ///   - `tokens`: Token identifiers of shape `[batch, 1]` and type `i32`.
+    ///   - `active`: Boolean array of shape `[batch, 1]` selecting rows to advance.
+    ///   - `cache`: History of the same documents under these weights.
+    ///   - `append`: Called once per [layer visit](Inkling2Configuration::layer_schedule). Its first two
+    ///     arguments are the key and value arrays of shape `[batch, capacity, key_value_heads, head_size]`.
+    ///     The next two are the corresponding new vectors with extent one in place of the capacity. All four
+    ///     use the compute type. The last two are the old `i32` lengths and effective Boolean mask, both of
+    ///     shape `[batch, 1]`. The mask excludes out-of-range rows. Return the two updated arrays in order,
+    ///     replacing only the slot at each selected row's length and preserving every other slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for incompatible inputs or updated arrays, or if any operation fails.
+    pub fn decode_step_with_append<X: ExpertProjector<V>>(
+        &self,
+        configuration: &Inkling2Configuration,
+        projector: &X,
+        tokens: &V,
+        active: &V,
+        cache: &Inkling2Cache<V>,
+        mut append: impl FnMut(&V, &V, &V, &V, &V, &V) -> Result<(V, V), ProgramError>,
+    ) -> Result<(V, Inkling2Cache<V>), ProgramError> {
+        let (batch, capacity) = cache.validate(configuration)?;
+        validate_decode_array(tokens, "tokens", DataType::I32, &[batch, 1])?;
+        validate_decode_array(active, "active rows", DataType::Boolean, &[batch, 1])?;
+        let lengths = &cache.lengths;
+        let nonnegative = lengths.greater_than_or_equal(&lengths.zero_like()?)?;
+        let has_room = lengths.less_than(&lengths.fill_like(capacity as i32)?)?;
+        let active = And::and(active, &And::and(&nonnegative, &has_room)?)?;
+        let masks = Inkling2Masks::step(configuration, lengths, &active, capacity)?;
+        let mut next = cache.clone();
+        let step = Inkling2Step { cache: &mut next, active: &active, visit: 0, append: &mut append };
+        let (logits, _) = self.forward(configuration, projector, tokens, &masks, Some(step))?;
+        next.lengths = Add::add(lengths, &active.convert_element_type(DataType::I32)?)?;
+        let logits = active.reshape([batch, 1, 1])?.select(&logits, &logits.zero_like()?)?;
+        Ok((logits, next))
+    }
+
+    /// Returns the mean cross entropy of the next token predictions of `inputs`, as a rank-0 `f32` array. The loss
+    /// of position `t` is the negative log-probability of `labels[t]` under the softmax of the logits of that
+    /// position over the usable vocabulary, and the result is `∑ weights · losses / max(∑ weights, 1)`. Weights are
+    /// zero for positions that are not supervised (e.g., prompt tokens, padding, and the last token of a document,
+    /// which has no next token), and their labels are ignored but must still be valid token identifiers.
+    ///
+    /// # Parameters
+    ///
+    ///   - `configuration`: Configuration of the decoder.
+    ///   - `projector`: Projector that computes the expert projections (refer to [`Self::logits`]).
+    ///   - `inputs`: Inputs of the decoder.
+    ///   - `labels`: Next token identifiers, as an `i32` array of shape `[batch, sequence]`.
+    ///   - `weights`: Supervision weights, as an `f32` array of shape `[batch, sequence]`.
+    pub fn loss<X: ExpertProjector<V>>(
+        &self,
+        configuration: &Inkling2Configuration,
+        projector: &X,
+        inputs: &Inkling2Inputs<V>,
+        labels: &V,
+        weights: &V,
+    ) -> Result<V, ProgramError> {
+        let logits = self.logits(configuration, projector, inputs)?;
+        let losses = logits.softmax_cross_entropy_with_integer_labels(labels, 2)?;
+        let total = Mul::mul(&losses, weights)?.reduce(&[0, 1], ReductionKind::Sum)?;
+        let count = weights.reduce(&[0, 1], ReductionKind::Sum)?;
+        Div::div(&total, &count.max(&count.fill_like(1.0f32)?)?)
+    }
+
+    /// Applies the same layer schedule to full sequences and single-token steps. Only the latter carry a cache.
+    fn forward<X: ExpertProjector<V>>(
+        &self,
+        configuration: &Inkling2Configuration,
+        projector: &X,
+        tokens: &V,
+        masks: &Inkling2Masks<V>,
+        mut step: Option<Inkling2Step<'_, V>>,
+    ) -> Result<(V, Inkling2Diagnostics<V>), ProgramError> {
         let compute_type = configuration.compute_type();
         let epsilon = configuration.normalization_epsilon();
         let rounded = |value: &V| value.convert_element_type(compute_type)?.convert_element_type(DataType::F32);
@@ -1104,8 +1513,7 @@ where
             });
         }
 
-        let masks = Inkling2Masks::new(configuration, inputs)?;
-        let embeddings = self.embedding.gather_axis(&inputs.tokens, 0, GatherMode::Clip)?;
+        let embeddings = self.embedding.gather_axis(tokens, 0, GatherMode::Clip)?;
         let embeddings = rms_norm(&rounded(&embeddings)?, Some(&rounded(&self.embedding_norm)?), epsilon)?;
         let embeddings = Mul::mul(&embeddings, &masks.valid)?.convert_element_type(compute_type)?;
         let mut state = Inkling2State { completed: Vec::new(), current: embeddings };
@@ -1115,7 +1523,10 @@ where
                          messages: Option<&Inkling2LoopMessages<V>>|
          -> Result<(), ProgramError> {
             let routing_weights =
-                self.layers[layer].forward(configuration, projector, &masks, layer, state, messages)?;
+                self.layers[layer].forward(configuration, projector, masks, layer, state, messages, step.as_mut())?;
+            if let Some(step) = &mut step {
+                step.visit += 1;
+            }
             diagnostics.states.push(state.current.clone());
             diagnostics.routing_weights.push(routing_weights);
             Ok(())
@@ -1167,34 +1578,6 @@ where
         Ok((softcap(&logits, configuration.logit_softcap())?, diagnostics))
     }
 
-    /// Returns the mean cross entropy of the next token predictions of `inputs`, as a rank-0 `f32` array. The loss
-    /// of position `t` is the negative log-probability of `labels[t]` under the softmax of the logits of that
-    /// position over the usable vocabulary, and the result is `∑ weights · losses / max(∑ weights, 1)`. Weights are
-    /// zero for positions that are not supervised (e.g., prompt tokens, padding, and the last token of a document,
-    /// which has no next token), and their labels are ignored but must still be valid token identifiers.
-    ///
-    /// # Parameters
-    ///
-    ///   - `configuration`: Configuration of the decoder.
-    ///   - `projector`: Projector that computes the expert projections (refer to [`Self::logits`]).
-    ///   - `inputs`: Inputs of the decoder.
-    ///   - `labels`: Next token identifiers, as an `i32` array of shape `[batch, sequence]`.
-    ///   - `weights`: Supervision weights, as an `f32` array of shape `[batch, sequence]`.
-    pub fn loss<X: ExpertProjector<V>>(
-        &self,
-        configuration: &Inkling2Configuration,
-        projector: &X,
-        inputs: &Inkling2Inputs<V>,
-        labels: &V,
-        weights: &V,
-    ) -> Result<V, ProgramError> {
-        let logits = self.logits(configuration, projector, inputs)?;
-        let losses = logits.softmax_cross_entropy_with_integer_labels(labels, 2)?;
-        let total = Mul::mul(&losses, weights)?.reduce(&[0, 1], ReductionKind::Sum)?;
-        let count = weights.reduce(&[0, 1], ReductionKind::Sum)?;
-        Div::div(&total, &count.max(&count.fill_like(1.0f32)?)?)
-    }
-
     /// Reads the messages for the core layer at `offset` from the start of the core out of the block states `bank`
     /// of the previous pass of the loop.
     fn loop_messages(
@@ -1221,12 +1604,32 @@ where
     }
 }
 
+/// Checks a single input or result at the fixed-capacity decode boundary without reading its contents.
+fn validate_decode_array<V: ArrayOperations>(
+    value: &V,
+    name: &str,
+    data_type: DataType,
+    shape: &[usize],
+) -> Result<(), ProgramError>
+where
+    V::Type: ArrayMemberType,
+{
+    let r#type = value.r#type();
+    let actual = r#type.as_array_type()?;
+    if actual.data_type() != data_type || static_shape(value)? != shape {
+        return Err(ProgramError::InvalidArgument {
+            message: format!("expected decode {name} of type `{data_type}` and shape `{shape:?}` but got `{actual}`"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayOperation, EagerContext, RandomAlgorithm, Typed, differentiate_at};
+    use ryft_core::{ConvertElementType, RandomAlgorithm, Typed, differentiate_at};
 
     use crate::experts::{
         BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, FloatingExpertProjector,
@@ -1692,6 +2095,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_inkling2_cache_zeros() {
+        let configuration = test_configuration().with_compute_type(DataType::BF16);
+        let cache = Inkling2Cache::zeros(&configuration, 2, 7).unwrap();
+        assert_eq!(cache.visits.len(), 12);
+        assert_eq!(cache.parameters().count(), 1 + 12 * 6);
+        assert!(cache.parameters().all(|array| array.logical_bytes().iter().all(|byte| *byte == 0)));
+        let visit = &cache.visits[0];
+        assert_eq!(visit.keys.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 7, 2, 8]));
+        assert_eq!(visit.values.r#type(), visit.keys.r#type());
+        assert_eq!(visit.key_history.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 3, 16]));
+        assert_eq!(visit.value_history.r#type(), visit.key_history.r#type());
+        assert_eq!(visit.attention_history.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 3, 32]));
+        assert_eq!(visit.experts_history.r#type(), visit.attention_history.r#type());
+
+        for (batch, capacity) in [(0, 1), (1, 0), (1, i32::MAX as usize + 1)] {
+            assert!(matches!(
+                Inkling2Cache::zeros(&configuration, batch, capacity),
+                Err(ProgramError::InvalidArgument { message })
+                    if message == "expected a positive batch size and a cache capacity in `1..=i32::MAX`",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_inkling2_cache_lengths() {
+        let cache = Inkling2Cache::zeros(&test_configuration(), 3, 1).unwrap();
+        assert_eq!(cache.lengths().r#type().as_ref(), &ArrayType::new_static(DataType::I32, [3, 1]));
+        assert_eq!(cache.lengths().elements::<i32>().unwrap(), vec![0, 0, 0]);
+    }
+
+    #[test]
     fn test_inkling2_decoder_specification() {
         // The specification of the release configuration names one checkpoint array per leaf.
         let specification = Inkling2Decoder::specification(&Inkling2Configuration::inkling_2_mini());
@@ -1884,6 +2318,219 @@ pub(crate) mod tests {
 
         // The second pass of the loop sees messages from the first pass, so it does not repeat the first pass.
         assert_ne!(diagnostics.states()[2], diagnostics.states()[6]);
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step() {
+        // Cross the convolution width, local window, logarithmic scale floor and relative position band.
+        let document = [11, 42, 7, 30, 5, 9, 13, 2];
+        let inputs = test_inputs(&[&document], 0);
+        for compute_type in [DataType::F32, DataType::BF16] {
+            let configuration = test_configuration().with_compute_type(compute_type);
+            let mut decoder = test_decoder(&configuration);
+            let projector = FloatingExpertProjector::new(compute_type);
+            let reference = decoder.logits(&configuration, &projector, &inputs).unwrap();
+
+            // The released model can keep its unpacked expert projections in the compute type.
+            for layer in &mut decoder.layers {
+                layer.experts.gate_up = layer.experts.gate_up.convert_element_type(compute_type).unwrap();
+                layer.experts.down = layer.experts.down.convert_element_type(compute_type).unwrap();
+            }
+            let mut cache = Inkling2Cache::zeros(&configuration, 1, document.len()).unwrap();
+            for (position, token) in document.iter().enumerate() {
+                let input = test_inputs(&[&[*token]], 0);
+                let (logits, next) =
+                    decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
+                assert_eq!(logits.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [1, 1, 60]));
+                assert_close(&position_logits(&logits, 0), &position_logits(&reference, position), 1e-4);
+                assert_eq!(next.lengths().elements::<i32>().unwrap(), vec![position as i32 + 1]);
+                cache = next;
+            }
+            assert_ne!(cache.visits[2].keys, cache.visits[6].keys);
+            assert_ne!(cache.visits[2].experts_history, cache.visits[6].experts_history);
+
+            // A full row stays unchanged even when the caller provides another active token.
+            let input = test_inputs(&[&[5]], 0);
+            let (logits, next) =
+                decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
+            assert_eq!(position_logits(&logits, 0), vec![0.0; 60]);
+            assert_eq!(next, cache);
+        }
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_selected_projections() {
+        /// Checks the number of projections that reach both contractions in single-row decoding.
+        struct SelectedProjections(FloatingExpertProjector);
+
+        impl ExpertProjector<Array> for SelectedProjections {
+            fn project_shared(&self, layer: usize, input: &Array, weights: &Array) -> Result<Array, ProgramError> {
+                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [2, 64, 32]));
+                self.0.project_shared(layer, input, weights)
+            }
+
+            fn project_grouped(&self, layer: usize, input: &Array, weights: &Array) -> Result<Array, ProgramError> {
+                assert_eq!(weights.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [2, 32, 32]));
+                self.0.project_grouped(layer, input, weights)
+            }
+        }
+
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = SelectedProjections(FloatingExpertProjector::new(DataType::F32));
+        let cache = Inkling2Cache::zeros(&configuration, 1, 1).unwrap();
+        let input = test_inputs(&[&[11]], 0);
+        let (logits, _) =
+            decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
+        assert_eq!(logits, decoder.logits(&configuration, &projector.0, &input).unwrap());
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_inactive_single_row() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let empty = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
+        let first = test_inputs(&[&[11]], 0);
+        let (_, mut cache) =
+            decoder.decode_step(&configuration, &projector, first.tokens(), first.valid(), &empty).unwrap();
+        let second = test_inputs(&[&[42]], 0);
+        // Preserve even the occupied first slot when the inactive update uses zero as its safe offset.
+        for (length, active) in [(1, false), (2, true), (i32::MIN, true), (i32::MAX, true)] {
+            cache.lengths = Array::matrix(1, 1, vec![length]).unwrap();
+            let mask = Array::matrix(1, 1, vec![active]).unwrap();
+            let (logits, next) =
+                decoder.decode_step(&configuration, &projector, second.tokens(), &mask, &cache).unwrap();
+            assert_eq!(next, cache);
+            assert_eq!(logits.elements::<f32>().unwrap(), vec![0.0; 60]);
+        }
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_inactive_rows() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let inputs = test_inputs(&[&[11, 7, 30], &[42, 9, 2]], 0);
+        let reference = decoder.logits(&configuration, &projector, &inputs).unwrap();
+        let mut cache = Inkling2Cache::zeros(&configuration, 2, 3).unwrap();
+        // Rows can pause, resume, advance together at different offsets and reach capacity separately.
+        for (tokens, active, lengths, positions) in [
+            ([11, 0], [true, false], [1, 0], [Some(0), None]),
+            ([0, 42], [false, true], [1, 1], [None, Some(3)]),
+            ([7, 0], [true, false], [2, 1], [Some(1), None]),
+            ([30, 9], [true, true], [3, 2], [Some(2), Some(4)]),
+            ([0, 2], [true, true], [3, 3], [None, Some(5)]),
+        ] {
+            let tokens = Array::from_elements(ArrayType::new_static(DataType::I32, [2, 1]), &tokens).unwrap();
+            let mask = Array::from_elements(ArrayType::new_static(DataType::Boolean, [2, 1]), &active).unwrap();
+            let (logits, next) = decoder.decode_step(&configuration, &projector, &tokens, &mask, &cache).unwrap();
+            assert_eq!(next.lengths().elements::<i32>().unwrap(), lengths.to_vec());
+            for (row, position) in positions.into_iter().enumerate() {
+                if let Some(position) = position {
+                    assert_close(&position_logits(&logits, row), &position_logits(&reference, position), 1e-4);
+                } else {
+                    assert_eq!(position_logits(&logits, row), vec![0.0; 60]);
+                    for (before, after) in cache.parameters().zip(next.parameters()) {
+                        let bytes = before.logical_bytes();
+                        let size = bytes.len() / 2;
+                        let range = row * size..(row + 1) * size;
+                        assert_eq!(&after.logical_bytes()[range.clone()], &bytes[range]);
+                    }
+                }
+            }
+            cache = next;
+        }
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_with_append() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let input = test_inputs(&[&[11]], 0);
+        let cache = Inkling2Cache::zeros(&configuration, 1, 1).unwrap();
+        let (tokens, active) = (input.tokens(), input.valid());
+        let expected = decoder.decode_step(&configuration, &projector, tokens, active, &cache).unwrap();
+        let mut visits = 0;
+        let result = decoder
+            .decode_step_with_append(
+                &configuration,
+                &projector,
+                tokens,
+                active,
+                &cache,
+                |keys, values, key, value, lengths, mask| {
+                    assert_eq!(lengths, cache.lengths());
+                    assert_eq!(mask, active);
+                    assert_eq!(keys, &cache.visits[visits].keys);
+                    assert_eq!(values, &cache.visits[visits].values);
+                    visits += 1;
+                    Ok((key.clone(), value.clone()))
+                },
+            )
+            .unwrap();
+        assert_eq!(visits, 12);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_with_append_invalid_lengths() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let mut cache = Inkling2Cache::zeros(&configuration, 3, 2).unwrap();
+        let integers = ArrayType::new_static(DataType::I32, [3, 1]);
+        cache.lengths = Array::from_elements(integers.clone(), &[i32::MIN, 2, i32::MAX]).unwrap();
+        let tokens = Array::from_elements(integers, &[11, 42, 7]).unwrap();
+        let active = Array::from_elements(ArrayType::new_static(DataType::Boolean, [3, 1]), &[true; 3]).unwrap();
+        let (logits, next) = decoder
+            .decode_step_with_append(
+                &configuration,
+                &projector,
+                &tokens,
+                &active,
+                &cache,
+                |keys, values, _, _, lengths, mask| {
+                    assert_eq!(lengths, cache.lengths());
+                    assert_eq!(mask.elements::<bool>().unwrap(), vec![false; 3]);
+                    Ok((keys.clone(), values.clone()))
+                },
+            )
+            .unwrap();
+        assert_eq!(logits.elements::<f32>().unwrap(), vec![0.0; 3 * 60]);
+        assert_eq!(next, cache);
+    }
+
+    #[test]
+    fn test_inkling2_decoder_decode_step_with_append_invalid_state() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let input = test_inputs(&[&[11]], 0);
+        let mut cache = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
+        let (tokens, active) = (input.tokens(), input.valid());
+        let result = decoder.decode_step_with_append(
+            &configuration,
+            &projector,
+            tokens,
+            active,
+            &cache,
+            |_, _, key, value, _, _| Ok((key.clone(), value.clone())),
+        );
+        let actual = ArrayType::new_static(DataType::F32, [1, 1, 2, 8]);
+        let expected =
+            format!("expected decode updated keys of type `f32` and shape `[1, 2, 2, 8]` but got `{actual}`");
+        assert!(matches!(
+            result,
+            Err(ProgramError::InvalidArgument { message }) if message == expected,
+        ));
+        cache.visits.pop();
+        assert!(matches!(
+            decoder.decode_step(&configuration, &projector, tokens, active, &cache),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "cache does not match the decoder's layer schedule",
+        ));
     }
 
     #[test]

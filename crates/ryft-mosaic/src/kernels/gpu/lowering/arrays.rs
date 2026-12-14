@@ -1,10 +1,11 @@
 //! Scalar-loop implementations of canonical array operations over cooperative flat storage.
 
 use ryft_core::{
-    Array, ArrayAddressing, ArrayOperation, ArrayType, ComparisonDirection, DataType, Operation, ReductionKind,
+    Accuracy, Array, ArrayAddressing, ArrayOperation, ArrayType, ComparisonDirection, DataType, Operation,
+    ReductionKind,
 };
 use ryft_mlir::dialects::{arith, math, scf};
-use ryft_mlir::{Block, DetachedBlock, Type, Value};
+use ryft_mlir::{Block, DetachedBlock, Operation as MlirOperation, Type, Value};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::module::element_type;
@@ -47,10 +48,15 @@ pub(super) fn validate(
             return Err(unsupported(operation, "element type has no baseline scalar implementation"));
         }
     }
-    if value_inputs
-        .iter()
-        .chain(std::iter::once(output))
-        .any(|r#type| matches!(r#type.data_type(), DataType::F16 | DataType::BF16))
+    // A scalar dot can consume BF16 storage by widening each input before multiplying. Keep all other half-precision
+    // arithmetic out of the scalar path, including products that would need rounding at each accumulation step.
+    let widened_dot = matches!(operation, ArrayOperation::Dot(dot) if dot.accumulation_type() == Some(DataType::F32))
+        && matches!(inputs, [left, right] if left.data_type() == DataType::BF16 && right.data_type() == DataType::BF16);
+    if !widened_dot
+        && value_inputs
+            .iter()
+            .chain(std::iter::once(output))
+            .any(|r#type| matches!(r#type.data_type(), DataType::F16 | DataType::BF16))
         && !matches!(
             operation,
             ArrayOperation::FillLike(_)
@@ -66,7 +72,8 @@ pub(super) fn validate(
     {
         return Err(unsupported(
             operation,
-            "half-precision storage supports only bit-preserving operations and numeric conversion",
+            "half-precision storage supports only bit-preserving operations, numeric conversion and BF16 dots with \
+             F32 accumulation",
         ));
     }
     if value_inputs
@@ -123,10 +130,14 @@ pub(super) fn validate(
         | ArrayOperation::Compare(_)
         | ArrayOperation::StopGradient(_) => Ok(()),
         ArrayOperation::Iota(_) | ArrayOperation::IotaLike(_) if output.data_type() != DataType::Boolean => Ok(()),
+        ArrayOperation::Max(_) if is_float(output.data_type()) => Ok(()),
         ArrayOperation::Div(_) if is_float(output.data_type()) => Ok(()),
+        ArrayOperation::Rsqrt(rsqrt) if rsqrt.accuracy() == Accuracy::Default && is_float(output.data_type()) => Ok(()),
         ArrayOperation::Exp(_) if matches!(output.data_type(), DataType::F32 | DataType::F64) => Ok(()),
         ArrayOperation::ConvertElementType(operation)
-            if !operation.bitcast() && is_float(inputs[0].data_type()) && is_float(output.data_type()) =>
+            if !operation.bitcast()
+                && ((is_float(inputs[0].data_type()) && is_float(output.data_type()))
+                    || (inputs[0].data_type().is_integer() && output.data_type().is_integer())) =>
         {
             Ok(())
         }
@@ -144,9 +155,12 @@ pub(super) fn validate(
             operation,
             &format!("kind `{}` or the reduction's metadata has no baseline scalar implementation", reduction.kind()),
         )),
+        ArrayOperation::ArgMax(_) if inputs[0].data_type() == DataType::F32 && output.data_type() == DataType::I32 => {
+            Ok(())
+        }
         ArrayOperation::Dot(dot)
             if dot.precision().is_default()
-                && dot.accumulation_type().is_none()
+                && (widened_dot || dot.accumulation_type().is_none())
                 && dot.output_sharding().is_none()
                 && output.data_type() != DataType::Boolean =>
         {
@@ -192,7 +206,6 @@ impl<'c, 't> Lowering<'c, 't> {
         let data_type = output.r#type.data_type();
         let count = output_shape.iter().product();
         self.distributed(block, count, |lowering, body, index| {
-            let coordinates = lowering.coordinates(body, index, &output_shape)?;
             let result = match operation {
                 ArrayOperation::Zero(_) | ArrayOperation::ZeroLike(_) => lowering.literal(body, data_type, 0)?,
                 ArrayOperation::One(_) | ArrayOperation::OneLike(_) => {
@@ -218,32 +231,23 @@ impl<'c, 't> Lowering<'c, 't> {
                     lowering.literal(body, data_type, element_bits(&fill.value().logical_bytes()))?
                 }
                 ArrayOperation::Iota(iota) => {
+                    let coordinates = lowering.coordinates(body, index, &output_shape)?;
                     lowering.iota(body, operation, coordinates[iota.dimension()], data_type)?
                 }
                 ArrayOperation::IotaLike(iota) => {
+                    let coordinates = lowering.coordinates(body, index, &output_shape)?;
                     lowering.iota(body, operation, coordinates[iota.dimension()], data_type)?
                 }
-                ArrayOperation::Reshape(_) => lowering.load(body, &inputs[0], index)?,
-                ArrayOperation::Transpose(transpose) => {
-                    let mut source_coordinates = coordinates.clone();
-                    for (axis, source_axis) in
-                        transpose.permutation().normalize(input_shapes[0].len())?.into_iter().enumerate()
-                    {
-                        source_coordinates[source_axis] = coordinates[axis];
-                    }
-                    let source = lowering.flat_index(body, &source_coordinates, &input_shapes[0])?;
-                    lowering.load(body, &inputs[0], source)?
-                }
-                ArrayOperation::Broadcast(broadcast) => {
-                    lowering.broadcast(body, &inputs[0], &input_shapes[0], broadcast.output_axes(), &coordinates)?
-                }
-                ArrayOperation::BroadcastLike(broadcast) => {
-                    lowering.broadcast(body, &inputs[0], &input_shapes[0], broadcast.output_axes(), &coordinates)?
-                }
+                ArrayOperation::Reshape(_)
+                | ArrayOperation::Transpose(_)
+                | ArrayOperation::Broadcast(_)
+                | ArrayOperation::BroadcastLike(_)
+                | ArrayOperation::Select(_) => lowering.view_element(body, operation, inputs, &output.r#type, index)?,
                 ArrayOperation::Reduce(reduction) if reduction.axes().is_empty() => {
                     lowering.load(body, &inputs[0], index)?
                 }
                 ArrayOperation::Reduce(reduction) => {
+                    let coordinates = lowering.coordinates(body, index, &output_shape)?;
                     let axes = reduction.axes();
                     let reduction_shape = axes.iter().map(|&axis| input_shapes[0][axis]).collect::<Vec<_>>();
                     lowering.accumulate(
@@ -278,7 +282,12 @@ impl<'c, 't> Lowering<'c, 't> {
                         },
                     )?
                 }
+                ArrayOperation::ArgMax(argmax) => {
+                    let coordinates = lowering.coordinates(body, index, &output_shape)?;
+                    lowering.argmax(body, &inputs[0], &input_shapes[0], coordinates, argmax.axis())?
+                }
                 ArrayOperation::Dot(dot) => {
+                    let coordinates = lowering.coordinates(body, index, &output_shape)?;
                     let dimensions = dot.dimensions();
                     let left_contracting = dimensions.lhs_contracting_dimensions();
                     let right_contracting = dimensions.rhs_contracting_dimensions();
@@ -325,7 +334,12 @@ impl<'c, 't> Lowering<'c, 't> {
                             let right_index = lowering.flat_index(body, &right, &input_shapes[1])?;
                             let left = lowering.load(body, &inputs[0], left_index)?;
                             let right = lowering.load(body, &inputs[1], right_index)?;
-                            let product = if is_float(data_type) {
+                            let product = if inputs[0].r#type.data_type() == DataType::BF16 {
+                                let wide = lowering.context.float32_type();
+                                let left = append(body, arith::extf(left, wide, lowering.location)?)?;
+                                let right = append(body, arith::extf(right, wide, lowering.location)?)?;
+                                append(body, arith::mulf(left, right, lowering.location)?)?
+                            } else if is_float(data_type) {
                                 append(body, arith::mulf(left, right, lowering.location)?)?
                             } else {
                                 append(body, arith::muli(left, right, lowering.location)?)?
@@ -334,36 +348,47 @@ impl<'c, 't> Lowering<'c, 't> {
                         },
                     )?
                 }
-                _ => {
-                    let values = inputs
-                        .iter()
-                        .zip(&input_shapes)
-                        .map(|(input, input_shape)| {
-                            let offset = output_shape.len().checked_sub(input_shape.len()).ok_or_else(|| {
-                                unsupported(operation, "operand rank exceeds the pointwise result rank")
-                            })?;
-                            let source_coordinates =
-                                input_shape
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(axis, &extent)| {
-                                        if extent == 1 {
-                                            lowering.index(body, 0)
-                                        } else {
-                                            Ok(coordinates[offset + axis])
-                                        }
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?;
-                            let source = lowering.flat_index(body, &source_coordinates, input_shape)?;
-                            lowering.load(body, input, source)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    lowering.pointwise(body, operation, inputs, &values, data_type)?
-                }
+                _ => lowering.pointwise(body, operation, inputs, &output.r#type, index)?,
             };
             lowering.store(body, output, index, result)
         })?;
         self.barrier(block)
+    }
+
+    /// Computes one row-major element of a validated view or selection. A consumer may load the element directly
+    /// when all of its sources remain available, avoiding a shared allocation and a barrier for the entire result.
+    pub(super) fn view_element(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        operation: &ArrayOperation<Array>,
+        inputs: &[Buffer<'c, 't>],
+        output: &ArrayType,
+        index: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        match operation {
+            ArrayOperation::Reshape(_) => self.load(block, &inputs[0], index),
+            ArrayOperation::Transpose(transpose) => {
+                let input_shape = shape(&inputs[0].r#type)?;
+                let coordinates = self.coordinates(block, index, &shape(output)?)?;
+                let mut source_coordinates = coordinates.clone();
+                for (axis, source_axis) in transpose.permutation().normalize(input_shape.len())?.into_iter().enumerate()
+                {
+                    source_coordinates[source_axis] = coordinates[axis];
+                }
+                let source = self.flat_index(block, &source_coordinates, &input_shape)?;
+                self.load(block, &inputs[0], source)
+            }
+            ArrayOperation::Broadcast(broadcast) => {
+                let coordinates = self.coordinates(block, index, &shape(output)?)?;
+                self.broadcast(block, &inputs[0], broadcast.output_axes(), &coordinates)
+            }
+            ArrayOperation::BroadcastLike(broadcast) => {
+                let coordinates = self.coordinates(block, index, &shape(output)?)?;
+                self.broadcast(block, &inputs[0], broadcast.output_axes(), &coordinates)
+            }
+            ArrayOperation::Select(_) => self.pointwise(block, operation, inputs, output, index),
+            _ => Err(unsupported(operation, "array operation cannot be loaded as a view")),
+        }
     }
 
     /// Constructs row-major coordinates. Empty dimensions occur only inside loops whose trip count is zero.
@@ -427,10 +452,10 @@ impl<'c, 't> Lowering<'c, 't> {
         &self,
         block: &mut DetachedBlock<'c, 't>,
         input: &Buffer<'c, 't>,
-        input_shape: &[usize],
         output_axes: &[usize],
         coordinates: &[KernelValue<'c, 't>],
     ) -> Result<KernelValue<'c, 't>, Error> {
+        let input_shape = shape(&input.r#type)?;
         let source_coordinates = output_axes
             .iter()
             .enumerate()
@@ -440,7 +465,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 },
             )
             .collect::<Result<Vec<_>, _>>()?;
-        let source = self.flat_index(block, &source_coordinates, input_shape)?;
+        let source = self.flat_index(block, &source_coordinates, &input_shape)?;
         self.load(block, input, source)
     }
 
@@ -501,6 +526,61 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, scf::r#for(lower, upper, step, &[identity], false, body.try_into()?, self.location)?)
     }
 
+    /// Scans exactly the logical extent of the reduced axis in increasing index order. Carrying both the largest
+    /// element and its index avoids rereading the winning element. Type inference has established a non-empty axis
+    /// whose last index fits the I32 result.
+    fn argmax(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        input: &Buffer<'c, 't>,
+        shape: &[usize],
+        mut coordinates: Vec<KernelValue<'c, 't>>,
+        axis: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let location = self.location;
+        let lower = self.index(block, 0)?;
+        let upper = self.index(block, shape[axis])?;
+        let step = self.index(block, 1)?;
+        let initial = self.literal(block, DataType::F32, u64::from(f32::NEG_INFINITY.to_bits()))?;
+        let index_type = self.context.index_type().as_ref();
+        let mut body = self.context.block(&[
+            (index_type, location),
+            (self.context.float32_type().as_ref(), location),
+            (index_type, location),
+        ]);
+        let index = body.argument(0)?.as_ref();
+        let maximum = body.argument(1)?.as_ref();
+        let position = body.argument(2)?.as_ref();
+        coordinates.insert(axis, index);
+        let source = self.flat_index(&mut body, &coordinates, shape)?;
+        let candidate = self.load(&mut body, input, source)?;
+
+        // A NaN wins against every number and then remains selected. Strict comparison preserves the first of
+        // equal maxima, including opposite signed zeros and rows containing only negative infinity.
+        let ordered = append(
+            &mut body,
+            arith::cmpf(maximum, maximum, arith::FloatingPointComparisonPredicate::Ordered, location)?,
+        )?;
+        let greater = append(
+            &mut body,
+            arith::cmpf(candidate, maximum, arith::FloatingPointComparisonPredicate::UnorderedOrGreaterThan, location)?,
+        )?;
+        let replace = append(&mut body, arith::andi(ordered, greater, location)?)?;
+        let value = append(&mut body, arith::select(replace, candidate, maximum, location)?)?;
+        let selected = append(&mut body, arith::select(replace, index, position, location)?)?;
+        body.append_operation(scf::r#yield(&[value, selected], location)?)?;
+        let result = block.append_operation(scf::r#for(
+            lower,
+            upper,
+            step,
+            &[initial, lower],
+            false,
+            body.try_into()?,
+            location,
+        )?)?;
+        append(block, arith::index_cast(result.result(1)?.as_ref(), self.context.signless_integer_type(32), location)?)
+    }
+
     /// Adds values using the admitted scalar element type.
     pub(super) fn add(
         &self,
@@ -516,43 +596,58 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Selects the scalar operation after broadcast indices have been made explicit.
+    /// Broadcasts each input to the result shape and applies the scalar operation at one row-major index.
     fn pointwise(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         operation: &ArrayOperation<Array>,
         inputs: &[Buffer<'c, 't>],
-        values: &[KernelValue<'c, 't>],
-        data_type: DataType,
+        output: &ArrayType,
+        index: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
+        let data_type = output.data_type();
+        let coordinates = self.coordinates(block, index, &shape(output)?)?;
+        let values = inputs
+            .iter()
+            .map(|input| {
+                let offset = output
+                    .rank()
+                    .checked_sub(input.r#type.rank())
+                    .ok_or_else(|| unsupported(operation, "operand rank exceeds the pointwise result rank"))?;
+                let axes = (offset..output.rank()).collect::<Vec<_>>();
+                self.broadcast(block, input, &axes, &coordinates)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let location = self.location;
         Ok(match operation {
+            ArrayOperation::Max(_) => append(block, arith::maximumf(values[0], values[1], location)?)?,
+            ArrayOperation::Rsqrt(_) => append(block, math::rsqrt(values[0], location)?)?,
             ArrayOperation::Exp(_) => append(block, math::exp(values[0], location)?)?,
             ArrayOperation::ConvertElementType(_) => {
                 let source = inputs[0].r#type.data_type();
-                if source == data_type {
+                let source_width = source.bit_width();
+                let target_width = data_type.bit_width();
+                let target_type = element_type(self.context, data_type)?;
+                if source == data_type || (source.is_integer() && source_width == target_width) {
                     values[0]
-                } else {
-                    let source_width = match source {
-                        DataType::F64 => 64,
-                        DataType::F32 => 32,
-                        _ => 16,
-                    };
-                    let target_width = match data_type {
-                        DataType::F64 => 64,
-                        DataType::F32 => 32,
-                        _ => 16,
-                    };
-                    let target_type = element_type(self.context, data_type)?;
-                    if source_width < target_width {
-                        append(block, arith::extf(values[0], target_type, location)?)?
-                    } else if source_width > target_width {
-                        append(block, arith::truncf(values[0], target_type, location)?)?
+                } else if source.is_integer() {
+                    // Integer narrowing keeps the low bits. Widening follows the source's signedness, including when
+                    // an index changes signedness on its way from a loop counter to an unsigned tile coordinate.
+                    if source_width > target_width {
+                        append(block, arith::trunci(values[0], target_type, location)?)?
+                    } else if source.is_signed() {
+                        append(block, arith::extsi(values[0], target_type, location)?)?
                     } else {
-                        // F16 and BF16 share a storage width but have different exponent and significand ranges.
-                        let widened = append(block, arith::extf(values[0], self.context.float32_type(), location)?)?;
-                        append(block, arith::truncf(widened, target_type, location)?)?
+                        append(block, arith::extui(values[0], target_type, location)?)?
                     }
+                } else if source_width < target_width {
+                    append(block, arith::extf(values[0], target_type, location)?)?
+                } else if source_width > target_width {
+                    append(block, arith::truncf(values[0], target_type, location)?)?
+                } else {
+                    // F16 and BF16 share a storage width but have different exponent and significand ranges.
+                    let widened = append(block, arith::extf(values[0], self.context.float32_type(), location)?)?;
+                    append(block, arith::truncf(widened, target_type, location)?)?
                 }
             }
             ArrayOperation::Add(_) => self.add(block, data_type, values[0], values[1])?,
@@ -661,31 +756,29 @@ fn unsupported(operation: &ArrayOperation<Array>, reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-
     use ryft_core::{
-        AddOperation, ArrayIrOperation, BroadcastLikeOperation, BroadcastOperation, ConstantOperation, Context,
-        ConvertElementTypeOperation, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotOperation,
-        ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation, ReduceOperation, ReferenceRead,
-        ReferenceWrite, SaturatingSubOperation,
+        AddOperation, ArgMaxOperation, ArrayIrOperation, BroadcastLikeOperation, BroadcastOperation, ConstantOperation,
+        Context, ConvertElementTypeOperation, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotOperation,
+        ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation, MaxOperation, ReduceOperation,
+        ReferenceRead, ReferenceWrite, RsqrtOperation, SaturatingSubOperation, SelectOperation, TransposeOperation,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
     };
-    use ryft_mlir::{Context as MlirContext, Operation as MlirOperation, WalkOrder, WalkResult};
+    use ryft_mlir::{Context as MlirContext, Module, WalkOrder, WalkResult};
 
     use crate::kernels::gpu::{Compiler, Options, Target};
 
     use super::*;
 
-    /// Lowers a canonically traced operation inside a real GPU module. It returns the names of all native operations in
-    /// walk order, the integer literal that each `arith.bitcast` reinterprets, and the values of all 8-bit integer
-    /// literals, which hold byte elements without a bitcast. Every input is read, but the operation consumes only the
-    /// first `used` of them, so kernels whose operations consume different inputs keep the same parameters and reads.
-    fn lowered(
+    /// Lowers a canonically traced operation in a verified GPU module. Every input is read, but the operation consumes
+    /// only the first `used` of them, so kernels with different inputs keep the same parameters and reads.
+    fn lowered_module<'c, 't>(
+        context: &'c MlirContext<'t>,
         operation: ArrayOperation<Array>,
         input_types: Vec<ArrayType>,
         used: usize,
-    ) -> (Vec<String>, Vec<i64>, Vec<i64>) {
+    ) -> Module<'c, 't> {
         let output_type = operation.infer_output_types(&input_types[..used], &[]).unwrap().remove(0);
         let mut parameters = input_types
             .into_iter()
@@ -704,11 +797,22 @@ mod tests {
         })
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let context = MlirContext::new();
         let module = Compiler
-            .module(&context, &kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+            .module(context, &kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
         assert!(module.verify().unwrap());
+        module
+    }
+
+    /// Returns the operation names in walk order, the integer literal that each `arith.bitcast` reinterprets, and
+    /// the values of all 8-bit integer literals, which hold byte elements without a bitcast.
+    fn lowered(
+        operation: ArrayOperation<Array>,
+        input_types: Vec<ArrayType>,
+        used: usize,
+    ) -> (Vec<String>, Vec<i64>, Vec<i64>) {
+        let context = MlirContext::new();
+        let module = lowered_module(&context, operation, input_types, used);
         let mut names = Vec::new();
         let mut literals = Vec::new();
         let mut bitcasts = Vec::new();
@@ -732,7 +836,7 @@ mod tests {
         (names, bitcasts, bytes)
     }
 
-    /// Lowers a canonically traced operation inside a real GPU module and records its floating arithmetic.
+    /// Records scalar arithmetic and conversions in the lowered GPU module.
     fn lowered_arithmetic(operation: ArrayOperation<Array>, input_types: Vec<ArrayType>) -> Vec<String> {
         let used = input_types.len();
         lowered(operation, input_types, used)
@@ -741,7 +845,16 @@ mod tests {
             .filter(|name| {
                 matches!(
                     name.as_str(),
-                    "arith.addf" | "arith.mulf" | "arith.maximumf" | "math.exp" | "arith.extf" | "arith.truncf"
+                    "arith.addf"
+                        | "arith.mulf"
+                        | "arith.maximumf"
+                        | "math.rsqrt"
+                        | "math.exp"
+                        | "arith.extf"
+                        | "arith.truncf"
+                        | "arith.extsi"
+                        | "arith.extui"
+                        | "arith.trunci"
                 )
             })
             .collect()
@@ -809,7 +922,8 @@ mod tests {
                 &ArrayType::new_static(DataType::F16, [2, 3]),
             ),
             Err(Error::Unsupported { operation: "iota_like", reason })
-                if reason == "half-precision storage supports only bit-preserving operations and numeric conversion",
+                if reason == "half-precision storage supports only bit-preserving operations, numeric conversion and \
+                              BF16 dots with F32 accumulation",
         ));
     }
 
@@ -826,8 +940,7 @@ mod tests {
 
     #[test]
     fn test_validate_dot_precision() {
-        // The scalar dot computes in the element types of its operands and output, so admission accepts only the
-        // default precision without an explicit accumulation type, even when the request matches that computation.
+        // Keep the ordinary F32 path restricted to its established default precision and implicit accumulation.
         let inputs = [ArrayType::new_static(DataType::F32, [2, 2]), ArrayType::new_static(DataType::F32, [2, 2])];
         let output = ArrayType::new_static(DataType::F32, [2, 2]);
         assert!(validate(&ArrayOperation::Dot(DotOperation::matmul()), &inputs, &output).is_ok());
@@ -840,6 +953,57 @@ mod tests {
             assert!(matches!(
                 validate(&ArrayOperation::Dot(operation), &inputs, &output),
                 Err(Error::Unsupported { operation: "dot", reason })
+                    if reason == "operation or its metadata has no baseline scalar implementation",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_validate_bf16_dot() {
+        let inputs =
+            [ArrayType::new_static(DataType::BF16, [4, 128]), ArrayType::new_static(DataType::BF16, [128, 16])];
+        let output = ArrayType::new_static(DataType::F32, [4, 16]);
+        let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+        assert!(validate(&ArrayOperation::Dot(dot.clone()), &inputs, &output).is_ok());
+        assert!(matches!(
+            validate(&ArrayOperation::Dot(dot.with_precision(DotInputPrecision::Highest)), &inputs, &output),
+            Err(Error::Unsupported { operation: "dot", reason })
+                if reason == "operation or its metadata has no baseline scalar implementation",
+        ));
+        let narrow = ArrayType::new_static(DataType::BF16, [4, 16]);
+        assert!(matches!(
+            validate(&ArrayOperation::Dot(DotOperation::matmul()), &inputs, &narrow),
+            Err(Error::Unsupported { operation: "dot", reason })
+                if reason == "half-precision storage supports only bit-preserving operations, numeric conversion and \
+                              BF16 dots with F32 accumulation",
+        ));
+    }
+
+    #[test]
+    fn test_validate_argmax() {
+        let operation = ArrayOperation::ArgMax(ArgMaxOperation::new(1, DataType::I32));
+        for (rows, columns) in [(0, 3), (2, 3), (1, 1)] {
+            let input = ArrayType::new_static(DataType::F32, [rows, columns]);
+            assert!(validate(&operation, &[input], &ArrayType::new_static(DataType::I32, [rows])).is_ok());
+        }
+        for (shape, message) in [
+            (vec![3], "`argmax` axis 1 is out of bounds for rank 1"),
+            (vec![2, 0], "`argmax` requires a non-empty axis but axis 1 has extent `0`"),
+            (
+                vec![1, i32::MAX as usize + 2],
+                "`argmax` index data type `i32` cannot represent index 2147483648 of axis 1",
+            ),
+        ] {
+            let input = ArrayType::new_static(DataType::F32, shape);
+            let error = validate(&operation, &[input], &ArrayType::new_static(DataType::I32, [2])).unwrap_err();
+            assert!(matches!(error, Error::Type(_)));
+            assert_eq!(error.to_string(), message);
+        }
+        for (input, result) in [(DataType::I32, DataType::I32), (DataType::F32, DataType::I64)] {
+            let operation = ArrayOperation::ArgMax(ArgMaxOperation::new(0, result));
+            assert!(matches!(
+                validate(&operation, &[ArrayType::new_static(input, [3])], &ArrayType::scalar(result)),
+                Err(Error::Unsupported { operation: "argmax", reason })
                     if reason == "operation or its metadata has no baseline scalar implementation",
             ));
         }
@@ -919,6 +1083,73 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_argmax() {
+        let context = MlirContext::new();
+        for (shape, axis) in [([2, 3], 1), ([1, 2], 0), ([3, 2], 0)] {
+            let operation = ArrayOperation::ArgMax(ArgMaxOperation::new(axis, DataType::I32));
+            let module = lowered_module(&context, operation, vec![ArrayType::new_static(DataType::F32, shape)], 1);
+            let mut predicates = Vec::new();
+            let mut selections = Vec::new();
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                match operation.name().to_string().as_str() {
+                    "arith.cmpf" => {
+                        predicates.push(
+                            operation.integer_attribute(arith::CMP_PREDICATE_ATTRIBUTE).unwrap().signless_value(),
+                        );
+                    }
+                    "arith.select" => {
+                        selections.push((
+                            operation.operand_value(0).unwrap(),
+                            operation.result(0).unwrap().r#type().unwrap(),
+                        ));
+                    }
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            // Only an ordered incumbent can lose. Replace it for a NaN or a strict improvement, and use that
+            // same predicate for both carried values so the index follows the selected maximum.
+            assert_eq!(
+                predicates,
+                vec![
+                    arith::FloatingPointComparisonPredicate::Ordered as i64,
+                    arith::FloatingPointComparisonPredicate::UnorderedOrGreaterThan as i64,
+                ]
+            );
+            assert_eq!(selections.len(), 2);
+            assert_eq!(selections[0].0, selections[1].0);
+            assert_eq!(selections[0].1, context.float32_type().as_ref());
+            assert_eq!(selections[1].1, context.index_type().as_ref());
+        }
+    }
+
+    #[test]
+    fn test_array_max() {
+        assert_eq!(
+            lowered_arithmetic(
+                ArrayOperation::Max(MaxOperation::new()),
+                vec![ArrayType::new_static(DataType::F32, [4, 1]), ArrayType::scalar(DataType::F32)],
+            ),
+            vec!["arith.maximumf"],
+        );
+    }
+
+    #[test]
+    fn test_array_rsqrt() {
+        let scalar = ArrayType::scalar(DataType::F32);
+        assert_eq!(
+            lowered_arithmetic(ArrayOperation::Rsqrt(RsqrtOperation::new()), vec![scalar.clone()]),
+            vec!["math.rsqrt"],
+        );
+        let operation = ArrayOperation::Rsqrt(RsqrtOperation::new().with_accuracy(Accuracy::Highest));
+        assert!(matches!(
+            validate(&operation, std::slice::from_ref(&scalar), &scalar),
+            Err(Error::Unsupported { operation: "rsqrt", reason })
+                if reason == "operation or its metadata has no baseline scalar implementation",
+        ));
+    }
+
+    #[test]
     fn test_array_exp() {
         assert_eq!(
             lowered_arithmetic(
@@ -955,6 +1186,25 @@ mod tests {
     }
 
     #[test]
+    fn test_array_convert_element_type_integers() {
+        for (source, target, expected) in [
+            (DataType::I64, DataType::U32, vec!["arith.trunci"]),
+            (DataType::U64, DataType::I32, vec!["arith.trunci"]),
+            (DataType::I32, DataType::U64, vec!["arith.extsi"]),
+            (DataType::U32, DataType::I64, vec!["arith.extui"]),
+            (DataType::I32, DataType::U32, vec![]),
+        ] {
+            assert_eq!(
+                lowered_arithmetic(
+                    ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, false)),
+                    vec![ArrayType::scalar(source)],
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn test_array_reduce_identity() {
         // An empty axis list copies bits; adding zero would change negative zeros and signaling NaNs.
         assert_eq!(
@@ -975,6 +1225,33 @@ mod tests {
             ),
             vec!["arith.mulf", "arith.addf"],
         );
+    }
+
+    #[test]
+    fn test_array_dot_bf16_inputs() {
+        // Both attention products widen each operand once and keep the product and accumulator in F32.
+        for (depth, columns) in [(128, 16), (16, 128), (128, 32), (32, 128), (128, 64), (64, 128)] {
+            let left = ArrayType::new_static(DataType::BF16, [4, depth]);
+            let right = ArrayType::new_static(DataType::BF16, [depth, columns]);
+            assert_eq!(
+                lowered_arithmetic(
+                    ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32)),
+                    vec![left, right],
+                ),
+                vec!["arith.extf", "arith.extf", "arith.mulf", "arith.addf"],
+            );
+        }
+    }
+
+    #[test]
+    fn test_array_select_bf16() {
+        // The padding scalar is broadcast across the masked page without converting its BF16 representation.
+        let mask = ArrayType::new_static(DataType::Boolean, [16, 128]);
+        let page = ArrayType::new_static(DataType::BF16, [16, 128]);
+        let scalar = ArrayType::scalar(DataType::BF16);
+        let (names, bitcasts, _) = lowered(ArrayOperation::Select(SelectOperation::new()), vec![mask, page, scalar], 3);
+        assert_eq!(names.iter().filter(|name| *name == "arith.select").count(), 1);
+        assert_eq!(bitcasts, vec![0, 0]);
     }
 
     #[test]
@@ -1060,6 +1337,21 @@ mod tests {
                 lowered(ArrayOperation::Broadcast(BroadcastOperation::new(output, output_axes)), inputs, 1),
             );
         }
+    }
+
+    #[test]
+    fn test_lowering_view_element() {
+        // Transpose maps each output axis to its source. A broadcast with the inverse mapping must emit exactly
+        // the same loads, including all three coordinates of this non-self-inverse permutation.
+        let context = MlirContext::new();
+        let input = ArrayType::new_static(DataType::BF16, [2, 3, 4]);
+        let output = ArrayType::new_static(DataType::BF16, [4, 2, 3]);
+        let transpose = ArrayOperation::Transpose(TransposeOperation::new([2, 0, 1]));
+        let broadcast = ArrayOperation::Broadcast(BroadcastOperation::new(output, vec![1, 2, 0]));
+        assert_eq!(
+            lowered_module(&context, transpose, vec![input.clone()], 1).to_string(),
+            lowered_module(&context, broadcast, vec![input], 1).to_string(),
+        );
     }
 
     #[test]

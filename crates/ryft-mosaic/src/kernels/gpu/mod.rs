@@ -9,7 +9,8 @@
 //!
 //! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and
 //! compiler selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper
-//! calls. Both can be traced in nested regions. Native tensor memory operations require the entry region.
+//! calls. Use [`with_tmem_accumulator`] to accumulate several products in one private allocation. All three helpers
+//! can be traced in nested regions. Native tensor memory operations require the entry region.
 //!
 //! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an F32 scalar to a
 //! naturally aligned global F32 scalar. Declare `total` as an in-bounds read-write parameter and access it only
@@ -43,8 +44,10 @@
 //! operations cannot access their physical storage. The compiler consumes the emitted communication events through
 //! [`synchronization`] before accepting a module.
 
-use ryft_core::{ArrayType, ProgramError, TypeError};
-use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel};
+use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
+use ryft_kernels::{
+    KernelCompilationError, KernelCompiler, KernelExtension, KernelInstructionLocation, KernelSchedule, VerifiedKernel,
+};
 use ryft_macros::sources_sha256;
 use ryft_mlir::{Context, Module};
 use sha2::{Digest, Sha256};
@@ -55,7 +58,7 @@ mod lowering;
 mod operations;
 mod tmem;
 
-pub use authoring::{nvfp4_matmul, tmem_matmul};
+pub use authoring::{TmemAccumulator, nvfp4_matmul, tmem_matmul, with_tmem_accumulator};
 pub use operations::GpuOperation;
 pub use tmem::TmemOperation;
 
@@ -66,6 +69,17 @@ pub mod synchronization;
 /// GPU target, lowering and native source verification errors.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// A failure while validating or emitting one instruction of the submitted kernel.
+    #[error("{source} at {location}")]
+    Instruction {
+        /// Exact instruction and its recorded source scopes.
+        location: KernelInstructionLocation,
+
+        /// Original adapter diagnostic.
+        #[source]
+        source: Box<Self>,
+    },
+
     /// A target or option violates its checked contract.
     #[error("invalid Mosaic GPU configuration: {message}")]
     Invalid {
@@ -111,6 +125,27 @@ pub enum Error {
         /// Communication simulator's exact diagnostic.
         message: String,
     },
+}
+
+impl Error {
+    /// Extracts the original adapter error once its location has been recorded separately.
+    fn into_cause(self) -> Self {
+        match self {
+            Self::Instruction { source, .. } => *source,
+            error => error,
+        }
+    }
+
+    /// Preserve the innermost failing instruction when an enclosing control-flow operation propagates its error.
+    fn at_instruction(self, instruction: InstructionId, provenance: &Provenance) -> Self {
+        match self {
+            Self::Instruction { .. } => self,
+            source => Self::Instruction {
+                location: KernelInstructionLocation::new(instruction, provenance.clone()),
+                source: Box::new(source),
+            },
+        }
+    }
 }
 
 /// Exact GPU architecture and execution-agent contract.
@@ -418,12 +453,21 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 
 impl From<Error> for KernelCompilationError<Error> {
     fn from(error: Error) -> Self {
-        match error {
-            Error::Unsupported { operation, reason } => {
-                Self::unsupported("ryft_mosaic::kernels::gpu", operation, reason, "Mosaic GPU lowering")
-            }
-            error => Self::Compiler(error),
+        let (cause, location) = match &error {
+            Error::Instruction { location, source } => (source.as_ref(), Some(location.clone())),
+            error => (error, None),
+        };
+        if let Error::Unsupported { operation, reason } = cause {
+            return Self::Unsupported {
+                owner: "ryft_mosaic::kernels::gpu".to_owned(),
+                operation,
+                requested: reason.clone(),
+                capability: "Mosaic GPU lowering".to_owned(),
+                location: location.map(Box::new),
+                source: Some(Box::new(error.into_cause())),
+            };
         }
+        Self::Compiler(error)
     }
 }
 
@@ -506,11 +550,25 @@ mod tests {
 
     /// Asserts that `result` reports the unsupported `sqrt` of [`sqrt_definition`].
     fn assert_unsupported_sqrt<T: std::fmt::Debug>(result: Result<T, KernelCompilationError<Error>>) {
-        assert!(matches!(result,
-            Err(KernelCompilationError::Unsupported { owner, operation: "sqrt", requested, capability })
-                if owner == "ryft_mosaic::kernels::gpu"
-                    && requested == "operation or its metadata has no baseline scalar implementation"
-                    && capability == "Mosaic GPU lowering"));
+        let error = result.unwrap_err();
+        let KernelCompilationError::Unsupported {
+            owner,
+            operation: "sqrt",
+            requested,
+            capability,
+            location: Some(location),
+            source: Some(source),
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(owner, "ryft_mosaic::kernels::gpu");
+        assert_eq!(requested, "operation or its metadata has no baseline scalar implementation");
+        assert_eq!(capability, "Mosaic GPU lowering");
+        assert_eq!(location.instruction().index(), 1);
+        assert!(location.provenance().is_unknown());
+        assert!(error.to_string().ends_with(" at ^0[1]"));
+        assert!(matches!(source.as_ref(), Error::Unsupported { operation: "sqrt", reason } if reason == requested));
     }
 
     /// Asserts that `result` reports WGMMA on a target that cannot execute it as an invalid configuration.
@@ -796,7 +854,7 @@ mod tests {
         let definition = copy_definition(ArrayType::scalar(DataType::I16));
         let verified = definition.verify().unwrap();
         assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
-            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
+            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability, .. })
                 if owner == "ryft_mosaic::kernels::gpu"
                     && requested == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, \
                                      f32, and f64 array elements"
@@ -804,7 +862,7 @@ mod tests {
         let definition = copy_definition(ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: false }));
         let verified = definition.verify().unwrap();
         assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
-            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
+            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability, .. })
                 if owner == "ryft_mosaic::kernels::gpu"
                     && requested == "requires device-resident arrays"
                     && capability == "Mosaic GPU lowering"));
@@ -896,7 +954,7 @@ mod tests {
     fn test_kernel_compilation_error_from() {
         assert!(matches!(
             KernelCompilationError::from(Error::Unsupported { operation: "dot", reason: "precision".into() }),
-            KernelCompilationError::Unsupported { owner, operation: "dot", requested, capability }
+            KernelCompilationError::Unsupported { owner, operation: "dot", requested, capability, .. }
                 if owner == "ryft_mosaic::kernels::gpu"
                     && requested == "precision"
                     && capability == "Mosaic GPU lowering"

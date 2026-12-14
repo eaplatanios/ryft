@@ -11,3 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Initial release.
+- Added cuTile lowering for F32 `argmax` with I32 results, selecting the first NaN or first maximum.
+- Added dynamic reference indices, clipped tile updates and checked tile coordinates with provable bounds.
+- Extended cuTile copies into private scratch to handle read-only windows projected along singleton batch axes.
+- Preserved the failing instruction and its source scopes in cuTile diagnostics when available.

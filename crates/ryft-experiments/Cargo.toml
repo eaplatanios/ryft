@@ -23,6 +23,8 @@ pre-release-replacements = [
 [dependencies]
 ryft-checkpoints = { workspace = true, features = ["xla"] }
 ryft-core.workspace = true
+ryft-cuda = { workspace = true, optional = true }
+ryft-kernels = { workspace = true, optional = true }
 ryft-macros.workspace = true
 ryft-models.workspace = true
 ryft-optimizers.workspace = true
@@ -44,8 +46,9 @@ zarr = ["ryft-checkpoints/zarr"]
 program-statistics = []
 differential-testing = []
 performance-benchmarking = []
-cuda-12 = ["ryft-xla/cuda-12"]
-cuda-13 = ["ryft-xla/cuda-13"]
+cutile = ["dep:ryft-cuda", "dep:ryft-kernels", "ryft-cuda/cutile-compiler", "ryft-cuda/xla"]
+cuda-12 = ["ryft-xla/cuda-12", "ryft-cuda?/cuda-12"]
+cuda-13 = ["ryft-xla/cuda-13", "ryft-cuda?/cuda-13"]
 rocm-10 = ["ryft-xla/rocm-10"]
 tpu = ["ryft-xla/tpu"]
 neuron = ["ryft-xla/neuron"]
@@ -76,3 +79,8 @@ required-features = ["performance-benchmarking"]
 name = "dispatch_benchmark"
 path = "src/bin/dispatch_benchmark.rs"
 required-features = ["performance-benchmarking"]
+
+[[bin]]
+name = "inkling2_decode"
+path = "src/bin/inkling2_decode.rs"
+required-features = ["performance-benchmarking", "safetensors"]

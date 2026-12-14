@@ -168,6 +168,9 @@ requiring an installed compiler. Ignored pipeline stage and buffering depth hint
 do not change the key. Each tool runs with an environment containing only a search path with its own directory and
 a private temporary directory. The bytecode has version `13.3`, and compilation files stay in an isolated directory.
 
+The [schedule comparison][schedules] skips candidates that have the same configuration key. To change a cuTile
+setting, it also tries `Options::with_optimization_level(2)` with the default schedule.
+
 The adapter admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
 and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
 IR dialect requirements before `tileiras` runs. XLA execution requires a CUDA 12.0 or newer PJRT platform with a
@@ -206,8 +209,10 @@ Manifest validation is portable. The compiler process implementation requires Un
 ### Portable Subset
 
 Admission checks the verified kernel and its operation and target capability contracts before starting the compiler.
-Parameters require unsharded static dense device arrays. Intermediate values may carry local manual sharding. Default
-`f32` dot precision permits TensorFloat-32 on GPU under the core contract.
+An [unsupported operation][diagnostics] can identify the failing instruction and its source, including calls to
+inline helpers. Parameters require non-empty, unsharded, static dense device arrays. An empty launch grid is valid.
+Intermediate values may carry local manual sharding. Default `f32` dot precision permits TensorFloat-32 on GPU under
+the core contract.
 
 | Area       | Operations and limits                                                                                   |
 |------------|---------------------------------------------------------------------------------------------------------|
@@ -216,24 +221,36 @@ Parameters require unsharded static dense device arrays. Intermediate values may
 | Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, logistic, floor, ceil, clamp.      |
 | Logic      | Bitwise/logical not, and, or, xor, min/max, comparisons, and select.                                    |
 | Shape      | Power-of-two and unit axis reshape, ordered/permuted broadcast, transpose, numeric/saturating casts.    |
-| Reduction  | Sum, product, minimum, maximum, any, all, and inclusive forward/reverse cumulative scans.               |
+| Reduction  | Sum, product, minimum, maximum, any, all, F32 `argmax` with I32 indices and inclusive cumulative scans. |
 | Dot        | 1D/2D/3D batched and transposed contractions with default F32 and FP8/F16/BF16/TF32/F64 algorithms.     |
 | References | Read, write, swap, add/atomic add update with `bf16` on `sm_90`+, tile load/store, and masked accesses. |
 | Control    | Static grids, bounded loops with scalar predicates, and conditionals over arrays/dimensions/references. |
+
+`argmax` supports any non-empty axis whose indices fit in I32. It returns the index of the first NaN when one is
+present, otherwise the lowest index of a maximum. Positive and negative zero tie and padding never participates.
+Inclusive scans work in both directions. The [paged attention example][decoder] uses BF16 operands and requests
+F32 accumulation explicitly for both matrix products.
+
+Dynamic reference indexing selects a position relative to the current view, including after a unit-stride slice.
+A negative index adds the axis extent once, then the index is clamped to the view's bounds. For example, choosing
+row `-1` of an `inout` cache of shape `[3, 6]` selects the last row. Two width-four tile stores write six elements
+of that row. The second store skips its last two lanes. A transformed view's `window_mask()` reflects the valid
+part of the original window.
 
 The adapter promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts
 whole reads and writes of dense row-major `f32` device arrays without sharding, with alignment up to 16 bytes and
 the usual limit of four axes and 1,048,576 physical elements after padding. A copy from a whole, in-bounds,
 read-only parameter window takes its snapshot at issue and makes the destination available at the matching wait.
-The adapter masks padding and makes no guarantee of hardware overlap. It declines promotion for views, nested
-uses or effects beyond structured reference state. It rejects explicit scratch byte budgets because the compiler
-cannot certify its physical allocation.
+Selecting index zero along one or more singleton axes of a mapped source window preserves the whole window and its
+strides. The adapter masks padding and makes no guarantee of hardware overlap. It declines promotion for scratch
+views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets because
+the compiler cannot certify its physical allocation.
 
-Scalar dimension conversion requires proof that every input fits the declared bounds. The adapter checks the
-element type or recognizes a signed `i64` loop counter with constant bounds, a strict upper test, a safe unit
-increment and an optional upper clamp. It rejects unproved conversions and standalone assertions because native
-code cannot reliably propagate failure. XLA preserves ordered assertion tokens even for proved conversions.
-These tokens do not consume CUDA kernel arguments.
+Tile coordinates use checked scalar dimension conversion. The adapter must prove that every input fits the declared
+bounds. It checks the element type, recognizes a constant or uses a signed `i64` loop counter with constant bounds,
+a strict upper test and a safe unit increment. It can also account for an upper clamp. It rejects unproved
+conversions and standalone assertions because native code cannot reliably propagate failure. XLA preserves ordered
+assertion tokens even for proved conversions. These tokens do not consume CUDA kernel arguments.
 
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
@@ -250,15 +267,20 @@ three F32 precision probes kept the FP32 product at every position. The typed ca
 FP8 overflow conversions from F32, F16, and BF16, the special values of `Pow`, `Logistic`, the I32 to Boolean
 conversion, and the atomic F32 parallel sum) have no recorded run of the suite yet. The `sm_121` target of the DGX
 Spark is the only one with a device run, so every other admitted architecture still needs its own device
-qualification.
+qualification. The [GPU adapter results][results] distinguish verification of Tile IR, assembly with `tileiras` and
+device execution for the portable suite.
 
 The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
 
-[export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
 [cutile-ir]: https://crates.io/crates/cutile-ir
-[launch]: https://github.com/NVIDIA/cuda-tile
 [data]: https://docs.nvidia.com/cuda/cutile-python/data.html
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
+[export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
+[launch]: https://github.com/NVIDIA/cuda-tile
+[results]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
+[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 
 ## Verification
 

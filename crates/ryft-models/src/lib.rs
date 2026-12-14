@@ -55,8 +55,8 @@ pub use experts::{
     BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, ExpertProjector, FloatingExpertProjector,
 };
 pub use inkling2::{
-    Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Importer, Inkling2Inputs,
-    Inkling2LoopConfiguration, export_inkling2_decoder,
+    Inkling2Cache, Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Importer,
+    Inkling2Inputs, Inkling2LoopConfiguration, export_inkling2_decoder,
 };
 pub use json::{JsonError, JsonValue};
 pub use renderers::{

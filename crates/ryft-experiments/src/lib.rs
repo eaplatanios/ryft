@@ -16,7 +16,11 @@
 //!     the training checkpointers of `ryft-checkpoints`. The `inkling2_training` binary times such steps on a selected
 //!     platform, optionally checkpointing and resuming the run, and the `inkling2_checkpoint` binary writes
 //!     synthetic checkpoints in the release layout.
+//!   - The `inkling2_decode` binary measures one resident token step. With the `cutile` feature, the module of
+//!     the same name supplies a kernel for updating the decoder's key and value caches on CUDA.
 
 // TODO(eaplatanios): Review this module.
 
 pub mod inkling2;
+#[cfg(feature = "cutile")]
+pub mod inkling2_decode;

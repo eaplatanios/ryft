@@ -1,0 +1,306 @@
+//! Compile a staged program once, reload it in a fresh session and check complete, synchronized results.
+
+use std::env;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use pretty_assertions::assert_eq;
+use ryft_core::{
+    CompilationCacheDomain, CompilationTracer, ExecutableFunction, Execution, ProgramError, StagedFunction,
+};
+use ryft_cuda::kernels::cutile;
+use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft_mosaic::kernels::gpu;
+use ryft_triton::kernels as triton;
+use ryft_xla::{KernelCustomCallAdapter, KernelTarget, Session, Value, stage_kernel};
+
+use crate::tests::{TestPlatform, test_for_each_platform};
+
+use super::qualification::{Case, Sample};
+use super::*;
+
+/// A CUDA 13 adapter selected by its existing test switch.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Backend {
+    Triton,
+    CuTile,
+    Mosaic,
+}
+
+/// Runs the given comparison only on a CUDA 13 client and requires an actual launch when enabled.
+pub(super) fn run(backend: Backend, mut test: impl FnMut(&DeviceRunner)) {
+    let switch = match backend {
+        Backend::Triton => "RYFT_PJRT_RUN_TRITON_KERNELS",
+        Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
+        Backend::Mosaic => "RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS",
+    };
+    if env::var(switch).as_deref() != Ok("1") {
+        return;
+    }
+    let mut executed = false;
+    test_for_each_platform!(|_plugin, client, platform| {
+        if matches!(platform, TestPlatform::Cuda13) {
+            let device = client.addressable_devices().unwrap().remove(0);
+            let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
+                panic!("the CUDA device must report its compute capability")
+            };
+            let (major, minor) = capability.split_once('.').unwrap();
+            let capability = (major.parse().unwrap(), minor.parse().unwrap());
+            let mesh = DeviceMesh::new(
+                LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
+                vec![Device::from_pjrt(&device).unwrap()],
+            )
+            .unwrap();
+            let runner = DeviceRunner { backend, capability, client, mesh };
+            eprintln!("adapter {backend:?}, CUDA 13, compute capability {major}.{minor}");
+            test(&runner);
+            executed = true;
+        }
+    });
+    assert!(executed, "{switch} enabled without a CUDA 13 device");
+}
+
+/// Immutable target facts shared by compilation and deployment.
+pub(super) struct DeviceRunner {
+    pub(super) backend: Backend,
+    capability: (u32, u32),
+    client: &'static crate::Client<'static>,
+    mesh: DeviceMesh,
+}
+
+/// Verifies support for both the partial outputs and their consumer before compiling a candidate.
+fn binding<C, A>(
+    definitions: &[&KernelDefinition],
+    compiler: C,
+    target: C::Target,
+    options: C::Options,
+    schedule: KernelSchedule,
+    adapter: A,
+) -> Result<KernelCompilerBinding, String>
+where
+    C: 'static + Send + Sync + KernelCompiler<Error: 'static + Send + Sync>,
+    C::Target: 'static + Send + Sync + KernelTarget,
+    C::Options: 'static + Send + Sync,
+    A: 'static + Send + Sync + KernelCustomCallAdapter<C::Output>,
+{
+    for definition in definitions {
+        let verified = definition.verify().unwrap();
+        compiler.admit(&verified, &target, &options, &schedule).map_err(|error| error.to_string())?;
+    }
+    KernelCompilerBinding::new(compiler, target, options, schedule, adapter, 1024).map_err(|error| error.to_string())
+}
+
+impl DeviceRunner {
+    /// Changes one adapter option at a time, without modifying the kernel definition or input layout.
+    pub(super) fn binding(
+        &self,
+        case: &Case,
+        schedule: KernelSchedule,
+        alternate: bool,
+    ) -> Result<KernelCompilerBinding, String> {
+        match &case.merge {
+            Some(merge) => self.binding_for(&[&case.definition, merge], schedule, alternate),
+            None => self.binding_for(&[&case.definition], schedule, alternate),
+        }
+    }
+
+    /// Checks each kernel participating in a multi-call executable against the same adapter configuration.
+    pub(super) fn binding_for(
+        &self,
+        definitions: &[&KernelDefinition],
+        schedule: KernelSchedule,
+        alternate: bool,
+    ) -> Result<KernelCompilerBinding, String> {
+        let (major, minor) = self.capability;
+        match self.backend {
+            Backend::Triton => {
+                let options = triton::Options::default();
+                binding(
+                    definitions,
+                    triton::Compiler::new(),
+                    triton::Target::Cuda { major, minor },
+                    if alternate { options.with_warp_count(8).unwrap() } else { options },
+                    schedule,
+                    ryft_triton::xla::TritonCustomCallAdapter,
+                )
+            }
+            Backend::CuTile => {
+                let tileiras = PathBuf::from(env::var_os("RYFT_CUTILE_TILEIRAS").unwrap());
+                let options = cutile::Options::default();
+                binding(
+                    definitions,
+                    cutile::Compiler::new(tileiras),
+                    cutile::Target::new(major, minor).unwrap(),
+                    if alternate { options.with_optimization_level(2).unwrap() } else { options },
+                    schedule,
+                    ryft_cuda::xla::CuTileCustomCallAdapter,
+                )
+            }
+            Backend::Mosaic => {
+                let target = gpu::Target::new(major, minor).unwrap();
+                binding(
+                    definitions,
+                    gpu::Compiler,
+                    if alternate { target.with_threads_per_block(64).unwrap() } else { target },
+                    gpu::Options::default(),
+                    schedule,
+                    ryft_mosaic::xla::MosaicGpuCustomCallAdapter,
+                )
+            }
+        }
+    }
+
+    /// Returns all partial outputs alongside the merged value so a correct final normalization cannot hide a bug.
+    pub(super) fn compile(&self, case: &Case, binding: KernelCompilerBinding) -> Result<Program, ryft_xla::Error> {
+        self.compile_program(case.name, case, Some(binding), |inputs| {
+            let context = inputs[0].context();
+            let mut outputs = stage_kernel(context, &case.definition, &inputs)?;
+            if let Some(merge) = &case.merge {
+                outputs.extend(stage_kernel(context, merge, &outputs)?);
+            }
+            Ok(outputs)
+        })
+    }
+
+    /// Uses the same trace, lowering, compilation and reload path for kernels and ordinary XLA programs.
+    pub(super) fn compile_program(
+        &self,
+        name: &str,
+        case: &Case,
+        binding: Option<KernelCompilerBinding>,
+        function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
+    ) -> Result<Program, ryft_xla::Error> {
+        self.compile_inputs(name, case.definition.operation().input_types(), binding, None, function)
+    }
+
+    /// Compiles a complete region whose input list and donation policy can differ from any of its kernels.
+    pub(super) fn compile_inputs(
+        &self,
+        name: &str,
+        input_types: Vec<ArrayIrType>,
+        binding: Option<KernelCompilerBinding>,
+        donation_flags: Option<Vec<bool>>,
+        function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
+    ) -> Result<Program, ryft_xla::Error> {
+        // SAFETY: The producer compiles only the selected local fixture with its verified buffer ABI. These tests
+        // run serially without capturing graphs, including during teardown.
+        let producer = unsafe { kernel_session(self.client) }.unwrap();
+        let mut options = CompilationOptions::new(self.mesh.clone());
+        if let Some(binding) = binding {
+            options = options.with_kernel_compiler_binding(binding);
+        }
+        if let Some(flags) = donation_flags {
+            options = options.with_donation_flags(flags);
+        }
+        let start = Instant::now();
+        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs| Ok(function(inputs)?),
+            vec![],
+            input_types,
+            options,
+        )?;
+        let tracing = start.elapsed();
+        let start = Instant::now();
+        let lowered = staged.lower(&producer)?;
+        let lowering = start.elapsed();
+        let start = Instant::now();
+        let compiled = lowered.compile(&producer)?;
+        let compilation = start.elapsed();
+        let start = Instant::now();
+        let bytes = producer.serialize_program(compiled.program()).unwrap().expect("PJRT executable serialization");
+        // SAFETY: This session reloads only bytes from the local producer under the same runtime constraints.
+        let session = unsafe { kernel_session(self.client) }.unwrap();
+        let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
+        let reload = start.elapsed();
+        let statistics = restored.executable().executable().and_then(|executable| executable.memory_statistics());
+        eprintln!("{name} compiled memory {statistics:?}");
+        let executable = compiled.executable().with_compiled_program(Arc::new(restored));
+        eprintln!(
+            "{:?} {} staged {tracing:?}, lowered {lowering:?}, compiled {compilation:?}, serialized and reloaded \
+             {} bytes in {reload:?}",
+            self.backend,
+            name,
+            bytes.len(),
+        );
+        Ok(Program { session, mesh: self.mesh.clone(), executable })
+    }
+}
+
+/// An executable reloaded from the producer's bytes, with its own submission context.
+pub(super) struct Program {
+    session: Session,
+    mesh: DeviceMesh,
+    executable: ExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>,
+}
+
+/// Synchronized host timings for one invocation. End-to-end includes allocation, transfers and readback.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Timings {
+    pub(super) upload: Duration,
+    pub(super) execution: Duration,
+    pub(super) readback: Duration,
+    pub(super) total: Duration,
+}
+
+impl Program {
+    /// Uploads one complete set of buffers and waits for every transfer.
+    pub(super) fn upload(&self, sample: &Sample) -> Vec<XlaArray> {
+        self.upload_inputs(&sample.inputs)
+    }
+
+    /// Uploads just the host inputs when a previous invocation already produced the device state.
+    pub(super) fn upload_inputs(&self, arrays: &[Array]) -> Vec<XlaArray> {
+        let placed = self.session.with_device_mesh(self.mesh.clone());
+        arrays
+            .iter()
+            .map(|array| {
+                let input =
+                    XlaArray::from_host_buffer(&placed, array.r#type().into_owned(), None, None, array.logical_bytes())
+                        .unwrap();
+                input.block_until_ready().unwrap();
+                input
+            })
+            .collect()
+    }
+
+    /// Moves input handles into the call so that an unshared state buffer can be donated.
+    pub(super) fn submit(&self, inputs: Vec<XlaArray>) -> Execution<Vec<Value>, ryft_xla::Error> {
+        self.executable.execute_async(&self.session, inputs.into_iter().map(Value::Array).collect())
+    }
+
+    /// Times dispatch through completion on resident buffers, excluding upload and result readback.
+    pub(super) fn invoke(&self, inputs: &[XlaArray]) -> (Vec<XlaArray>, Duration) {
+        let submitted = Instant::now();
+        let outputs =
+            self.executable.execute(&self.session, inputs.iter().cloned().map(Value::Array).collect()).unwrap();
+        let outputs = outputs
+            .into_iter()
+            .map(|output| {
+                let Value::Array(array) = output else { panic!("expected an array output") };
+                array.block_until_ready().unwrap();
+                array
+            })
+            .collect();
+        (outputs, submitted.elapsed())
+    }
+
+    /// Uploads fresh buffers even for the inout case. Keep input handles alive through execution and check their
+    /// original bytes after the last readback, outside every measured interval.
+    pub(super) fn execute(&self, case: &Case, sample: &Sample) -> Timings {
+        let start = Instant::now();
+        let inputs = self.upload(sample);
+        let upload = start.elapsed();
+        let (outputs, execution) = self.invoke(&inputs);
+        let read = Instant::now();
+        let bytes = outputs.iter().map(|output| output.copy_to_host_bytes().unwrap()).collect::<Vec<_>>();
+        let timings = Timings { upload, execution, readback: read.elapsed(), total: start.elapsed() };
+        assert_eq!(bytes.len(), sample.expected.len());
+        for (actual, expected) in bytes.iter().zip(&sample.expected) {
+            case.compare(actual, expected);
+        }
+        for (input, original) in inputs.iter().zip(&sample.inputs) {
+            assert_eq!(input.copy_to_host_bytes().unwrap(), original.logical_bytes(), "{}", case.name);
+        }
+        timings
+    }
+}

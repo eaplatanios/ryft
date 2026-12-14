@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   per-device `done` event.
 - Added `ExecutionFence::on_ready` for notification with the joined execution result. Callbacks run inline when the
   fence is already complete, and registered callbacks survive dropping every public fence handle.
+- Added `LoadedExecutable::submit` to distinguish a rejected launch from an accepted launch with malformed output
+  handles. The latter returns the execution fence so callers can account for donated inputs and effects.
 - Added the asynchronous `ExecutionFence::ready` for awaiting the joined execution result without parking the calling
   thread, in contrast to `ExecutionFence::block_until_ready`. A pending fence suspends the task and wakes it from
   the thread that completes the last participating event.

@@ -1,13 +1,13 @@
 //! Direct typed TTIR compilation of verified portable kernels.
 //!
-//! The adapter admits static dense F32 arrays, masked global windows, private scratch, arithmetic, reductions,
+//! The adapter admits static dense BF16, F32, I32 and U32 arrays, masked windows, private F32 scratch, reductions,
 //! bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup barriers for
-//! supported cross-thread accesses. Floating-point dot uses IEEE input precision. Unsupported effects fail before
+//! supported cross-thread accesses. BF16 and F32 dot products use F32 accumulation. Unsupported effects fail before
 //! native compilation. The linked native bridge compiles without creating a GPU context. Artifact deployment uses the
 //! corresponding runtime adapter.
 
-use ryft_core::{ArrayType, ProgramError, TypeError};
-use ryft_kernels::PRIVATE_SCRATCH_SHA256;
+use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
+use ryft_kernels::{KernelInstructionLocation, PRIVATE_SCRATCH_SHA256};
 use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,17 @@ use thiserror::Error;
 /// Configuration, portable admission, native compilation and artifact failures.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// A failure while validating or emitting one instruction of the submitted kernel.
+    #[error("{source} at {location}")]
+    Instruction {
+        /// Exact instruction and its recorded source scopes.
+        location: KernelInstructionLocation,
+
+        /// Original adapter diagnostic.
+        #[source]
+        source: Box<Self>,
+    },
+
     /// An option, target or recorded compiler configuration violates the admitted contract.
     #[error("invalid Triton configuration: {message}")]
     Invalid {
@@ -84,6 +95,27 @@ pub enum Error {
     /// Concrete ROCm artifact validation failed.
     #[error(transparent)]
     Rocm(#[from] ryft_rocm::Error),
+}
+
+impl Error {
+    /// Extracts the original adapter error once its location has been recorded separately.
+    fn into_cause(self) -> Self {
+        match self {
+            Self::Instruction { source, .. } => *source,
+            error => error,
+        }
+    }
+
+    /// Preserve the innermost failing instruction when an enclosing control-flow operation propagates its error.
+    fn at_instruction(self, instruction: InstructionId, provenance: &Provenance) -> Self {
+        match self {
+            Self::Instruction { .. } => self,
+            source => Self::Instruction {
+                location: KernelInstructionLocation::new(instruction, provenance.clone()),
+                source: Box::new(source),
+            },
+        }
+    }
 }
 
 mod compiler;
@@ -307,7 +339,13 @@ impl CompiledKernel {
 
 /// Hashes the two fixed-width hexadecimal source digests in order.
 fn lowering_sha256_with_scratch(scratch: &str) -> String {
-    let local = sources_sha256!(include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs"));
+    let local = sources_sha256!(
+        include_str!("mod.rs"),
+        include_str!("lowering/mod.rs"),
+        include_str!("lowering/arrays.rs"),
+        include_str!("lowering/memory.rs"),
+        include_str!("compiler.rs")
+    );
     let digest = Sha256::new().chain_update(local).chain_update(scratch).finalize();
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -347,7 +385,13 @@ mod tests {
     #[test]
     fn test_lowering_sha256() {
         let mut expected_hash = Sha256::new();
-        for source in [include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")] {
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("lowering/mod.rs"),
+            include_str!("lowering/arrays.rs"),
+            include_str!("lowering/memory.rs"),
+            include_str!("compiler.rs"),
+        ] {
             let normalized = source.replace("\r\n", "\n");
             let production = match normalized.find("\n#[cfg(test)]\n") {
                 Some(index) => &normalized[..index + 1],

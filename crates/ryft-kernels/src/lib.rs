@@ -461,7 +461,10 @@ pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
     KernelParameter, KernelTracer,
 };
-pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, PRIVATE_SCRATCH_SHA256, VerifiedKernel};
+pub use compilation::{
+    KernelCompilationError, KernelCompiler, KernelInstructionLocation, KernelSchedule, PRIVATE_SCRATCH_SHA256,
+    VerifiedKernel,
+};
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
@@ -503,6 +506,7 @@ pub use validation::{
 /// permissions of each borrowed reference. Static branches and unrolled loops use `kernel_input` to ensure that only
 /// staged arrays leave their scope. Each unrolled iteration calls
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
+/// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
@@ -511,4 +515,5 @@ pub mod __private {
     pub use crate::authoring::{
         KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_unroll_iteration,
     };
+    pub use crate::calls::trace_kernel;
 }

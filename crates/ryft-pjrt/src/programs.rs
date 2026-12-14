@@ -854,7 +854,9 @@ impl<'c> LoadedExecutable<'c> {
     ///     The [`EXECUTION_CONTEXT_OPTION`] marker opts into FFI user data lookup and requires a supplied `context`.
     ///
     /// If native submission succeeds but a later step of this function fails or unwinds, this function waits for every
-    /// participating device to complete before returning, so borrowed resources are never released early.
+    /// participating device to complete before returning, so borrowed resources are never released early. Use
+    /// [`Self::submit`] when the caller must distinguish rejection from an error converting an accepted launch's
+    /// outputs, for example to decide whether an input may have been donated.
     #[allow(clippy::too_many_arguments)]
     pub fn execute<'l>(
         &self,
@@ -867,6 +869,41 @@ impl<'c> LoadedExecutable<'c> {
         device: Option<&Device<'c>>,
         custom_options: &[NamedValue],
     ) -> Result<Execution<Vec<ExecutionDeviceOutputs<'c>>>, Error> {
+        let execution = self.submit(
+            inputs,
+            hlo_output_callbacks,
+            launch_id,
+            context,
+            call_location,
+            incarnation_ids,
+            device,
+            custom_options,
+        )?;
+        let (outputs, fence) = execution.into_parts();
+        Ok(Execution::new(outputs?, fence))
+    }
+
+    /// Submits an execution with the same arguments and ownership rules as [`Self::execute`]. A successful submission
+    /// always returns an [`Execution`] with the fence of the whole launch. Its output is a [`Result`] so a caller can
+    /// account for donated inputs and effects even when PJRT returned invalid output handles.
+    ///
+    /// # Errors
+    ///
+    /// The outer result reports validation or submission failure. The inner result reports an error converting the
+    /// output handles after native submission. In that case cleanup waits for all devices before returning, and the
+    /// fence still reports any execution error independently of the conversion error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit<'l>(
+        &self,
+        inputs: Vec<ExecutionDeviceInputs<'c, 'l>>,
+        hlo_output_callbacks: Vec<HloOutputCallback>,
+        launch_id: usize,
+        context: Option<ExecutionContext>,
+        call_location: Option<&str>,
+        incarnation_ids: Option<HashMap<usize, usize>>,
+        device: Option<&Device<'c>>,
+        custom_options: &[NamedValue],
+    ) -> Result<Execution<Result<Vec<ExecutionDeviceOutputs<'c>>, Error>>, Error> {
         use ffi::PJRT_LoadedExecutable_Execute_Args;
 
         if context.is_none() && custom_options.iter().any(|option| option.name == EXECUTION_CONTEXT_OPTION) {
@@ -1118,7 +1155,13 @@ impl<'c> LoadedExecutable<'c> {
             let mut outputs = Vec::with_capacity(output_count);
             for output_index in 0..output_count {
                 let slot = device_index * output_count + output_index;
-                let buffer = unsafe { Buffer::from_c_api(submission.outputs[slot], self.api(), self.client) }?;
+                let buffer = match unsafe { Buffer::from_c_api(submission.outputs[slot], self.api(), self.client) } {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        // The submission guard still drains the launch and releases any remaining handles.
+                        return Ok(Execution::new(Err(error), fence));
+                    }
+                };
                 submission.outputs[slot] = std::ptr::null_mut();
                 outputs.push(buffer);
             }
@@ -1131,7 +1174,7 @@ impl<'c> LoadedExecutable<'c> {
         // All output handles and launch owners have transferred to their asynchronous owners.
         submission.outputs.clear();
 
-        Ok(Execution::new(execution_outputs, fence))
+        Ok(Execution::new(Ok(execution_outputs), fence))
     }
 
     /// Returns `true` if and only if this [`LoadedExecutable`] has been deleted using [`LoadedExecutable::delete`].
@@ -4113,6 +4156,83 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::MissingFunction { function_name: "PJRT_LoadedExecutable_Execute", .. })));
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_loaded_executable_submit() {
+        let client = test_cpu_client();
+        let mut table = Box::new(unsafe { std::ptr::read(client.api().to_c_api()) });
+        table.PJRT_LoadedExecutable_Execute = Some(submit_controlled_events);
+        table.PJRT_ExecuteContext_Destroy = Some(destroy_counted_context);
+        let api = unsafe { Api::from_c_api(&*table) }.unwrap();
+        let executable = controlled_executable(&client, api, 2, 1);
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        // A rejected submission produces no execution and releases the context immediately.
+        let rejected = executable.submit(vec![], vec![], 0, Some(counted_context(api, &drops)), None, None, None, &[]);
+        assert!(matches!(
+            rejected,
+            Err(Error::InvalidArgument { message, .. })
+                if message == "expected inputs for 2 device(s) but got inputs for 0 device(s)",
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // The native launch succeeds with null outputs. The conversion and completion failures remain distinct.
+        let mut completions = control_submission_events(api, 2);
+        completions.pop().unwrap().set(Some(Error::aborted("device failed")));
+        completions.pop().unwrap().set(None);
+        let execution = executable
+            .submit(
+                vec![ExecutionDeviceInputs::default(), ExecutionDeviceInputs::default()],
+                vec![],
+                0,
+                Some(counted_context(api, &drops)),
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            execution.output(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "the provided PJRT buffer handle is a null pointer",
+        ));
+        assert!(matches!(
+            execution.fence().is_ready(),
+            Err(Error::Aborted { message, .. }) if message == "device failed",
+        ));
+
+        // No caller retains the execution or fence. Even with no output handles, the native context must outlive
+        // both devices, including the one that completes after its peer fails.
+        let executable = controlled_executable(&client, api, 2, 0);
+        let mut completions = control_submission_events(api, 2);
+        let execution = executable
+            .submit(
+                vec![ExecutionDeviceInputs::default(), ExecutionDeviceInputs::default()],
+                vec![],
+                0,
+                Some(counted_context(api, &drops)),
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let (finished, result) = mpsc::channel();
+        execution.fence().on_ready(move |outcome| finished.send(outcome).unwrap());
+        let outputs = execution.into_output().unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs.iter().all(|device| device.outputs.is_empty()));
+        completions.pop().unwrap().set(Some(Error::aborted("device failed")));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        completions.pop().unwrap().set(None);
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Error::Aborted { message, .. }) if message == "device failed",
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 
     #[test]

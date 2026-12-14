@@ -25,11 +25,15 @@
 //! `m = max(s)`, `z = Σ exp(s − m)` and `u = Σ exp(s − m) V`. The output is `u / z`. Updating these quantities
 //! keeps the working set independent of the sequence length and avoids writing the full score matrix to memory.
 //!
+//! Pass `--fused` to keep one worker per row and KV head for all splits. It reads the same page table,
+//! runs a bounded page loop for each split and merges the split contributions locally. It writes only the
+//! final output. This saves the intermediate arrays and merge launch, but leaves fewer programs to run at once.
+//!
 //! ## Running the example
 //!
 //! Use the host interpreter alone or run on CUDA with `tileiras` from CUDA 13.3 or newer.
 //! The GPU version also needs the matching `ptxas` and `libnvvm`, as in the `cutile_kernel` example.
-//! Both computations use kernels written with the [`kernel`] macro.
+//! Both implementations use the [`ryft::kernel`] macro.
 //!
 //! ```sh
 //! cargo run -p ryft --no-default-features --example paged_decode
@@ -37,154 +41,17 @@
 //!
 //! export RYFT_CUTILE_TILEIRAS=/path/to/tileiras
 //! cargo run --release -p ryft --features cutile,cuda-13 --example paged_decode
+//! cargo run --release -p ryft --features cutile,cuda-13 --example paged_decode -- --fused
 //! cargo test --release -p ryft --features cutile,cuda-13 --example paged_decode -- --ignored --test-threads=1
 //! ```
 
 use std::error::Error;
 
-use ryft::{
-    Add, Array, ArrayType, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce,
-    ReductionKind, Reshape, Sub, Typed, bf16, kernel,
-};
+use ryft::{Array, ArrayType, DataType, Typed, bf16};
 
-/// Streams one group's keys and values through an online softmax. The [`kernel`] macro generates both a host
-/// callable and a portable definition that the GPU compiler can specialize to the inputs' shapes.
-///
-/// # Parameters
-///
-///   - `queries`: One query per row and head, shaped `[batch, 32, 128]`.
-///   - `keys`: Physical pages shaped `[8, pages, tokens per page, 128]`.
-///   - `values`: Values with the same shape and page order as `keys`.
-///   - `table`: Physical page numbers in logical order, shaped `[batch, splits, slots per split]`.
-///   - `lengths`: Number of live tokens in each split, shaped `[batch, splits]`.
-///   - `maxima`: Largest logit seen by each query in each split, shaped `[batch, 32, splits]`.
-///   - `sums`: Sums of weights relative to `maxima`, shaped `[batch, 32, splits]`.
-///   - `partials`: Unnormalized weighted values, shaped `[batch, 32, splits, 128]`.
-#[kernel(
-    grid(row = queries.shape()[0], head = 8, split = table.shape()[1]),
-    requires = queries.shape()[1] == 32 && queries.shape()[2] == 128
-        && keys.shape()[0] == 8 && keys.shape()[3] == 128
-        && (keys.shape()[2] == 16 || keys.shape()[2] == 32 || keys.shape()[2] == 64)
-        && values.shape()[0] == 8 && values.shape()[1] == keys.shape()[1]
-        && values.shape()[2] == keys.shape()[2] && values.shape()[3] == 128
-        && table.shape()[0] == queries.shape()[0] && lengths.shape()[0] == queries.shape()[0]
-        && lengths.shape()[1] == table.shape()[1],
-)]
-fn paged_decode(
-    #[input(data_type = BF16, rank = 3, block = [1, 4, 128], index = [row, head, 0])] queries: &Array,
-    #[input(data_type = BF16, rank = 4)] keys: &Array,
-    #[input(data_type = BF16, rank = 4)] values: &Array,
-    #[input(data_type = U32, rank = 3)] table: &Array,
-    #[input(data_type = U32, rank = 2, block = [1, 1], index = [row, split])] lengths: &Array,
-    #[output(
-        data_type = F32,
-        shape = [queries.shape()[0], 32, table.shape()[1]],
-        block = [1, 4, 1],
-        index = [row, head, split],
-    )]
-    maxima: &mut Array,
-    #[output(
-        data_type = F32,
-        shape = [queries.shape()[0], 32, table.shape()[1]],
-        block = [1, 4, 1],
-        index = [row, head, split],
-    )]
-    sums: &mut Array,
-    #[output(
-        data_type = F32,
-        shape = [queries.shape()[0], 32, table.shape()[1], 128],
-        block = [1, 4, 1, 128],
-        index = [row, head, split, 0],
-    )]
-    partials: &mut Array,
-) {
-    let query = queries.load().reshape([4, 128]);
-    let length = lengths.load().reshape([]);
-    let pages = table.tiles([1, 1, 1]).pad(0);
-    let key_pages = keys.tiles([1, 1, keys.shape()[2], 128]).pad(0.0);
-    let value_pages = values.tiles([1, 1, keys.shape()[2], 128]).pad(0.0);
+use self::kernels::{fused_paged_decode, merge, paged_decode};
 
-    // The lowest finite f32 keeps the rescaling of an entirely empty split well-defined. Its two sums stay zero.
-    let mut maximum = full::<f32>([4, 1], -3.4028235e38);
-    let mut normalizer = zeros::<f32>([4, 1]);
-    let mut weighted = zeros::<f32>([4, 128]);
-    let score_scale = 128.0f32.rsqrt();
-    let offsets = iota::<u32>(keys.shape()[2]);
-    let page_size = scalar::<u32>(keys.shape()[2]);
-    for slot in 0..table.shape()[2] {
-        let start = (slot as u32) * page_size;
-        if start < length {
-            // The page number selects a physical tile, not a token offset. All four queries reuse this tile.
-            let page = pages.load([row, split, slot as u32]).reshape([]);
-            let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
-            let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
-
-            // Zeroing a padded key would still give it a softmax weight. Exclude it before taking the maximum
-            // and mask padded values too, since multiplying a NaN by a zero weight still gives a NaN.
-            let live = offsets + start < length;
-            let logits = query.dot::<f32>(key.transpose([1, 0])) * score_scale;
-            let scores = select(live.broadcast([4, keys.shape()[2]], [1]), logits, -3.4028235e38);
-            let valid_values = select(live.broadcast([keys.shape()[2], 128], [0]), value, 0.0);
-
-            (maximum, normalizer, weighted) =
-                online_softmax_update(maximum, normalizer, weighted, scores, valid_values);
-        }
-    }
-    maxima.store(maximum.reshape([1, 4, 1]));
-    sums.store(normalizer.reshape([1, 4, 1]));
-    partials.store(weighted.reshape([1, 4, 1, 128]));
-}
-
-/// Incorporates one masked page into the softmax of four queries. The kernel borrows the old accumulator values
-/// and replaces all three together. This function also works on ordinary arrays outside a kernel.
-fn online_softmax_update<V>(
-    maximum: &V,
-    normalizer: &V,
-    weighted: &V,
-    scores: &V,
-    valid_values: &V,
-) -> Result<(V, V, V), ProgramError>
-where
-    V: Max + Reduce + Reshape + Sub + Exp + Mul + ConvertElementType + Dot + Add,
-{
-    // When the maximum rises, both old sums must use the new scale. This is what makes the update
-    // equivalent to a single softmax over every page seen so far.
-    let next = maximum.max(&scores.reduce(&[1], ReductionKind::Max)?.reshape([4, 1])?)?;
-    let scale = maximum.sub(&next)?.exp()?;
-    let weights = scores.sub(&next)?.exp()?;
-
-    // BF16 inputs let both matrix products use tensor cores. Keep their accumulators and the sums in FP32.
-    let rescaled = weighted.mul(&scale)?;
-    let contribution = weights.convert_element_type(DataType::BF16)?.dot_with_accumulation_type(
-        valid_values,
-        &DotDimensionNumbers::matmul(),
-        DataType::F32,
-    )?;
-    let weighted = rescaled.add(&contribution)?;
-    let normalizer = normalizer.mul(&scale)?.add(&weights.reduce(&[1], ReductionKind::Sum)?.reshape([4, 1])?)?;
-
-    Ok((next, normalizer, weighted))
-}
-
-/// Combines independent page ranges for one query. Changing the reference maximum rescales each split's
-/// unnormalized weights in exactly the same way as adding another page.
-#[kernel(grid(row = maxima.shape()[0], head = 32))]
-fn merge(
-    #[input(data_type = F32, rank = 3, block = [1, 1, maxima.shape()[2]], index = [row, head, 0])] maxima: &Array,
-    #[input(data_type = F32, rank = 3, block = [1, 1, maxima.shape()[2]], index = [row, head, 0])] sums: &Array,
-    #[input(data_type = F32, rank = 4, block = [1, 1, maxima.shape()[2], 128], index = [row, head, 0, 0])]
-    partials: &Array,
-    #[output(data_type = BF16, shape = [maxima.shape()[0], 32, 128], block = [1, 1, 128], index = [row, head, 0])]
-    output: &mut Array,
-) {
-    let maximum = maxima.load().reshape([maxima.shape()[2]]);
-    let scale = (maximum - maximum.reduce_max([0])).exp();
-    let denominator = (sums.load().reshape([maxima.shape()[2]]) * scale).sum([0]);
-    let weighted = partials.load().reshape([maxima.shape()[2], 128]);
-    let numerator = (weighted * scale.reshape([maxima.shape()[2], 1])).sum([0]);
-    // A nonempty row has at least one weight of one. An empty row has a zero numerator and denominator.
-    output.store(((numerator / denominator.max(1.0)) as bf16).reshape([1, 1, 128]));
-}
+mod kernels;
 
 /// Divides the page table into equal-sized ranges. Only metadata is copied. The cache itself stays in place.
 /// Rows may end in the middle of a range or page. Only live slots must hold valid physical page numbers.
@@ -255,20 +122,28 @@ fn example() -> Result<[Array; 5], Box<dyn Error>> {
     Ok([queries, keys, values, table, Array::vector(vec![19u32])?])
 }
 
-/// Interprets both kernels on the host, which is useful for inspecting small inputs without a GPU.
-fn host([queries, keys, values, table, lengths]: &[Array; 5]) -> Result<Array, Box<dyn Error>> {
-    let (maxima, sums, partials) = paged_decode(queries, keys, values, table, lengths)?;
+/// Interprets the selected implementation on the host.
+fn host([queries, keys, values, table, lengths]: &[Array; 5], fused: bool) -> Result<Array, Box<dyn Error>> {
+    if fused {
+        return Ok(fused_paged_decode(queries, keys, values, table, lengths)?);
+    }
+    let (maxima, sums, partials) = paged_decode::<0, _>(queries, keys, values, table, lengths)?;
     Ok(merge(&maxima, &sums, &partials)?)
 }
 
 /// Runs the same definition on the host and, with the `cutile` feature, on the GPU.
 fn main() -> Result<(), Box<dyn Error>> {
+    let fused = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--fused" => true,
+        _ => return Err("usage: paged_decode [--fused]".into()),
+    };
     let inputs = partition(&example()?, None)?;
-    let result = host(&inputs)?;
+    let result = host(&inputs, fused)?;
     println!("Head 13, first channel = {} (expected 4)", result.elements::<bf16>()?[13 * 128]);
     #[cfg(feature = "cutile")]
     {
-        let actual = cuda::run(&inputs)?;
+        let actual = cuda::run(&inputs, fused)?;
         assert_eq!(actual, result);
         println!("All GPU outputs match the host interpreter.");
     }
@@ -294,13 +169,13 @@ pub(crate) mod cuda {
         StagedFunction, Typed,
     };
 
-    use super::{merge, paged_decode};
+    use super::{fused_paged_decode, merge, paged_decode};
 
-    /// The two staged kernels share a single executable with five inputs and one output.
+    /// Both implementations have five inputs and return only the final attention output.
     type Decode = ExecutableFunction<Session, Vec<Type>, Vec<Type>>;
 
-    /// Compiles both kernels for the shapes of the partitioned inputs on the first CUDA device.
-    pub(crate) fn compile(inputs: &[Array; 5]) -> Result<(Session, Decode), Box<dyn Error>> {
+    /// Compiles the selected implementation for the shapes of the partitioned inputs on the first CUDA device.
+    pub(crate) fn compile(inputs: &[Array; 5], fused: bool) -> Result<(Session, Decode), Box<dyn Error>> {
         let client = Platform::Cuda.client(None)?;
 
         // SAFETY: This session runs only the local cuTile compiler's paged decode program. The example controls its
@@ -328,7 +203,7 @@ pub(crate) mod cuda {
         // On GB10, eight worker warps reduced the 64-token page case from 300 to 272 µs. For smaller pages the
         // compiler's default was faster. Keep this target-specific choice outside the portable kernel.
         let page_size = keys.r#type().static_dimensions().unwrap()[2];
-        let warps = (capability == "12.1" && page_size == 64).then_some(8);
+        let warps = (!fused && capability == "12.1" && page_size == 64).then_some(8);
         let binding = KernelCompilerBinding::new(
             Compiler::new(tileiras),
             Target::new(major.parse()?, minor.parse()?)?,
@@ -340,22 +215,26 @@ pub(crate) mod cuda {
         )?;
 
         // Staging records the call with concrete shapes. Lowering compiles the kernel and binds its XLA custom call.
-        let definition = paged_decode::definition(
-            &queries.r#type(),
-            &keys.r#type(),
-            &values.r#type(),
-            &table.r#type(),
-            &lengths.r#type(),
-        )?;
-        let outputs = definition.operation().output_types();
-        let [Type::Array(maxima), Type::Array(sums), Type::Array(partials)] = outputs.as_slice() else {
-            return Err("expected three partial attention arrays".into());
+        let define = if fused { fused_paged_decode::definition } else { paged_decode::definition::<0> };
+        let definition =
+            define(&queries.r#type(), &keys.r#type(), &values.r#type(), &table.r#type(), &lengths.r#type())?;
+        let combine = if fused {
+            None
+        } else {
+            let outputs = definition.operation().output_types();
+            let [Type::Array(maxima), Type::Array(sums), Type::Array(partials)] = outputs.as_slice() else {
+                return Err("expected three partial attention arrays".into());
+            };
+            Some(merge::definition(maxima, sums, partials)?)
         };
-        let combine = merge::definition(maxima, sums, partials)?;
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                let parts = stage_kernel(inputs[0].context(), &definition, &inputs)?;
-                Ok(stage_kernel(inputs[0].context(), &combine, &parts)?)
+                let context = inputs[0].context();
+                let outputs = stage_kernel(context, &definition, &inputs)?;
+                match &combine {
+                    Some(combine) => Ok(stage_kernel(context, combine, &outputs)?),
+                    None => Ok(outputs),
+                }
             },
             vec![],
             definition.operation().input_types(),
@@ -378,9 +257,9 @@ pub(crate) mod cuda {
         Ok(Value::Array(device))
     }
 
-    /// Executes the same two kernels as the host interpreter and copies back the final array.
-    pub(super) fn run(inputs: &[Array; 5]) -> Result<Array, Box<dyn Error>> {
-        let (session, decode) = compile(inputs)?;
+    /// Executes the selected implementation and copies back the final array.
+    pub(super) fn run(inputs: &[Array; 5], fused: bool) -> Result<Array, Box<dyn Error>> {
+        let (session, decode) = compile(inputs, fused)?;
         let inputs = inputs.iter().map(|array| upload(&session, array)).collect::<Result<Vec<_>, _>>()?;
         let outputs = decode.execute(&session, inputs)?;
         let [Value::Array(output)] = outputs.as_slice() else {
@@ -392,9 +271,10 @@ pub(crate) mod cuda {
 
 #[cfg(test)]
 mod tests {
-    use ryft::TypeError;
     use ryft::kernels::KernelError;
+    use ryft::{TypeError, kernel};
 
+    use super::kernels::online_softmax_update;
     use super::*;
 
     /// Builds a shared prefix in logical order and computes the dense reference before scattering it into pages.
@@ -476,22 +356,47 @@ mod tests {
         // The same two pages can be combined online or by the final reduction.
         for splits in [1, 2] {
             let inputs = partition(&example().unwrap(), Some(splits)).unwrap();
-            assert_eq!(host(&inputs).unwrap().elements::<bf16>().unwrap(), expected);
+            for fused in [false, true] {
+                assert_eq!(host(&inputs, fused).unwrap().elements::<bf16>().unwrap(), expected);
+            }
         }
+    }
+
+    #[test]
+    fn test_fused_paged_decode_three_splits() {
+        // Zero queries give each token equal weight. The three splits contribute 16 × 1, 16 × 3 and 8 × 12.
+        let mut inputs = example().unwrap();
+        let mut values = vec![bf16::NAN; 8 * 3 * 16 * 128];
+        for head in values.chunks_mut(3 * 16 * 128) {
+            head[..16 * 128].fill(bf16::from_f32(3.0));
+            head[16 * 128..24 * 128].fill(bf16::from_f32(12.0));
+            head[32 * 128..].fill(bf16::ONE);
+        }
+        inputs[2] = Array::from_elements(inputs[2].r#type().into_owned(), &values).unwrap();
+        inputs[3] = Array::matrix(1, 3, vec![2u32, 0, 1]).unwrap();
+        inputs[4] = Array::vector(vec![40u32]).unwrap();
+        let inputs = partition(&inputs, Some(3)).unwrap();
+        let actual = host(&inputs, true).unwrap();
+        assert_eq!(actual.elements::<bf16>().unwrap(), vec![bf16::from_f32(4.0); 32 * 128]);
+        assert_eq!(actual, host(&inputs, false).unwrap());
     }
 
     #[test]
     fn test_paged_decode_mixed_lengths() {
         let (inputs, expected) = mixed_lengths();
-        let output = host(&inputs).unwrap();
+        let output = host(&inputs, false).unwrap();
+        check_output(&host(&inputs, true).unwrap(), &expected);
         check_output(&output, &expected);
+        let [queries, keys, values, table, lengths] = &inputs;
+        let (maxima, sums, partials) = paged_decode::<1, _>(queries, keys, values, table, lengths).unwrap();
+        assert_eq!(merge(&maxima, &sums, &partials).unwrap(), output);
     }
 
     #[test]
     fn test_paged_decode_shape_requirement() {
         let pool = ArrayType::new_static(DataType::BF16, [8, 3, 16, 128]);
         assert_eq!(
-            paged_decode::definition(
+            paged_decode::definition::<0>(
                 &ArrayType::new_static(DataType::BF16, [1, 31, 128]),
                 &pool,
                 &pool,
@@ -501,6 +406,24 @@ mod tests {
             .map(|_| ()),
             Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))),
         );
+    }
+
+    #[test]
+    fn test_paged_decode_token_offsets() {
+        let query = ArrayType::new_static(DataType::BF16, [1, 32, 128]);
+        let pool = ArrayType::new_static(DataType::BF16, [8, 3, 64, 128]);
+        let lengths = ArrayType::new_static(DataType::U32, [1, 1]);
+        let table = |slots| ArrayType::new_static(DataType::U32, [1, 1, slots]);
+        // Check the metadata alone. The final page would wrap around to token zero with U32 arithmetic.
+        let oversized = table(u32::MAX as usize / 64 + 2);
+        let expected = Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied")));
+        assert_eq!(paged_decode::definition::<0>(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
+        assert_eq!(paged_decode::definition::<1>(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
+        assert_eq!(fused_paged_decode::definition(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
+        // An empty page table must not try to build a runtime loop with a bound of zero.
+        let empty = paged_decode::definition::<1>(&query, &pool, &pool, &table(0), &lengths).unwrap();
+        empty.verify().unwrap();
+        fused_paged_decode::definition(&query, &pool, &pool, &table(0), &lengths).unwrap().verify().unwrap();
     }
 
     #[test]
@@ -590,9 +513,11 @@ mod tests {
     #[ignore = "requires a CUDA device, the CUDA PJRT plugin and RYFT_CUTILE_TILEIRAS"]
     fn test_paged_decode_cuda() -> Result<(), Box<dyn Error>> {
         let inputs = partition(&example()?, None)?;
-        assert_eq!(cuda::run(&inputs)?, host(&inputs)?);
-        let (inputs, expected) = mixed_lengths();
-        check_output(&cuda::run(&inputs)?, &expected);
+        let (mixed, expected) = mixed_lengths();
+        for fused in [false, true] {
+            assert_eq!(cuda::run(&inputs, fused)?, host(&inputs, fused)?);
+            check_output(&cuda::run(&mixed, fused)?, &expected);
+        }
         Ok(())
     }
 }

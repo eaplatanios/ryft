@@ -34,10 +34,9 @@ use ryft_pjrt::extensions::ffi::{
     FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
 use ryft_xla::{
-    CustomCallOperationExtension, CustomCallOperationKernelExtension, Error as XlaError, ExecutionResources,
-    FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter, RuntimeError,
-    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, encode_bounded_metadata,
-    validate_kernel_participants,
+    ClientKernelExtension, CustomCallOperationExtension, CustomCallOperationKernelExtension, Error as XlaError,
+    ExecutionResources, FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter,
+    RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, encode_bounded_metadata,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -431,7 +430,7 @@ impl RocmKernelRuntime {
 
 impl RuntimeExtension for RocmKernelRuntime {
     fn validate(&self, mesh: &DeviceMesh) -> Result<(), XlaError> {
-        validate_kernel_participants(self.client, mesh)?;
+        self.client.validate_kernel_participants(mesh)?;
         Ok(())
     }
 

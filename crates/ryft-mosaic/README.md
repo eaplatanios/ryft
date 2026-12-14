@@ -17,22 +17,34 @@ The GPU compiler maps each parallel logical grid point to one CUDA thread block 
 inside that block. Threads share the work for each array result and synchronize before consuming one another's values.
 Ordinary dot and sum use scalar accumulation loops. This baseline does not select tensor-core instructions.
 
-Inputs require specialized shapes and dense row-major storage. The numerical subset supports Boolean, I32, U32, I64,
-U64, F32 and F64 values, with operation-specific admission. Arrays, dimension values and reference views retain their
-canonical core meanings. Arithmetic operand element types must agree. Masked loads branch before touching memory and use
-explicit padding; stores publish only valid lanes. Bounded loops honor their semantic iteration limit and update their
-carried arrays simultaneously. Checked scalar-to-dimension conversion emits a device trap on invalid input, reported
-through the native execution failure path. XLA preserves these ordered assertions with a token chain; native buffer
-slots account for the input and result tokens without interpreting them as arrays. Dimension arithmetic requiring other
-runtime assertions is rejected before native construction.
+Inputs require specialized shapes and dense row-major storage. The numerical subset supports Boolean, I32, U32,
+I64, U64, F32 and F64 values, with operation-specific admission. Arithmetic operand element types must agree.
+F16 and BF16 storage supports bit-preserving array operations and numeric conversions. The [paged attention
+kernel][decoder] uses BF16 matrix products with explicit F32 accumulation. The scalar lowering widens each input
+before multiplication. It handles four rows directly. F32 `argmax` returns an I32 index. It selects the first NaN
+when present and otherwise selects the first maximum, treating positive and negative zero as equal.
 
-Asynchronous copies currently require whole, statically known global source roots and shared scratch destinations, with
-matching 4- or 8-byte elements. Each thread issues its assigned copies, commits a group and waits before a block-wide
-publication barrier. Cooperative work between an outstanding copy and its wait is rejected. The adapter checks emitted
-copy groups and barriers with its deterministic synchronization simulator; portable kernel qualification retains
-responsibility for logical initialization and reference lifetimes. This baseline mode does not select TMA, warpgroup
-or cluster communication. Advanced options and exact `GpuOperation`/`TmemOperation` families admit those mechanisms
-under their separate dtype, geometry, architecture and lifetime contracts; see [the GPU module][gpu].
+Masked loads branch before touching memory. Stores publish only valid lanes. Negative dynamic indices count once
+from the end of the current view before clamping. A pair of width-four stores to a six-element row of an `inout`
+cache updates exactly that row. Admission checks the representable range of tile limits and requires unmasked
+accesses to fit their views.
+
+Bounded loops honor their iteration limit and update their carried arrays simultaneously. Checked scalar-to-dimension
+conversion emits a device trap on invalid input, reported through the native execution failure path. XLA preserves
+these ordered assertions with a token chain. Native buffer slots account for the input and result tokens without
+interpreting them as arrays. Dimension arithmetic requiring other runtime assertions is rejected before native
+construction.
+
+Asynchronous copies require statically known global source windows and shared scratch destinations with matching
+4- or 8-byte elements. Batching can introduce a singleton axis into a source window. Selecting its only element
+still covers the whole window. For example, two programs can copy different rows of an F32 array of shape `[2, 67]`
+into private scratch. The adapter checks the source offsets, layout, alignment and separation of mutable windows.
+Each thread issues its assigned copies, commits a group and waits before a block-wide publication barrier.
+Cooperative work between an outstanding copy and its wait is rejected. The adapter checks emitted copy groups and
+barriers with its deterministic synchronization simulator. Portable verification checks logical initialization
+and reference lifetimes. Advanced options and the `GpuOperation` and `TmemOperation` families select TMA, warpgroup
+or cluster communication under the separate type, geometry, architecture and lifetime contracts in the
+[GPU module][gpu].
 
 For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an F32 scalar to an
 in-bounds, naturally aligned global F32 scalar declared as `inout`. The accumulator must have exclusively atomic
@@ -45,42 +57,102 @@ native alignment. The XLA integration checks exact compute capability, pinned CU
 argument layout; the native compilation provider validates the installed PTX assembler and driver. The source
 configuration key includes the pinned XLA/JAX revisions and Mosaic serialization versions.
 
+The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count
+for warpgroup matrix products and ignores the buffering depth hint. To vary the launch itself, the comparison also
+tries `Target::with_threads_per_block(64)`. The adapter still enforces each operation's thread requirements.
+
 Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect
 verified MLIR, or compile it to obtain binary source and its exact hash. XLA execution is configured separately
 through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla` feature enables together with the
-`GpuOperation` conversions for `ryft_xla` staging. Macro-authored vector addition, reduction and tiled matrix
-multiplication are in [`experimental/src/kernels.rs`][experimental-kernels], alongside an explicit
-asynchronous-copy fixture.
+`GpuOperation` conversions for `ryft_xla` staging. In a Ryft checkout, `crates/experimental/src/kernels/mod.rs`
+contains shared vector, reduction, matrix multiplication and copy examples. The earlier
+[examples][experimental-kernels] cover vectors, reductions and products. The [GPU results][results] separate
+verified serialization from native compilation and device execution. An [unsupported operation][diagnostics] can
+identify the instruction and the source locations of enclosing inline helper calls.
 
 ## Staging GPU operations
 
-Select `GpuOperation` to call Mosaic helpers inside a kernel. For example, this definition multiplies two BF16
-matrices using a private tensor memory accumulator.
+Select `GpuOperation` to call Mosaic helpers inside a kernel. This example wraps `tmem_matmul` in an inline helper
+that requires the Mosaic GPU operation family. It builds a definition for two BF16 matrices without needing a
+GPU. Use `ryft` with default features disabled and add `ryft-mosaic` with its native MLIR dependencies.
 
 ```rust
-use ryft_macros::kernel;
+use ryft::{ArrayType, DataType, kernel};
 use ryft_mosaic::kernels::gpu::{GpuOperation, tmem_matmul};
 
-#[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+#[kernel(inline, extension = GpuOperation)]
+fn multiply(left: &Array, right: &Array) -> Array {
+    tmem_matmul(left, right)
+}
+
+#[kernel(extension = GpuOperation)]
 fn product(
-    #[input(data_type = BF16, rank = 2)] left: &Array,
-    #[input(data_type = BF16, rank = 2)] right: &Array,
-    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    #[input(data_type = BF16, rank = 2)]
+    left: &Array,
+    #[input(data_type = BF16, rank = 2)]
+    right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])]
+    output: &mut Array,
 ) {
-    output.store(tmem_matmul(left.load(), right.load()));
+    output.store(multiply(left.load(), right.load()));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+    let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+    let definition = product::definition(&left, &right)?;
+    definition.verify()?;
+    Ok(())
 }
 ```
 
-For BF16 inputs of shapes `[128, 16]` and `[16, 32]`, `product::definition(&left_type, &right_type)` builds a
-definition with an F32 result of shape `[128, 32]`. The helper commits and waits for the multiplication, loads the
-result and releases the accumulator before returning. Trace the individual operations explicitly to share one
-allocation across multiple products. For packed E2M1 inputs and signed E4M3 block scales, `nvfp4_matmul` takes the
-two inputs, their two scale arrays, an F32 accumulator and an F32 tensor scale, in that order. Both helpers trace
-inside conditionals and loops. The [GPU target checks][gpu] admit tensor memory only in the entry region.
+The result has shape `[128, 32]` and F32 elements. The helper commits and waits for the multiplication, loads the
+result and releases the accumulator before returning. For packed E2M1 inputs and signed E4M3 block scales,
+`nvfp4_matmul` takes the two inputs, their two scale arrays, an F32 accumulator and an F32 tensor scale, in that
+order. Both helpers trace inside conditionals and loops. The [GPU target checks][gpu] admit tensor memory only in
+the entry region.
 
 The extension attribute generates only the definition. Call `verify()` and choose a compatible compiler explicitly.
 For XLA, use `stage_kernel` and `KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply any
 derivative rules or pure fallback separately. Use the portable kernel form when a generated callable is needed.
+
+### Reusing Tensor Memory
+
+To compute `a × b + c × d` with one F32 accumulator, call [`with_tmem_accumulator`][authoring] from an ordinary
+Rust helper. The helper takes borrowed staged arrays, so a kernel can call it as
+`sum_products(a.load(), b.load(), c.load(), d.load())`.
+
+```rust
+use ryft::kernels::KernelOperation;
+use ryft::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
+use ryft_mosaic::kernels::gpu::{GpuOperation, with_tmem_accumulator};
+
+type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
+
+fn sum_products<C>(
+    a: &Matrix<C>,
+    b: &Matrix<C>,
+    c: &Matrix<C>,
+    d: &Matrix<C>,
+) -> Result<Matrix<C>, ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    with_tmem_accumulator(a, b, |accumulator| accumulator.accumulate(c, d))
+}
+```
+
+The first product initializes the accumulator. The closure borrows a `TmemAccumulator` after the commit. It can
+stage independent work before `accumulate` waits for the previous product, adds the next product and commits it.
+Actual overlap depends on hardware. The helper waits for the final product, loads the result once and releases the
+allocation. The handle and completion tokens stay local to the scope. Propagate errors to abort the trace. A failed
+accumulation still invalidates the result if the callback catches the error.
+
+Each product takes two F16 matrices or two BF16 matrices of shapes `[M, K]` and `[K, N]`. Products can use
+different element types and values of `K`, but must produce the same F32 shape `[M, N]`. The row count is 128
+or 256, `K` is a positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires
+compute capability 10.0, 10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10
+at compute capability 12.1 rejects this protocol. Use explicit tracing for resource lifetimes outside this scope.
 
 ## Further reading
 
@@ -89,8 +161,13 @@ The portable authoring, verification and interpretation contract that this adapt
 detects upstream GPU source changes without accepting them automatically. The [Mosaic GPU contract][xla-sys-mosaic]
 describes the native runtime requirements. The upstream ABI remains experimental.
 
+[authoring]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/authoring.rs
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
 [experimental-kernels]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
+[results]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
 [ryft-kernels]: https://crates.io/crates/ryft-kernels
+[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 [tools]: https://docs.rs/crate/ryft-mosaic/latest/source/tools/README.md
 [xla-sys-mosaic]: https://crates.io/crates/ryft-xla-sys#mosaic-gpu-contract

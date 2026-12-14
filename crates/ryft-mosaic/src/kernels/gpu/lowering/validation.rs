@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use ryft_core::{
-    ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
-    InstructionId, Memory, Operation, RegionId, Typed, ValueId,
+    Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
+    InstructionId, Memory, Operation, RegionId, RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{KernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
 
@@ -13,7 +13,8 @@ use crate::kernels::gpu::{Error, GpuOperation, Mma, Options, Target, TmemOperati
 
 // TODO(eaplatanios): Review this module.
 
-/// Complete immutable resource plan. Every private array receives distinct storage; lifetime reuse is not assumed.
+/// Complete immutable resource plan. Materialized private arrays have distinct storage. Single-use tile views
+/// can instead feed their scalar consumers directly, without allocating a second copy of the same elements.
 pub(in crate::kernels::gpu) struct Plan {
     /// All private array values and scratch roots in canonical region/atom order.
     pub(super) storage: Vec<(ValueId, ArrayType)>,
@@ -110,6 +111,7 @@ impl Plan {
         let mut uses_tmem = false;
         for (region_index, region) in body.regions().iter().enumerate() {
             work = checked_work(work, region.instructions().len(), options.maximum_instructions())?;
+            let views = scalar_views(body.region_ref(RegionId::new(region_index))?, options);
             for (atom_index, atom) in region.atoms().iter().enumerate() {
                 let atom_type = atom.r#type();
                 if let Some(constant) = atom.as_constant() {
@@ -124,10 +126,14 @@ impl Plan {
                 }
                 if let ArrayIrType::Array(r#type) = atom_type.as_ref() {
                     checked_array(r#type)?;
-                    storage.push((ValueId::new(RegionId::new(region_index), AtomId::new(atom_index)), r#type.clone()));
+                    if views[atom_index] == 0 {
+                        storage
+                            .push((ValueId::new(RegionId::new(region_index), AtomId::new(atom_index)), r#type.clone()));
+                    }
                 }
             }
-            for (instruction_index, instruction) in region.instructions().iter().enumerate() {
+            let mut validate = |instruction_index: usize| {
+                let instruction = &region.instructions()[instruction_index];
                 if let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() {
                     if let ArrayOperation::Constant(operation) = operation {
                         work = checked_work(
@@ -394,6 +400,11 @@ impl Plan {
                         scratch.referent().clone(),
                     ));
                 }
+                Ok(())
+            };
+            for (index, instruction) in region.instructions().iter().enumerate() {
+                let id = InstructionId::new(RegionId::new(region_index), index);
+                validate(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
         }
         if !tmem_allocations.is_empty() {
@@ -473,6 +484,68 @@ impl Plan {
     pub(super) fn parallel_count(&self) -> usize {
         self.parallel_count
     }
+}
+
+/// Computes the number of deferred operations along each value's longest input path. Zero requires storage.
+/// A region containing a mutable access, a child computation or a native transport retains all snapshots.
+/// In a region with only reads, delaying an in-bounds checked tile load until its consumer cannot cross a
+/// conflicting write. A single use in a scalar array operation prevents an expression tree from growing through
+/// repeated uses or escaping the region. Bound the recursion depth even for long sequences of shape changes.
+fn scalar_views<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    options: &Options,
+) -> Vec<u8> {
+    let mut depth = vec![0; region.atoms().len()];
+    if options.mma().is_some()
+        || !region
+            .instructions()
+            .iter()
+            .any(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+    {
+        return depth;
+    }
+    let mut uses = vec![0u8; depth.len()];
+    for instruction in region.instructions() {
+        let scalar = match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Array(_)) => true,
+            KernelOperation::TileLoad(_)
+            | KernelOperation::Portable(
+                ArrayIrOperation::Dimension(_)
+                | ArrayIrOperation::DimensionFromScalar(_)
+                | ArrayIrOperation::DimensionToScalar(_)
+                | ArrayIrOperation::Compare(_)
+                | ArrayIrOperation::ReferenceRead(_),
+            ) => false,
+            _ => return depth,
+        };
+        for input in instruction.inputs() {
+            uses[input.index()] = if scalar { uses[input.index()].saturating_add(1) } else { 2 };
+        }
+    }
+    for output in region.output_ids() {
+        uses[output.index()] = 2;
+    }
+    for instruction in region.instructions() {
+        if !matches!(
+            instruction.operation(),
+            KernelOperation::TileLoad(_)
+                | KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Reshape(_)
+                        | ArrayOperation::Transpose(_)
+                        | ArrayOperation::Broadcast(_)
+                        | ArrayOperation::BroadcastLike(_)
+                        | ArrayOperation::Select(_)
+                ))
+        ) {
+            continue;
+        }
+        let output = instruction.outputs()[0].index();
+        let inputs = instruction.inputs().iter().map(|input| depth[input.index()]).max().unwrap_or(0);
+        if uses[output] == 1 && inputs < 8 {
+            depth[output] = inputs + 1;
+        }
+    }
+    depth
 }
 
 /// Accounts literal elements as source-construction work, including explicit constant operation payloads.
@@ -766,9 +839,14 @@ mod tests {
         ));
         let definition = tmem_definition(&[512, 32]);
         let kernel = definition.verify().unwrap();
+        let result = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default());
+        let Err(Error::Instruction { location, source }) = result else {
+            panic!("expected a diagnostic on the second tensor-memory allocation");
+        };
+        assert_eq!(location.instruction(), InstructionId::new(definition.body().entry_region_ref().id(), 1));
         assert!(matches!(
-            Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()),
-            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+            *source,
+            Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason }
                 if reason == "live tensor-memory allocations exceed 512 columns per CTA",
         ));
     }
@@ -780,7 +858,7 @@ mod tests {
         let target =
             Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
         assert!(matches!(
-            Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()),
+            Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
                 if reason == "tensor-memory accumulator rows must equal 128 times the blocks per cluster",
         ));
@@ -899,10 +977,14 @@ mod tests {
             let target = Target::new(9, 0).unwrap();
             let schedule = KernelSchedule::default();
             Plan::new(&kernel, &target, &Options::default().with_maximum_instructions(required), &schedule).unwrap();
-            assert!(matches!(Plan::new(&kernel, &target,
-                &Options::default().with_maximum_instructions(required - 1), &schedule),
-                Err(Error::Invalid { message })
-                    if message == "kernel instruction and literal count exceeds the source compilation limit"));
+            let options = Options::default().with_maximum_instructions(required - 1);
+            let error = Plan::new(&kernel, &target, &options, &schedule).err().unwrap();
+            assert_eq!(matches!(error, Error::Instruction { .. }), operation_constant);
+            assert!(matches!(
+                error.into_cause(),
+                Error::Invalid { message }
+                    if message == "kernel instruction and literal count exceeds the source compilation limit",
+            ));
         }
     }
 

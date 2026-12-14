@@ -9,6 +9,8 @@
 //!   - [`Inkling2Decoder`] is the parameter structure of the decoder together with its forward computation and its
 //!     training loss. Its numerics follow the pinned floating reference implementation, and the precision of its
 //!     expert projections is selected by the [`ExpertProjector`](crate::experts::ExpertProjector) that it is given.
+//!   - [`Inkling2Cache`] carries the keys, values and short convolution histories between applications of
+//!     [`Inkling2Decoder::decode_step`]. Each active row advances independently within a fixed capacity.
 //!   - [`Inkling2Importer`] maps the checkpoint of a release to the parameters of a decoder, decoding its packed
 //!     NVFP4 and MXFP8 arrays, and [`export_inkling2_decoder`] writes parameters back under the release array
 //!     names.
@@ -23,8 +25,8 @@ pub mod importer;
 
 pub use configuration::{Inkling2Configuration, Inkling2ConfigurationError, Inkling2LoopConfiguration};
 pub use decoder::{
-    Inkling2Attention, Inkling2Convolution, Inkling2Decoder, Inkling2Diagnostics, Inkling2Experts, Inkling2Inputs,
-    Inkling2Layer, Inkling2LoopGate, Inkling2LoopGates,
+    Inkling2Attention, Inkling2Cache, Inkling2Convolution, Inkling2Decoder, Inkling2Diagnostics, Inkling2Experts,
+    Inkling2Inputs, Inkling2Layer, Inkling2LoopGate, Inkling2LoopGates, Inkling2VisitCache,
 };
 pub use importer::{
     INKLING_2_MINI_ARRAY_COUNT, INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Importer, export_inkling2_decoder,

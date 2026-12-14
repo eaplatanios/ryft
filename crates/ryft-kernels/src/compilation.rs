@@ -15,15 +15,17 @@
 //!
 //! # Adapter Contract
 //!
-//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target compatibility,
-//! the compiler installation, and the options and schedule. Each adapter converts its errors into
+//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target
+//! compatibility, the compiler installation, and the options and schedule. Each adapter converts its errors into
 //! [`KernelCompilationError`]. For unsupported operations, [`KernelCompilationError::unsupported`] records which
-//! compiler or target capability the operation requires.
+//! compiler or target capability the operation requires. An adapter rejecting a specific instruction should include
+//! its [location](KernelInstructionLocation) and underlying cause in [`KernelCompilationError::Unsupported`]. Preserve
+//! the innermost failing instruction when unwinding through control flow, since its enclosing operation and other
+//! instructions with the same name may have different source locations.
 //!
 //! Execution integrations combine [`KernelDefinition::semantic_key`] with [`KernelCompiler::configuration_key`] and
 //! their own execution requirements to identify reusable artifacts. An adapter can include the digest computed by
-//! [`sources_sha256!`](ryft_macros::sources_sha256) in its configuration key to invalidate cached artifacts when its
-//! lowering changes.
+//! [`sources_sha256!`] in its configuration key to invalidate cached artifacts when its lowering changes.
 //!
 //! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::compile`], which checks admission as part of compilation.
 //! This lets an adapter reuse the plan it builds during admission. Callers that bypass the cache can compile directly
@@ -36,13 +38,15 @@
 //! an unavailable resource budget. A schedule cannot change execution agent membership, synchronization, atomics, or
 //! numerical precision, which remain semantic operations of the body, and schedules take no part in the semantic key.
 
+use std::fmt::Display;
 use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrType, EffectClass, EffectClasses, Effects, EffectsSummary, InstructionId, Operation,
+    ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, EffectClass, EffectClasses,
+    Effects, EffectsSummary, InstructionId, Operation, Provenance,
 };
 use ryft_macros::sources_sha256;
 
@@ -71,8 +75,19 @@ pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
 /// [`Self::Compiler`], which transparently preserves the adapter's own error and source chain.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelCompilationError<E: std::error::Error> {
-    #[error("kernel compiler `{owner}` cannot implement `{operation}` contract `{requested}`: missing {capability}")]
-    Unsupported { owner: String, operation: &'static str, requested: String, capability: String },
+    #[error(
+        "kernel compiler `{owner}` cannot implement `{operation}` contract `{requested}`: missing {capability}{}",
+        .location.as_ref().map(|location| format!(" at {location}")).unwrap_or_default()
+    )]
+    Unsupported {
+        owner: String,
+        operation: &'static str,
+        requested: String,
+        capability: String,
+        location: Option<Box<KernelInstructionLocation>>,
+        #[source]
+        source: Option<Box<E>>,
+    },
 
     #[error("kernel compiler is unavailable: {message}")]
     Unavailable { message: String },
@@ -100,7 +115,56 @@ impl<E: std::error::Error> KernelCompilationError<E> {
         requested: impl Into<String>,
         capability: impl Into<String>,
     ) -> Self {
-        Self::Unsupported { owner: owner.into(), operation, requested: requested.into(), capability: capability.into() }
+        Self::Unsupported {
+            owner: owner.into(),
+            operation,
+            requested: requested.into(),
+            capability: capability.into(),
+            location: None,
+            source: None,
+        }
+    }
+}
+
+/// Identifies a rejected instruction in the submitted kernel body. Its [provenance](Provenance) can include the outer
+/// call sites of an inline helper or several origins fused by a transformation. These details belong to diagnostics
+/// only. They never participate in a kernel's [semantic key](KernelDefinition::semantic_key).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelInstructionLocation {
+    /// Region and position within the region.
+    instruction: InstructionId,
+
+    /// Source scopes, possibly unknown.
+    provenance: Provenance,
+}
+
+impl KernelInstructionLocation {
+    /// Records the identity and provenance of the instruction that failed validation or lowering.
+    #[inline]
+    pub fn new(instruction: InstructionId, provenance: Provenance) -> Self {
+        Self { instruction, provenance }
+    }
+
+    /// Returns the instruction's identity, even when no source information was recorded.
+    #[inline]
+    pub fn instruction(&self) -> InstructionId {
+        self.instruction
+    }
+
+    /// Returns all source scopes recorded on the instruction, outermost first.
+    #[inline]
+    pub fn provenance(&self) -> &Provenance {
+        &self.provenance
+    }
+}
+
+impl Display for KernelInstructionLocation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.instruction)?;
+        if !self.provenance.is_unknown() {
+            write!(formatter, " ({})", self.provenance)?;
+        }
+        Ok(())
     }
 }
 
@@ -263,8 +327,10 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
 
     /// Returns the allocation at `instruction` if a single program can represent its contents as a local value.
     /// The scratch must be statically shaped and used directly in the entry region through whole reads, writes,
-    /// or copies from in-bounds read-only parameter windows. Copies snapshot their source at issue and publish the
-    /// snapshot at the matching wait. The verifier already rules out conflicting accesses and repeated waits.
+    /// or copies from in-bounds read-only parameter windows. A copy may drop singleton axes by selecting index zero
+    /// on the source. The adapter must apply those selections to the mapped window before publishing its contents
+    /// at the matching wait. The snapshot is taken at issue. The verifier already rules out conflicting accesses
+    /// and repeated waits.
     ///
     /// Returns [`None`] for other instructions, unproved initialization, aliases, partial accesses, or uses across
     /// regions. The analysis also declines bodies with effects beyond structured reference state. A compiler must
@@ -324,11 +390,29 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
                     let parameter = self.definition.operation().parameters().get(source)?;
                     if references.parameter(source)?.access() != KernelParameterAccess::ReadOnly
                         || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
-                        || !references.path(id, 0)?.is_root()
                     {
                         return None;
                     }
+
+                    // Batching inserts a singleton axis in the mapped window and indexes it away inside each program.
+                    // Follow successive projections in the current window's coordinates. The global parameter can have
+                    // many items on that axis, each at a different offset.
+                    let path = references.path(id, 0)?;
+                    if !path.is_root() {
+                        let mut shape = parameter.mapping().block_shape().to_vec();
+                        for transform in path.transforms() {
+                            let ArrayReferenceTransform::Index { axis, index } = transform else {
+                                return None;
+                            };
+                            if !matches!(index, ArrayReferenceTransformIndex::Static(0)) || *shape.get(*axis)? != 1 {
+                                return None;
+                            }
+                            shape.remove(*axis);
+                        }
+                    }
+
                     pending = Some(access.outputs()[0]);
+
                     1
                 }
                 _ => return None,
@@ -454,7 +538,8 @@ mod tests {
     use serde_json::error::Category;
 
     use ryft_core::{
-        Array, ArrayType, Context, DataType, PrintOperation, ProgramError, ReferenceRead, ReferenceRoot, ReferenceWrite,
+        Array, ArrayType, Context, DataType, PrintOperation, ProgramError, ProvenanceScope, ReferenceRead,
+        ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
     };
 
     use crate::authoring::{KernelContextExtension, KernelReferenceTarget, MappingExpression, ParameterWindow};
@@ -577,6 +662,8 @@ mod tests {
             operation: KERNEL_CALL_OPERATION_NAME,
             requested: "scalar arrays".to_owned(),
             capability: "array support".to_owned(),
+            location: None,
+            source: None,
         };
         assert_eq!(
             unsupported.to_string(),
@@ -590,6 +677,36 @@ mod tests {
         let incompatible = KernelCompilationError::<Infallible>::Incompatible { message: "schema 2".to_owned() };
         assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
         assert_eq!(KernelCompilationError::Compiler(ToolError(1)).to_string(), "tool exited with status 1");
+    }
+
+    #[test]
+    fn test_kernel_instruction_location() {
+        let instruction = InstructionId::new(RegionId::new(3), 2);
+        let unknown = KernelInstructionLocation::new(instruction, Provenance::unknown());
+        assert_eq!(unknown.instruction(), instruction);
+        assert!(unknown.provenance().is_unknown());
+        assert_eq!(unknown.to_string(), "^3[2]");
+
+        let origin = |name| Provenance::scope(ProvenanceScope::new(name), Provenance::unknown());
+        let fused = Provenance::fused([origin("first"), origin("second")]);
+        let nested = Provenance::scope(ProvenanceScope::new("helper.rs:19:8"), fused);
+        let location = KernelInstructionLocation::new(instruction, nested.clone());
+        assert_eq!(location.provenance(), &nested);
+        assert_eq!(location.to_string(), r#"^3[2] ("helper.rs:19:8"::fused[first, second])"#);
+        let error = KernelCompilationError::Unsupported {
+            owner: "fixture".to_owned(),
+            operation: "add",
+            requested: "precision".to_owned(),
+            capability: "f64".to_owned(),
+            location: Some(Box::new(location)),
+            source: Some(Box::new(ToolError(7))),
+        };
+        assert_eq!(
+            error.to_string(),
+            "kernel compiler `fixture` cannot implement `add` contract `precision`: missing f64 at ^3[2] \
+             (\"helper.rs:19:8\"::fused[first, second])",
+        );
+        assert_eq!(error.source().unwrap().to_string(), "tool exited with status 7");
     }
 
     #[test]
@@ -632,6 +749,8 @@ mod tests {
                 operation: KERNEL_CALL_OPERATION_NAME,
                 requested: "scalar arrays".to_owned(),
                 capability: "array support".to_owned(),
+                location: None,
+                source: None,
             },
         );
     }
@@ -899,6 +1018,66 @@ mod tests {
         // Even a read-write input that this body leaves unchanged lies outside the copy contract.
         let mutable = definition.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
         assert_eq!(mutable.verify().unwrap().private_scratch(staging), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_batched_copy() {
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let definition: KernelDefinition = KernelDefinition::trace(copy_call(vector.clone()), |(references, _)| {
+            let context = references[0].context();
+            let staging = context.scratch::<f32>([3], 16)?;
+            let token = context.async_copy(&references[0], &staging)?;
+            context.wait(&token)?;
+            references[1].write(&staging.read()?)
+        })
+        .unwrap();
+        let expected = ScratchOperation::new(vector, 16).unwrap();
+        let leading = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
+        let interior = definition.batched(2, &[Some(1), Some(1)], 10).unwrap();
+        let nested = leading.batched(3, &[Some(1), Some(1)], 10).unwrap();
+        let empty = definition.batched(0, &[Some(0), Some(0)], 10).unwrap();
+        for (batched, shape) in
+            [(&leading, vec![2, 3]), (&interior, vec![3, 2]), (&nested, vec![2, 3, 3]), (&empty, vec![0, 3])]
+        {
+            let slot = InstructionId::new(batched.body().entry_region_ref().id(), 0);
+            assert_eq!(batched.verify().unwrap().private_scratch(slot), Some(&expected));
+            let values = (0..shape.iter().product::<usize>()).map(|index| index as f32).collect::<Vec<_>>();
+            let input = Array::from_elements(ArrayType::new_static(DataType::F32, shape), &values).unwrap();
+            assert_eq!(batched.interpret(vec![input.clone()], 10), Ok(vec![input]));
+        }
+
+        // An unmapped read-only source can initialize each program's private array independently.
+        let shared = definition.batched(2, &[None, Some(0)], 10).unwrap();
+        let slot = InstructionId::new(shared.body().entry_region_ref().id(), 0);
+        assert_eq!(shared.verify().unwrap().private_scratch(slot), Some(&expected));
+        let input = Array::vector(vec![1f32, 3., 5.]).unwrap();
+        let output = Array::matrix(2, 3, vec![1f32, 3., 5., 1., 3., 5.]).unwrap();
+        assert_eq!(shared.interpret(vec![input], 10), Ok(vec![output]));
+    }
+
+    #[test]
+    fn test_verified_kernel_private_scratch_partial_copy() {
+        let source =
+            KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [2, 3]), KernelParameterAccess::ReadOnly)
+                .unwrap();
+        let output =
+            KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [3]), KernelParameterAccess::WriteOnly)
+                .unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![source, output]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let staging = context.scratch::<f32>([3], 16)?;
+            let first = ReferenceView::new(references[0].clone())?.index(0, 0)?;
+            let token = context.async_copy(&first, &staging)?;
+            context.wait(&token)?;
+            references[1].write(&staging.read()?)
+        })
+        .unwrap();
+        let slot = InstructionId::new(definition.body().entry_region_ref().id(), 0);
+        assert_eq!(definition.verify().unwrap().private_scratch(slot), None);
+        let batched = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
+        let slot = InstructionId::new(batched.body().entry_region_ref().id(), 0);
+        assert_eq!(batched.verify().unwrap().private_scratch(slot), None);
     }
 
     #[test]

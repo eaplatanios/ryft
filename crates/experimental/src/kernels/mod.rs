@@ -32,6 +32,21 @@ use sha2::{Digest, Sha256};
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use crate::KeyValueStore;
 
+#[path = "../../../ryft/examples/paged_decode/kernels.rs"]
+mod attention;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod attention_xla;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod benchmarks;
+mod cache;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod execution;
+mod leases;
+mod megakernel;
+mod qualification;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod timeline;
+
 /// Adds independently loaded tiles, including a partially populated final output tile.
 #[kernel(requires = left.shape()[0] == right.shape()[0])]
 fn vector_add(
@@ -786,16 +801,16 @@ mod math {
                 if requested == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, \
                                  f32, and f64 array elements",
         ));
-        for (definition, name) in
-            [(highest_precision_case().definition, "dot"), (index::definition(&vector).unwrap(), "argmax")]
-        {
-            assert!(matches!(
-                Compiler.admit(&definition.verify().unwrap(), &target, &options, &schedule),
-                Err(KernelCompilationError::Unsupported { operation, requested, .. })
-                    if operation == name && requested == "operation or its metadata has no baseline scalar \
-                                                          implementation",
-            ));
-        }
+        let dot = highest_precision_case().definition;
+        assert!(matches!(
+            Compiler.admit(&dot.verify().unwrap(), &target, &options, &schedule),
+            Err(KernelCompilationError::Unsupported { operation: "dot", requested, .. })
+                if requested == "operation or its metadata has no baseline scalar implementation",
+        ));
+        let argmax = index::definition(&vector).unwrap();
+        let kernel = argmax.verify().unwrap();
+        Compiler.admit(&kernel, &target, &options, &schedule).unwrap();
+        Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
     }
 }
 
@@ -3360,7 +3375,7 @@ mod triton {
         )
         .unwrap();
         let rocm = RocmKernelArtifact::new(
-            Arc::from(include_bytes!("../../ryft-rocm/src/fixtures/vector-gfx942.hsaco").as_slice()),
+            Arc::from(include_bytes!("../../../ryft-rocm/src/fixtures/vector-gfx942.hsaco").as_slice()),
             "ryft_kernel",
             "gfx942",
             3,
@@ -3706,7 +3721,7 @@ mod adapters {
     const MISSING_TILEIRAS: &str = "/nonexistent/ryft/tileiras";
 
     /// Verifies the complete Mosaic module before serialization for XLA.
-    fn check_mosaic(name: &str, kernel: &VerifiedKernel<'_>) {
+    pub(super) fn check_mosaic(name: &str, kernel: &VerifiedKernel<'_>) {
         let target = MosaicTarget::new(12, 1).unwrap();
         let options = MosaicOptions::default();
         let schedule = KernelSchedule::default();
@@ -3723,7 +3738,7 @@ mod adapters {
 
     /// Outcome of probing Triton admission for one verified definition.
     #[derive(Debug)]
-    enum TritonResult {
+    pub(super) enum TritonResult {
         MissingBarrier,
         Lowered,
         Admitted,
@@ -3731,7 +3746,7 @@ mod adapters {
 
     /// Triton checks native compiler availability after verifying the module. A missing barrier dialect fails
     /// earlier and prevents lowering the masked swap even when only inspecting its IR.
-    fn check_triton(name: &str, kernel: &VerifiedKernel<'_>) -> TritonResult {
+    pub(super) fn check_triton(name: &str, kernel: &VerifiedKernel<'_>) -> TritonResult {
         let target = TritonTarget::Cuda { major: 12, minor: 1 };
         let result =
             TritonCompiler::new().admit(kernel, &target, &TritonOptions::default(), &KernelSchedule::default());
@@ -3754,7 +3769,7 @@ mod adapters {
     }
 
     /// Only the expected compiler probe failure proves that this invocation finished lowering the original case.
-    fn check_cutile(name: &str, kernel: &VerifiedKernel<'_>) {
+    pub(super) fn check_cutile(name: &str, kernel: &VerifiedKernel<'_>) {
         let target = CuTileTarget::new(12, 1).unwrap();
         let compiler = CuTileCompiler::new(PathBuf::from(MISSING_TILEIRAS));
         let result = compiler.admit(kernel, &target, &CuTileOptions::default(), &KernelSchedule::default());

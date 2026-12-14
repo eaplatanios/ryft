@@ -511,15 +511,16 @@ mod tests {
         assert_eq!(operation, &GpuOperation::Nvfp4 { tensor_scale: true });
         assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let result = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default());
+        let Err(Error::Instruction { location, source }) = result else {
+            panic!("expected a diagnostic on the NVFP4 operation");
+        };
+        assert_eq!(location.instruction().index(), 6);
+        assert_eq!(location.provenance(), definition.body().instructions()[6].provenance());
         assert!(matches!(
-            Compiler.module(
-                &context,
-                &kernel,
-                &Target::new(9, 0).unwrap(),
-                &Options::default(),
-                &KernelSchedule::default(),
-            ),
-            Err(Error::Unsupported { operation: "mosaic_gpu.nvfp4", reason })
+            *source,
+            Error::Unsupported { operation: "mosaic_gpu.nvfp4", reason }
                 if reason == "native block-scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 \
                               threads per block",
         ));

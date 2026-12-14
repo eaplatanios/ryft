@@ -16,23 +16,23 @@
 //! Thread zero in the first block of each program issues the update once, even when two blocks execute the
 //! same program. The other threads participate in the barrier before the update's shared storage can be reused.
 //!
-//! The host rejects an in-bounds tile load whose window leaves its source view and any tile load whose window limit
-//! exceeds the canonical dimension width, and the native module cannot report such a failure at run time. Admission
-//! therefore requires the start bounds of every tile load to rule it out, so an admitted in-bounds load reads only
-//! valid elements and lowers like a masked one.
+//! A [`TileStoreOperation`](ryft_kernels::TileStoreOperation) clips each store to the valid part of its selected
+//! destination view. Admission requires both tile loads and stores to prove that their limits fit the canonical
+//! dimension width and that in-bounds windows fit their views. Checked scalar conversions retain their own traps.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, ConstantOperation,
-    DataType, Dimension, EffectClass, InstructionId, Operation as CoreOperation, ReferenceAccessOperation,
+    DataType, EffectClass, Instruction, InstructionId, Operation as CoreOperation, ReferenceAccessOperation,
     ReferenceTransform, RegionRef, Typed, ValueId, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule,
-    TILE_LOAD_OPERATION_NAME, TileLoadWindowError, VerifiedKernel,
+    TileLoadWindowError, VerifiedKernel,
 };
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvvm, scf};
 use ryft_mlir::{
@@ -61,20 +61,51 @@ pub(super) use module::serialize;
 /// A value whose owning MLIR context outlives every region built by this lowering.
 type KernelValue<'c, 't> = ValueRef<'c, 'c, 't>;
 
-/// Physical flat storage paired with its canonical logical array type.
+/// A typed logical array backed by a flat allocation or by a single-use scalar view.
 #[derive(Clone)]
 struct Buffer<'c, 't> {
-    /// Canonical owner shared by every alias of this physical allocation.
+    /// Canonical owner shared by every alias of an allocation.
     owner: ValueId,
 
-    /// Whether this buffer is an actual workgroup attribution rather than a global argument.
-    shared: bool,
-
-    /// Flat global or workgroup memref.
-    value: KernelValue<'c, 't>,
+    /// Physical storage or the operands needed to calculate an element on demand.
+    storage: Storage<'c, 't>,
 
     /// Logical shape, element type, and placement constraints.
     r#type: ArrayType,
+}
+
+impl<'c, 't> Buffer<'c, 't> {
+    /// Returns the physical memref for destinations, references and native transport buffers. Only scalar
+    /// consumers can receive deferred views, which [`Lowering::load`] handles before reaching this accessor.
+    fn memref(&self) -> KernelValue<'c, 't> {
+        match self.storage {
+            Storage::Global(value) | Storage::Shared(value) => value,
+            Storage::View(_) => unreachable!("a scalar view cannot serve as physical storage"),
+        }
+    }
+}
+
+/// Representation chosen by the checked resource plan.
+#[derive(Clone)]
+enum Storage<'c, 't> {
+    /// One native argument buffer, including an aliased input and result.
+    Global(KernelValue<'c, 't>),
+
+    /// A workgroup allocation for a materialized array or a scratch reference.
+    Shared(KernelValue<'c, 't>),
+
+    /// A scalar expression with no corresponding allocation.
+    View(Rc<ScalarView<'c, 't>>),
+}
+
+/// A single-use expression evaluated at the logical index requested by its consumer. Admission confines
+/// these views to one region with no intervening writes and bounds the depth of a chain.
+enum ScalarView<'c, 't> {
+    /// Read the selected element or its padding without touching an invalid address.
+    Tile { window: Reference<'c, 't>, padding: Buffer<'c, 't> },
+
+    /// Apply an immutable array operation to its scalar inputs.
+    Array { operation: ArrayOperation<Array>, inputs: Vec<Buffer<'c, 't>> },
 }
 
 /// An allocation-preserving logical view; validity is checked before every physical reference access.
@@ -181,17 +212,26 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
-    /// Loads one physical element. Callers must establish bounds before emitting this operation.
+    /// Loads one logical element. Callers must establish bounds on the logical index. A tile view separately
+    /// guards its physical access, so a padded lane never reads beyond its source.
     fn load(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         buffer: &Buffer<'c, 't>,
         index: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
+        if let Storage::View(view) = &buffer.storage {
+            return match view.as_ref() {
+                ScalarView::Tile { window, padding } => self.read_element(block, window, index, Some(padding), None),
+                ScalarView::Array { operation, inputs } => {
+                    self.view_element(block, operation, inputs, &buffer.r#type, index)
+                }
+            };
+        }
         append(
             block,
             memref::load(
-                buffer.value,
+                buffer.memref(),
                 &[index],
                 element_type(self.context, buffer.r#type.data_type())?,
                 false,
@@ -209,16 +249,16 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         value: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        if let Some(rank) = self.cluster_rank.filter(|_| !buffer.shared) {
+        if let Some(rank) = self.cluster_rank.filter(|_| matches!(buffer.storage, Storage::Global(_))) {
             let zero = self.index(block, 0)?;
             let leader =
                 append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
             let mut body = self.context.block(&[] as &[(TypeRef, UnknownLocationRef)]);
-            body.append_operation(memref::store(value, buffer.value, &[index], false, None, self.location)?)?;
+            body.append_operation(memref::store(value, buffer.memref(), &[index], false, None, self.location)?)?;
             body.append_operation(scf::r#yield(&[], self.location)?)?;
             block.append_operation(scf::r#if(leader, &[], body.try_into()?, None, self.location)?)?;
         } else {
-            block.append_operation(memref::store(value, buffer.value, &[index], false, None, self.location)?)?;
+            block.append_operation(memref::store(value, buffer.memref(), &[index], false, None, self.location)?)?;
         }
         Ok(())
     }
@@ -321,7 +361,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let dimensions = shape(&buffer.r#type)?;
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
-        if !buffer.shared
+        if !matches!(buffer.storage, Storage::Shared(_))
             || dimensions.len() != 2
             || dimensions[0] != 2 * rows_per_cta
             || rows_per_cta != participants as usize
@@ -360,7 +400,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let row_width = self.index(block, columns)?;
         let bytes = ryft_core::ArrayAddressing::new(buffer.r#type.clone())?.element_byte_width();
         let element_bytes = self.index(block, bytes)?;
-        let base = append(block, memref::extract_aligned_pointer_as_index(buffer.value, self.location)?)?;
+        let base = append(block, memref::extract_aligned_pointer_as_index(buffer.memref(), self.location)?)?;
         self.distributed(block, rows_per_cta, |lowering, body, row| {
             let row = append(body, arith::addi(row_start, row, lowering.location)?)?;
             let row_offset = append(body, arith::muli(row, row_width, lowering.location)?)?;
@@ -476,14 +516,11 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     options: &Options,
     schedule: &KernelSchedule,
 ) -> Result<validation::Plan, Error> {
-    memory::validate_async_copies(
-        kernel
-            .definition()
-            .body()
-            .entry_region_ref()
-            .instructions()
-            .iter()
-            .map(|instruction| instruction.operation()),
+    let entry = kernel.definition().body().entry_region_ref();
+    memory::validate_async_copies(entry.instructions().iter().map(Instruction::operation)).map_err(
+        |(index, error)| {
+            error.at_instruction(InstructionId::new(entry.id(), index), entry.instructions()[index].provenance())
+        },
     )?;
     // Block mappings lower through the same dimension arithmetic as kernel bodies, so they are admitted by its rule.
     for parameter in kernel.definition().operation().parameters() {
@@ -500,8 +537,7 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             reason: "runtime checks in grid or block mappings require native failure propagation".to_owned(),
         });
     }
-    let mut async_copy_destinations = HashMap::<AtomId, Vec<usize>>::new();
-    for (instruction_id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
+    let validate = |instruction_id: InstructionId, instruction: &Instruction<KernelOperation<Extension>>| {
         let supported = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Guard(_))
             | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Guard(_))) => {
@@ -645,17 +681,22 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                     && scalar_predicate
                     && preserved_carries
             }
-            KernelOperation::TileLoad(operation) => {
+            operation @ (KernelOperation::TileLoad(_) | KernelOperation::TileStore(_)) => {
                 let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
                 let input_types = instruction
                     .inputs()
                     .iter()
                     .map(|input| atoms[input.index()].r#type().into_owned())
                     .collect::<Vec<_>>();
-                operation.validate_total_windows(&input_types).map_err(|error| match error {
+                let proof = match operation {
+                    KernelOperation::TileLoad(load) => load.validate_total_windows(&input_types),
+                    KernelOperation::TileStore(store) => store.validate_total_windows(&input_types),
+                    _ => unreachable!(),
+                };
+                proof.map_err(|error| match error {
                     TileLoadWindowError::Type(error) => Error::Type(error),
                     TileLoadWindowError::Unproven { reason } => {
-                        Error::Unsupported { operation: TILE_LOAD_OPERATION_NAME, reason: reason.to_owned() }
+                        Error::Unsupported { operation: operation.name(), reason: reason.to_owned() }
                     }
                 })?;
                 true
@@ -666,9 +707,7 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             | KernelOperation::MaskedSwap(_)
             | KernelOperation::WindowMask(_) => true,
             KernelOperation::AsyncCopy(operation) => {
-                // Native copies address whole roots. Reject partial transforms (views that select less than the whole
-                // root) here, before any artifact lookup, instead of leaving them to fail during lowering. Full
-                // identity slices and static zero indices on unit-extent axes keep the whole physical storage selected.
+                // A transform may drop singleton dimensions but must preserve the entire mapped window in order.
                 let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
                 for (input, transforms) in [
                     (instruction.inputs()[0], operation.source_transforms()),
@@ -700,43 +739,23 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                         reason: "native async copies require matching shapes and 4- or 8-byte elements".to_owned(),
                     });
                 }
-                let source_root_shape = match atoms[instruction.inputs()[0].index()].r#type().as_ref() {
-                    ArrayIrType::Reference(reference) => {
-                        reference.referent().static_shape().map(|shape| shape.dimensions().to_vec())
-                    }
-                    _ => None,
-                };
-                let consistent_destination = source_root_shape.is_some_and(|shape| {
-                    async_copy_destinations.entry(instruction.inputs()[1]).or_insert_with(|| shape.clone()) == &shape
-                });
-                let entry = kernel.definition().body().entry_region_ref();
                 let source = entry.input_ids().iter().position(|id| id == &instruction.inputs()[0]);
-                let destination = entry
-                    .instructions()
-                    .iter()
-                    .find(|candidate| candidate.outputs().contains(&instruction.inputs()[1]));
-                let grid_axes = kernel.definition().operation().grid().axes();
-                instruction_id.region() == entry.id()
-                    && consistent_destination
-                    && source.is_some_and(|index| {
-                        kernel.definition().operation().parameters().get(index).is_some_and(|parameter| {
-                            parameter.mapping().tiling_axes().is_some_and(|tiling| {
-                                tiling.iter().all(|input| {
-                                    input.is_none_or(|input_index| {
-                                        !options.tma()
-                                            && grid_axes
-                                                .get(input_index)
-                                                .is_some_and(|axis| axis.extent() == &Dimension::Static(1))
-                                    })
-                                })
-                            }) && parameter
-                                .r#type()
-                                .static_shape()
-                                .is_some_and(|shape| shape.dimensions() == parameter.mapping().block_shape())
-                        })
-                    })
-                    && destination
-                        .is_some_and(|instruction| matches!(instruction.operation(), KernelOperation::Scratch(_)))
+                let scratch = entry.instructions().iter().any(|candidate| {
+                    candidate.outputs().contains(&instruction.inputs()[1])
+                        && matches!(candidate.operation(), KernelOperation::Scratch(_))
+                });
+                let call = kernel.definition().operation();
+                let source = source
+                    .and_then(|index| call.parameters().get(index))
+                    .filter(|parameter| parameter.access() == KernelParameterAccess::ReadOnly);
+                let (Some(source), true, true) = (source, scratch, instruction_id.region() == entry.id()) else {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "entry-region copies require a read-only global source and private scratch".to_owned(),
+                    });
+                };
+                memory::validate_source_window(source, call.grid())?;
+                true
             }
             KernelOperation::Wait(_) => true,
             KernelOperation::Extension(extension) => {
@@ -756,6 +775,10 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                 reason: "operation has no baseline GPU lowering".to_owned(),
             });
         }
+        Ok(())
+    };
+    for (id, instruction) in entry.instructions_in_closure() {
+        validate(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
     }
     validation::Plan::new(kernel, target, options, schedule)
 }
@@ -813,13 +836,6 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     .insert(ValueId::new(region.id(), region.input_ids()[index]), parameter.r#type().into_owned());
             }
             for instruction in region.instructions() {
-                if matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
-                    let source_id = ValueId::new(region.id(), instruction.inputs()[0]);
-                    let destination_id = ValueId::new(region.id(), instruction.inputs()[1]);
-                    if let Some(source_type) = synchronization_storage.get(&source_id).cloned() {
-                        synchronization_storage.insert(destination_id, source_type);
-                    }
-                }
                 if matches!(instruction.operation(), KernelOperation::Extension(extension)
                 if matches!(extension.clone().into(), GpuOperation::Tmem(
                     TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. }
@@ -877,7 +893,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     .iter()
                     .zip(shared)
                     .map(|((id, r#type), value)| {
-                        (*id, Buffer { owner: *id, shared: true, value: *value, r#type: r#type.clone() })
+                        (*id, Buffer { owner: *id, storage: Storage::Shared(*value), r#type: r#type.clone() })
                     })
                     .collect(),
             };
@@ -947,8 +963,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         kernel.definition().body().entry_region_ref().id(),
                         kernel.definition().body().input_ids()[parameter_index],
                     ),
-                    shared: false,
-                    value: globals[*slot],
+                    storage: Storage::Global(globals[*slot]),
                     r#type: parameter.r#type().into_owned(),
                 },
             )?;
@@ -1048,6 +1063,45 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((offset, valid))
     }
 
+    /// Evaluates a single lane of a reference read. Branch before loading so masked lanes and clipped tiles
+    /// cannot issue speculative out-of-bounds accesses, including when fused into another operation.
+    fn read_element(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+        index: KernelValue<'c, 't>,
+        other: Option<&Buffer<'c, 't>>,
+        mask: Option<&Buffer<'c, 't>>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let (offset, mut valid) = self.address(block, reference, index)?;
+        if let Some(mask) = mask {
+            let selected = self.load(block, mask, index)?;
+            valid = append(block, arith::andi(valid, selected, self.location)?)?;
+        }
+        let mut selected = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+        let value = self.load(&mut selected, &reference.buffer, offset)?;
+        selected.append_operation(scf::r#yield(&[value], self.location)?)?;
+        let mut unselected = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+        let data_type = reference.buffer.r#type.data_type();
+        let fallback = if let Some(other) = other {
+            let other_index = if other.r#type.rank() == 0 { self.index(&mut unselected, 0)? } else { index };
+            self.load(&mut unselected, other, other_index)?
+        } else {
+            self.literal(&mut unselected, data_type, 0)?
+        };
+        unselected.append_operation(scf::r#yield(&[fallback], self.location)?)?;
+        append(
+            block,
+            scf::r#if(
+                valid,
+                &[element_type(self.context, data_type)?],
+                selected.try_into()?,
+                Some(unselected.try_into()?),
+                self.location,
+            )?,
+        )
+    }
+
     /// Reads valid lanes and selects explicit padding in a control-flow branch for all invalid lanes.
     fn read(
         &mut self,
@@ -1058,32 +1112,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mask: Option<&Buffer<'c, 't>>,
     ) -> Result<(), Error> {
         self.distributed(block, output.r#type.element_count()?.unwrap(), |lowering, body, index| {
-            let (offset, mut valid) = lowering.address(body, reference, index)?;
-            if let Some(mask) = mask {
-                let selected = lowering.load(body, mask, index)?;
-                valid = append(body, arith::andi(valid, selected, lowering.location)?)?;
-            }
-            let mut selected = lowering.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            let value = lowering.load(&mut selected, &reference.buffer, offset)?;
-            selected.append_operation(scf::r#yield(&[value], lowering.location)?)?;
-            let mut unselected = lowering.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            let fallback = if let Some(other) = other {
-                let other_index = if other.r#type.rank() == 0 { lowering.index(&mut unselected, 0)? } else { index };
-                lowering.load(&mut unselected, other, other_index)?
-            } else {
-                lowering.literal(&mut unselected, output.r#type.data_type(), 0)?
-            };
-            unselected.append_operation(scf::r#yield(&[fallback], lowering.location)?)?;
-            let value = append(
-                body,
-                scf::r#if(
-                    valid,
-                    &[element_type(lowering.context, output.r#type.data_type())?],
-                    selected.try_into()?,
-                    Some(unselected.try_into()?),
-                    lowering.location,
-                )?,
-            )?;
+            let value = lowering.read_element(body, reference, index, other, mask)?;
             lowering.store(body, output, index, value)
         })?;
         self.barrier(block)
@@ -1176,7 +1205,7 @@ impl<'c, 't> Lowering<'c, 't> {
         source: &Buffer<'c, 't>,
         destination: &Buffer<'c, 't>,
     ) -> Result<(), Error> {
-        if source.value == destination.value {
+        if source.memref() == destination.memref() {
             return Ok(());
         }
         self.distributed(block, destination.r#type.element_count()?.unwrap(), |lowering, body, index| {
@@ -1220,7 +1249,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 });
             }
         }
-        for (instruction_index, instruction) in region.instructions().iter().enumerate() {
+        let mut lower = |instruction_index: usize| {
+            let instruction = &region.instructions()[instruction_index];
             self.current_instruction = Some(InstructionId::new(region.id(), instruction_index));
             let mut inputs =
                 instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
@@ -1234,8 +1264,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 if let Some(descriptor) = descriptor {
                     has_reference_access = true;
                     // Empty paths also describe references with specialized storage, such as tensor memory.
-                    // Preserve their native representation instead of treating them as ordinary memory buffers.
-                    if descriptor.transforms().is_empty() {
+                    // Async copies use the complete window at its physical rank, including any singleton axes.
+                    if descriptor.transforms().is_empty() || matches!(operation, KernelOperation::AsyncCopy(_)) {
                         continue;
                     }
                     let mut reference = inputs[input_index].reference().clone();
@@ -1260,6 +1290,15 @@ impl<'c, 't> Lowering<'c, 't> {
                 instruction.outputs().iter().map(|atom| ValueId::new(region.id(), *atom)).collect::<Vec<_>>();
             let output_buffers = output_ids.iter().map(|id| self.storage.get(id).cloned()).collect::<Vec<_>>();
             let output = || output_buffers[0].as_ref().unwrap();
+            let view = |expression| {
+                let r#type = region.atoms()[instruction.outputs()[0].index()].r#type();
+                let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
+                Lowered::Array(Buffer {
+                    owner: output_ids[0],
+                    storage: Storage::View(Rc::new(expression)),
+                    r#type: r#type.clone(),
+                })
+            };
             let results = match instruction.operation() {
                 KernelOperation::Portable(ArrayIrOperation::Assert(_))
                 | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(_))) => {
@@ -1267,6 +1306,10 @@ impl<'c, 't> Lowering<'c, 't> {
                         operation: "assert",
                         reason: "runtime assertions require native failure propagation".to_owned(),
                     });
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(operation)) if output_buffers[0].is_none() => {
+                    let inputs = inputs.iter().map(|input| input.array().clone()).collect();
+                    vec![view(ScalarView::Array { operation: operation.clone(), inputs })]
                 }
                 KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
@@ -1291,15 +1334,16 @@ impl<'c, 't> Lowering<'c, 't> {
                             block,
                             output_ids[0],
                             usize::from(columns),
-                            output().value,
+                            output().memref(),
                             None,
                         )?)],
                         TmemOperation::AllocateScales { rows, blocks, data_type } => {
                             let scale_signs = if data_type == DataType::F8E4M3FN {
                                 Some(Buffer {
                                     owner: output_ids[0],
-                                    shared: true,
-                                    value: self.instruction_scratch[&self.current_instruction.unwrap()][0],
+                                    storage: Storage::Shared(
+                                        self.instruction_scratch[&self.current_instruction.unwrap()][0],
+                                    ),
                                     r#type: ArrayType::new_static(
                                         DataType::U8,
                                         [usize::from(rows), usize::from(blocks)],
@@ -1312,7 +1356,7 @@ impl<'c, 't> Lowering<'c, 't> {
                                 block,
                                 output_ids[0],
                                 tmem::scale_columns(usize::from(rows), usize::from(blocks))?,
-                                output().value,
+                                output().memref(),
                                 scale_signs,
                             )?)]
                         }
@@ -1324,7 +1368,7 @@ impl<'c, 't> Lowering<'c, 't> {
                                 inputs[0].array(),
                                 destination,
                                 output_ids[0],
-                                output().value,
+                                output().memref(),
                                 scratch[0],
                             )?)]
                         }
@@ -1349,7 +1393,7 @@ impl<'c, 't> Lowering<'c, 't> {
                                 &[inputs[0].array().clone(), inputs[1].array().clone()],
                                 destination,
                                 output_ids[0],
-                                output().value,
+                                output().memref(),
                                 &[scratch[0], scratch[1]],
                                 accumulate,
                                 scales.as_ref(),
@@ -1405,17 +1449,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![Lowered::Dimension(self.index(block, operation.input_dimension().value().unwrap())?)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
-                    let zero = self.index(block, 0)?;
-                    let mut value = self.load(block, inputs[0].array(), zero)?;
+                    let value = self.load_index_scalar(block, inputs[0].array())?;
                     let data_type = inputs[0].array().r#type.data_type();
                     let signed = matches!(data_type, DataType::I32 | DataType::I64);
-                    if data_type == DataType::I32 {
-                        value =
-                            append(block, arith::extsi(value, self.context.signless_integer_type(64), self.location)?)?;
-                    } else if matches!(data_type, DataType::U8 | DataType::U32) {
-                        value =
-                            append(block, arith::extui(value, self.context.signless_integer_type(64), self.location)?)?;
-                    }
                     let range = operation.input_extent_range(data_type).ok_or_else(|| Error::Unsupported {
                         operation: operation.name(),
                         reason: "no input scalar satisfies the declared dimension bounds".into(),
@@ -1522,7 +1558,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         body.append_operation(memref::atomic_rmw(
                             arith::AtomicRmwKind::AddFloat,
                             update,
-                            destination.buffer.value,
+                            destination.buffer.memref(),
                             &[destination.offset],
                             lowering.location,
                         )?)?;
@@ -1533,16 +1569,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output().clone())?)],
                 KernelOperation::AsyncCopy(_) => {
-                    // Admission proved that both transform chains select the entire physical storage of their roots.
-                    // Rebind the flat scratch destination at the source root's shape so whole-root copy and TMA
-                    // descriptor lowering observe matching root shapes while later scratch accesses keep its own shape.
-                    let source = values[instruction.inputs()[0].index()].as_ref().unwrap().reference();
-                    let destination_root = values[instruction.inputs()[1].index()].as_ref().unwrap().reference();
-                    let destination = self.reference(
+                    // The admitted transforms preserve flattened order. Keep both physical ranks so their
+                    // respective strides, synchronization selections and any TMA descriptor remain accurate.
+                    vec![Lowered::Token(self.async_copy(
                         block,
-                        Buffer { r#type: source.buffer.r#type.clone(), ..destination_root.buffer.clone() },
-                    )?;
-                    vec![Lowered::Token(self.async_copy(block, source, &destination, output_ids[0])?)]
+                        inputs[0].reference(),
+                        inputs[1].reference(),
+                        output_ids[0],
+                    )?)]
                 }
                 KernelOperation::Wait(_) => {
                     for input in &inputs {
@@ -1555,8 +1589,20 @@ impl<'c, 't> Lowering<'c, 't> {
                     let rank = operation.block_shape().len();
                     let starts = inputs[1..rank + 1].iter().map(Lowered::dimension).collect::<Vec<_>>();
                     let window = self.window(block, inputs[0].reference(), &starts, operation.block_shape())?;
-                    self.read(block, &window, output(), Some(inputs[rank + 1].array()), None)?;
-                    vec![Lowered::Array(output().clone())]
+                    let padding = inputs[rank + 1].array();
+                    if let Some(output) = &output_buffers[0] {
+                        self.read(block, &window, output, Some(padding), None)?;
+                        vec![Lowered::Array(output.clone())]
+                    } else {
+                        vec![view(ScalarView::Tile { window, padding: padding.clone() })]
+                    }
+                }
+                KernelOperation::TileStore(operation) => {
+                    let rank = operation.block_shape().len();
+                    let starts = inputs[1..rank + 1].iter().map(Lowered::dimension).collect::<Vec<_>>();
+                    let window = self.window(block, inputs[0].reference(), &starts, operation.block_shape())?;
+                    self.write(block, &window, inputs[rank + 1].array(), None)?;
+                    vec![]
                 }
                 KernelOperation::MaskedLoad(_) => {
                     self.read(
@@ -1710,8 +1756,30 @@ impl<'c, 't> Lowering<'c, 't> {
             for (id, result) in instruction.outputs().iter().zip(results) {
                 values[id.index()] = Some(result);
             }
+            Ok(())
+        };
+        for (index, instruction) in region.instructions().iter().enumerate() {
+            let id = InstructionId::new(region.id(), index);
+            lower(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
+    }
+
+    /// Widens a scalar before checking its dimension bounds or normalizing it as a dynamic reference index.
+    /// Both operations preserve the input's signedness until their result fits the native index range.
+    fn load_index_scalar(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        input: &Buffer<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let zero = self.index(block, 0)?;
+        let value = self.load(block, input, zero)?;
+        let wide = self.context.signless_integer_type(64);
+        match input.r#type.data_type() {
+            DataType::I32 => append(block, arith::extsi(value, wide, self.location)?),
+            DataType::U8 | DataType::U32 => append(block, arith::extui(value, wide, self.location)?),
+            _ => Ok(value),
+        }
     }
 
     /// Composes canonical static slices and clamped indices without changing allocation ownership.
@@ -1724,9 +1792,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Reference<'c, 't>, Error> {
         match transform {
             ArrayReferenceTransform::Slice { axes } => {
-                // A full slice leaves the address and validity unchanged. Preserve the whole-root proof needed by
-                // asynchronous copies instead of routing this identity transform through the general window
-                // calculation.
+                // A full slice leaves the address and validity unchanged.
                 if is_whole_slice(axes, &source.shape) {
                     return Ok(source.clone());
                 }
@@ -1738,24 +1804,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 let index = match index {
                     ArrayReferenceTransformIndex::Static(index) => self.index(block, *index)?,
                     ArrayReferenceTransformIndex::Dynamic => {
-                        let zero = self.index(block, 0)?;
-                        let value = self.load(block, inputs[0].array(), zero)?;
-                        let unsigned = matches!(
-                            inputs[0].array().r#type.data_type(),
-                            DataType::U8 | DataType::U32 | DataType::U64,
-                        );
-                        let value = if unsigned {
-                            append(block, arith::index_castui(value, self.context.index_type(), self.location)?)?
-                        } else {
-                            append(block, arith::index_cast(value, self.context.index_type(), self.location)?)?
-                        };
-                        let nonnegative = if unsigned {
-                            value
-                        } else {
+                        let input = inputs[0].array();
+                        let value = self.load_index_scalar(block, input)?;
+                        let extent = source.shape[*axis] as u64;
+                        let nonnegative = if matches!(input.r#type.data_type(), DataType::I32 | DataType::I64) {
                             // Negative indices count from the end of the axis once before clamping, exactly as the
                             // dynamic slices that reference discharge stages for this transform do.
-                            let extent = self.index(block, source.shape[*axis])?;
-                            let wrapped = append(block, arith::addi(value, extent, self.location)?)?;
+                            let zero = self.literal(block, DataType::I64, 0)?;
+                            let extent = self.literal(block, DataType::I64, extent)?;
                             let negative = append(
                                 block,
                                 arith::cmpi(
@@ -1765,11 +1821,15 @@ impl<'c, 't> Lowering<'c, 't> {
                                     self.location,
                                 )?,
                             )?;
-                            let value = append(block, arith::select(negative, wrapped, value, self.location)?)?;
+                            let offset = append(block, arith::select(negative, extent, zero, self.location)?)?;
+                            let value = append(block, arith::addi(value, offset, self.location)?)?;
                             append(block, arith::maxsi(value, zero, self.location)?)?
+                        } else {
+                            value
                         };
-                        let maximum = self.index(block, source.shape[*axis].saturating_sub(1))?;
-                        append(block, arith::minui(nonnegative, maximum, self.location)?)?
+                        let maximum = self.literal(block, DataType::I64, extent.saturating_sub(1))?;
+                        let clamped = append(block, arith::minui(nonnegative, maximum, self.location)?)?;
+                        append(block, arith::index_castui(clamped, self.context.index_type(), self.location)?)?
                     }
                 };
                 let mut starts = vec![self.index(block, 0)?; source.shape.len()];
@@ -1800,7 +1860,7 @@ impl<'c, 't> Lowering<'c, 't> {
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayIrType, CastOperation, Condition, ConditionOperation, Context as CoreContext,
+        AddOperation, ArrayIrType, CastOperation, Condition, ConditionOperation, Context as CoreContext, Dimension,
         DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DimensionValue,
         DimensionVariable, EffectClasses, GuardOperation, Layout, MAX_DIMENSION_EXTENT, NestedTracingContext,
         Placeholder, ProgramBuilder, ProgramError, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
@@ -1808,8 +1868,9 @@ mod tests {
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation,
-        KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, MappingExpression,
-        MaskedLoadOperation, ParameterWindow, ScratchOperation, TileLoadOperation, WaitOperation,
+        KernelContextExtension, KernelDefinition, KernelInitializationError, KernelMemoryError, KernelParameter,
+        KernelParameterAccess, MappingExpression, MaskedLoadOperation, ParameterWindow, ScratchOperation,
+        TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation, WaitOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
@@ -1820,6 +1881,31 @@ mod tests {
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
     use super::*;
+
+    /// Copies one complete mapped window into program-local scratch before publishing the result.
+    #[kernel(crate = "ryft_kernels")]
+    fn async_copy(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        let staging = scratch_aligned::<f32>([input.shape()[0]], 16);
+        let token = input.copy_to(staging);
+        token.wait();
+        output.store(staging.load());
+    }
+
+    /// Writes a row in width-four tiles, clipping the final store to the destination.
+    #[kernel(crate = "ryft_kernels")]
+    fn update_cache(
+        #[input(data_type = I32, rank = 0)] row: &Array,
+        #[input(data_type = I32, rank = 1)] values: &Array,
+        #[inout(data_type = I32, rank = 2)] cache: &mut Array,
+    ) {
+        let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+        let source = values.tiles([4]).pad(0);
+        destination.store([0i32], source.load([0i32]));
+        destination.store([1i32], source.load([1i32]));
+    }
 
     /// Contributes one block reduction to a shared global scalar per logical grid point.
     #[kernel(crate = "ryft_kernels", grid(i = input.shape()[0].div_ceil(128)))]
@@ -1930,7 +2016,8 @@ mod tests {
     /// Returns the operation and reason of the admission failure of `definition`.
     fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
         let verified = definition.verify().unwrap();
-        match validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()) {
+        let result = validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default());
+        match result.map_err(Error::into_cause) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
             Ok(_) => panic!("expected an admission failure"),
@@ -2230,6 +2317,72 @@ mod tests {
     }
 
     #[test]
+    fn test_module_async_copy_batched() {
+        let definition = async_copy::definition(&ArrayType::new_static(DataType::F32, [67])).unwrap();
+        let batched = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
+        let elements = (0..134).map(|index| index as f32).collect::<Vec<_>>();
+        let input = Array::matrix(2, 67, elements.clone()).unwrap();
+        let mut expected = Vec::new();
+        for row in elements.as_chunks::<67>().0 {
+            let item = Array::vector(row.to_vec()).unwrap();
+            let copy = definition.interpret(vec![item], 1).unwrap();
+            expected.extend(copy[0].elements::<f32>().unwrap());
+        }
+        let expected = Array::matrix(2, 67, expected).unwrap();
+        assert_eq!(batched.interpret(vec![input], 2), Ok(vec![expected.clone()]));
+        let interleaved = definition.batched(2, &[Some(1), Some(0)], 10).unwrap();
+        let columns = (0..67).flat_map(|index| [elements[index], elements[index + 67]]).collect();
+        assert_eq!(interleaved.interpret(vec![Array::matrix(67, 2, columns).unwrap()], 2), Ok(vec![expected]));
+        let nested = batched.batched(3, &[Some(1), Some(0)], 10).unwrap();
+        let shared = definition.batched(2, &[None, Some(0)], 10).unwrap();
+        let empty = definition.batched(0, &[Some(0), Some(0)], 10).unwrap();
+        for (definition, source_stride) in
+            [(&batched, Some(67)), (&interleaved, Some(2)), (&nested, Some(3 * 67)), (&shared, Some(1)), (&empty, None)]
+        {
+            let kernel = definition.verify().unwrap();
+            let context = Context::new();
+            let (module, _, _, bytes) = module(
+                &context,
+                &kernel,
+                &Target::new(12, 1).unwrap(),
+                &Options::default(),
+                &KernelSchedule::default(),
+            )
+            .unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            // Only one copy's worth of local storage per CTA, independent of batch dimensions.
+            assert_eq!(bytes, 544);
+            let mut groups = Vec::new();
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                let name = operation.name().as_str().unwrap().to_owned();
+                if name == "nvgpu.device_async_copy" {
+                    // The outermost source axis retains its physical stride after projection. Every program's
+                    // scratch buffer is flat, even when the global source is interleaved across programs.
+                    for (operand, stride) in [(1, 1), (3, source_stride.unwrap())] {
+                        let offset = producer(operation.operand_value(operand).unwrap());
+                        let contribution = producer(offset.operand_value(1).unwrap());
+                        let scale = producer(contribution.operand_value(1).unwrap());
+                        assert_eq!(scale.attribute("value").unwrap().unwrap().to_string(), format!("{stride} : index"));
+                    }
+                }
+                if name.starts_with("nvgpu.") {
+                    groups.push(name);
+                }
+                WalkResult::Advance
+            });
+            if source_stride.is_none() {
+                assert!(groups.is_empty());
+            } else {
+                assert_eq!(
+                    groups,
+                    ["nvgpu.device_async_copy", "nvgpu.device_async_create_group", "nvgpu.device_async_wait"]
+                );
+            }
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_module_cluster_coordinates() {
         let grid = Grid::new(vec![GridAxis::new(Dimension::Static(4), GridExecution::Parallel)]).unwrap();
         let definition: KernelDefinition =
@@ -2351,6 +2504,173 @@ mod tests {
         assert_eq!(rejection(&empty_grid), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
         assert_eq!(untaken_branch.interpret(vec![source], 1), Ok(vec![Array::vector(vec![-1f32, -1.0]).unwrap()]));
         assert_eq!(rejection(&untaken_branch), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
+    }
+
+    #[test]
+    fn test_module_fused_tile_product() {
+        /// Multiplies four queries by a dynamically selected, masked BF16 page.
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] queries: &Array,
+            #[input(data_type = BF16, rank = 3)] pages: &Array,
+            #[input(data_type = U32, rank = 0)] page: &Array,
+            #[input(data_type = Boolean, rank = 1)] live: &Array,
+            #[input(data_type = Boolean, rank = 0)] enabled: &Array,
+            #[output(data_type = F32, shape = [4, pages.shape()[1]])] output: &mut Array,
+        ) {
+            let result = if enabled.load() {
+                let source = pages.tiles([1, pages.shape()[1], 128]).pad(0.0);
+                let tile = source.load([page.load(), 0u32, 0u32]).reshape([pages.shape()[1], 128]);
+                let masked = select(live.load().broadcast([pages.shape()[1], 128], [0]), tile, 0.0);
+                queries.load().dot::<f32>(masked.transpose([1, 0]))
+            } else {
+                zeros::<f32>([4, pages.shape()[1]])
+            };
+            output.store(result);
+        }
+
+        let context = Context::new();
+        // A single BF16 page of 64 rows would consume the entire budget if materialized.
+        let target = Target::new(12, 1).unwrap().with_maximum_shared_memory_bytes(16_384).unwrap();
+        for rows in [16, 32, 64] {
+            let definition = product::definition(
+                &ArrayType::new_static(DataType::BF16, [4, 128]),
+                &ArrayType::new_static(DataType::BF16, [3, rows, 128]),
+                &ArrayType::scalar(DataType::U32),
+                &ArrayType::new_static(DataType::Boolean, [rows]),
+                &ArrayType::scalar(DataType::Boolean),
+            )
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let (module, _, _, bytes) =
+                module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert!(bytes < 16_384);
+            // One operand comes from the CTA's query storage. The other is a guarded page access with the
+            // per-row mask applied inside the contraction, before either BF16 operand is widened to F32.
+            let mut operands = Vec::new();
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                if operation.name().as_str() == Ok("arith.extf") {
+                    let source = producer(operation.operand_value(0).unwrap());
+                    operands.push(source.name().as_str().unwrap().to_owned());
+                    if source.name().as_str() == Ok("arith.select") {
+                        let tile = producer(source.operand_value(1).unwrap());
+                        assert_eq!(tile.name().as_str(), Ok("scf.if"));
+                    }
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(operands, ["memref.load", "arith.select"]);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_module_tile_snapshot() {
+        /// A store between a load and its only use must preserve the original elements.
+        #[kernel(crate = "ryft_kernels")]
+        fn increment(#[inout(data_type = I32, rank = 1)] values: &mut Array) {
+            let source = values.tiles([4]).pad(0);
+            let original = source.load([0u32]);
+            values.store(zeros::<i32>([4]));
+            values.store(original + 1);
+        }
+
+        let array = Array::vector(vec![7i32, 1, -4, 0]).unwrap();
+        let definition = increment::definition(&array.r#type()).unwrap();
+        assert_eq!(definition.interpret(vec![array], 1), Ok(vec![Array::vector(vec![8i32, 2, -3, 1]).unwrap()]));
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let plan = validate(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let entry = definition.body().entry_region_ref();
+        let load = entry
+            .instructions()
+            .iter()
+            .find(|op| matches!(op.operation(), KernelOperation::TileLoad(_)))
+            .unwrap();
+        let snapshot = ValueId::new(entry.id(), load.outputs()[0]);
+        assert!(plan.storage.iter().any(|(id, _)| *id == snapshot));
+        let _ = lowered_module(&definition);
+    }
+
+    #[test]
+    fn test_module_tile_store() {
+        let definition = update_cache::definition(
+            &ArrayType::scalar(DataType::I32),
+            &ArrayType::new_static(DataType::I32, [6]),
+            &ArrayType::new_static(DataType::I32, [3, 6]),
+        )
+        .unwrap();
+        let values = Array::vector(vec![21i32, 22, 23, 24, 25, 26]).unwrap();
+        let cache = Array::matrix(3, 6, (0i32..18).collect()).unwrap();
+        for (index, offset) in [(1, 6), (-1, 12), (-3, 0), (-100, 0), (100, 12), (i32::MIN, 0), (i32::MAX, 12)] {
+            let mut expected = (0i32..18).collect::<Vec<_>>();
+            expected[offset..offset + 6].copy_from_slice(&[21, 22, 23, 24, 25, 26]);
+            assert_eq!(
+                definition.interpret(vec![Array::scalar(index).unwrap(), values.clone(), cache.clone()], 1),
+                Ok(vec![Array::matrix(3, 6, expected).unwrap()]),
+            );
+        }
+        let batched = definition.batched(2, &[Some(0), Some(0), Some(0)], 2).unwrap();
+        for definition in [&definition, &batched] {
+            let verified = definition.verify().unwrap();
+            let context = Context::new();
+            let (module, _, slots, _) = module(
+                &context,
+                &verified,
+                &Target::new(12, 1).unwrap(),
+                &Options::default(),
+                &KernelSchedule::default(),
+            )
+            .unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            // The assertion token precedes the result. The cache argument aliases its initialized result buffer.
+            assert_eq!(slots, vec![0, 1, 4]);
+            let mut stores = 0;
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                if operation.name().as_str() == Ok("memref.store")
+                    && !operation.operand_value(1).unwrap().is::<BlockArgumentRef>()
+                {
+                    assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
+                    stores += 1;
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(stores, 2);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_unproven_tile_store() {
+        for (boundary, start, reason) in [
+            (
+                BoundaryPolicy::InBounds,
+                3,
+                "in-bounds tile stores require start bounds that prove the window lies inside the destination view",
+            ),
+            (
+                BoundaryPolicy::Masked,
+                MAX_DIMENSION_EXTENT,
+                "tile store start bounds must prove that the window limit fits the canonical dimension width",
+            ),
+        ] {
+            let destination = KernelParameter::whole_array(
+                ArrayType::new_static(DataType::I32, [4]),
+                KernelParameterAccess::ReadWrite,
+            )
+            .unwrap();
+            let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![destination]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let start = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(start).unwrap()))?;
+                let tile = context.lift(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()))?;
+                let store = TileStoreOperation::new(vec![2], boundary).unwrap();
+                context.bind(store, vec![], &[references[0].clone(), start, tile])?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rejection(&definition), (TILE_STORE_OPERATION_NAME, reason.to_owned()));
+        }
     }
 
     #[test]
@@ -2821,11 +3141,11 @@ mod tests {
         })
         .unwrap();
         let verified = definition.verify().unwrap();
-        assert!(
-            matches!(validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+        assert!(matches!(
+                validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "sqrt", reason })
-                if reason == "operation or its metadata has no baseline scalar implementation")
-        );
+                if reason == "operation or its metadata has no baseline scalar implementation"));
     }
 
     #[test]
@@ -2849,10 +3169,12 @@ mod tests {
         })
         .unwrap();
         let verified = definition.verify().unwrap();
-        assert!(
-            matches!(validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
-            Err(Error::Unsupported { operation: "assert", reason }) if reason == "runtime assertions require native failure propagation")
-        );
+        assert!(matches!(
+            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "assert", reason })
+                if reason == "runtime assertions require native failure propagation"
+        ));
     }
 
     #[test]
@@ -2900,7 +3222,8 @@ mod tests {
             let error =
                 validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                     .err()
-                    .unwrap();
+                    .unwrap()
+                    .into_cause();
             assert!(
                 matches!(&error, Error::Unsupported { operation, reason }
                 if *operation == if checked.is_some() { "cast" } else { "guard" }
@@ -2909,6 +3232,64 @@ mod tests {
                 "checked={checked:?}, native={native}: {error:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_validate_async_copy_windows() {
+        let definition = |extent, access| {
+            let call = KernelCallOperation::from_windows(
+                Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::F32, [extent]),
+                    access,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![4],
+                        boundary: BoundaryPolicy::Masked,
+                        indices: vec![MappingExpression::GridCoordinate(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let scratch = ScratchOperation::new(ArrayType::new_static(DataType::F32, [4]), 16).unwrap();
+            KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let destination = context.bind(scratch.clone(), vec![], &[])?.remove(0);
+                let token = context.bind(AsyncCopyOperation::new(), vec![], &[references[0].clone(), destination])?;
+                context.bind(WaitOperation, vec![], &token)?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let complete = definition(8, KernelParameterAccess::ReadOnly);
+        let _ = lowered_module(&complete);
+        // The portable verifier already rejects this tail. The native proof also rejects it without relying
+        // on a particular qualification strategy in the verifier.
+        let partial = definition(7, KernelParameterAccess::ReadOnly);
+        assert!(matches!(
+            partial.verify(),
+            Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess { operation: "async_copy" }))
+        ));
+        let call = partial.operation();
+        assert!(matches!(
+            memory::validate_source_window(&call.parameters()[0], call.grid()),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "native async copies require complete statically bounded source windows"
+        ));
+        assert_eq!(
+            rejection(&definition(8, KernelParameterAccess::ReadWrite)),
+            ("async_copy", "entry-region copies require a read-only global source and private scratch".to_owned()),
+        );
+
+        // A complete mapped window is sufficient for scalar transfers. TMA still requires the whole root.
+        let kernel = complete.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let result = validate(&kernel, &target, &Options::default().with_tma(true), &KernelSchedule::default());
+        assert!(matches!(
+            result.map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "TMA source must be a full read-only global reference parameter"
+        ));
     }
 
     #[test]
@@ -2943,7 +3324,8 @@ mod tests {
             .unwrap();
             let verified = definition.verify().unwrap();
             assert!(matches!(
-                validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+                validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                    .map_err(Error::into_cause),
                 Err(Error::Unsupported { operation: "async_copy", reason })
                     if reason == "native async copies require transforms that select whole references",
             ));
@@ -2984,7 +3366,8 @@ mod tests {
                 &Target::new(9, 0).unwrap(),
                 &Options::default(),
                 &KernelSchedule::default(),
-            ),
+            )
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "async_copy", reason })
                 if reason == "native async copies require transforms that select whole references",
         ));
@@ -3011,7 +3394,8 @@ mod tests {
         .unwrap();
         let verified = definition.verify().unwrap();
         assert!(matches!(
-            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "async_copy", reason })
                 if reason == "native async copies require matching shapes and 4- or 8-byte elements",
         ));
@@ -3039,7 +3423,8 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
         let verified = definition.verify().unwrap();
         assert!(matches!(
-            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "dimension_sub", reason })
                 if reason == "runtime dimension assertions require native failure propagation",
         ));
@@ -3114,7 +3499,8 @@ mod tests {
         .unwrap();
         let verified = definition.verify().unwrap();
         assert!(matches!(
-            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+            validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "reference_add_update", reason })
                 if reason == "updates require the element type of their reference",
         ));
@@ -3147,12 +3533,12 @@ mod tests {
     }
     #[test]
     fn test_lowering_apply_transform_dynamic_indices() {
-        for (data_type, cast, signed) in [
-            (DataType::I32, "arith.index_cast", true),
-            (DataType::I64, "arith.index_cast", true),
-            (DataType::U8, "arith.index_castui", false),
-            (DataType::U32, "arith.index_castui", false),
-            (DataType::U64, "arith.index_castui", false),
+        for (data_type, extension, signed) in [
+            (DataType::I32, Some("arith.extsi"), true),
+            (DataType::I64, None, true),
+            (DataType::U8, Some("arith.extui"), false),
+            (DataType::U32, Some("arith.extui"), false),
+            (DataType::U64, None, false),
         ] {
             let context = Context::new();
             let source_type = ArrayType::new_static(DataType::F32, [3]);
@@ -3185,15 +3571,13 @@ mod tests {
                         block,
                         Buffer {
                             owner: ValueId::new(RegionId::new(0), AtomId::new(0)),
-                            shared: false,
-                            value: globals[0],
+                            storage: Storage::Global(globals[0]),
                             r#type: source_type.clone(),
                         },
                     )?;
                     let index = Lowered::Array(Buffer {
                         owner: ValueId::new(RegionId::new(0), AtomId::new(1)),
-                        shared: false,
-                        value: globals[1],
+                        storage: Storage::Global(globals[1]),
                         r#type: index_type.clone(),
                     });
                     let view = lowering.apply_transform(
@@ -3217,6 +3601,8 @@ mod tests {
                     name,
                     "arith.index_cast"
                         | "arith.index_castui"
+                        | "arith.extsi"
+                        | "arith.extui"
                         | "arith.cmpi"
                         | "arith.select"
                         | "arith.maxsi"
@@ -3227,11 +3613,12 @@ mod tests {
                 WalkResult::Advance
             });
             // Signed indices first count negative values from the end of the axis, then clamp to the valid range.
-            let mut expected = vec![cast.to_owned()];
+            let mut expected = extension.into_iter().map(str::to_owned).collect::<Vec<_>>();
             if signed {
                 expected.extend(["arith.cmpi".to_owned(), "arith.select".to_owned(), "arith.maxsi".to_owned()]);
             }
-            expected.extend(vec!["arith.minui".to_owned(); 3]);
+            // The cast to the target index type follows the clamp, which always operates on widened values.
+            expected.extend(["arith.minui", "arith.index_castui", "arith.minui", "arith.minui"].map(str::to_owned));
             // The window's validity predicate compares the clamped index against the axis extent.
             expected.push("arith.cmpi".to_owned());
             assert_eq!(clamps, expected);
@@ -3270,8 +3657,7 @@ mod tests {
                     block,
                     Buffer {
                         owner: ValueId::new(RegionId::new(0), AtomId::new(0)),
-                        shared: false,
-                        value: globals[0],
+                        storage: Storage::Global(globals[0]),
                         r#type: source_type.clone(),
                     },
                 )?;
@@ -3550,7 +3936,8 @@ mod tests {
             let context = Context::new();
             if replace_coordinate {
                 assert!(matches!(
-                    validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+                    validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                        .map_err(Error::into_cause),
                     Err(Error::Unsupported { operation: "while", reason })
                         if reason == "operation has no baseline GPU lowering"
                 ));

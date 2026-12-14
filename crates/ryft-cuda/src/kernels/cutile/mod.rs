@@ -27,8 +27,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ryft_core::{ArrayType, DataType, Memory, MeshAxisType, ProgramError, ShardingDimension, TypeError, Typed};
-use ryft_kernels::{KernelSchedule, NoKernelExtension, PRIVATE_SCRATCH_SHA256, VerifiedKernel};
+use ryft_core::{
+    ArrayType, DataType, InstructionId, Memory, MeshAxisType, ProgramError, Provenance, ShardingDimension, TypeError,
+    Typed,
+};
+use ryft_kernels::{
+    KernelInstructionLocation, KernelSchedule, NoKernelExtension, PRIVATE_SCRATCH_SHA256, VerifiedKernel,
+};
 use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,6 +57,17 @@ pub use compiler::Compiler;
 /// Compiler configuration, capability, subprocess, and artifact failures.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// A failure while validating or emitting one instruction of the submitted kernel.
+    #[error("{source} at {location}")]
+    Instruction {
+        /// Exact instruction and its recorded source scopes.
+        location: KernelInstructionLocation,
+
+        /// Original adapter diagnostic.
+        #[source]
+        source: Box<Self>,
+    },
+
     #[error("invalid cuTile configuration: {message}")]
     Invalid { message: String },
 
@@ -87,6 +103,28 @@ pub enum Error {
 
     #[error(transparent)]
     Cuda(#[from] crate::Error),
+}
+
+impl Error {
+    /// Extracts the original adapter error once its location has been recorded separately.
+    #[cfg(any(test, feature = "cutile-compiler"))]
+    fn into_cause(self) -> Self {
+        match self {
+            Self::Instruction { source, .. } => *source,
+            error => error,
+        }
+    }
+
+    /// Preserve the innermost failing instruction when an enclosing control-flow operation propagates its error.
+    fn at_instruction(self, instruction: InstructionId, provenance: &Provenance) -> Self {
+        match self {
+            Self::Instruction { .. } => self,
+            source => Self::Instruction {
+                location: KernelInstructionLocation::new(instruction, provenance.clone()),
+                source: Box::new(source),
+            },
+        }
+    }
 }
 
 /// Minimum CUDA toolkit `(major, minor)` release whose `tileiras` and `ptxas` tools are compatible with this lowering.
@@ -384,9 +422,9 @@ impl CompiledKernel {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Json`] for a malformed manifest (e.g., one without a source digest), the lowering error (e.g.,
-    /// [`Error::Unsupported`]) when the current lowering rejects the kernel, and [`Error::Artifact`] when the current
-    /// lowering emits different bytecode or the manifest or cubin fails validation.
+    /// Returns [`Error::Json`] for a malformed manifest (e.g., one without a source digest) and [`Error::Artifact`]
+    /// when the current lowering emits different bytecode or the manifest or cubin fails validation. Propagates
+    /// lowering errors, including [`Error::Instruction`] with the location and cause of a rejected instruction.
     pub fn from_manifest(
         kernel: &VerifiedKernel<'_, NoKernelExtension>,
         manifest: &[u8],
@@ -843,7 +881,9 @@ struct Manifest {
 fn lowering_sha256_with_scratch(scratch: &str) -> String {
     let local = sources_sha256!(
         include_str!("mod.rs"),
-        include_str!("lowering.rs"),
+        include_str!("lowering/mod.rs"),
+        include_str!("lowering/memory.rs"),
+        include_str!("lowering/reductions.rs"),
         include_str!("tiles.rs"),
         include_str!("compiler.rs"),
         "cutile-ir=0.5.1;schema=1",
@@ -968,6 +1008,28 @@ pub(crate) mod tests {
         let left = ArrayType::new_static(DataType::F32, [33, 35]);
         let right = ArrayType::new_static(DataType::F32, [35, 34]);
         matmul::definition(&left, &right).unwrap()
+    }
+
+    /// Two clipped four-element tiles update only the selected six-element cache row.
+    pub(crate) fn cache_update() -> KernelDefinition {
+        #[kernel(crate = "ryft_kernels")]
+        fn update_cache(
+            #[input(data_type = I32, rank = 0)] row: &ryft_core::Array,
+            #[input(data_type = I32, rank = 1)] values: &ryft_core::Array,
+            #[inout(data_type = I32, rank = 2)] cache: &mut ryft_core::Array,
+        ) {
+            let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+            let source = values.tiles([4]).pad(0);
+            destination.store([0i32], source.load([0i32]));
+            destination.store([1i32], source.load([1i32]));
+        }
+
+        update_cache::definition(
+            &ArrayType::scalar(DataType::I32),
+            &ArrayType::new_static(DataType::I32, [6]),
+            &ArrayType::new_static(DataType::I32, [3, 6]),
+        )
+        .unwrap()
     }
 
     /// Creates a verified mutable tile with identical ABI and two distinguishable effectful bodies.
@@ -1130,7 +1192,9 @@ pub(crate) mod tests {
         let mut expected = Sha256::new();
         for source in [
             include_str!("mod.rs"),
-            include_str!("lowering.rs"),
+            include_str!("lowering/mod.rs"),
+            include_str!("lowering/memory.rs"),
+            include_str!("lowering/reductions.rs"),
             include_str!("tiles.rs"),
             include_str!("compiler.rs"),
             "cutile-ir=0.5.1;schema=1",
@@ -1554,9 +1618,14 @@ pub(crate) mod tests {
         metadata.semantic_digest = hex::encode(Sha256::digest(definition.semantic_key().unwrap()));
         metadata.parameters =
             vec![Parameter { data_type: "float32".into(), shape: vec![32, 32], strides: vec![32, 1] }; 3];
+        let result = CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes);
+        let Err(Error::Instruction { location, source }) = result else {
+            panic!("expected restoration to reject the dot instruction");
+        };
+        assert_eq!(location.instruction(), InstructionId::new(definition.body().entry_region_ref().id(), 2));
         assert!(matches!(
-            CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes),
-            Err(Error::Unsupported { operation: "dot", reason })
+            *source,
+            Error::Unsupported { operation: "dot", reason }
                 if reason == "precision `bf16_bf16_f32_x3` has no qualified cuTile MMA conversion",
         ));
     }

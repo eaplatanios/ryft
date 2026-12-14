@@ -244,14 +244,16 @@ semantic key and produce different Mosaic GPU configuration keys. If you change 
 grows from four programs to eight, changing the semantic key.
 
 Pipeline stages and buffering depth both take a `NonZeroUsize`. Mosaic GPU ignores a `with_buffering_depth` hint.
-[Triton][triton] rejects that hint and accepts 1 through 8 pipeline stages. [cuTile][cutile] ignores both hints
-and rejects explicit scratch budgets, including zero.
+[Triton][triton] rejects that hint and accepts 1 through 8 pipeline stages, defaulting to two. [cuTile][cutile] ignores
+both hints and rejects explicit scratch budgets, including zero. A different configuration key alone does not establish
+that execution will be faster. [Compare schedules](#comparing-schedules) on the target device.
 
 ### From Rust to a Running Kernel
 
-By default, the [`#[kernel]` macro][macros-lib] generates two functions. Calling `square_samples` with a host array
-runs the kernel. Calling `square_samples::definition` with the input array's type builds a
-[`ryft::kernels::KernelDefinition`][calls] you can inspect without running the kernel.
+By default, the [`#[kernel]` macro][macros-lib] generates a callable and a module with the same name. Calling
+`square_samples` with a host array runs the kernel. Calling `square_samples::definition` with the array's type builds
+a [`ryft::kernels::KernelDefinition`][calls] you can inspect without running the kernel. The module also provides
+`square_samples::call_with` to [choose how to run or stage a call](#customizing-a-call).
 
 ```text
                   `#[kernel]` function + input types
@@ -303,7 +305,60 @@ When you trace a function that calls `square_samples`, Ryft records the kernel c
 it with [`ryft-xla`][xla-kernels], pass a `KernelCompilerBinding` in `CompilationOptions`. The binding specifies the
 compiler, target, options, schedule and verification budget, along with the adapter that turns the compiler output into
 an XLA custom call. The session needs a matching runtime to launch it. Differentiation requires
-[explicit derivative rules or a pure fallback program][xla-staging].
+[explicit derivative rules or a pure fallback program][rules].
+
+### Customizing a Call
+
+In the [first example](#example), suppose you want to check the kernel using a budget of three programs. Add this
+call after the assertion in `main`:
+
+```rust
+let checked = square_samples::call_with(
+    |definition, samples| definition.interpret(vec![samples], 3),
+    &samples,
+)?;
+assert_eq!(checked, squares);
+```
+
+`call_with` builds the same definition as the ordinary call. It passes the definition by reference and clones the
+arguments for your function, preserving their placements. The function receives the inputs and `inout` values in
+declaration order followed by any prefetched scalars. It receives one array directly, several as a tuple, or `()`
+for a kernel without inputs. Return a `Result` containing a vector of outputs and `inout` values in declaration
+order. Ryft checks their count and types, then returns them in the same form as the ordinary call.
+
+To differentiate a kernel in an XLA trace, replace the closure with a [rule from `KernelRules`][rules]. For example,
+`jvp` specifies how to propagate a tangent through the kernel. A normal forward pass still runs the native kernel.
+Use the [staging functions][xla-staging] for kernels that generate only a definition, such as kernels with a custom
+operation family.
+
+### Choosing a Loop
+
+Use `for i in 0..N` to stage one body with a scalar `I64` index. If a runtime value determines when to stop, use
+a [bounded `while` loop][loop]. For instance, the [paged attention kernel][paged-kernels] processes only the pages
+needed by a group of queries. `length` is the live token count for one split and `page_size` is the number of tokens
+on each page. Both are scalar `U32` arrays.
+
+```rust
+#[specialize]
+if table.shape()[2] > 0 {
+    let mut slot = 0u32;
+    #[bound(table.shape()[2])]
+    while slot * page_size < length {
+        // Look up this page and incorporate its live tokens.
+        slot += 1u32;
+    }
+}
+```
+
+The last dimension of `table` gives the maximum number of pages in a split. The bound must be positive, so the static
+branch omits the loop for an empty table. A false initial predicate skips the body. Reaching the bound returns the
+current state without another predicate evaluation. Initialize any required outputs even when the body never runs.
+A copy started in a loop body must finish in that body.
+
+For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, initial state and two
+closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
+order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and
+each reference must still identify the same allocation.
 
 ### Reusing and Extending a Kernel
 
@@ -313,31 +368,55 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 - An [inline helper][inline] such as `double` above uses kernel syntax. Both kinds of helpers work inside a staged
   condition or loop. Calling a kernel inside another kernel would stage a nested launch, which verification rejects.
   Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to choose which helper calls run while tracing.
+  A reference used only in an inactive static branch or an empty unroll adds no state to an enclosing staged loop.
+  To pass just a helper's declared generic arguments, list its path in `#[kernel(inline_helpers(power))]` and call
+  it as `power::<2>(value)`. Other Rust paths keep their ordinary generic arguments.
 - Call `window_mask()` on a view to get its validity mask. You can also copy between views, as in
   `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));`. Independent work can run before `token.wait();`.
   Wait in the same region that started the copy. Leave the source unchanged and the destination untouched until the
-  wait. Verification tracks both through aliases.
+  wait. Verification tracks both through aliases. When batching a copy into private scratch, a static selection of the
+  only element on a mapped axis still covers the full source window. Selecting just part of a longer axis can prevent
+  the compiler from keeping the copy private to each program.
 - To update an existing array at a runtime position, declare an `inout` parameter. For example, after
   `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, the call `tiles.store([1], values);`
   writes columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched
-  and cannot establish full initialization of a write-only output.
+  and cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of
+  the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
 - To call an operation defined by an adapter, select its operation family with `#[kernel(extension = E)]`. This form
   generates only `name::definition`. Verify the resulting `KernelDefinition<E>` and compile it with a compatible
   adapter. For XLA, use [`stage_kernel` and `KernelCompilerBinding::new_with_extensions`][xla-staging].
   The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul` and `tmem_matmul` in the `GpuOperation` family can trace in
   nested regions. The compiler checks target support separately. For example, it can lower the tensor memory protocol
-  of `tmem_matmul` only in the entry region on a supported architecture.
+  of `tmem_matmul` only in the entry region on a supported architecture. Use `with_tmem_accumulator` to sum several
+  products before loading the result. An inline helper selects the same family with `#[kernel(inline, extension = E)]`.
 - For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
   it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
+
+### Diagnosing a Compiler Rejection
+
+If verification passes but an adapter rejects an operation, inspect [`KernelCompilationError::Unsupported`][compiler].
+It names the adapter, operation, requested behavior and missing capability. When `location` is present,
+`location.instruction()` identifies the failing instruction even if the same operation occurs several times.
+`location.provenance()` gives the recorded source locations, including enclosing helper calls. Locations can be
+unknown and never change the kernel's semantic key. A target or schedule rejection can have no instruction at all.
+Inspect the error's source for the original adapter diagnostic when available.
+
+A missing native compiler is a separate `Unavailable` error. An adapter can verify its intermediate representation on
+a host with no device compiler. To check an end-to-end result, compare the device outputs with the interpreter or an
+independent calculation after the launch completes.
 
 ## Further Examples
 
 - The [blocked matrix multiplication example][lib] uses a sequential grid axis to carry a running sum across tiles.
   The same guide covers the Rust syntax supported by `#[kernel]` and how to limit the work done by the verifier.
 - The [cuTile example][cutile-example] runs the same kernel on the host and an NVIDIA GPU and compares the results.
-- The [paged attention example][paged-decode] shows how a kernel follows a page table to read the keys and values for
-  one sequence and share them across several query heads.
+- The [kernel rules example][kernel-rules] traces a square kernel with a forward derivative. Run
+  `cargo run -p ryft --example kernel_rules` from a Ryft checkout with the default XLA feature.
+- The [paged attention example][paged-decode] uses a [shared kernel][paged-kernels] for four query heads at a time.
+  `paged_decode::definition::<0>` uses a fixed range with guarded loads. `paged_decode::definition::<1>` stops at the
+  last live page. Compare both with `cargo test -p ryft --no-default-features --example paged_decode`.
 
+[authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [cutile]: https://crates.io/crates/ryft-cuda#optional-cutile-compiler
@@ -346,12 +425,16 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
 [inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
+[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
+[loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
 [mosaic]: https://crates.io/crates/ryft-mosaic
 [mosaic-helpers]: https://crates.io/crates/ryft-mosaic#staging-gpu-operations
-[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode.rs
+[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
+[paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[rules]: https://crates.io/crates/ryft-xla#kernel-rules
 [ryft]: https://crates.io/crates/ryft
 [ryft-core]: https://crates.io/crates/ryft-core
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs

@@ -840,8 +840,9 @@ mod tests {
     #[cfg(feature = "xla")]
     use ryft_core::TracingContext;
     use ryft_core::{
-        AddOperation, Array, ArrayElement, ArrayIrValue, ArrayOperation, Context as CoreContext, MulOperation,
-        ReferenceRead, ReferenceWrite, bf16, f16,
+        AddOperation, Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayOperation, Context as CoreContext,
+        MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext,
+        Tracer as CoreTracer, bf16, f16,
     };
     #[cfg(feature = "xla")]
     use ryft_kernels::KernelExtension;
@@ -850,11 +851,11 @@ mod tests {
         KernelSchedule,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
+    use ryft_mlir::{Context, Operation, OperationResultRef, Value, WalkOrder, WalkResult};
     #[cfg(feature = "xla")]
     use ryft_xla::{Constant, Operation as XlaOperation, Tracer, stage_kernel};
 
-    use crate::kernels::gpu::authoring::tmem_matmul;
+    use crate::kernels::gpu::authoring::{tmem_matmul, with_tmem_accumulator};
     use crate::kernels::gpu::lowering::module;
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tmem::TmemOperation;
@@ -872,6 +873,12 @@ mod tests {
         output.store(tmem_matmul(left.load(), right.load()));
     }
 
+    /// Retains the concrete family while inferring the context of the enclosing branch.
+    #[kernel(inline, crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn inline_product(left: &Array, right: &Array) -> Array {
+        tmem_matmul(left, right)
+    }
+
     /// Exercises the same scoped product in a region nested inside a loop.
     #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
     fn nested_product(
@@ -883,10 +890,33 @@ mod tests {
         let mut result = zeros::<f32>([left.shape()[0], right.shape()[1]]);
         for index in 0..2 {
             if enabled.load() & (index == 0) {
-                result = tmem_matmul(left.load(), right.load());
+                result = inline_product(left.load(), right.load());
             }
         }
         output.store(result);
+    }
+
+    /// Computes two products on the same allocation, sharing the right matrix.
+    fn sum<C>(
+        first: &ProjectedValue<ArrayType, CoreTracer<C>>,
+        second: &ProjectedValue<ArrayType, CoreTracer<C>>,
+        right: &ProjectedValue<ArrayType, CoreTracer<C>>,
+    ) -> Result<ProjectedValue<ArrayType, CoreTracer<C>>, ProgramError>
+    where
+        C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+    {
+        with_tmem_accumulator(first, right, |accumulator| accumulator.accumulate(second, right))
+    }
+
+    /// Each matrix contributes one contraction group to the same destination.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn sum_of_products(
+        #[input(data_type = BF16, rank = 2)] first: &Array,
+        #[input(data_type = BF16, rank = 2)] second: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [first.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(sum(first.load(), second.load(), right.load()));
     }
 
     #[test]
@@ -1044,6 +1074,125 @@ mod tests {
     }
 
     #[test]
+    fn test_tmem_native_accumulation() {
+        for (major, minor, rows) in [(10, 0, 128), (10, 1, 256), (11, 0, 128)] {
+            let left = ArrayType::new_static(DataType::BF16, [rows, 16]);
+            let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+            let definition = sum_of_products::definition(&left, &left, &right).unwrap();
+            let verified = definition.verify().unwrap();
+            let context = Context::new();
+            let target = Target::new(major, minor)
+                .unwrap()
+                .with_threads_per_block(128)
+                .unwrap()
+                .with_blocks_per_cluster((rows / 128) as u32)
+                .unwrap();
+            // The two-block case stages two full-height left matrices. The shared storage for both operands,
+            // result and transports needs more than the default 48 KiB budget.
+            let target = if rows == 256 {
+                assert!(matches!(
+                    Compiler.module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()),
+                    Err(Error::SharedMemory { required: 50_224, maximum: 49_152 }),
+                ));
+                target.with_maximum_shared_memory_bytes(65_536).unwrap()
+            } else {
+                target
+            };
+            let module = Compiler
+                .module(&context, &verified, &target, &Options::default(), &KernelSchedule::default())
+                .unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            let mut operations = Vec::new();
+            let mut products = Vec::new();
+            let mut loads = 0;
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                let name = operation.name().as_str().unwrap().to_owned();
+                match name.as_str() {
+                    "nvvm.tcgen05.mma" => {
+                        // Operand four selects whether this issue adds the prior accumulator contents.
+                        let enabled = operation
+                            .operand_value(4)
+                            .unwrap()
+                            .cast::<OperationResultRef>()
+                            .unwrap()
+                            .operation()
+                            .unwrap()
+                            .integer_attribute("value")
+                            .unwrap()
+                            .signless_value();
+                        products.push((operation.operand_value(0).unwrap(), enabled != 0));
+                        operations.push(name);
+                    }
+                    "nvvm.tcgen05.ld" => {
+                        if loads == 0 {
+                            operations.push(name);
+                        }
+                        loads += 1;
+                    }
+                    "nvvm.tcgen05.alloc"
+                    | "nvvm.tcgen05.commit"
+                    | "nvvm.mbarrier.try_wait.parity"
+                    | "nvvm.tcgen05.dealloc"
+                    | "nvvm.tcgen05.relinquish_alloc_permit" => operations.push(name),
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(
+                operations,
+                [
+                    "nvvm.tcgen05.alloc",
+                    "nvvm.tcgen05.mma",
+                    "nvvm.tcgen05.commit",
+                    "nvvm.mbarrier.try_wait.parity",
+                    "nvvm.tcgen05.mma",
+                    "nvvm.tcgen05.commit",
+                    "nvvm.mbarrier.try_wait.parity",
+                    "nvvm.tcgen05.ld",
+                    "nvvm.tcgen05.dealloc",
+                    "nvvm.tcgen05.relinquish_alloc_permit",
+                ],
+            );
+            let destination = products[0].0;
+            assert_eq!(products, [(destination, false), (destination, true)]);
+            assert_eq!(loads, 32);
+            assert!(!module::serialize(&module).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_tmem_native_accumulation_admission() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let definition = sum_of_products::definition(&left, &left, &right).unwrap();
+        let verified = definition.verify().unwrap();
+        let context = Context::new();
+        let lower = |target: &Target| {
+            Compiler
+                .module(&context, &verified, target, &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause)
+        };
+        let spark = Target::new(12, 1).unwrap().with_threads_per_block(128).unwrap();
+        assert!(matches!(
+            lower(&spark),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                if reason == "tcgen05 requires compute capability 10.0, 10.1, or 11.0 in the pinned compiler",
+        ));
+        let target = Target::new(10, 0).unwrap();
+        assert!(matches!(
+            lower(&target),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                if reason == "tcgen05 requires exactly 128 threads per block",
+        ));
+        let clustered = target.with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        assert!(matches!(
+            lower(&clustered),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+                if reason == "tensor-memory accumulator rows must equal 128 times the blocks per cluster",
+        ));
+    }
+
+    #[test]
     fn test_tmem_native_lifetime_nested() {
         let definition = nested_product::definition(
             &ArrayType::new_static(DataType::BF16, [128, 16]),
@@ -1077,9 +1226,17 @@ mod tests {
         );
         let context = Context::new();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let Err(Error::Instruction { location, source }) =
+            Compiler.module(&context, &verified, &target, &Options::default(), &KernelSchedule::default())
+        else {
+            panic!("expected rejection of the nested tensor memory allocation");
+        };
+        assert_eq!(location.instruction(), operations[0].0);
+        let allocation = &definition.body().region_ref(region).unwrap().instructions()[operations[0].0.index()];
+        assert_eq!(location.provenance(), allocation.provenance());
         assert!(matches!(
-            Compiler.module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()),
-            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+            *source,
+            Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason }
                 if reason == "tensor-memory operations must remain in the kernel entry region",
         ));
     }

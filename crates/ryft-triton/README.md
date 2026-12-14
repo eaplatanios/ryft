@@ -16,14 +16,15 @@ NVIDIA artifacts use the existing `ryft-cuda` launcher; AMD artifacts use the co
 
 ## Supported contract
 
-The table records earlier compiler and hardware qualification. The upgraded OpenXLA archives still require
-qualification on these targets.
+The table records earlier compiler and hardware qualification. The [GPU adapter results][results] distinguish
+verification of the generated IR from native compilation and numerical execution for the portable kernel suite.
+ROCm compilation depends on [which targets the archive supports](#verification-and-examples).
 
-| Target | Compiler qualification | Hardware qualification |
-| --- | --- | --- |
-| CUDA `8.0` | PTX entry, pointer ABI, resources and native compiler tests | Not executed on SM80 |
-| CUDA `12.1` | PTX entry, pointer ABI, resources and native compiler tests | DGX Spark GB10, driver 580.173.02 |
-| ROCm `gfx908`, `gfx90a`, `gfx942` | Vector/dot HSACO and descriptor inspection | No AMD machine available |
+| Target                            | Earlier compiler checks         | Hardware checks                   |
+|-----------------------------------|---------------------------------|-----------------------------------|
+| CUDA `8.0`                        | PTX, pointer ABI, resources     | No SM80 run                       |
+| CUDA `12.1`                       | PTX, pointer ABI, resources     | DGX Spark GB10, driver 580.173.02 |
+| ROCm `gfx908`, `gfx90a`, `gfx942` | HSACO and descriptor inspection | No AMD execution                  |
 
 Source revisions are the XLA and JAX revisions pinned by `ryft-xla-sys` (`ryft_xla_sys::XLA_COMMIT` and
 `ryft_xla_sys::JAX_COMMIT`) and the Triton revision that this XLA revision selects (`ryft_xla_sys::TRITON_COMMIT`),
@@ -33,19 +34,42 @@ contract. TheRock 10.2 uses HIP 7.17 and the native compiler's embedded ROCm dev
 `53996464fa8d94b182ac4aaa7dc3a109ab524f45`; see `ryft-rocm` for its
 exact ABI contract. A full native build with CUDA configuration disabled has not been qualified.
 
-The initial portable subset uses static, unsharded, dense row-major F32 device parameters, one global pointer per
-logical parameter, and at most four axes per tile. AMD kernels admit one through 64 physical parameters. Immutable
-intermediates may also use I64 and Boolean values. F32 tiles can be widened to F64 for sum reductions and narrowed
-back to F32. The exponential uses default F32 accuracy. Reductions replace padding with zero after the exponential.
-The lowerer supports masked loads/stores, indexed and tiled references, arithmetic, comparisons, selection,
-broadcasting, transpose, power-of-two reshape, IEEE FP32 matrix multiplication, static parallel
-grids and bounded control flow. Physical power-of-two padding is masked before reductions and contractions.
+The portable subset uses static, unsharded, dense row-major BF16, F32, I32 and U32 device parameters. Each logical
+parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit one
+through 64 physical parameters. Intermediate values can also use I64 and Boolean elements. The adapter supports
+static parallel and sequential grid axes, conditions and bounded loops, including [runtime predicates][loop].
 
-Private, unaliased scratch windows of the same dense F32 device type can live in local values. Every access must
-use the whole window in the entry region. A copy from an in-bounds read-only parameter captures its source at issue
-and makes the value available at its matching wait. Hardware overlap is not guaranteed. The maximum alignment is
-16 bytes. The sum of the logical allocations rounded up to their requested alignments and the native shared memory
-requirement must each fit the schedule's scratch budget.
+### Array Operations
+
+The adapter supports arithmetic, comparisons, selection, broadcasting, transpose and power-of-two reshapes.
+A reshape can also insert or remove singleton axes when other axes need padding. Admission checks each
+operation's element types and precision before generating code.
+
+- F32 operations include division, exponential, reciprocal square root and maximum. The exponential uses default
+  F32 accuracy. A sum can explicitly widen F32 tiles to F64 and narrow the result back to F32. Reductions mask
+  physical padding before combining values, even when an exponential has turned padded zeros into ones.
+- `argmax` on a non-empty F32 axis returns the first NaN's I32 index if there is a NaN. Otherwise it returns the
+  lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
+- Rank-2 matrix products with matching BF16 or F32 operands accumulate in F32. F32 products use IEEE precision.
+  For BF16 the physical inner dimension and output width must each be at least 16. The [paged decoder][decoder]
+  multiplies four query rows at a time. The adapter repeats those rows to make a 16-row tile, computes the product
+  and selects the four result rows. The extra rows introduce no additional terms in those sums.
+
+### Windows and Copies
+
+Masked loads and stores intersect the explicit mask with the valid part of the window. A dynamic reference index
+of type I32, I64 or U32 selects a position relative to the current view. A negative index adds the axis extent
+once before clamping. Tile coordinates are checked separately. An `inout` row of six elements can receive two
+tile stores of width four. The second store writes only its first two lanes. Repeated direct stores require a
+fully parallel grid and provably disjoint intervals along a common axis of the same view. They must use identical
+dynamic bindings and be the only accesses to that mutable parameter.
+
+Private, unaliased dense F32 scratch windows can live in local values. Every access must use the whole window in
+the entry region. A copy from an in-bounds, read-only parameter captures its source at issue and makes the value
+available at its matching wait. A static index selecting the only element of a mapped batch axis preserves the
+source window's offsets and strides. Hardware overlap is not guaranteed. The maximum alignment is 16 bytes. The
+sum of logical allocations rounded up to their requested alignments and the native shared memory requirement must
+each fit the schedule's scratch budget.
 
 In an assertion-free, straight-line parallel grid the lowerer can read a slice after a whole write to the same
 write-only window. It can also store the old value of a masked swap on a promoted read-write window directly to
@@ -71,7 +95,8 @@ the caller's module. Owned native outputs are released after success, failure or
 limits bound returned data. Cancellation is cooperative: it is checked before and after the synchronous native call;
 an in-progress call runs to completion. There is no hard compilation deadline or containment of native aborts, just
 as ordinary in-process XLA compilation has no such isolation. Unsupported portable semantics fail admission before
-compilation, and native failures retain bounded diagnostics.
+compilation. [Compiler diagnostics][diagnostics] can identify the instruction and the enclosing inline helper calls.
+Native failures retain bounded diagnostics.
 
 ```rust,ignore
 use ryft_kernels::KernelSchedule;
@@ -98,6 +123,10 @@ buffer ABI, including restored executables, and coordinates graph capture across
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
 architecture, warp count, pipeline stages and scratch budget. The lowering digest covers both the adapter and the
 shared private scratch analysis. It contains no executable hash or subprocess protocol.
+The [schedule comparison][schedules] uses the default of two pipeline stages and tries one and three stages.
+Triton accepts one through eight stages and rejects explicit buffering depth. The comparison also tries
+`Options::with_warp_count(8)` with the default schedule.
+
 The schema stays at 1 until the first release, so records from earlier development builds are rejected by their
 contents and must be regenerated, together with any AOT bundle or tuning record that depends on them.
 Cancellation and output-capture limits do not change emitted-code identity.
@@ -114,7 +143,7 @@ producer authentication.
 
 ## Verification and examples
 
-`crates/experimental/src/kernels.rs` contains shared macro-authored vector addition, sum and matrix multiplication
+`crates/experimental/src/kernels/mod.rs` contains shared macro-authored vector addition, sum and matrix multiplication
 examples, with independent numerical oracles. The Triton tests use those same definitions, including partial tiles,
 IEEE input precision and batching, and check fresh-session executable restoration and compiler-free AOT loading.
 On a qualified CUDA 13 machine with a GPU-enabled native archive, run:
@@ -126,21 +155,36 @@ RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
 
 `cargo test -p ryft-triton --lib` checks typed lowering, admission, compiler identity, cancellation and malformed
 products without a GPU. Set `RYFT_RUN_TRITON_COMPILER_TESTS=1` with the qualified native archive to include actual
-CUDA/ROCm compilation and exact output-limit checks. The linked bridge passes all 37 adapter tests and six native
-ownership tests. `cargo test -p ryft-rocm --lib` checks actual HSACO metadata and injected native ownership
+CUDA/ROCm compilation and exact output-limit checks. The earlier bridge qualification covered 37 adapter tests
+and six native ownership tests. `cargo test -p ryft-rocm --lib` checks actual HSACO metadata and injected ownership
 failures. These compiler and ownership checks do not establish AMD hardware execution correctness.
 
-The production Rust-to-HSACO path can also be checked on Linux without an AMD device:
+The following tests exercise native compilation on Linux without an AMD device. They require a GPU archive with
+ROCm compilation available. With the CUDA 13 archive used for the [DGX Spark run][results], both tests produced
+`gfx942` artifacts for kernels that exercise scratch, arithmetic and memory ordering.
+
+```sh
+RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --features cuda-13 -- \
+  test_lower_private_scratch_and_arithmetic_native test_lower_read_written_slice_native --nocapture
+```
+
+A broader test requests the shared vector definition for all three AMD targets and a whole-array IEEE dot for
+`gfx942`, then validates each artifact through `ryft-rocm`.
 
 ```sh
 RYFT_RUN_TRITON_COMPILER_TESTS=1 cargo test -p ryft-experimental --lib \
   --features triton kernels::triton::test_compiler_on_rocm -- --nocapture
 ```
 
-This requires a GPU-enabled native archive with ROCm compilation available. It compiles the shared vector definition
-for all three AMD targets and a whole-array IEEE dot for `gfx942`, then validates the concrete artifact through
-`ryft-rocm`. The separate
-`kernels::tuning::test_triton_on_cuda` test uses the existing tuner with explicit one- and two-stage schedules and
-completed numerical samples; timings include host readback and do not imply cross-backend performance rankings.
+On the same archive this broader test stopped at `unsupported target: gfx908` before reaching `gfx90a` or `gfx942`.
+The same rejection occurred on revision `f6af43d73` with that archive. No AMD hardware was used.
 
+The separate `kernels::tuning::test_triton_on_cuda` test uses the existing tuner with schedules of one and two
+stages and completed numerical samples. Its timings include host readback and cannot rank different backends.
+
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
+[loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
+[results]: https://crates.io/crates/ryft-kernels#gpu-adapter-results
+[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 [xla-sys-triton]: https://crates.io/crates/ryft-xla-sys#native-triton-compiler

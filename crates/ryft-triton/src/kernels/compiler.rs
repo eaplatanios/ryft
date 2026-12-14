@@ -248,10 +248,17 @@ impl Compiler {
         if matches!(target, Target::Rocm { .. })
             && kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion)
         {
-            return Err(Error::Unsupported {
+            let error = Error::Unsupported {
                 operation: "ordered_assertion",
                 reason: "AMD assertion hostcall services have not been qualified".into(),
-            });
+            };
+            let body = kernel.definition().body();
+            let mut assertions = body.entry_region_ref().effect_occurrences_in_closure(EffectClass::OrderedAssertion);
+            if let Some(assertion) = assertions.next() {
+                let id = assertion.instruction();
+                return Err(error.at_instruction(id, body.instruction(id)?.provenance()));
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -420,12 +427,23 @@ impl KernelCompiler for Compiler {
 
 impl From<Error> for KernelCompilationError<Error> {
     fn from(error: Error) -> Self {
+        let (cause, location) = match &error {
+            Error::Instruction { location, source } => (source.as_ref(), Some(location.clone())),
+            error => (error, None),
+        };
+        if let Error::Unsupported { operation, reason } = cause {
+            return Self::Unsupported {
+                owner: "ryft_triton::kernels".to_owned(),
+                operation,
+                requested: reason.clone(),
+                capability: "direct Triton lowering".to_owned(),
+                location: location.map(Box::new),
+                source: Some(Box::new(error.into_cause())),
+            };
+        }
         match error {
             Error::Unavailable { message } => Self::Unavailable { message },
             Error::IncompatibleVersions => Self::Incompatible { message: error.to_string() },
-            Error::Unsupported { operation, reason } => {
-                Self::unsupported("ryft_triton::kernels", operation, reason, "direct Triton lowering")
-            }
             error => Self::Compiler(error),
         }
     }
@@ -575,7 +593,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayIrType, ArrayType, DataType, ReferenceRead, ReferenceWrite};
+    use ryft_core::{ArrayIrType, ArrayType, DataType, Operation, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_macros::kernel;
 
@@ -814,10 +832,11 @@ mod tests {
             compiler.configuration_key(&target, &Options::default(), &KernelSchedule::default()).unwrap(),
             bytes
         );
-        assert!(
-            matches!(compiler.key(&target, &Options::default().with_warp_count(8).unwrap(), &KernelSchedule::default()),
-            Err(Error::Invalid { message }) if message == "requested options differ from recorded compiler configuration")
-        );
+        assert!(matches!(
+            compiler.key(&target, &Options::default().with_warp_count(8).unwrap(), &KernelSchedule::default()),
+            Err(Error::Invalid { message })
+                if message == "requested options differ from recorded compiler configuration",
+        ));
         let mut unknown = configuration.clone();
         unknown["schema"] = json!(2);
         assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&unknown).unwrap()),
@@ -839,6 +858,67 @@ mod tests {
             ),
             Err(KernelCompilationError::Unsupported { operation: "ordered_assertion", .. })
         ));
+    }
+
+    /// Emits an unsupported operation while lowering the body of a staged loop.
+    #[kernel(crate = "ryft_kernels", inline)]
+    fn root(value: &Array) -> Array {
+        value.sqrt()
+    }
+
+    /// Carries the result through a region so that the outer loop must preserve the inner diagnostic.
+    #[kernel(crate = "ryft_kernels")]
+    fn iterated_root(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let mut value = input.load();
+        for step in 0..2 {
+            value = root(value);
+        }
+        output.store(value);
+    }
+
+    #[test]
+    fn test_compiler_instruction_location() {
+        let definition = iterated_root::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let (id, instruction) = entry
+            .instructions_in_closure()
+            .find(|(_, instruction)| instruction.operation().name() == "sqrt")
+            .unwrap();
+        assert_ne!(id.region(), entry.id());
+        let compiler = Compiler::new();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        for result in [
+            compiler.admit(&kernel, &target, &options, &schedule),
+            compiler.compile(&kernel, &target, &options, &schedule).map(|_| ()),
+        ] {
+            let error = result.unwrap_err();
+            let KernelCompilationError::Unsupported {
+                owner,
+                operation: "sqrt",
+                requested,
+                capability,
+                location: Some(location),
+                source: Some(source),
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(owner, "ryft_triton::kernels");
+            assert_eq!(capability, "direct Triton lowering");
+            assert_eq!(requested, "array operation or geometry is outside the portable Triton subset");
+            assert!(matches!(source.as_ref(), Error::Unsupported { operation: "sqrt", reason } if reason == requested));
+            assert_eq!(location.instruction(), id);
+            assert_eq!(location.provenance(), instruction.provenance());
+            // The loop, the call to `root` and the operation inside it each introduce one source scope.
+            assert_eq!(location.to_string().matches(file!()).count(), 3);
+            assert!(error.to_string().ends_with(&format!(" at {location}")));
+        }
     }
 
     #[test]
@@ -915,7 +995,7 @@ mod tests {
             ] {
                 assert!(matches!(
                     result,
-                    Err(KernelCompilationError::Unsupported { owner, operation, requested, capability })
+                    Err(KernelCompilationError::Unsupported { owner, operation, requested, capability, .. })
                         if owner == "ryft_triton::kernels" && operation == "array"
                             && requested == "zero-element physical parameters require an unqualified \
                                              device pointer contract"
@@ -952,7 +1032,7 @@ mod tests {
             ] {
                 assert!(matches!(
                     result,
-                    Err(KernelCompilationError::Unsupported { owner, operation, requested, capability })
+                    Err(KernelCompilationError::Unsupported { owner, operation, requested, capability, .. })
                         if owner == "ryft_triton::kernels" && operation == "kernel_call"
                             && requested == "ROCm requires between one and 64 physical pointer parameters"
                             && capability == "direct Triton lowering"
@@ -1049,7 +1129,7 @@ mod tests {
         ));
         assert!(matches!(
             KernelCompilationError::from(Error::Unsupported { operation: "dot", reason: "precision".into() }),
-            KernelCompilationError::Unsupported { owner, operation: "dot", requested, capability }
+            KernelCompilationError::Unsupported { owner, operation: "dot", requested, capability, .. }
                 if owner == "ryft_triton::kernels" && requested == "precision" && capability == "direct Triton lowering"
         ));
         assert!(matches!(

@@ -1,22 +1,22 @@
 //! Typed TTIR construction from the verified portable kernel arena.
 //!
-//! Every parameter is a global F32 pointer, and each access of a window in global memory loads or stores a pointer
+//! Every parameter is a typed global pointer, and each access of a window in global memory loads or stores a pointer
 //! tensor under the validity mask of that window, which excludes its physical tile padding, its elements beyond the
-//! enclosing window, and its elements beyond the array. Reference reads and
-//! [`TileLoadOperation`](ryft_kernels::TileLoadOperation) lower to `tt.load` with that mask and an explicit `other`
-//! value, and reference writes lower to `tt.store` with that mask. The host rejects an in-bounds tile load whose window
-//! leaves its source view and any tile load whose window limit exceeds the canonical dimension width, and the lowering
-//! cannot report such a failure at run time. Admission therefore requires the start bounds of every tile load to rule
-//! it out, so an admitted in-bounds load reads only valid elements and lowers like a masked one. A dot lowers to one
-//! `tt.dot` with IEEE input precision over unconverted F32 operands and an F32 accumulator, so admission accepts only
-//! the precisions that request that computation and rejects every other precision, algorithm, and accumulation type.
+//! enclosing window, and its elements beyond the array. Reference reads and tile loads lower to `tt.load` with
+//! that mask and an explicit `other` value. Reference writes and tile stores lower to `tt.store` under the same
+//! mask. Admission checks that tile starts rule out overflow and that in-bounds accesses stay in their view.
+//! A dynamic reference index is relative to its enclosing view and clamps to its extent after wrapping a negative
+//! index once. Tile coordinates are checked separately. Repeated direct tile stores must target disjoint intervals
+//! on a common axis of the same view, with no other accesses to that mutable parameter.
+//!
+//! Dot products accumulate in F32. The arithmetic lowering checks both operand precision and the requested algorithm.
 //! [`MaskedLoadOperation`](ryft_kernels::MaskedLoadOperation) and
 //! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation) intersect that mask with their explicit mask, so
 //! they never touch padding, and a masked load takes the corresponding element of its `other` input for every element
 //! outside that intersection. A [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) returns the validity mask
 //! itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or a
 //! reference swap of a window in global memory lowers only when its old value is dead (i.e., when it is a
-//! [`KernelSwapLowering::Store`]), as a store. A reference add update loads
+//! [`ryft_kernels::KernelSwapLowering::Store`]), as a store. A reference add update loads
 //! its window under the validity mask, adds the update, and stores the sum through the same pointers under the same
 //! mask. A reference atomic add update is one masked `tt.atomic_rmw fadd` with `acq_rel` semantics at `gpu` scope,
 //! and a scalar update of either is broadcast to the window.
@@ -26,12 +26,14 @@
 //! `while` loops become `scf.while` loops and conditions become `scf.if` operations.
 //!
 //! The exponential takes and produces F32. Explicit conversions can widen an F32 tile for an F64 sum and narrow the
-//! result again, keeping global buffers in F32. A reduction masks physical padding with its additive identity even
-//! when the computation maps a zero padding element to a nonzero value (e.g., `exp(0)`).
+//! result again. A reduction masks physical padding with its identity even when the computation maps a zero padding
+//! element to a nonzero value (e.g., `exp(0)`). An F32 argmax reduces values paired with I32 indices. It selects the
+//! first NaN, or the first maximum when there are no NaNs.
 //!
 //! A private scratch window proved by [`VerifiedKernel::private_scratch`] lives in a local SSA value. A whole write
-//! replaces the value and a whole read takes its current value. A copy from a read-only parameter captures a masked
-//! load at issue and publishes it to the slot at the matching wait. This gives no guarantee of hardware overlap.
+//! replaces the value and a whole read takes its current value. A copy from a read-only parameter, including one
+//! projected through static singleton axes, captures a masked load at issue and publishes it to the slot at the
+//! matching wait. This gives no guarantee of hardware overlap.
 //!
 //! # Promoted Windows
 //!
@@ -72,7 +74,7 @@
 //! These observations come from reviewing the NVIDIA lowering and software pipeliner in Triton revision
 //! `678608832e2eed6a2d29462cc08e5c105089bea8` with the patches from the OpenXLA checkout that selected it.
 //!
-//! In that revision, Triton keeps the global memory accesses of one thread in program order. Its passes honor the memory
+//! Triton keeps the global memory accesses of one thread in program order in that revision. Its passes honor the memory
 //! effects of `tt.load` (a read of `GlobalMemory`) and `tt.store` (a write of it). CSE merges only loads that no write
 //! separates, `triton-licm` hoists a load only out of an `scf.for` that writes nothing, and the instruction reordering
 //! of TritonGPU moves no global access. The NVIDIA lowering emits every load and store as inline PTX with side effects
@@ -99,6 +101,8 @@
 //!     flow. A read-write window stays in global memory when it is accessed only by the entry region, all of its reads
 //!     precede its only write, and no swap uses its old value. Every such window that is not a scalar changes at every
 //!     step of each sequential axis with more than one step (i.e., its mapping tiles that axis).
+//!   - A parameter used exclusively by direct tile stores also stays in global memory when every pair of stores
+//!     targets disjoint intervals on a common axis of one view and every grid axis is parallel.
 //!   - Every other mutable window that is not accumulated atomically is promoted. A window that cannot be promoted
 //!     (i.e., one with a partial access, or one that a sequential axis tiles inside the loop of an axis along which it
 //!     repeats) is rejected with the reason why global memory would need ordering.
@@ -106,7 +110,7 @@
 //!     stores each of its elements once per scope. The scopes of one program store distinct windows, because the axes
 //!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint.
 //!     The old value of a swap of such a window is an SSA value, so it may flow anywhere.
-//!   - A read-write parameter, in global memory or promoted, is accessed only through its whole window, and every
+//!   - Apart from those tile stores, a read-write parameter is accessed only through its whole window, and every
 //!     value read from it normally reaches memory only through elementwise updates of that parameter. The
 //!     values read from it include the old values of its swaps, and they may neither enter nor leave a region, which
 //!     also keeps them out of every predicate. The thread that stores an element then computes it from a load of the
@@ -129,29 +133,29 @@
 //! accumulated atomically. A grid with a zero extent runs the body at no grid point, and the single program that its
 //! launch still runs masks every access by its inactive grid point, so admission applies no ordering rule to it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use ryft_core::{
-    Accuracy, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
-    ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DOT_OPERATION_NAME, DataType,
-    Dimension, DimensionOperation, DimensionValue, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers,
-    DotInputPrecision, DotOperation, DotPrecision, EffectClass, InstructionId, Memory, Operation as CoreOperation,
-    ReductionKind, ReferenceAccess, ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionRef, Typed,
-    validated_reference_access_descriptors,
+    Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
+    ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DataType, Dimension,
+    DimensionOperation, DimensionValue, EffectClass, InstructionId, Operation as CoreOperation,
+    ReferenceAccessOperation, RegionRef, Typed, validated_reference_access_descriptors,
 };
-use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
-    KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering, TILE_LOAD_OPERATION_NAME,
-    TileLoadWindowError, VerifiedKernel,
-};
+use ryft_kernels::{GridExecution, KernelOperation, KernelSchedule, TileLoadWindowError, VerifiedKernel};
 use ryft_mlir::dialects::triton::{tt, ttg};
-use ryft_mlir::dialects::{arith, math, scf};
+use ryft_mlir::dialects::{arith, scf};
 use ryft_mlir::{
     Block, Context, DetachedBlock, DetachedOp, DialectHandle, Module, Operation, Size, Type, TypeRef,
     UnknownLocationRef, Value, ValueRef,
 };
 
 use crate::kernels::{Error, Options};
+
+use self::arrays::integer_comparison;
+use self::memory::{device_shape, known_scalars, validate_memory_ordering};
+
+mod arrays;
+mod memory;
 
 // TODO(eaplatanios): Review this module.
 
@@ -173,6 +177,9 @@ type Native<'c, 't> = ValueRef<'c, 'c, 't>;
 /// Global window preserving physical coordinates when logical axes are indexed away.
 #[derive(Clone, PartialEq)]
 struct Reference<'c, 't> {
+    /// Physical element type of the global pointer and every view derived from it.
+    data_type: DataType,
+
     /// Global scalar pointer.
     pointer: Native<'c, 't>,
 
@@ -299,11 +306,12 @@ pub(super) fn lower<'c, 't>(
     let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
     context.load_dialect(DialectHandle::triton_tt()?)?;
     if let Some(first) = barriers_before.iter().min() {
-        let operation = kernel.definition().body().entry_region_ref().instructions()[first.index()].operation();
-        context.load_dialect(
-            DialectHandle::triton_ttg()
-                .map_err(|_| unsupported(operation.name(), "the linked native archive lacks TritonGPU barriers"))?,
-        )?;
+        let instruction = kernel.definition().body().instruction(*first)?;
+        let barriers = DialectHandle::triton_ttg().map_err(|_| {
+            unsupported(instruction.operation().name(), "the linked native archive lacks TritonGPU barriers")
+                .at_instruction(*first, instruction.provenance())
+        })?;
+        context.load_dialect(barriers)?;
     }
     context.load_dialect(DialectHandle::arith()?)?;
     context.load_dialect(DialectHandle::scf()?)?;
@@ -326,8 +334,14 @@ pub(super) fn lower<'c, 't>(
         device_shape(&r#type, "parameter")?;
         parameter_types.push(r#type);
     }
-    let pointer = context.triton_tt_pointer_type(context.float32_type(), 1)?;
-    let arguments = vec![(pointer, location); parameter_types.len()];
+    let pointer_types = parameter_types
+        .iter()
+        .map(|parameter| {
+            let element = lowering.r#type(parameter.data_type(), &[])?;
+            Ok(context.triton_tt_pointer_type(element, 1)?)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let arguments = pointer_types.iter().map(|pointer| (*pointer, location)).collect::<Vec<_>>();
     let mut block = context.block(&arguments);
     let count = call
         .grid()
@@ -357,7 +371,7 @@ pub(super) fn lower<'c, 't>(
         .collect::<Result<Vec<_>, _>>()?;
     lowering.grid(&mut block, kernel, &pointers, &mut coordinates, active, 0)?;
     block.append_operation(tt::r#return(&[], location)?)?;
-    let signature = context.function_type(&vec![pointer; parameter_types.len()], &[] as &[TypeRef<'_, '_>]);
+    let signature = context.function_type(&pointer_types, &[] as &[TypeRef<'_, '_>]);
     module.body()?.append_operation(tt::func(
         "ryft_kernel",
         signature.as_ref(),
@@ -380,32 +394,6 @@ impl<'c, 't> Lowering<'c, 't> {
             .remaining
             .checked_sub(count)
             .ok_or_else(|| unsupported("kernel_call", "construction exceeds the instruction budget"))?;
-        Ok(())
-    }
-
-    /// Proves that each allocation in the body can live entirely in a local SSA value. Charge the aligned logical
-    /// allocations against the scratch budget even though no pointer escapes. The native compiler separately reports
-    /// its shared memory use, which must also fit that budget.
-    fn validate_scratch(&self, kernel: &VerifiedKernel<'_>, schedule: &KernelSchedule) -> Result<(), Error> {
-        let mut total = 0usize;
-        for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
-            let KernelOperation::Scratch(_) = instruction.operation() else { continue };
-            let scratch = kernel.private_scratch(id).ok_or_else(|| {
-                unsupported("scratch", "requires private, initialized whole windows in the entry region")
-            })?;
-            if scratch.alignment() > 16 {
-                return Err(unsupported("scratch", "alignment exceeds 16 bytes"));
-            }
-            let shape = device_shape(scratch.referent(), "scratch")?;
-            self.physical(&shape)?;
-            total = shape
-                .iter()
-                .try_fold(size_of::<f32>(), |bytes, extent| bytes.checked_mul(*extent))
-                .and_then(|bytes| bytes.checked_next_multiple_of(scratch.alignment()))
-                .and_then(|bytes| total.checked_add(bytes))
-                .filter(|&bytes| schedule.maximum_scratch_bytes().is_none_or(|limit| limit != 0 && bytes <= limit))
-                .ok_or_else(|| unsupported("scratch", "aligned allocations exceed the scratch budget"))?;
-        }
         Ok(())
     }
 
@@ -433,11 +421,13 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Constructs the native scalar or tensor type for one canonical shape.
     fn r#type(&self, data_type: DataType, shape: &[usize]) -> Result<TypeRef<'c, 't>, Error> {
         let element = match data_type {
+            DataType::BF16 => self.context.bfloat16_type().as_ref(),
             DataType::F32 => self.context.float32_type().as_ref(),
             DataType::F64 => self.context.float64_type().as_ref(),
+            DataType::I32 | DataType::U32 => self.context.signless_integer_type(32).as_ref(),
             DataType::I64 => self.context.signless_integer_type(64).as_ref(),
             DataType::Boolean => self.context.signless_integer_type(1).as_ref(),
-            _ => return Err(unsupported("array", "only F32, F64, I64 and Boolean tile values are supported")),
+            _ => return Err(unsupported("array", "unsupported tile element type")),
         };
         if shape.is_empty() {
             return Ok(element);
@@ -489,7 +479,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.physical(&shape)?;
         let bytes = value.logical_bytes();
         let size = match r#type.data_type() {
-            DataType::F32 => 4,
+            DataType::BF16 => 2,
+            DataType::F32 | DataType::I32 | DataType::U32 => 4,
             DataType::I64 => 8,
             DataType::Boolean => 1,
             _ => return Err(unsupported("constant", "unsupported constant element type")),
@@ -503,18 +494,23 @@ impl<'c, 't> Lowering<'c, 't> {
             bits[..size].copy_from_slice(&bytes[..size]);
         }
         let value = match r#type.data_type() {
-            DataType::F32 => {
+            DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32 => {
                 let integer = append(
                     block,
                     arith::constant(
                         self.context.integer_attribute(
-                            self.context.signless_integer_type(32),
+                            self.context.signless_integer_type(8 * size),
                             i64::from(u32::from_le_bytes(bits[..4].try_into().unwrap())),
                         ),
                         self.location,
                     )?,
                 )?;
-                append(block, arith::bitcast(integer, self.context.float32_type(), self.location)?)?
+                if matches!(r#type.data_type(), DataType::I32 | DataType::U32) {
+                    integer
+                } else {
+                    let target = self.r#type(r#type.data_type(), &[])?;
+                    append(block, arith::bitcast(integer, target, self.location)?)?
+                }
             }
             DataType::I64 => self.integer(block, i64::from_le_bytes(bits))?,
             _ => self.boolean(block, bits[0] != 0)?,
@@ -630,281 +626,6 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((indices, mask))
     }
 
-    /// Emits the coordinates of a tile of type `output` along `axis`. Coordinates in the physical padding exceed
-    /// the logical extent, which is harmless because padding never reaches global memory.
-    fn iota(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        operation: &ArrayOperation<Array>,
-        axis: usize,
-        output: &ArrayType,
-    ) -> Result<Native<'c, 't>, Error> {
-        let output_shape = shape(output)?;
-        let coordinates = self.indices(block, &output_shape)?.0[axis];
-        match output.data_type() {
-            DataType::I64 => Ok(coordinates),
-            DataType::F32 => {
-                append(block, arith::sitofp(coordinates, self.r#type(DataType::F32, &output_shape)?, self.location)?)
-            }
-            _ => Err(unsupported(operation.name(), "iota requires an F32 or I64 element type")),
-        }
-    }
-
-    /// Broadcasts `input` to a tile of type `output`, where `output_axes` contains the output axis of each input axis.
-    fn broadcast(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        operation: &ArrayOperation<Array>,
-        input: Native<'c, 't>,
-        input_type: &ArrayType,
-        output_axes: &[usize],
-        output: &ArrayType,
-    ) -> Result<Native<'c, 't>, Error> {
-        let output_shape = shape(output)?;
-        if input_type.rank() == 0 {
-            return self.splat(block, input, output.data_type(), &output_shape);
-        }
-        if output_axes.windows(2).any(|axes| axes[0] >= axes[1]) {
-            return Err(unsupported(operation.name(), "broadcast axes must preserve source order"));
-        }
-        let source = shape(input_type)?;
-        let mut expanded = vec![1; output_shape.len()];
-        for (axis, output_axis) in output_axes.iter().enumerate() {
-            expanded[*output_axis] = source[axis];
-        }
-        let reshaped = append(
-            block,
-            tt::reshape(input, false, false, self.r#type(output.data_type(), &expanded)?, self.location)?,
-        )?;
-        append(block, tt::broadcast(reshaped, self.r#type(output.data_type(), &output_shape)?, self.location)?)
-    }
-
-    /// Computes the validity mask of a global window, intersecting root, enclosing window, and physical padding bounds,
-    /// together with the global coordinate of each element along every allocation axis, paired with whether that
-    /// coordinate lies inside its allocation axis. The mask is exactly the canonical window validity on the logical
-    /// elements and false on the physical padding.
-    fn validity(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &Reference<'c, 't>,
-    ) -> Result<(Vec<(Native<'c, 't>, Native<'c, 't>)>, Native<'c, 't>), Error> {
-        let (indices, mut mask) = self.indices(block, &reference.shape)?;
-        let valid = self.splat(block, reference.valid, DataType::Boolean, &reference.shape)?;
-        mask = append(block, arith::andi(mask, valid, self.location)?)?;
-        let zero = self.integer(block, 0)?;
-        let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
-        let mut coordinates = Vec::new();
-        for axis in 0..reference.allocation.len() {
-            let coordinate = if let Some(coordinate) = reference.fixed[axis] {
-                self.splat(block, coordinate, DataType::I64, &reference.shape)?
-            } else {
-                let position = reference.axes.iter().position(|value| *value == axis).unwrap();
-                let start = self.splat(block, reference.starts[position], DataType::I64, &reference.shape)?;
-                let coordinate = append(block, arith::addi(start, indices[position], self.location)?)?;
-                let limit = self.splat(block, reference.limits[position], DataType::I64, &reference.shape)?;
-                let valid = append(
-                    block,
-                    arith::cmpi(coordinate, limit, arith::IntegerComparisonPredicate::SignedLessThan, self.location)?,
-                )?;
-                mask = append(block, arith::andi(mask, valid, self.location)?)?;
-                coordinate
-            };
-            let limit = self.integer(block, reference.allocation[axis] as i64)?;
-            let limit = self.splat(block, limit, DataType::I64, &reference.shape)?;
-            let nonnegative = append(
-                block,
-                arith::cmpi(
-                    coordinate,
-                    zero,
-                    arith::IntegerComparisonPredicate::SignedGreaterThanOrEqual,
-                    self.location,
-                )?,
-            )?;
-            let below = append(
-                block,
-                arith::cmpi(coordinate, limit, arith::IntegerComparisonPredicate::SignedLessThan, self.location)?,
-            )?;
-            let inside = append(block, arith::andi(nonnegative, below, self.location)?)?;
-            mask = append(block, arith::andi(mask, inside, self.location)?)?;
-            coordinates.push((coordinate, inside));
-        }
-        Ok((coordinates, mask))
-    }
-
-    /// Creates valid pointer tensors and their validity mask, which [`Self::validity`] computes.
-    fn pointers(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &Reference<'c, 't>,
-    ) -> Result<(Native<'c, 't>, Native<'c, 't>), Error> {
-        let (coordinates, mask) = self.validity(block, reference)?;
-        let zero = self.integer(block, 0)?;
-        let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
-        let mut offset = zero;
-        let mut stride = 1usize;
-        for (axis, (coordinate, inside)) in coordinates.into_iter().enumerate().rev() {
-            let coordinate = append(block, arith::select(inside, coordinate, zero, self.location)?)?;
-            let stride_value = self.integer(block, stride as i64)?;
-            let stride_value = self.splat(block, stride_value, DataType::I64, &reference.shape)?;
-            let contribution = append(block, arith::muli(coordinate, stride_value, self.location)?)?;
-            offset = append(block, arith::addi(offset, contribution, self.location)?)?;
-            stride = stride
-                .checked_mul(reference.allocation[axis])
-                .filter(|value| *value <= i64::MAX as usize / 4)
-                .ok_or_else(|| unsupported("reference", "allocation strides exceed signed 64-bit byte offsets"))?;
-        }
-        // Invalid lanes use the root pointer, so even masked arithmetic cannot create an overflowing address.
-        offset = append(block, arith::select(mask, offset, zero, self.location)?)?;
-        let pointer = if reference.shape.is_empty() {
-            reference.pointer
-        } else {
-            let r#type = self.context.tensor_type(
-                reference.pointer.r#type()?,
-                &self.physical(&reference.shape)?.into_iter().map(Size::Static).collect::<Vec<_>>(),
-                None,
-                self.location,
-            )?;
-            append(block, tt::splat(reference.pointer, r#type.as_ref(), self.location)?)?
-        };
-        let pointers = append(block, tt::addptr(pointer, offset, pointer.r#type()?, self.location)?)?;
-        Ok((pointers, mask))
-    }
-
-    /// Loads the valid elements of a clipped F32 window that the optional Boolean tile `mask` selects, and takes the
-    /// corresponding element of the F32 tile `other` for every other element.
-    fn read(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &Reference<'c, 't>,
-        mask: Option<Native<'c, 't>>,
-        other: Native<'c, 't>,
-    ) -> Result<Native<'c, 't>, Error> {
-        let (pointer, valid) = self.pointers(block, reference)?;
-        let mask = match mask {
-            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
-            None => valid,
-        };
-        append(
-            block,
-            tt::load(
-                pointer,
-                Some(mask),
-                Some(other),
-                None,
-                false,
-                self.r#type(DataType::F32, &reference.shape)?,
-                self.location,
-            )?,
-        )
-    }
-
-    /// Reads the entire global window with zero padding, including when issuing a copy into private scratch.
-    fn read_whole(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &Reference<'c, 't>,
-    ) -> Result<Native<'c, 't>, Error> {
-        let zero = append(
-            block,
-            arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), self.location)?,
-        )?;
-        let zero = self.splat(block, zero, DataType::F32, &reference.shape)?;
-        self.read(block, reference, None, zero)
-    }
-
-    /// Writes only the valid elements of a global window that the optional Boolean tile `mask` selects.
-    fn write(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &Reference<'c, 't>,
-        value: Native<'c, 't>,
-        mask: Option<Native<'c, 't>>,
-    ) -> Result<(), Error> {
-        let (pointer, valid) = self.pointers(block, reference)?;
-        let mask = match mask {
-            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
-            None => valid,
-        };
-        block.append_operation(tt::store(pointer, value, Some(mask), None, false, self.location)?)?;
-        Ok(())
-    }
-
-    /// Prepares the F32 `value` of type `r#type` for an additive update of `reference`, broadcasting a scalar to the
-    /// window shape.
-    fn update(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        operation: &'static str,
-        reference: &Reference<'c, 't>,
-        value: Native<'c, 't>,
-        r#type: &ArrayIrType,
-    ) -> Result<Native<'c, 't>, Error> {
-        let ArrayIrType::Array(r#type) = r#type else {
-            return Err(unsupported(operation, "expected an ordinary array update"));
-        };
-        if r#type.data_type() != DataType::F32 {
-            return Err(unsupported(operation, "updates require the F32 element type of their reference"));
-        }
-        if r#type.rank() == 0 {
-            return self.splat(block, value, DataType::F32, &reference.shape);
-        }
-        if shape(r#type)? != reference.shape {
-            return Err(unsupported(operation, "updates require the shape of their window or a scalar shape"));
-        }
-        Ok(value)
-    }
-
-    /// Applies one supported reference transform while retaining physical coordinates and enclosing validity.
-    fn apply_transform(
-        &mut self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &mut Reference<'c, 't>,
-        transform: &ArrayReferenceTransform,
-        operation: &'static str,
-    ) -> Result<(), Error> {
-        self.charge(1)?;
-        let location = self.location;
-        match transform {
-            ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(index) } => {
-                let axis = *axis;
-                let index = self.integer(block, *index as i64)?;
-                let coordinate = append(block, arith::addi(reference.starts[axis], index, location)?)?;
-                let valid = append(
-                    block,
-                    arith::cmpi(
-                        coordinate,
-                        reference.limits[axis],
-                        arith::IntegerComparisonPredicate::SignedLessThan,
-                        location,
-                    )?,
-                )?;
-                reference.valid = append(block, arith::andi(reference.valid, valid, location)?)?;
-                reference.fixed[reference.axes.remove(axis)] = Some(coordinate);
-                reference.starts.remove(axis);
-                reference.limits.remove(axis);
-                reference.shape.remove(axis);
-            }
-            ArrayReferenceTransform::Slice { axes } => {
-                if axes.iter().any(|axis| axis.stride() != 1) {
-                    return Err(unsupported(operation, "strided reference transforms are unsupported"));
-                }
-                for (axis, selection) in axes.iter().enumerate() {
-                    let offset = self.integer(block, selection.start() as i64)?;
-                    let size = self.integer(block, selection.size() as i64)?;
-                    let start = append(block, arith::addi(reference.starts[axis], offset, location)?)?;
-                    let limit = append(block, arith::addi(start, size, location)?)?;
-                    reference.starts[axis] = start;
-                    reference.limits[axis] = append(block, arith::minsi(reference.limits[axis], limit, location)?)?;
-                    reference.shape[axis] = selection.size();
-                }
-            }
-            ArrayReferenceTransform::Index { .. } => {
-                return Err(unsupported(operation, "dynamic reference transforms are unsupported"));
-            }
-        }
-        Ok(())
-    }
-
     /// Nests the sequential grid axes from `axis` onward as `scf.for` loops in declared axis order, and lowers the body
     /// once at the innermost step over windows evaluated at `coordinates`. Parallel coordinates are already bound. The
     /// promoted windows whose scope begins at `axis` start before those loops and are stored after them, and every
@@ -960,7 +681,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 inputs.push(LoweringValue::Reference(self.window(block, parameter, *pointer, coordinates, active)?));
             }
             inputs.extend(coordinates.iter().copied().map(LoweringValue::Native));
-            self.region(block, kernel.definition().body().entry_region_ref(), &inputs)?;
+            let empty_grid = call.grid().axes().iter().any(|axis| matches!(axis.extent(), Dimension::Static(0)));
+            self.region(block, kernel.definition().body().entry_region_ref(), &inputs, empty_grid)?;
         }
         // Each scope ends in the block where it began, after every scope that began inside it has ended.
         let windows = self.windows.split_off(self.windows.len() - opened.len());
@@ -970,109 +692,13 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Starts the SSA values of the promoted windows whose scope begins at grid axis `axis` and returns their windows,
-    /// which [`Self::grid`] stores when the scope ends. Every sequential axis from `axis` onward leaves these windows
-    /// unchanged, so they are evaluated with the coordinates of those axes, which are not bound yet, set to zero. A
-    /// read-write window starts from one load of its contents. A write-only window starts from zeros, which no read
-    /// observes because the verifier proves that every read follows a definite write, and which equal the zeroed
-    /// storage that the host interpreter gives write-only parameters.
-    fn open_windows(
-        &mut self,
-        block: &mut DetachedBlock<'c, 't>,
-        call: &KernelCallOperation,
-        pointers: &[Native<'c, 't>],
-        coordinates: &[Native<'c, 't>],
-        active: Native<'c, 't>,
-        axis: usize,
-    ) -> Result<Vec<Reference<'c, 't>>, Error> {
-        let promoted = self
-            .promotions
-            .iter()
-            .filter(|promotion| promotion.axis == axis)
-            .map(|promotion| promotion.parameter)
-            .collect::<Vec<_>>();
-        if promoted.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut coordinates = coordinates.to_vec();
-        let zero = self.integer(block, 0)?;
-        for (position, grid_axis) in call.grid().axes().iter().enumerate().skip(axis) {
-            if grid_axis.execution() != GridExecution::Parallel {
-                coordinates[position] = zero;
-            }
-        }
-        let mut opened = Vec::new();
-        for index in promoted {
-            let parameter = &call.parameters()[index];
-            let reference = self.window(block, parameter, pointers[index], &coordinates, active)?;
-            let zero = append(
-                block,
-                arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), self.location)?,
-            )?;
-            let zero = self.splat(block, zero, DataType::F32, &reference.shape)?;
-            let value = match parameter.access() {
-                KernelParameterAccess::ReadWrite => self.read(block, &reference, None, zero)?,
-                _ => zero,
-            };
-            self.windows.push(PromotedWindow { pointer: reference.pointer, value });
-            opened.push(reference);
-        }
-        Ok(opened)
-    }
-
-    /// Evaluates the window of `parameter` at the grid point `coordinates` as a global reference through `pointer`,
-    /// which is valid only where `active` holds.
-    fn window(
-        &mut self,
-        block: &mut DetachedBlock<'c, 't>,
-        parameter: &KernelParameter,
-        pointer: Native<'c, 't>,
-        coordinates: &[Native<'c, 't>],
-        active: Native<'c, 't>,
-    ) -> Result<Reference<'c, 't>, Error> {
-        let starts = self.mapping(block, parameter.mapping(), coordinates)?;
-        let tile = parameter.mapping().block_shape().to_vec();
-        let mut limits = Vec::new();
-        for (start, extent) in starts.iter().zip(&tile) {
-            let extent = self.integer(block, *extent as i64)?;
-            limits.push(append(block, arith::addi(*start, extent, self.location)?)?);
-        }
-        let allocation = shape(&parameter.r#type())?;
-        Ok(Reference {
-            pointer,
-            axes: (0..tile.len()).collect(),
-            fixed: vec![None; allocation.len()],
-            allocation,
-            starts,
-            limits,
-            shape: tile,
-            valid: active,
-        })
-    }
-
-    /// Returns the position in [`Self::windows`] of the promoted window that `reference` addresses, if any. Promoted
-    /// windows are accessed only through their whole window, so their references are never transformed.
-    fn promoted(&self, reference: &Reference<'c, 't>) -> Option<usize> {
-        self.windows.iter().position(|window| window.pointer == reference.pointer)
-    }
-
-    /// Restricts the Boolean tile `mask` to the valid elements of the global window `reference`.
-    fn valid(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        reference: &Reference<'c, 't>,
-        mask: Native<'c, 't>,
-    ) -> Result<Native<'c, 't>, Error> {
-        let (_, valid) = self.validity(block, reference)?;
-        append(block, arith::andi(valid, mask, self.location)?)
-    }
-
     /// Replays canonical regions into typed SSA without changing portable operation semantics.
     fn region(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
         inputs: &[LoweringValue<'c, 't>],
+        empty_grid: bool,
     ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
         self.charge(region.atoms().len())?;
         let mut values = vec![None; region.atoms().len()];
@@ -1101,7 +727,9 @@ impl<'c, 't> Lowering<'c, 't> {
         // unavailable until its token is consumed. Intervening operations cannot change the saved SSA value.
         let mut scratch = HashMap::<AtomId, Option<Native<'c, 't>>>::new();
         let mut pending = HashMap::new();
-        for (index, instruction) in region.instructions().iter().enumerate() {
+        let mut scalar_values = None;
+        let mut lower = |index: usize| {
+            let instruction = &region.instructions()[index];
             self.charge(1)?;
             if self.barriers_before.contains(&InstructionId::new(region.id(), index)) {
                 self.charge(1)?;
@@ -1119,30 +747,34 @@ impl<'c, 't> Lowering<'c, 't> {
             match operation {
                 KernelOperation::Scratch(_) => {
                     scratch.insert(instruction.outputs()[0], None);
-                    continue;
+                    return Ok(());
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
                     if let Some(slot) = scratch.get_mut(&operands[0]) =>
                 {
                     *slot = Some(lookup(operands[1])?.native()?);
-                    continue;
+                    return Ok(());
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
                     if let Some(slot) = scratch.get(&operands[0]) =>
                 {
                     let value = slot.ok_or_else(|| unsupported(operation.name(), "uninitialized scratch"))?;
                     values[instruction.outputs()[0].index()] = Some(LoweringValue::Native(value));
-                    continue;
+                    return Ok(());
                 }
-                KernelOperation::AsyncCopy(_) if let Some(slot) = scratch.get_mut(&operands[1]) => {
-                    let snapshot = self.read_whole(block, lookup(operands[0])?.reference()?)?;
+                KernelOperation::AsyncCopy(copy) if let Some(slot) = scratch.get_mut(&operands[1]) => {
+                    let mut source = lookup(operands[0])?.reference()?.clone();
+                    for transform in copy.source_transforms() {
+                        self.apply_transform(block, &mut source, transform, None, operation.name())?;
+                    }
+                    let snapshot = self.read_whole(block, &source)?;
                     *slot = None;
                     pending.insert(instruction.outputs()[0], (operands[1], snapshot));
-                    continue;
+                    return Ok(());
                 }
                 KernelOperation::Wait(_) if let Some((slot, snapshot)) = pending.remove(&operands[0]) => {
                     scratch.insert(slot, Some(snapshot));
-                    continue;
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -1162,8 +794,20 @@ impl<'c, 't> Lowering<'c, 't> {
                     reference.clone()
                 } else {
                     let mut reference = inputs[input_index].reference()?.clone();
+                    let mut bindings = descriptor.bindings();
                     for transform in descriptor.transforms() {
-                        self.apply_transform(block, &mut reference, transform, operation.name())?;
+                        let binding = if matches!(
+                            transform,
+                            ArrayReferenceTransform::Index { index: ArrayReferenceTransformIndex::Dynamic, .. }
+                        ) {
+                            let position = bindings.next().unwrap();
+                            let r#type = region.atoms()[operands[position].index()].r#type();
+                            let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
+                            Some((inputs[position].native()?, r#type.data_type()))
+                        } else {
+                            None
+                        };
+                        self.apply_transform(block, &mut reference, transform, binding, operation.name())?;
                     }
                     views.insert(key, reference.clone());
                     reference
@@ -1227,7 +871,10 @@ impl<'c, 't> Lowering<'c, 't> {
                             append(block, arith::extsi(value, wide, location)?)?
                         };
                     }
-                    if !operation.is_infallible_for(data_type) {
+                    if !operation.is_infallible_for(data_type)
+                        && scalar_values.get_or_insert_with(|| known_scalars(region))[instruction.outputs()[0].index()]
+                            .is_none()
+                    {
                         let minimum = self.integer(block, *range.start() as i64)?;
                         let maximum = self.integer(block, *range.end() as i64)?;
                         let above = append(
@@ -1249,7 +896,11 @@ impl<'c, 't> Lowering<'c, 't> {
                             )?,
                         )?;
                         let valid = append(block, arith::andi(above, below, location)?)?;
-                        block.append_operation(tt::assert(valid, "dimension bounds", location)?)?;
+                        // A zero-sized parallel grid still launches one inactive program. Keep validating
+                        // the region, but that program must neither touch memory nor report a bounds failure.
+                        if !empty_grid {
+                            block.append_operation(tt::assert(valid, "dimension bounds", location)?)?;
+                        }
                         value = append(block, arith::select(valid, value, minimum, location)?)?;
                     }
                     vec![LoweringValue::Native(value)]
@@ -1329,18 +980,33 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?)?;
                     vec![]
                 }
-                KernelOperation::TileLoad(operation) => {
-                    operation.validate_total_windows(&input_types).map_err(|error| match error {
+                KernelOperation::TileLoad(_) | KernelOperation::TileStore(_) => {
+                    let (shape, proof) = match operation {
+                        KernelOperation::TileLoad(load) => {
+                            (load.block_shape(), load.validate_total_windows(&input_types))
+                        }
+                        KernelOperation::TileStore(store) => {
+                            (store.block_shape(), store.validate_total_windows(&input_types))
+                        }
+                        _ => unreachable!(),
+                    };
+                    proof.map_err(|error| match error {
                         TileLoadWindowError::Type(error) => Error::Type(error),
-                        TileLoadWindowError::Unproven { reason } => unsupported(TILE_LOAD_OPERATION_NAME, reason),
+                        TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
                     })?;
                     let mut reference = inputs[0].reference()?.clone();
-                    reference.shape = operation.block_shape().to_vec();
+                    reference.shape = shape.to_vec();
                     for (axis, start) in reference.starts.iter_mut().enumerate() {
                         *start = append(block, arith::addi(*start, native(axis + 1)?, location)?)?;
                     }
-                    let other = self.splat(block, native(inputs.len() - 1)?, DataType::F32, &reference.shape)?;
-                    vec![LoweringValue::Native(self.read(block, &reference, None, other)?)]
+                    let value = native(inputs.len() - 1)?;
+                    if matches!(operation, KernelOperation::TileStore(_)) {
+                        self.write(block, &reference, value, None)?;
+                        vec![]
+                    } else {
+                        let other = self.splat(block, value, reference.data_type, &reference.shape)?;
+                        vec![LoweringValue::Native(self.read(block, &reference, None, other)?)]
+                    }
                 }
                 KernelOperation::MaskedLoad(_) if let Some(window) = self.promoted(inputs[0].reference()?) => {
                     let mask = self.valid(block, inputs[0].reference()?, native(1)?)?;
@@ -1400,7 +1066,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             window.value = *value;
                         }
                         let mut branch = self.context.block_with_no_arguments();
-                        let outputs = self.region(&mut branch, region.with_id(*slot)?, &inputs[1..])?;
+                        let outputs = self.region(&mut branch, region.with_id(*slot)?, &inputs[1..], empty_grid)?;
                         let mut yielded = outputs
                             .iter()
                             .filter_map(|output| match output {
@@ -1483,8 +1149,12 @@ impl<'c, 't> Lowering<'c, 't> {
                         window.value = *value;
                     }
                     let mut condition = self.context.block_with_no_arguments();
-                    let predicate =
-                        self.region(&mut condition, region.with_id(instruction.regions()[0])?, &before_values)?;
+                    let predicate = self.region(
+                        &mut condition,
+                        region.with_id(instruction.regions()[0])?,
+                        &before_values,
+                        empty_grid,
+                    )?;
                     let mut yielded = vec![predicate[0].native()?];
                     yielded.extend(self.windows.iter().map(|window| window.value));
                     condition.append_operation(scf::r#yield(&yielded, location)?)?;
@@ -1514,7 +1184,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     for (index, window) in self.windows.iter_mut().enumerate() {
                         window.value = after.argument(count + index)?.as_ref();
                     }
-                    let next = self.region(&mut after, region.with_id(instruction.regions()[1])?, &after_values)?;
+                    let next =
+                        self.region(&mut after, region.with_id(instruction.regions()[1])?, &after_values, empty_grid)?;
                     let mut yielded = Vec::new();
                     for (input, value) in inputs.iter().zip(&next) {
                         match (input, value) {
@@ -1563,518 +1234,13 @@ impl<'c, 't> Lowering<'c, 't> {
             for (id, result) in instruction.outputs().iter().zip(results) {
                 values[id.index()] = Some(result);
             }
+            Ok(())
+        };
+        for (index, instruction) in region.instructions().iter().enumerate() {
+            let id = InstructionId::new(region.id(), index);
+            lower(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
-    }
-
-    /// Constructs admitted arithmetic over canonical logical array types.
-    fn array(
-        &mut self,
-        block: &mut DetachedBlock<'c, 't>,
-        operation: &ArrayOperation<Array>,
-        inputs: &[Native<'c, 't>],
-        types: &[ArrayType],
-        output: &ArrayType,
-    ) -> Result<Native<'c, 't>, Error> {
-        let output_shape = shape(output)?;
-        // Keep F64 local to explicit widening, sum and narrowing. In particular, a new floating type must never
-        // reach the integer comparison or Boolean constant fallbacks below.
-        if (output.data_type() == DataType::F64 || types.iter().any(|input| input.data_type() == DataType::F64))
-            && !matches!(operation, ArrayOperation::ConvertElementType(_) | ArrayOperation::Reduce(_))
-        {
-            return Err(unsupported(operation.name(), "F64 tiles support only conversions and sum reductions"));
-        }
-        let output_type = self.r#type(output.data_type(), &output_shape)?;
-        let location = self.location;
-        let mut values = inputs.to_vec();
-        if matches!(
-            operation,
-            ArrayOperation::Add(_)
-                | ArrayOperation::Sub(_)
-                | ArrayOperation::Mul(_)
-                | ArrayOperation::Compare(_)
-                | ArrayOperation::Select(_)
-        ) {
-            // Canonical inference broadcasts elementwise operands and promotes their element types, but the native
-            // operations require operands of one type. Rank-0 operands are therefore splat to the result shape, and
-            // every other broadcast or promotion is rejected. The predicate of a select is Boolean by construction.
-            for (value, r#type) in values.iter_mut().zip(types) {
-                if r#type.rank() == 0 && !output_shape.is_empty() {
-                    *value = self.splat(block, *value, r#type.data_type(), &output_shape)?;
-                } else if shape(r#type)? != output_shape {
-                    return Err(unsupported(
-                        operation.name(),
-                        "elementwise operands require equal shapes or scalar broadcasting",
-                    ));
-                }
-            }
-            let data_types = if matches!(operation, ArrayOperation::Select(_)) { &types[1..] } else { types };
-            if data_types.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
-                return Err(unsupported(operation.name(), "elementwise operands require equal element types"));
-            }
-        }
-        Ok(match operation {
-            ArrayOperation::Constant(operation) => self.constant(block, operation.value())?,
-            ArrayOperation::Zero(_)
-            | ArrayOperation::ZeroLike(_)
-            | ArrayOperation::One(_)
-            | ArrayOperation::OneLike(_) => {
-                let one = matches!(operation, ArrayOperation::One(_) | ArrayOperation::OneLike(_));
-                let scalar = match output.data_type() {
-                    DataType::F32 => append(
-                        block,
-                        arith::constant(
-                            self.context.float_attribute(self.context.float32_type(), if one { 1.0 } else { 0.0 }),
-                            location,
-                        )?,
-                    )?,
-                    DataType::I64 => self.integer(block, i64::from(one))?,
-                    _ => self.boolean(block, one)?,
-                };
-                self.splat(block, scalar, output.data_type(), &output_shape)?
-            }
-            ArrayOperation::FillLike(operation) => {
-                let scalar = self.constant(block, operation.value())?;
-                self.splat(block, scalar, output.data_type(), &output_shape)?
-            }
-            ArrayOperation::Iota(iota) => self.iota(block, operation, iota.dimension(), output)?,
-            ArrayOperation::IotaLike(iota) => self.iota(block, operation, iota.dimension(), output)?,
-            ArrayOperation::Add(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::addf(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Add(_) if output.data_type() == DataType::I64 => {
-                append(block, arith::addi(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Sub(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::subf(values[0], values[1], location)?)?
-            }
-            ArrayOperation::SaturatingSub(_) => {
-                return Err(unsupported(operation.name(), "integer saturation has no portable Triton implementation"));
-            }
-            ArrayOperation::Mul(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::mulf(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Neg(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::negf(inputs[0], location)?)?
-            }
-            ArrayOperation::Exp(exp) if output.data_type() == DataType::F32 => {
-                if exp.accuracy() != Accuracy::Default {
-                    return Err(unsupported(operation.name(), "only default exponential accuracy is supported"));
-                }
-                append(block, math::exp(inputs[0], location)?)?
-            }
-            ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => {
-                match (types[0].data_type(), output.data_type()) {
-                    (DataType::F32, DataType::F64) => append(block, arith::extf(inputs[0], output_type, location)?)?,
-                    (DataType::F64, DataType::F32) => append(block, arith::truncf(inputs[0], output_type, location)?)?,
-                    _ => return Err(unsupported(operation.name(), "only F32 and F64 conversions are supported")),
-                }
-            }
-            ArrayOperation::Compare(operation) => {
-                if types[0].data_type() == DataType::F32 {
-                    append(
-                        block,
-                        arith::cmpf(values[0], values[1], float_comparison(operation.direction()), location)?,
-                    )?
-                } else {
-                    append(
-                        block,
-                        arith::cmpi(
-                            values[0],
-                            values[1],
-                            integer_comparison(operation.direction(), types[0].data_type() == DataType::Boolean),
-                            location,
-                        )?,
-                    )?
-                }
-            }
-            ArrayOperation::Select(_) => append(block, arith::select(values[0], values[1], values[2], location)?)?,
-            ArrayOperation::Reshape(_)
-                if shape(&types[0])?.iter().chain(output_shape.iter()).all(|extent| extent.is_power_of_two()) =>
-            {
-                if types[0].rank() == 0 {
-                    self.splat(block, inputs[0], output.data_type(), &output_shape)?
-                } else if output_shape.is_empty() {
-                    append(block, tt::unsplat(inputs[0], output_type, location)?)?
-                } else {
-                    append(block, tt::reshape(inputs[0], false, false, output_type, location)?)?
-                }
-            }
-            ArrayOperation::Broadcast(broadcast) => {
-                self.broadcast(block, operation, inputs[0], &types[0], broadcast.output_axes(), output)?
-            }
-            ArrayOperation::BroadcastLike(broadcast) => {
-                self.broadcast(block, operation, inputs[0], &types[0], broadcast.output_axes(), output)?
-            }
-            ArrayOperation::Transpose(operation) => {
-                let permutation =
-                    operation.permutation().normalize(output_shape.len()).map_err(ryft_core::ProgramError::from)?;
-                append(
-                    block,
-                    tt::trans(
-                        inputs[0],
-                        &permutation.iter().map(|axis| *axis as i32).collect::<Vec<_>>(),
-                        output_type,
-                        location,
-                    )?,
-                )?
-            }
-            ArrayOperation::Reduce(operation)
-                if operation.kind() == ReductionKind::Sum
-                    && matches!(output.data_type(), DataType::F32 | DataType::F64) =>
-            {
-                let mut current_shape = shape(&types[0])?;
-                let (_, mask) = self.indices(block, &current_shape)?;
-                let zero = if output.data_type() == DataType::F64 {
-                    self.context.float_attribute(self.context.float64_type(), 0.0)
-                } else {
-                    self.context.float_attribute(self.context.float32_type(), 0.0)
-                };
-                let zero = append(block, arith::constant(zero, location)?)?;
-                let float = zero.r#type()?;
-                let zero = self.splat(block, zero, output.data_type(), &current_shape)?;
-                let mut result = append(block, arith::select(mask, inputs[0], zero, location)?)?;
-                let mut axes = operation.axes().to_vec();
-                axes.sort_unstable_by(|left, right| right.cmp(left));
-                for axis in axes {
-                    current_shape.remove(axis);
-                    let mut combine = self.context.block(&[(float, location); 2]);
-                    let left = combine.argument(0)?.as_ref();
-                    let right = combine.argument(1)?.as_ref();
-                    let sum = append(&mut combine, arith::addf(left, right, location)?)?;
-                    combine.append_operation(tt::reduce_return(&[sum], location)?)?;
-                    result = append(
-                        block,
-                        tt::reduce(
-                            &[result],
-                            axis as i64,
-                            &[self.r#type(output.data_type(), &current_shape)?],
-                            combine.try_into()?,
-                            location,
-                        )?,
-                    )?;
-                }
-                result
-            }
-            ArrayOperation::Dot(operation) => {
-                validate_dot(operation, types, output)?;
-                let zero = append(
-                    block,
-                    arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), location)?,
-                )?;
-                let mut operands = Vec::new();
-                for (value, r#type) in inputs.iter().zip(types) {
-                    let shape = shape(r#type)?;
-                    let (_, mask) = self.indices(block, &shape)?;
-                    let padding = self.splat(block, zero, DataType::F32, &shape)?;
-                    operands.push(append(block, arith::select(mask, *value, padding, location)?)?);
-                }
-                let accumulator = self.splat(block, zero, DataType::F32, &output_shape)?;
-                append(
-                    block,
-                    tt::dot(operands[0], operands[1], accumulator, tt::InputPrecision::Ieee, 0, output_type, location)?,
-                )?
-            }
-            _ => {
-                return Err(unsupported(
-                    operation.name(),
-                    "array operation or geometry is outside the portable Triton subset",
-                ));
-            }
-        })
-    }
-}
-
-/// Rejects every body whose memory accesses need ordering between the threads of one program and returns the windows
-/// that the lowering promotes to SSA values instead, which the module documentation describes.
-fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrdering, Error> {
-    let call = kernel.definition().operation();
-    let body = kernel.definition().body().entry_region_ref();
-    let references = kernel.definition().references();
-    let analysis = references.analysis().analysis();
-
-    // A grid with a zero extent runs the body at no grid point, and the single program that its launch still runs
-    // masks every memory access by its inactive grid point, so no access needs ordering and nothing is promoted.
-    if call.grid().axes().iter().any(|axis| matches!(axis.extent(), Dimension::Static(0))) {
-        return Ok(MemoryOrdering::default());
-    }
-
-    // Direct accesses by instruction, in program order within each region, together with the roots of the body that
-    // they reach. Roots of nested region inputs resolve through the bindings of their attachments.
-    let mut bindings = HashMap::<ReferenceRoot, Vec<ReferenceRoot>>::new();
-    for binding in analysis.region_input_bindings() {
-        // Bound inputs are reference-typed inputs of the attached region, which the analysis resolved.
-        bindings.entry(analysis.root_of(binding.input()).unwrap()).or_default().push(binding.root());
-    }
-    let mut accesses = BTreeMap::<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>::new();
-    for access in analysis.access_modes() {
-        let mut roots = vec![access.root()];
-        while let Some(root) = roots.pop() {
-            match bindings.get(&root) {
-                Some(bound) => roots.extend(bound),
-                None => accesses.entry(access.instruction()).or_default().push((*access, root)),
-            }
-        }
-    }
-    let operation = |instruction: InstructionId| -> Result<&'static str, Error> {
-        Ok(body.with_id(instruction.region())?.instructions()[instruction.index()].operation().name())
-    };
-
-    let mut ordering = MemoryOrdering::default();
-    let straight_line_parallel =
-        !kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion)
-            && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
-            && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
-    let mut read_write = HashSet::new();
-    for (index, (parameter, summary)) in call.parameters().iter().zip(references.parameters()).enumerate() {
-        let Some(summary) = summary else { continue };
-        let root = summary.root();
-        let modes = summary.modes();
-        if modes.contains(&ReferenceAccessMode::AtomicAccumulate) {
-            if modes.len() > 1 {
-                return Err(unordered("kernel_call", "atomic and other accesses of one parameter"));
-            }
-            continue;
-        }
-        let read_write_parameter = match parameter.access() {
-            KernelParameterAccess::ReadOnly => continue,
-            KernelParameterAccess::WriteOnly => false,
-            KernelParameterAccess::ReadWrite => true,
-        };
-        let parameter_accesses = accesses
-            .iter()
-            .flat_map(|(instruction, accesses)| {
-                accesses.iter().filter(|(_, accessed)| *accessed == root).map(|(access, _)| (*instruction, *access))
-            })
-            .collect::<Vec<_>>();
-        // Only reference reads, writes, swaps, and add updates and masked loads, stores, and swaps access a promoted
-        // window, which they all do through their whole window.
-        let mut partial = None;
-        for (instruction, access) in &parameter_accesses {
-            let whole = references.path(*instruction, access.input_index()).is_some_and(|path| path.is_root());
-            let name = operation(*instruction)?;
-            if partial.is_none() && (!whole || [TILE_LOAD_OPERATION_NAME, ASYNC_COPY_OPERATION_NAME].contains(&name)) {
-                partial = Some(name);
-            }
-        }
-        if read_write_parameter && let Some(name) = partial {
-            return Err(unsupported(name, "read-write parameters must be accessed through their whole window"));
-        }
-
-        // A straight-line workgroup executes both accesses. An assertion could end a thread before the barrier.
-        if straight_line_parallel
-            && !read_write_parameter
-            && let [(write, write_access), (read, read_access)] = parameter_accesses.as_slice()
-            && write.region() == body.id()
-            && read.region() == body.id()
-            && write.index() < read.index()
-            && matches!(
-                body.instructions()[write.index()].operation(),
-                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
-            )
-            && matches!(
-                body.instructions()[read.index()].operation(),
-                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
-            )
-            && references.path(*write, write_access.input_index()).is_some_and(|path| path.is_root())
-            && references.path(*read, read_access.input_index()).is_some_and(|path| {
-                let mut transforms = path.transforms();
-                matches!(transforms.next(), Some(ArrayReferenceTransform::Slice { .. })) && transforms.next().is_none()
-            })
-        {
-            ordering.barriers_before.insert(*read);
-            continue;
-        }
-
-        // The first reason, if any, why accessing the window through memory would need ordering.
-        let reason = if let Some((instruction, _)) = parameter_accesses
-            .iter()
-            .find(|(instruction, _)| references.swap_lowering(*instruction) == Some(KernelSwapLowering::Exchange))
-        {
-            Some(unordered(operation(*instruction)?, "swaps whose old value is used"))
-        } else if !read_write_parameter
-            && modes
-                .iter()
-                .any(|mode| !matches!(mode, ReferenceAccessMode::Write | ReferenceAccessMode::ReadWrite))
-        {
-            Some(unordered("kernel_call", "reads after writes of one parameter"))
-        } else if !read_write_parameter && parameter.mapping().block_shape().is_empty() {
-            // Only the first thread of a program stores a scalar, in program order.
-            continue;
-        } else if call.grid().axes().iter().enumerate().any(|(index, axis)| {
-            axis.execution() != GridExecution::Parallel
-                && !matches!(axis.extent(), Dimension::Static(1))
-                && !parameter.mapping().tiling_axes().is_some_and(|axes| axes.contains(&Some(index)))
-        }) {
-            Some(unordered("kernel_call", "windows that repeat along a sequential grid axis"))
-        } else if let Some(instruction) = body.instructions().iter().enumerate().find_map(|(index, instruction)| {
-            (!instruction.regions().is_empty()
-                && analysis
-                    .transitive_access(InstructionId::new(body.id(), index))
-                    .is_some_and(|access| access.roots().any(|accessed| accessed == root)))
-            .then_some(instruction)
-        }) {
-            Some(unordered(instruction.operation().name(), "accesses of a mutable window inside control flow"))
-        } else {
-            let mut written = false;
-            let mut reason = None;
-            for (instruction, access) in &parameter_accesses {
-                match access.mode() {
-                    ReferenceAccessMode::Read | ReferenceAccessMode::Accumulate if written => {
-                        reason = Some(unordered(operation(*instruction)?, "reads after writes of one parameter"));
-                    }
-                    ReferenceAccessMode::Read => continue,
-                    _ if written => reason = Some(unordered(operation(*instruction)?, "repeated writes of one window")),
-                    _ => {
-                        written = true;
-                        continue;
-                    }
-                }
-                break;
-            }
-            reason
-        };
-        match reason {
-            None => {}
-            Some(reason) if partial.is_some() => return Err(reason),
-            Some(reason) => {
-                // The window stays the same along every sequential axis from the axis that follows the last one that
-                // it tiles, so one SSA value can hold it across those axes. A window that some sequential axis tiles
-                // inside the loop of an axis along which it repeats changes inside that loop and keeps its reason.
-                let Some(tiling) = parameter.mapping().tiling_axes() else { return Err(reason) };
-                let mut axis = 0;
-                let mut repeats = false;
-                for (position, grid_axis) in call.grid().axes().iter().enumerate() {
-                    if grid_axis.execution() == GridExecution::Parallel
-                        || matches!(grid_axis.extent(), Dimension::Static(1))
-                    {
-                        continue;
-                    }
-                    if !tiling.contains(&Some(position)) {
-                        repeats = true;
-                    } else if repeats {
-                        return Err(reason);
-                    } else {
-                        axis = position + 1;
-                    }
-                }
-                ordering.promotions.push(Promotion { parameter: index, axis });
-            }
-        }
-        if read_write_parameter {
-            read_write.insert(root);
-        }
-    }
-    validate_read_write_values(
-        body,
-        None,
-        &accesses,
-        references,
-        &read_write,
-        straight_line_parallel.then_some(&mut ordering.barriers_before),
-    )?;
-    Ok(ordering)
-}
-
-/// Restricts reads of a read-write parameter to elementwise updates of the same parameter. Only a direct store of
-/// the old value of a promoted masked exchange to a distinct output can use a workgroup barrier instead. Such values
-/// may not enter or leave a region, so `owner` names the operation attaching a nested region that cannot return them.
-fn validate_read_write_values(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
-    owner: Option<&'static str>,
-    accesses: &BTreeMap<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>,
-    references: &KernelReferenceSummary,
-    read_write: &HashSet<ReferenceRoot>,
-    mut barriers_before: Option<&mut HashSet<InstructionId>>,
-) -> Result<(), Error> {
-    let flow = |operation| {
-        unsupported(
-            operation,
-            "values read from a read-write parameter may reach memory only elementwise through its own write",
-        )
-    };
-    // Values computed elementwise from reads of read-write parameters, with the root of the parameter read.
-    let mut read = HashMap::<AtomId, ReferenceRoot>::new();
-    let mut exchanges = HashMap::new();
-    for (index, instruction) in region.instructions().iter().enumerate() {
-        let operation = instruction.operation();
-        let id = InstructionId::new(region.id(), index);
-        let mut target = None;
-        for (access, root) in accesses.get(&id).into_iter().flatten() {
-            if !read_write.contains(root) {
-                continue;
-            }
-            match access.mode() {
-                ReferenceAccessMode::Read => read.extend(instruction.outputs().iter().map(|output| (*output, *root))),
-                ReferenceAccessMode::ReadWrite
-                    if references.swap_lowering(id) == Some(KernelSwapLowering::Exchange) =>
-                {
-                    read.extend(instruction.outputs().iter().map(|output| (*output, *root)));
-                    if matches!(operation, KernelOperation::MaskedSwap(_)) {
-                        exchanges.insert(instruction.outputs()[0], id);
-                    }
-                    target = Some(*root);
-                }
-                _ => target = Some(*root),
-            }
-        }
-        let sources = instruction.inputs().iter().filter_map(|input| read.get(input).copied()).collect::<HashSet<_>>();
-        if !instruction.regions().is_empty() {
-            if !sources.is_empty() {
-                return Err(flow(operation.name()));
-            }
-            for nested in instruction.regions() {
-                validate_read_write_values(
-                    region.with_id(*nested)?,
-                    Some(operation.name()),
-                    accesses,
-                    references,
-                    read_write,
-                    None,
-                )?;
-            }
-            continue;
-        }
-        let elementwise = matches!(
-            operation,
-            KernelOperation::Portable(
-                ArrayIrOperation::Compare(_)
-                    | ArrayIrOperation::Array(
-                        ArrayOperation::Add(_)
-                            | ArrayOperation::Sub(_)
-                            | ArrayOperation::Mul(_)
-                            | ArrayOperation::Neg(_)
-                            | ArrayOperation::Compare(_)
-                            | ArrayOperation::Select(_)
-                    ),
-            )
-        );
-        match sources.into_iter().collect::<Vec<_>>().as_slice() {
-            [] => {}
-            [root] if elementwise => read.extend(instruction.outputs().iter().map(|output| (*output, *root))),
-            [root] if target == Some(*root) => {}
-            // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry
-            // and reaches the barrier before any thread can store the final value. The verifier proves that the
-            // two parameters have disjoint storage and that parallel programs write disjoint windows of each.
-            [root]
-                if let Some(barriers) = barriers_before.as_deref_mut()
-                    && matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
-                    && let Some(&exchange) = exchanges.get(&instruction.inputs()[1])
-                    && references.path(id, 0).is_some_and(|path| path.is_root())
-                    && let Some([(_, ReferenceRoot::RegionInput { input_index, .. })]) =
-                        accesses.get(&id).map(Vec::as_slice)
-                    && references.parameter(*input_index).is_some_and(|parameter| {
-                        parameter.access() == KernelParameterAccess::WriteOnly && parameter.root() != *root
-                    }) =>
-            {
-                barriers.insert(exchange);
-            }
-            _ => return Err(flow(operation.name())),
-        }
-    }
-    match owner {
-        Some(owner) if region.output_ids().iter().any(|output| read.contains_key(output)) => Err(flow(owner)),
-        _ => Ok(()),
     }
 }
 
@@ -2105,21 +1271,10 @@ fn carried_values<'c, 't>(
         .collect()
 }
 
-/// Checks the common device storage contract for global parameters and private scratch windows.
-fn device_shape(r#type: &ArrayType, operation: &'static str) -> Result<Vec<usize>, Error> {
-    if r#type.data_type() != DataType::F32
-        || r#type.memory() != Memory::Device
-        || r#type.sharding().is_some()
-        || !r#type.has_contiguous_row_major_layout()
-    {
-        return Err(unsupported(operation, "requires unsharded dense row-major F32 device arrays"));
-    }
-    shape(r#type)
-}
-
 /// Checks logical shape and byte-offset bounds without applying tile limits to full global arrays.
 fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
     let shape = r#type.static_shape().ok_or_else(|| unsupported("array", "static shapes are required"))?;
+    let bytes = ArrayAddressing::element_byte_width_for_data_type(r#type.data_type()).max(1);
     let mut count = 1usize;
     for extent in shape.dimensions() {
         if *extent > i32::MAX as usize {
@@ -2127,7 +1282,7 @@ fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
         }
         count = count
             .checked_mul(*extent)
-            .filter(|count| *count <= i64::MAX as usize / 4)
+            .filter(|count| *count <= i64::MAX as usize / bytes)
             .ok_or_else(|| unsupported("array", "array byte offsets exceed signed 64-bit indexing"))?;
     }
     Ok(shape.dimensions().to_vec())
@@ -2135,86 +1290,17 @@ fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
 
 /// Bounds symbolic indexing so window-origin additions remain representable before masking.
 fn check_dimension(r#type: &ryft_core::DimensionType) -> Result<(), Error> {
-    if r#type.bounds().upper().is_none_or(|upper| upper > i32::MAX as usize + 1) {
-        return Err(unsupported("dimension", "dimension bounds must fit the signed 32-bit indexing domain"));
+    // Indirect tile indices can use the full U32 range before clipping. All offsets and products are I64,
+    // with each checked dimension result validated independently before it becomes another operand.
+    if r#type.bounds().upper().is_none_or(|upper| upper as u64 > u64::from(u32::MAX) + 1) {
+        return Err(unsupported("dimension", "dimension bounds must fit the unsigned 32-bit indexing domain"));
     }
     Ok(())
-}
-
-/// Validates that the dot that [`Lowering::array`] emits for `operation` over inputs of types `types` with the output
-/// type `output` computes it as requested. That dot is one `tt.dot` with IEEE input precision over unconverted F32
-/// operands that accumulates into an F32 tile, which every Triton target supports. It therefore implements the default
-/// precision, the highest precision for either input, and the precise F32 algorithm, and admission rejects every other
-/// precision or algorithm (e.g., [`DotAlgorithmPreset::BF16_BF16_F32`], which rounds the operands), every operand,
-/// accumulation, or output type other than F32, and every output sharding. Parameter admission already rejects
-/// sharded operands and layouts other than dense row-major ones.
-fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayType) -> Result<(), Error> {
-    if operation.dimensions() != &DotDimensionNumbers::matmul() || types.iter().any(|r#type| r#type.rank() != 2) {
-        return Err(unsupported(DOT_OPERATION_NAME, "only rank-2 matrix multiplications are supported"));
-    }
-    if types.iter().chain([output]).any(|r#type| r#type.data_type() != DataType::F32) {
-        return Err(unsupported(DOT_OPERATION_NAME, "operands, accumulation, and results must be F32"));
-    }
-    let ieee = match operation.precision() {
-        DotPrecision::Inputs { lhs, rhs } => [lhs, rhs]
-            .into_iter()
-            .all(|precision| matches!(precision, DotInputPrecision::Default | DotInputPrecision::Highest)),
-        DotPrecision::Algorithm(algorithm) => {
-            algorithm == DotAlgorithm::new(DataType::F32, DataType::F32, DataType::F32)
-        }
-        DotPrecision::Preset(preset) => preset == DotAlgorithmPreset::F32_F32_F32,
-    };
-    if !ieee {
-        let precision = operation.precision();
-        return Err(unsupported(
-            DOT_OPERATION_NAME,
-            &format!("precision `{precision}` requires conversions or accumulation other than an IEEE F32 dot"),
-        ));
-    }
-    if operation.output_sharding().is_some() {
-        return Err(unsupported(DOT_OPERATION_NAME, "output shardings are unsupported"));
-    }
-    Ok(())
-}
-
-/// Maps canonical integer predicates without changing signed ordering.
-fn integer_comparison(direction: ComparisonDirection, unsigned: bool) -> arith::IntegerComparisonPredicate {
-    use arith::IntegerComparisonPredicate;
-    match direction {
-        ComparisonDirection::Equal => IntegerComparisonPredicate::Equal,
-        ComparisonDirection::NotEqual => IntegerComparisonPredicate::NotEqual,
-        ComparisonDirection::LessThan if unsigned => IntegerComparisonPredicate::UnsignedLessThan,
-        ComparisonDirection::LessThan => IntegerComparisonPredicate::SignedLessThan,
-        ComparisonDirection::LessThanOrEqual if unsigned => IntegerComparisonPredicate::UnsignedLessThanOrEqual,
-        ComparisonDirection::LessThanOrEqual => IntegerComparisonPredicate::SignedLessThanOrEqual,
-        ComparisonDirection::GreaterThan if unsigned => IntegerComparisonPredicate::UnsignedGreaterThan,
-        ComparisonDirection::GreaterThan => IntegerComparisonPredicate::SignedGreaterThan,
-        ComparisonDirection::GreaterThanOrEqual if unsigned => IntegerComparisonPredicate::UnsignedGreaterThanOrEqual,
-        ComparisonDirection::GreaterThanOrEqual => IntegerComparisonPredicate::SignedGreaterThanOrEqual,
-    }
-}
-
-/// Maps canonical floating predicates, retaining unordered inequality.
-fn float_comparison(direction: ComparisonDirection) -> arith::FloatingPointComparisonPredicate {
-    use arith::FloatingPointComparisonPredicate;
-    match direction {
-        ComparisonDirection::Equal => FloatingPointComparisonPredicate::Equal,
-        ComparisonDirection::NotEqual => FloatingPointComparisonPredicate::NotEqual,
-        ComparisonDirection::LessThan => FloatingPointComparisonPredicate::LessThan,
-        ComparisonDirection::LessThanOrEqual => FloatingPointComparisonPredicate::LessThanOrEqual,
-        ComparisonDirection::GreaterThan => FloatingPointComparisonPredicate::GreaterThan,
-        ComparisonDirection::GreaterThanOrEqual => FloatingPointComparisonPredicate::GreaterThanOrEqual,
-    }
 }
 
 /// Preserves the canonical operation owner in admission diagnostics.
 fn unsupported(operation: &'static str, reason: &str) -> Error {
     Error::Unsupported { operation, reason: reason.to_owned() }
-}
-
-/// Rejects `accesses` whose correctness depends on ordering between the threads of one program.
-fn unordered(operation: &'static str, accesses: &str) -> Error {
-    unsupported(operation, &format!("{accesses} need a CTA barrier outside the supported access pattern"))
 }
 
 #[cfg(test)]
@@ -2224,16 +1310,17 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Add, ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, Compare, ConditionOperation,
+        Accuracy, Add, ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, Compare, ConditionOperation,
         Context as CoreContext, ConvertElementTypeOperation, DimensionBounds, DimensionFromScalarOperation,
-        DimensionType, EffectClasses, ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation,
+        DimensionType, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotOperation,
+        DotPrecision, EffectClasses, ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation,
         MAX_DIMENSION_EXTENT, Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation,
         ReferenceWrite, ReferenceWriteOperation, TypeError, WhileOperation,
     };
     use ryft_kernels::{
         BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension,
-        KernelDefinition, KernelParameterAccess, KernelReferenceTarget, MappingExpression, ParameterWindow,
-        TileLoadOperation,
+        KernelDefinition, KernelParameter, KernelParameterAccess, KernelReferenceTarget, MappingExpression,
+        ParameterWindow, TILE_LOAD_OPERATION_NAME, TileLoadOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::CmpiOperation;
@@ -2266,7 +1353,7 @@ mod tests {
     }
 
     /// Lowers `definition` and returns its complete native module.
-    fn lowered_module(definition: &KernelDefinition) -> String {
+    pub(super) fn lowered_module(definition: &KernelDefinition) -> String {
         let context = Context::new();
         let verified = definition.verify().unwrap();
         lower(&context, &verified, &Options::default(), &KernelSchedule::default())
@@ -2612,10 +1699,11 @@ mod tests {
     }
 
     /// Returns the operation and reason of the admission failure of `definition`.
-    fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
+    pub(super) fn rejection(definition: &KernelDefinition) -> (&'static str, String) {
         let context = Context::new();
         let verified = definition.verify().unwrap();
-        match lower(&context, &verified, &Options::default(), &KernelSchedule::default()) {
+        let result = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
+        match result.map_err(Error::into_cause) {
             Err(Error::Unsupported { operation, reason }) => (operation, reason),
             Err(error) => panic!("expected an admission failure, got {error:?}"),
             Ok(_) => panic!("expected an admission failure"),
@@ -2679,7 +1767,7 @@ mod tests {
     const IN_BOUNDS_REASON: &str =
         "in-bounds tile loads require start bounds that prove the window lies inside the source view";
 
-    /// Builds the common tile load fixture, which loads two elements with the padding value −1 at the constant element
+    /// Builds a tile load that reads two elements with the padding value −1 at the constant element
     /// start `start` of the view that `transforms` select from the four element input, and stores them in the two
     /// element output.
     fn tile_load_definition(
@@ -2920,15 +2008,52 @@ mod tests {
             let schedule = KernelSchedule::new().with_maximum_scratch_bytes(bytes);
             lower(&context, &kernel, &options, &schedule).unwrap();
             let limited = schedule.with_maximum_scratch_bytes(bytes - 1);
-            assert!(matches!(lower(&context, &kernel, &options, &limited),
+            assert!(matches!(lower(&context, &kernel, &options, &limited).map_err(Error::into_cause),
                 Err(Error::Unsupported { operation: "scratch", reason })
                 if reason == "aligned allocations exceed the scratch budget"));
             let small = options.with_construction_limits(1024, 127).unwrap();
-            assert!(matches!(lower(&context, &kernel, &small, &schedule),
+            assert!(matches!(lower(&context, &kernel, &small, &schedule).map_err(Error::into_cause),
                 Err(Error::Unsupported { operation: "array", reason })
                 if reason == "physical tile exceeds the element budget"));
         }
         assert_eq!(lowered_module(&synchronous), lowered_module(&asynchronous));
+    }
+
+    #[test]
+    fn test_lower_batched_async_copy() {
+        let vector = ArrayType::new_static(DataType::F32, [67]);
+        let copy = async_copy::definition(&vector).unwrap();
+        let leading = copy.batched(2, &[Some(0), Some(0)], 10).unwrap();
+        let interior = copy.batched(2, &[Some(1), Some(1)], 10).unwrap();
+        let nested = leading.batched(3, &[Some(1), Some(1)], 10).unwrap();
+        let shared = copy.batched(2, &[None, Some(0)], 10).unwrap();
+        let empty = copy.batched(0, &[Some(0), Some(0)], 10).unwrap();
+        let context = Context::new();
+        for (definition, shape, batches, shared_input) in [
+            (&leading, vec![2, 67], 2, false),
+            (&interior, vec![67, 2], 2, false),
+            (&nested, vec![2, 3, 67], 6, false),
+            (&empty, vec![0, 67], 0, false),
+            (&shared, vec![2, 67], 2, true),
+        ] {
+            let output_type = ArrayType::new_static(DataType::F32, shape);
+            let input_type = if shared_input { vector.clone() } else { output_type.clone() };
+            let values = (0..67 * batches).map(|index| index as f32 - 32.0).collect::<Vec<_>>();
+            let input_values = if shared_input { &values[..67] } else { values.as_slice() };
+            let input = Array::from_elements(input_type.clone(), input_values).unwrap();
+            let expected = if shared_input { input_values.repeat(2) } else { values };
+            let expected = Array::from_elements(output_type.clone(), &expected).unwrap();
+            assert_eq!(definition.interpret(vec![input], 10), Ok(vec![expected]));
+            let kernel = definition.verify().unwrap();
+            let schedule = KernelSchedule::new().with_maximum_scratch_bytes(272);
+            let lowered = lower(&context, &kernel, &Options::default(), &schedule).unwrap();
+            assert_eq!(lowered.grid, [batches.max(1), 1, 1]);
+            assert_eq!(lowered.parameter_types, vec![input_type, output_type]);
+            let module = lowered.module.to_string();
+            assert_eq!(module.matches("tt.load").count(), 1);
+            assert_eq!(module.matches("tt.store").count(), 1);
+            assert!(module.contains("tensor<128xf32>"));
+        }
     }
 
     #[test]
@@ -2972,7 +2097,7 @@ mod tests {
         assert_eq!(stores, [loads[0]]);
 
         let schedule = KernelSchedule::new().with_maximum_scratch_bytes(27);
-        assert!(matches!(lower(&context, &kernel, &Options::default(), &schedule),
+        assert!(matches!(lower(&context, &kernel, &Options::default(), &schedule).map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "scratch", reason })
             if reason == "aligned allocations exceed the scratch budget"));
     }
@@ -3082,7 +2207,7 @@ mod tests {
         let conversion = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I64, false));
         assert!(matches!(
             lowered_array(conversion, vec![ArrayType::scalar(DataType::F32)]),
-            Err(Error::Unsupported { reason, .. }) if reason == "only F32 and F64 conversions are supported"
+            Err(Error::Unsupported { reason, .. }) if reason == "unsupported tile element conversion"
         ));
     }
 
@@ -3103,7 +2228,8 @@ mod tests {
         let context = Context::new();
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
         if DialectHandle::triton_ttg().is_err() {
-            assert!(matches!(lowered, Err(Error::Unsupported { operation: "masked_swap", reason })
+            assert!(matches!(lowered.map_err(Error::into_cause),
+                Err(Error::Unsupported { operation: "masked_swap", reason })
                 if reason == "the linked native archive lacks TritonGPU barriers"));
             return;
         }
@@ -3182,6 +2308,7 @@ mod tests {
         for definition in [
             scratch_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap(),
+            async_copy::definition(&vector).unwrap().batched(2, &[Some(1), Some(1)], 10).unwrap(),
             nonpositive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
             extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
         ] {
@@ -4926,7 +4053,8 @@ mod tests {
         let context = Context::new();
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
         if DialectHandle::triton_ttg().is_err() {
-            assert!(matches!(lowered, Err(Error::Unsupported { operation: "reference_read", reason })
+            assert!(matches!(lowered.map_err(Error::into_cause),
+                Err(Error::Unsupported { operation: "reference_read", reason })
                 if reason == "the linked native archive lacks TritonGPU barriers"));
             return;
         }
@@ -4969,7 +4097,8 @@ mod tests {
             rejection(&definition),
             (
                 "kernel_call",
-                "windows that repeat along a sequential grid axis need a CTA barrier outside the supported access pattern"
+                "windows that repeat along a sequential grid axis need a CTA barrier outside the supported \
+                 access pattern"
                     .to_owned(),
             ),
         );
@@ -5228,7 +4357,7 @@ mod tests {
         lowered_module(&definition);
 
         // A window limit beyond the canonical dimension width fails on the host under either policy, and Triton rejects
-        // its start before it reaches the load because the start exceeds the signed 32-bit indexing range.
+        // its start before it reaches the load because the start exceeds the unsigned 32-bit indexing range.
         let definition = tile_load_definition(BoundaryPolicy::Masked, MAX_DIMENSION_EXTENT - 1, vec![]);
         assert_eq!(
             definition.interpret(vec![source], 1),
@@ -5240,7 +4369,7 @@ mod tests {
         );
         assert_eq!(
             rejection(&definition),
-            ("dimension", "dimension bounds must fit the signed 32-bit indexing domain".to_owned()),
+            ("dimension", "dimension bounds must fit the unsigned 32-bit indexing domain".to_owned()),
         );
     }
 
@@ -6072,10 +5201,12 @@ mod tests {
             };
             let mut block = context.block_with_no_arguments();
             let predicate = lowering.boolean(&mut block, true).unwrap();
-            assert!(
-                matches!(lowering.region(&mut block, program.entry_region_ref(), &[LoweringValue::Native(predicate)]),
-                Err(Error::Unsupported { operation: "assert", reason }) if reason == "runtime assertions require native failure propagation")
-            );
+            assert!(matches!(
+                lowering.region(&mut block, program.entry_region_ref(), &[LoweringValue::Native(predicate)], false)
+                    .map_err(Error::into_cause),
+                Err(Error::Unsupported { operation: "assert", reason })
+                    if reason == "runtime assertions require native failure propagation",
+            ));
         }
     }
 
@@ -6213,11 +5344,11 @@ mod tests {
     fn test_lowering_array_iota_like_unsupported_data_type() {
         assert!(matches!(
             lowered_array(
-                ArrayOperation::IotaLike(IotaLikeOperation::new(0, DataType::I32).unwrap()),
+                ArrayOperation::IotaLike(IotaLikeOperation::new(0, DataType::I16).unwrap()),
                 vec![ArrayType::new_static(DataType::F32, [4])],
             ),
             Err(Error::Unsupported { operation: "array", reason })
-                if reason == "only F32, F64, I64 and Boolean tile values are supported",
+                if reason == "unsupported tile element type",
         ));
     }
 
@@ -6301,7 +5432,7 @@ mod tests {
         assert!(matches!(
             dot(DotOperation::matmul().with_accumulation_type(DataType::F16)),
             Err(Error::Unsupported { operation: "array", reason })
-                if reason == "only F32, F64, I64 and Boolean tile values are supported",
+                if reason == "unsupported tile element type",
         ));
         assert!(matches!(
             lowered_array(
@@ -6309,7 +5440,7 @@ mod tests {
                 vec![ArrayType::new_static(DataType::I64, [2, 2]); 2],
             ),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "operands, accumulation, and results must be F32",
+                if reason == "requires matching BF16 or F32 operands and F32 accumulation and results",
         ));
         let batched = DotOperation::new(DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]));
         assert!(matches!(
@@ -6390,6 +5521,7 @@ mod tests {
         let limit = lowering.integer(&mut block, 4).unwrap();
         let valid = lowering.boolean(&mut block, true).unwrap();
         let mut reference = Reference {
+            data_type: DataType::F32,
             pointer: zero,
             allocation: vec![4],
             axes: vec![0],
@@ -6404,6 +5536,7 @@ mod tests {
                 &mut block,
                 &mut reference,
                 &ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+                None,
                 "reference_read",
             )
             .unwrap();
@@ -6413,6 +5546,7 @@ mod tests {
                 &mut block,
                 &mut reference,
                 &ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) },
+                None,
                 "reference_read",
             )
             .unwrap();
@@ -6423,11 +5557,11 @@ mod tests {
         assert!(reference.fixed[0].is_some());
         assert!(matches!(lowering.apply_transform(&mut block, &mut reference, &ArrayReferenceTransform::Index {
             axis: 0, index: ArrayReferenceTransformIndex::Dynamic,
-        }, "reference_read"), Err(Error::Unsupported { operation: "reference_read", reason })
-            if reason == "dynamic reference transforms are unsupported"));
+        }, None, "reference_read"), Err(Error::Unsupported { operation: "reference_read", reason })
+            if reason == "dynamic reference transforms require a bound scalar"));
         assert!(matches!(lowering.apply_transform(&mut block, &mut reference, &ArrayReferenceTransform::Slice {
             axes: vec![ArraySliceAxis::new(0, 1, 2)],
-        }, "reference_read"), Err(Error::Unsupported { operation: "reference_read", reason })
+        }, None, "reference_read"), Err(Error::Unsupported { operation: "reference_read", reason })
             if reason == "strided reference transforms are unsupported"));
     }
 
@@ -6501,7 +5635,7 @@ mod tests {
         assert!(module.contains("tt.assert"));
         assert_eq!(
             rejection(&definition(DimensionBounds::unbounded())),
-            ("dimension", "dimension bounds must fit the signed 32-bit indexing domain".to_owned()),
+            ("dimension", "dimension bounds must fit the unsigned 32-bit indexing domain".to_owned()),
         );
     }
 
@@ -6509,11 +5643,11 @@ mod tests {
     fn test_check_dimension() {
         let bounded = ryft_core::DimensionType::new(
             "index",
-            ryft_core::DimensionBounds::non_negative(Some(i32::MAX as usize + 1)).unwrap(),
+            ryft_core::DimensionBounds::non_negative(Some(u32::MAX as usize + 1)).unwrap(),
         );
         check_dimension(&bounded).unwrap();
         let unbounded = ryft_core::DimensionType::new("index", ryft_core::DimensionBounds::non_negative(None).unwrap());
         assert!(matches!(check_dimension(&unbounded), Err(Error::Unsupported { operation: "dimension", reason })
-            if reason == "dimension bounds must fit the signed 32-bit indexing domain"));
+            if reason == "dimension bounds must fit the unsigned 32-bit indexing domain"));
     }
 }

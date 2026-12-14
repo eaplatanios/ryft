@@ -530,10 +530,21 @@ impl KernelCompiler for Compiler {
 
 impl From<Error> for KernelCompilationError<Error> {
     fn from(error: Error) -> Self {
+        let (cause, location) = match &error {
+            Error::Instruction { location, source } => (source.as_ref(), Some(location.clone())),
+            error => (error, None),
+        };
+        if let Error::Unsupported { operation, reason } = cause {
+            return Self::Unsupported {
+                owner: "ryft_cuda::kernels::cutile".to_owned(),
+                operation,
+                requested: reason.clone(),
+                capability: "cuTile lowering".to_owned(),
+                location: location.map(Box::new),
+                source: Some(Box::new(error.into_cause())),
+            };
+        }
         match error {
-            Error::Unsupported { operation, reason } => {
-                Self::unsupported("ryft_cuda::kernels::cutile", operation, reason, "cuTile lowering")
-            }
             Error::Unavailable { path, source } => {
                 Self::Unavailable { message: format!("`{}`: {source}", path.display()) }
             }
@@ -1702,7 +1713,7 @@ printf 'compiled fixture'"#,
         let error = KernelCompilationError::from(Error::Unsupported { operation: "parameter", reason: "shape".into() });
         assert!(matches!(
             error,
-            KernelCompilationError::Unsupported { owner, operation: "parameter", requested, capability }
+            KernelCompilationError::Unsupported { owner, operation: "parameter", requested, capability, .. }
                 if owner == "ryft_cuda::kernels::cutile" && requested == "shape" && capability == "cuTile lowering",
         ));
         assert!(matches!(

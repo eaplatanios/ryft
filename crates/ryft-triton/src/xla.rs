@@ -125,7 +125,7 @@ mod tests {
     use std::time::Duration;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayType, CustomCallAttribute, DataType, DiskCache, Execution};
+    use ryft_core::{ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, DataType, DiskCache, Execution};
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
     use ryft_macros::kernel;
     use ryft_xla::{
@@ -387,6 +387,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_triton_custom_call_adapter_typed_windows() {
+        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+
+        /// Only the selected row is overwritten. The cache must bind the same pointer as input and output.
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = I32, rank = 0)] row: &ryft_core::Array,
+            #[input(data_type = I32, rank = 1)] values: &ryft_core::Array,
+            #[inout(data_type = I32, rank = 2)] cache: &mut ryft_core::Array,
+        ) {
+            let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+            let source = values.tiles([4]).pad(0);
+            destination.store([0i32], source.load([0i32]));
+            destination.store([1i32], source.load([1i32]));
+        }
+
+        /// The two BF16 inputs and F32 result must preserve their distinct logical types in physical order.
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] left: &ryft_core::Array,
+            #[input(data_type = BF16, rank = 2)] right: &ryft_core::Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] result: &mut ryft_core::Array,
+        ) {
+            result.store(left.load().dot::<f32>(right.load()));
+        }
+
+        let row = ArrayType::new_static(DataType::I32, []);
+        let values = ArrayType::new_static(DataType::I32, [6]);
+        let cache = ArrayType::new_static(DataType::I32, [3, 6]);
+        let left = ArrayType::new_static(DataType::BF16, [4, 128]);
+        let right = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let result = ArrayType::new_static(DataType::F32, [4, 16]);
+        let compiler = Compiler::new();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        for (definition, types, aliases) in [
+            (
+                update::definition(&row, &values, &cache).unwrap(),
+                vec![row, values, cache],
+                vec![CustomCallInputOutputAlias::new(2, 0)],
+            ),
+            (product::definition(&left, &right).unwrap(), vec![left, right, result], vec![]),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let compiled = compiler.compile(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert_eq!(compiled.parameter_types(), types.as_slice());
+            let call = TritonCustomCallAdapter.custom_call(&kernel, &compiled).unwrap();
+            assert_eq!(call.input_output_aliases(), aliases.as_slice());
+            CudaKernelCustomCallAdapter::from_custom_call(&kernel, &call).unwrap();
+        }
+    }
+
     // `ryft-xla` tests that `Session::load_kernel` rejects a bundle when its recorded binding configuration differs
     // from the supplied one. Here we check that the current Triton compiler and the historical subprocess compiler
     // produce different binding configurations.
@@ -508,8 +562,12 @@ mod tests {
         assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires exact device compute capability `8.0`"));
         for (version, ffi) in [("cuda 13040", false), ("cuda 13020", true), ("cuda 12080", true)] {
-            assert!(matches!(target.admit_execution(&facts(version, ffi)), Err(KernelCallError::Invalid { message })
-                if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform"));
+            assert!(matches!(
+                target.admit_execution(&facts(version, ffi)),
+                Err(KernelCallError::Invalid { message })
+                    if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 \
+                                   PJRT FFI platform",
+            ));
         }
     }
 

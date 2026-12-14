@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Initial release with the Inkling 2 mixed precision training experiment.
+- `inkling2_decode` benchmarks a resident Inkling 2 token step on one device, compares its logits with a
+  full-sequence evaluation and optionally checks a cuTile KV update against the ordinary implementation.
 - Checkpoints of the Inkling 2 training state through the training checkpointer of `ryft-checkpoints`
   (`Inkling2Trainer::save` and `Inkling2Trainer::load`), with leaves that move directly between the device and
   storage, and checkpointing and resuming options in the `inkling2_training` binary.

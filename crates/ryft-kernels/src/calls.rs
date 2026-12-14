@@ -1527,6 +1527,20 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
             (Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>),
         ) -> Result<(), ProgramError>,
     {
+        let body = Self::trace_body(&operation, function)?;
+        Self::new(operation, body)
+    }
+
+    /// Records the body once, sharing the unroll budget across nested regions and inline helpers.
+    fn trace_body<F>(
+        operation: &KernelCallOperation,
+        function: F,
+    ) -> Result<FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>, ProgramError>
+    where
+        F: FnOnce(
+            (Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>),
+        ) -> Result<(), ProgramError>,
+    {
         let input_types = (
             operation.parameters().iter().map(KernelParameter::body_type).collect::<Vec<_>>(),
             operation.coordinate_types().iter().cloned().map(ArrayIrType::Dimension).collect::<Vec<_>>(),
@@ -1539,7 +1553,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
             },
             input_types,
         )?;
-        Self::new(operation, body.into_flat_program())
+        Ok(body.into_flat_program())
     }
 
     /// Returns this definition with `access` as the declared access of the parameter at `index` and the same body,
@@ -1653,6 +1667,30 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     }
 }
 
+/// Traces the body of a [`kernel`](ryft_macros::kernel) and removes unused branch inputs before reference validation.
+/// The macro collects candidate captures from both arms of a static conditional and every unrolled loop. Only the
+/// traced branches reveal which inputs are actually needed. [`Program::into_pruned`](ryft_core::Program::into_pruned)
+/// takes the union across both arms of each staged conditional, including effects and dependencies of constants.
+/// Explicit [`KernelDefinition::trace_with_prefetch`] callers retain their chosen region boundaries.
+///
+/// # Errors
+///
+/// Returns the errors of [`KernelDefinition::trace_with_prefetch`] and propagates failures of boundary pruning.
+#[doc(hidden)]
+pub fn trace_kernel<Extension, F>(
+    operation: KernelCallOperation,
+    function: F,
+) -> Result<KernelDefinition<Extension>, KernelError>
+where
+    Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
+    F: FnOnce(
+        (Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>, Vec<KernelTracer<Extension>>),
+    ) -> Result<(), ProgramError>,
+{
+    let body = KernelDefinition::trace_body(&operation, function)?;
+    KernelDefinition::new(operation, body.into_pruned()?)
+}
+
 /// Wire representation of [`KernelCallOperation`], including coordinate identities retained by specialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1726,7 +1764,7 @@ mod tests {
 
     use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use ryft_core::{
-        Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, ConditionOperation,
+        Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, Condition, ConditionOperation,
         DIMENSION_DIV_OPERATION_NAME, DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionAddOperation, DimensionOperation,
         Layout, Memory, MeshAxis, MeshAxisType, PartialEvaluationOutput, PartialTracer, PartialValue, PrintOperation,
         REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceFreezeOperation, ReferenceRead,
@@ -5439,5 +5477,36 @@ mod tests {
         assert_eq!(&operation, expected.operation());
         assert_eq!(body.entry_region().content_identity(), expected.body().entry_region().content_identity());
         assert_eq!(&references, expected.references());
+    }
+
+    #[test]
+    fn test_trace_kernel() {
+        // Tracing the same branches with an unused capture should be indistinguishable from tracing only the
+        // inputs they need. A manual trace retains the precise region signatures provided by the caller.
+        let operation = copy_definition().operation().clone();
+
+        let write = |mut references: Vec<KernelTracer>, extra: bool| {
+            let predicate = references[0].context().lift(TestValue::Array(Array::scalar(true)?))?;
+            if extra {
+                references.push(predicate.clone());
+            }
+
+            predicate.condition(
+                |inputs| inputs[1].write(&inputs[0].read()?),
+                |inputs| inputs[1].write(&inputs[1].context().lift(TestValue::Array(Array::scalar(0i32)?))?),
+                references,
+            )
+        };
+
+        let direct = KernelDefinition::trace(operation.clone(), |(inputs, _)| write(inputs, false)).unwrap();
+        let explicit = KernelDefinition::trace(operation.clone(), |(inputs, _)| write(inputs, true)).unwrap();
+        let generated = trace_kernel(operation, |(inputs, _, _)| write(inputs, true)).unwrap();
+        assert_ne!(explicit.semantic_key().unwrap(), direct.semantic_key().unwrap());
+        assert_eq!(generated.semantic_key().unwrap(), direct.semantic_key().unwrap());
+        assert_eq!(generated.references(), direct.references());
+        assert_eq!(generated.body().to_string(), direct.body().to_string());
+
+        let input = Array::scalar(11i32).unwrap();
+        assert_eq!(generated.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
 }

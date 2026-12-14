@@ -580,19 +580,23 @@ impl<T: WhileType> WhileOperation<T> {
     /// Validates the application of this loop to inputs of the types `input_types` with the `condition` and `body`
     /// regions, and returns its output types. Every rule validates this complete contract before it executes, rewrites,
     /// discharges, or stages the regions, so that whether an application is accepted does not depend on the transform
-    /// that reaches it. The contract consists of the boundary that [`Operation::infer_output_types`] validates, of the
-    /// reference contract that only the body reveals (refer to [`validate_loop_reference_carry_roots`]), and of the
-    /// loop invariance of the state that [`WhileType::is_loop_invariant_state`] requires under a batched predicate:
-    /// such state has no per-item value that masking could select, so the body must pass it through unchanged, which
-    /// makes masking it the identity on every path (i.e., eager interpretation, the masked form of differentiation, and
-    /// the lowering all forward it unmasked).
+    /// that reaches it. Call this before projecting a traced loop onto a subset of its state. Note that, in addition
+    /// to the boundary checks of [`Operation::infer_output_types`], this function checks that the body returns every
+    /// reference as the same allocation that entered at that position. Under a batched predicate the body must also
+    /// pass through each value that [`WhileType::is_loop_invariant_state`] identifies. Such state has no per-item
+    /// value that masking could select, so eager interpretation, differentiation and lowering all forward it unmasked.
     ///
     /// # Parameters
     ///
     ///   - `input_types`: Types of the operation inputs (i.e., the initial state).
     ///   - `condition`: Condition region of the loop.
     ///   - `body`: Body region of the loop.
-    fn validate_application<V: Value<Type = T>, O: Operation<Type = T>>(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] for incompatible signatures, changed reference identities or a failure to
+    /// preserve invariant state under a batched predicate. Propagates failures of the body's reference analysis.
+    pub fn validate_application<V: Value<Type = T>, O: Operation<Type = T>>(
         &self,
         input_types: &[T],
         condition: RegionRef<'_, V, O>,
