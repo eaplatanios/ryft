@@ -246,14 +246,14 @@ grows from four programs to eight, changing the semantic key.
 Pipeline stages and buffering depth both take a `NonZeroUsize`. Mosaic GPU ignores a `with_buffering_depth` hint.
 [Triton][triton] rejects that hint and accepts 1 through 8 pipeline stages, defaulting to two. [cuTile][cutile] ignores
 both hints and rejects explicit scratch budgets, including zero. A different configuration key alone does not establish
-that execution will be faster. [Compare schedules](#comparing-schedules) on the target device.
+that execution will be faster.
 
 ### From Rust to a Running Kernel
 
 By default, the [`#[kernel]` macro][macros-lib] generates a callable and a module with the same name. Calling
 `square_samples` with a host array runs the kernel. Calling `square_samples::definition` with the array's type builds
 a [`ryft::kernels::KernelDefinition`][calls] you can inspect without running the kernel. The module also provides
-`square_samples::call_with` to [choose how to run or stage a call](#customizing-a-call).
+`square_samples::prepare` to [choose how to run or stage a call](#customizing-a-call).
 
 ```text
                   `#[kernel]` function + input types
@@ -315,27 +315,26 @@ an XLA custom call. The session needs a matching runtime to launch it. Different
 
 ### Customizing a Call
 
-In the [first example](#example), suppose you want to check the kernel using a budget of three programs. Add this
-call after the assertion in `main`:
+In the [first example](#example), suppose you want to check the kernel using a budget of three programs.
+Add the following lines after the assertion in `main`:
 
 ```rust
-let checked = square_samples::call_with(
-    |definition, samples| definition.interpret(vec![samples], 3),
-    &samples,
-)?;
+let (definition, input, finish) = square_samples::prepare(&samples)?;
+let checked = finish(definition.interpret(vec![input], 3)?)?;
 assert_eq!(checked, squares);
 ```
 
-`call_with` builds the same definition as the ordinary call. It passes the definition by reference and clones the
-arguments for your function, preserving their placements. The function receives the inputs and `inout` values in
-declaration order followed by any prefetched scalars. It receives one array directly, several as a tuple, or `()`
-for a kernel without inputs. Return a `Result` containing a vector of outputs and `inout` values in declaration
-order. Ryft checks their count and types, then returns them in the same form as the ordinary call.
+Pass arguments to `prepare` in the same order as the ordinary call. It builds the same definition and returns owned
+arguments with their placements. Inputs and `inout` values appear in declaration order, followed by prefetched scalars.
+One array arrives directly, several as a tuple and none as `()`.
 
-To differentiate a kernel in an XLA trace, replace the closure with a [rule from `KernelRules`][rules]. For example,
-`jvp` specifies how to propagate a tangent through the kernel. A normal forward pass still runs the native kernel.
-Use the [staging functions][xla-staging] for kernels that generate only a definition, such as kernels with a custom
-operation family.
+You can inspect or serialize the definition and call your own function with those arguments. Pass the resulting vector
+of output and `inout` values to `finish` in declaration order. It checks the count and placed types and returns the same
+result type as the ordinary call.
+
+To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. Use the
+[staging functions][xla-staging] for kernels that generate only a definition, such as kernels with a custom operation
+family.
 
 ### Choosing a Loop
 
@@ -446,7 +445,6 @@ independent calculation after the launch completes.
 [serialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/serialization.rs
 [transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
 [triton]: https://crates.io/crates/ryft-triton#supported-contract
-[triton-compiler]: https://crates.io/crates/ryft-triton#native-compiler-and-selection
 [xla-kernels]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/
 [xla-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example

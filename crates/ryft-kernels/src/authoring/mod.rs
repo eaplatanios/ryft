@@ -1787,6 +1787,36 @@ impl sealed::Sealed for () {}
 
 impl<C: StagingContext<Type = ArrayIrType>> sealed::Sealed for ProjectedValue<ArrayType, Tracer<C>> {}
 
+/// Builds the result checker returned by a generated kernel's `prepare` function. It owns the placed output types,
+/// so the caller can consume the definition and the arguments before checking the results.
+///
+/// # Errors
+///
+/// Returns a [`ProgramError`] for incompatible inputs. The returned function rejects a mismatched result type or count
+/// before packing the results into the kernel's declared return type.
+#[doc(hidden)]
+pub fn kernel_results<V: KernelCall, const N: usize, Output>(
+    definition: &KernelDefinition,
+    inputs: &[&V],
+    pack: fn([V; N]) -> Output,
+) -> Result<impl FnOnce(Vec<V>) -> Result<Output, ProgramError> + use<V, N, Output>, ProgramError> {
+    let types = inputs.iter().map(|input| ArrayIrType::Array(input.r#type().into_owned())).collect::<Vec<_>>();
+    let expected = definition.operation().output_types_for(&types)?;
+    Ok(move |outputs: Vec<V>| {
+        for (output, expected) in outputs.iter().zip(expected) {
+            if ArrayIrType::Array(output.r#type().into_owned()) != expected {
+                return Err(
+                    TypeError::invalid("kernel callback result type does not match the kernel signature").into()
+                );
+            }
+        }
+        let outputs = outputs
+            .try_into()
+            .map_err(|outputs: Vec<V>| ProgramError::InvalidOutputCount { expected: N, actual: outputs.len() })?;
+        Ok(pack(outputs))
+    })
+}
+
 /// Projects a live array from the current trace for a Rust function called by a kernel body.
 #[doc(hidden)]
 pub fn kernel_input<C: StagingContext<Type = ArrayIrType>>(
@@ -6429,6 +6459,22 @@ mod tests {
         );
         let invalid = Tracer::new(context.clone(), TracerState::Poison, ArrayIrType::Array(array.clone()));
         assert_eq!(ProjectedValue::new(invalid, array).discard(&context), Err(ProgramError::PoisonedValue));
+    }
+
+    #[test]
+    fn test_kernel_results() {
+        let input = Array::vector(vec![3i32, 7]).unwrap();
+        let check = kernel_results(&copy_definition(), &[&input], |[output]| output).unwrap();
+        assert_eq!(check(vec![input.clone()]), Ok(input.clone()));
+        let check = kernel_results(&copy_definition(), &[&input], |[output]| output).unwrap();
+        assert_eq!(check(vec![]), Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }));
+        let check = kernel_results(&copy_definition(), &[&input], |[output]| output).unwrap();
+        assert_eq!(
+            check(vec![Array::scalar(1i32).unwrap(), input]),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel callback result type does not match the kernel signature"
+            ))),
+        );
     }
 
     #[test]

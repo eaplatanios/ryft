@@ -181,7 +181,7 @@ impl KernelCodeGenerator {
     /// pub mod copy {
     ///     use super::*;
     ///
-    ///     // The companion `call_with` accepts a custom binding function for the same definition.
+    ///     // The companion `prepare` returns this definition with its inputs and a result checker.
     ///     pub fn definition(
     ///         input: &core::ArrayType,
     ///     ) -> ::core::result::Result<::ryft::kernels::KernelDefinition, ::ryft::kernels::KernelError> {
@@ -381,12 +381,12 @@ impl KernelCodeGenerator {
     }
 
     /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import.
-    /// Inline helpers stay in the author's module and only portable kernels generate `call_with`. A const parameter
+    /// Inline helpers stay in the author's module and only portable kernels generate `prepare`. A const parameter
     /// or an unrolled index already resolves inside the definition.
     fn shadows_parent_item(&self, name: &syn::Ident, scope: Option<&Scope>) -> bool {
         let name = name.unraw();
         self.inline.is_none()
-            && (name == "definition" || name == "call_with" && !self.definition_only())
+            && (name == "definition" || name == "prepare" && !self.definition_only())
             && !scope.is_some_and(|scope| scope.contains(&name))
             && !self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name))
     }
@@ -410,9 +410,9 @@ impl KernelCodeGenerator {
     /// which receives the `input` and `inout` arguments in declaration order followed by the `prefetch` arguments,
     /// each with its own sharding. The callable returns its one result directly and several results as a tuple, in
     /// the declaration order of the `output` and `inout` parameters. It allows the Clippy lint that passing a single
-    /// cloned argument triggers. The companion `call_with` replaces only the binding step with a caller-supplied
-    /// function. Generate it after rebasing paths because it belongs to the definition module.
-    fn generate_callable(&self, function: &syn::ItemFn, custom: bool) -> TokenStream {
+    /// cloned argument triggers. The companion `prepare` leaves dispatch to the caller and returns a checked
+    /// result packer. Generate it after rebasing paths because it belongs to the definition module.
+    fn generate_callable(&self, function: &syn::ItemFn, prepare: bool) -> TokenStream {
         let Self { kernels, core, .. } = self;
 
         // The lint attribute of the generated function goes below its documentation and above its other attributes.
@@ -443,7 +443,22 @@ impl KernelCodeGenerator {
 
         let count = Literal::usize_unsuffixed(count);
 
-        let (header, definition, call) = if custom {
+        let visibility = &function.vis;
+        let name = &function.sig.ident;
+        let definition = if prepare { quote!(self::definition) } else { quote!(#name::definition) };
+        let build = quote! {
+            #(
+                let #types = #core::Typed::r#type(#arguments)
+                    .into_owned()
+                    .with_sharding(::core::option::Option::<#core::Sharding>::None)
+                    .map_err(#core::TypeError::from)?;
+            )*
+
+            let __kernel_definition = #definition #specialization(#(&#types),*)
+                .map_err(#core::ProgramError::custom)?;
+        };
+
+        if prepare {
             let (input_type, input) = if let [input] = inputs.as_slice() {
                 (quote!(__KernelValue), quote!(#input.clone()))
             } else {
@@ -451,73 +466,54 @@ impl KernelCodeGenerator {
                 (quote!((#(#types),*)), quote!((#(#inputs.clone()),*)))
             };
 
-            let header = quote! {
-                /// Calls the kernel using a supplied binding function. It receives the definition and the placed
-                /// inputs in call order (inputs and inouts followed by prefetches). One input is passed directly,
-                /// several as a tuple, and no inputs as `()`. Return the outputs and inouts in declaration order.
+            // Capture the kernel's type and const parameters but no borrows of the arguments.
+            let elements = self.generics.type_params().map(|parameter| &parameter.ident);
+            let sizes = self.generics.const_params().map(|parameter| &parameter.ident);
+            return quote! {
+                /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs and
+                /// `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs as `()`.
+                /// Supply the outputs and `inout`s in declaration order.
                 ///
                 /// # Errors
                 ///
-                /// Returns an error for invalid definitions, failed calls or mismatched result counts or types.
-                pub fn call_with<#(#parameters,)* __KernelValue: #kernels::KernelCall>(
-                    __kernel_call: impl ::core::ops::FnOnce(&#kernels::KernelDefinition, #input_type)
-                        -> ::core::result::Result<::std::vec::Vec<__KernelValue>, #core::ProgramError>,
+                /// Checks the definition and placement. The result function checks types and count.
+                #[allow(clippy::type_complexity)]
+                pub fn prepare<#(#parameters,)* __KernelValue: #kernels::KernelCall>(
                     #(#arguments: &__KernelValue),*
-                )
-            };
-
-            let call = quote! {
-                let __kernel_expected = __kernel_definition.operation().output_types_for(&[
-                    #(#core::ArrayIrType::Array(#core::Typed::r#type(#inputs).into_owned())),*
-                ])?;
-                let __kernel_outputs = __kernel_call(&__kernel_definition, #input)?;
-                for (__kernel_output, __kernel_type) in __kernel_outputs.iter().zip(__kernel_expected) {
-                    if #core::ArrayIrType::Array(#core::Typed::r#type(__kernel_output).into_owned()) != __kernel_type {
-                        return ::core::result::Result::Err(#core::TypeError::invalid(
-                            "kernel callback result type does not match the kernel signature",
-                        ).into());
-                    }
+                ) -> ::core::result::Result<(
+                    #kernels::KernelDefinition,
+                    #input_type,
+                    impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
+                        -> ::core::result::Result<#result, #core::ProgramError>
+                        + use<#(#elements,)* #(#sizes,)* __KernelValue>,
+                ), #core::ProgramError>
+                #constraints
+                {
+                    #build
+                    let __kernel_finish = #kernels::__private::kernel_results::<__KernelValue, #count, _>(
+                        &__kernel_definition,
+                        &[#(#inputs),*],
+                        |[#(#outputs),*]| #results,
+                    )?;
+                    ::core::result::Result::Ok((__kernel_definition, #input, __kernel_finish))
                 }
             };
-            (header, quote!(self::definition), call)
-        } else {
-            let visibility = &function.vis;
-            let name = &function.sig.ident;
-            let header = quote! {
-                #(#documentation)*
-                #[allow(clippy::cloned_ref_to_slice_refs)]
-                #(#attributes)*
-                #visibility fn #name<#(#parameters,)* __KernelValue: #kernels::KernelCall>(
-                    #(#arguments: &__KernelValue),*
-                )
-            };
+        }
 
-            let call = quote! {
+        quote! {
+            #(#documentation)*
+            #[allow(clippy::cloned_ref_to_slice_refs)]
+            #(#attributes)*
+            #visibility fn #name<#(#parameters,)* __KernelValue: #kernels::KernelCall>(
+                #(#arguments: &__KernelValue),*
+            ) -> ::core::result::Result<#result, #core::ProgramError>
+            #constraints
+            {
+                #build
                 let __kernel_outputs = <__KernelValue as #kernels::KernelCall>::call_kernel(
                     &__kernel_definition,
                     &[#(#inputs.clone()),*],
                 )?;
-            };
-
-            (header, quote!(#name::definition), call)
-        };
-
-        quote! {
-            #header
-                -> ::core::result::Result<#result, #core::ProgramError>
-            #constraints
-            {
-                #(
-                    let #types = #core::Typed::r#type(#arguments)
-                        .into_owned()
-                        .with_sharding(::core::option::Option::<#core::Sharding>::None)
-                        .map_err(#core::TypeError::from)?;
-                )*
-
-                let __kernel_definition = #definition #specialization(#(&#types),*)
-                    .map_err(#core::ProgramError::custom)?;
-                #call
-
                 let [#(#outputs),*] = <[__KernelValue; #count] as ::core::convert::TryFrom<_>>::try_from(
                     __kernel_outputs,
                 ).map_err(|__kernel_outputs| #core::ProgramError::InvalidOutputCount {
@@ -3115,51 +3111,35 @@ mod tests {
                     #[allow(unused_imports)]
                     use super::*;
 
-                    /// Calls the kernel using a supplied binding function. It receives the definition and the placed
-                    /// inputs in call order (inputs and inouts followed by prefetches). One input is passed directly,
-                    /// several as a tuple, and no inputs as `()`. Return the outputs and inouts in declaration order.
+                    /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
+                    /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
+                    /// as `()`. Supply the outputs and `inout`s in declaration order.
                     ///
                     /// # Errors
                     ///
-                    /// Returns an error for invalid definitions, failed calls or mismatched result counts or types.
-                    pub fn call_with<__KernelValue: kernels::KernelCall>(
-                        __kernel_call: impl ::core::ops::FnOnce(&kernels::KernelDefinition, __KernelValue)
-                            -> ::core::result::Result<
-                                ::std::vec::Vec<__KernelValue>, kernels::__private::core::ProgramError
-                            >,
+                    /// Checks the definition and placement. The result function checks types and count.
+                    #[allow(clippy::type_complexity)]
+                    pub fn prepare<__KernelValue: kernels::KernelCall>(
                         input: &__KernelValue
-                    ) -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError> {
+                    ) -> ::core::result::Result<(
+                        kernels::KernelDefinition,
+                        __KernelValue,
+                        impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
+                            -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
+                            + use<__KernelValue>,
+                    ), kernels::__private::core::ProgramError> {
                         let __kernel_input_type = kernels::__private::core::Typed::r#type(input)
                             .into_owned()
                             .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
                             .map_err(kernels::__private::core::TypeError::from)?;
                         let __kernel_definition = self::definition(&__kernel_input_type)
                             .map_err(kernels::__private::core::ProgramError::custom)?;
-                        let __kernel_expected = __kernel_definition.operation().output_types_for(&[
-                            kernels::__private::core::ArrayIrType::Array(
-                                kernels::__private::core::Typed::r#type(input).into_owned()
-                            )
-                        ])?;
-
-                        let __kernel_outputs = __kernel_call(&__kernel_definition, input.clone())?;
-                        for (__kernel_output, __kernel_type) in __kernel_outputs.iter().zip(__kernel_expected) {
-                            if kernels::__private::core::ArrayIrType::Array(
-                                kernels::__private::core::Typed::r#type(__kernel_output).into_owned()
-                            ) != __kernel_type {
-                                return ::core::result::Result::Err(kernels::__private::core::TypeError::invalid(
-                                    "kernel callback result type does not match the kernel signature",
-                                ).into());
-                            }
-                        }
-
-                        let [__kernel_output_0] = <[__KernelValue; 1] as ::core::convert::TryFrom<_>>::try_from(
-                            __kernel_outputs,
-                        ).map_err(|__kernel_outputs| kernels::__private::core::ProgramError::InvalidOutputCount {
-                            expected: 1,
-                            actual: __kernel_outputs.len(),
-                        })?;
-
-                        ::core::result::Result::Ok(__kernel_output_0)
+                        let __kernel_finish = kernels::__private::kernel_results::<__KernelValue, 1, _>(
+                            &__kernel_definition,
+                            &[input],
+                            |[__kernel_output_0]| __kernel_output_0,
+                        )?;
+                        ::core::result::Result::Ok((__kernel_definition, input.clone(), __kernel_finish))
                     }
 
                     #[doc = #definition_documentation]

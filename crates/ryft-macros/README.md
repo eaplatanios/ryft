@@ -220,9 +220,10 @@ same name.
 - `square_samples(&samples)` builds the definition from its argument's type and runs it with the reference interpreter
   for concrete arrays. The caller supplies only the input. The `#[output]` parameter becomes the return value on
   success.
-- `square_samples::call_with(rule, &samples)` builds the same definition and lets `rule` decide how to invoke it.
-  For instance, `|definition, input| definition.interpret(vec![input], 1)` runs this single program with a verification
-  budget of one. With XLA tracers, pass [typed rules][rules] for differentiation or batching.
+- `let (definition, input, finish) = square_samples::prepare(&samples)?;` prepares a call without running it. For
+  instance, `finish(definition.interpret(vec![input], 1)?)?` runs the program with a verification budget of one and
+  checks the result. Use [projected composites][rules] to specify differentiation or batching rules for ordinary calls
+  with XLA tracers.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.

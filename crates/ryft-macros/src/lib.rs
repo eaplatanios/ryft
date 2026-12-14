@@ -156,8 +156,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     grid and parameter windows, and traces the body. The resulting definition can be inspected, verified, and
 ///     compiled independently. The callable builds this definition from the argument types with sharding removed,
 ///     because each kernel program runs on one device. The call itself retains the placement of its arguments.
-///   - The same module provides `name::call_with` to [supply a binding function](#customizing-a-call) for that
-///     definition. The caller keeps the same arguments and result structure.
+///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) while keeping the same
+///     argument order and result structure.
 ///
 /// A [symbolic grid](#symbolic-grids) or a [target-specific operation family](#target-specific-operations) generates
 /// only the definition module. To share part of a computation across kernels, call a [Rust helper](#rust-helpers) or
@@ -225,20 +225,23 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Customizing a Call
 ///
-/// For an ordinary portable kernel, `add::call_with(rule, &left, &right)` builds the same definition as
-/// `add(&left, &right)` and passes it to `rule`. The function receives `&KernelDefinition` and clones of the placed
-/// inputs. Its second argument is `()` for zero inputs, the array itself for one, or a tuple for several. At the call
-/// site supply arguments in declaration order. The binding function receives the `input` and `inout` values in
-/// declaration order followed by the `prefetch` values.
+/// For a portable kernel, `let (definition, inputs, finish) = add::prepare(&left, &right)?;` builds the same definition
+/// as `add(&left, &right)` and validates the placement of the arguments. You can inspect the definition, serialize it
+/// or choose how to invoke it. For example, to run the reference interpreter with a budget of four programs, unpack
+/// `inputs` into `(left, right)` and evaluate `finish(definition.interpret(vec![left, right], 4)?)?`.
 ///
-/// Return `Result<Vec<V>, ProgramError>` with one entry per `output` and `inout` in declaration order. The generated
-/// function checks the count and types and returns the same single value or tuple as the ordinary call. Pass the
-/// kernel's generic parameters and a final `_` for `V` as usual. For a zero-input kernel, specify `V` explicitly
-/// when it cannot be inferred.
+/// Pass arguments in declaration order. The owned `inputs` contain the placed `input` and `inout` values in declaration
+/// order followed by the `prefetch` values. One input arrives directly, several as a tuple and none as `()`. Pass the
+/// kernel's generic parameters and a final `_` for the value type as usual. For a zero-input kernel, specify the value
+/// type explicitly when it cannot be inferred.
 ///
-/// A binding function decides how to invoke or stage the definition. For example, `ryft::xla::KernelRules` can supply
-/// explicit differentiation and batching rules for XLA tracers. Ordinary calls have no implicit derivative. A symbolic
-/// grid or an explicit operation family still generates only `definition`.
+/// Pass a vector of `output` and `inout` values in declaration order to `finish`. It checks their types and count, then
+/// returns the same single value or tuple as the ordinary call. It owns the expected types and can outlive the argument
+/// borrows.
+///
+/// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in
+/// `ryft::projected_composite`. An ordinary call has no implicit derivative. A symbolic grid or an explicit operation
+/// family still generates only `definition`.
 ///
 /// # Signatures
 ///
@@ -292,8 +295,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     that holds its updated value.
 ///   - `#[prefetch(data_type = D)]` on `&Array` declares a rank-0 integer argument whose value is available to the
 ///     window mappings and, as a staged value, to the body. The generated functions take arguments in declaration
-///     order. The underlying kernel operation and any [binding function](#customizing-a-call) receive prefetched
-///     values after the other inputs.
+///     order. The underlying kernel operation and the [prepared arguments](#customizing-a-call) put prefetched values
+///     after the other inputs.
 ///
 /// The `input`, `output`, and `inout` annotations may also declare the window of their parameter that each program
 /// accesses. The default window covers the whole array.

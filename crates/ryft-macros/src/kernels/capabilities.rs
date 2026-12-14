@@ -807,7 +807,7 @@ mod tests {
         }
         let option = |path| generator.generate_option_path(&path, &scope).unwrap().to_string();
         assert_eq!(option(parse_quote!(self::MODE)), quote!(self::MODE).to_string());
-        assert_eq!(option(parse_quote!(call_with)), quote!(super::call_with).to_string());
+        assert_eq!(option(parse_quote!(prepare)), quote!(super::prepare).to_string());
         assert_eq!(option(parse_quote!(definition)), quote!(super::definition).to_string());
         assert_eq!(option(parse_quote!(<T>::definition)), quote!(<T>::definition).to_string());
     }

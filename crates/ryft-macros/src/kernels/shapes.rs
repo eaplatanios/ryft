@@ -635,24 +635,24 @@ mod tests {
     fn test_kernel_code_generator_generate_shape_name_resolution() {
         let mut generator = generator();
         let mut scope = scope();
-        let shape = parse_quote!([r#call_with, definition]);
+        let shape = parse_quote!([r#prepare, definition]);
         let generate = |generator: &KernelCodeGenerator, scope: Option<&Scope>| {
             generator.generate_shape(&shape, scope).unwrap().to_string()
         };
-        assert_eq!(generate(&generator, None), quote!([super::r#call_with, super::definition]).to_string());
+        assert_eq!(generate(&generator, None), quote!([super::r#prepare, super::definition]).to_string());
 
-        // No callback is generated for an extension. Inline helpers introduce neither function.
+        // No preparation function is generated for an extension. Inline helpers introduce neither function.
         generator.extension = Some(parse_quote!(Extension));
-        assert_eq!(generate(&generator, None), quote!([r#call_with, super::definition]).to_string());
+        assert_eq!(generate(&generator, None), quote!([r#prepare, super::definition]).to_string());
         generator.extension = None;
         generator.inline = Some(vec![]);
-        assert_eq!(generate(&generator, Some(&scope)), quote!([r#call_with, definition]).to_string());
+        assert_eq!(generate(&generator, Some(&scope)), quote!([r#prepare, definition]).to_string());
 
         // In a portable kernel, a const parameter and an unrolled index take precedence over the functions.
         generator.inline = None;
-        generator.generics = parse_quote!(<const call_with: usize>);
+        generator.generics = parse_quote!(<const prepare: usize>);
         scope.static_indices.push(parse_quote!(definition));
-        assert_eq!(generate(&generator, Some(&scope)), quote!([r#call_with, definition]).to_string());
+        assert_eq!(generate(&generator, Some(&scope)), quote!([r#prepare, definition]).to_string());
     }
 
     #[test]

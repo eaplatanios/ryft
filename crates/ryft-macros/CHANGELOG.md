@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `#[bound(limit)]` on `while` to stop at a runtime predicate or a static iteration limit.
 - Added `#[kernel(inline, extension = E)]` for inline helpers that use a specific operation family. Callers can list
   `inline_helpers(scale, extension(product))` to provide just the helpers' declared generic arguments.
-- Added `name::call_with` to supply a binding function for an ordinary portable kernel, including typed XLA rules.
+- Added `name::prepare` for ordinary portable kernels. It returns the definition, the arguments in binding order
+  and a function that checks and packs the results of a custom call.
 - Added diagnostics for unborrowed references, tokens and grid dimensions passed as arrays and for writes through
   read-only input views.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in

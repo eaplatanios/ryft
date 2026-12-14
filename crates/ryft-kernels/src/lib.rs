@@ -72,7 +72,7 @@
 //! ```
 //!
 //! By default, the [`kernel`](ryft_macros::kernel) macro replaces the annotated function with a callable of the same
-//! name and a module that contains a `definition` function. The callable takes values of any [`KernelCall`] type.
+//! name and a module with `definition` and `prepare` functions. The callable accepts any [`KernelCall`] type.
 //! It interprets concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
 //! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
@@ -81,7 +81,12 @@
 //! The `definition` function takes the logical types of the inputs, checks them against the input annotations and
 //! the `requires` constraint, and returns the inspectable [`KernelDefinition`] that the body traces into.
 //!
-//! When staging into `ryft-xla`, for example, `stage_kernel` in the `kernels` module of `ryft-xla` also
+//! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
+//! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
+//! execute a definition while retaining its signature checks.
+//!
+//! A [`projected_composite`](ryft_core::projected_composite) can supply derivative or batching rules for the
+//! ordinary callable. When staging into `ryft-xla`, `stage_kernel` in the `kernels` module of `ryft-xla` also
 //! accepts an explicit [`KernelDefinition`] directly, and `stage_kernel_with_jvp`, `stage_kernel_with_vjp`,
 //! `stage_kernel_with_rules`, and `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback
 //! program, because kernel calls have no implicit differentiation rule.
@@ -508,13 +513,14 @@ pub use validation::{
 /// staged arrays leave their scope. Each unrolled iteration calls
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 /// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
+/// [`kernel_results`](authoring::kernel_results) validates the placed signature of a prepared call.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_unroll_iteration,
+        KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_results, kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;
 }

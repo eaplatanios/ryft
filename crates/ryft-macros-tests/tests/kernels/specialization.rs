@@ -99,21 +99,21 @@ fn shift<const BLOCK: usize, T: ArrayElement>(
 mod nested {
     use ryft_macros::kernel;
 
-    /// Number of programs, deliberately named after the generated callback.
+    /// Number of programs, deliberately named after the generated preparation function.
     #[allow(non_upper_case_globals)]
-    const call_with: usize = 2;
+    const prepare: usize = 2;
 
     /// Number of elements per program, also named after a generated function.
     #[allow(non_upper_case_globals)]
     const definition: usize = 3;
 
     /// Resolves both constants in the launch metadata and the traced body.
-    #[kernel(crate = "kernels_alias", grid(i = call_with))]
+    #[kernel(crate = "kernels_alias", grid(i = prepare))]
     pub(super) fn blocks(
-        #[output(data_type = I32, shape = [call_with * definition], block = [definition], index = [i])]
+        #[output(data_type = I32, shape = [prepare * definition], block = [definition], index = [i])]
         output: &mut Array,
     ) {
-        output.store(iota::<i32>(definition) + scalar::<i32>(call_with));
+        output.store(iota::<i32>(definition) + scalar::<i32>(prepare));
     }
 
     /// Copies one selected block into the state.
