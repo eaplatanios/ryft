@@ -122,6 +122,11 @@ computation to keep the result there. Here [`copy_to_host`][host] waits for the 
 so that Rust can check the scalar. To wait for work already submitted to the session without copying its results,
 use `session.synchronize()?`.
 
+For a single call of a compiled [`ExecutableFunction`][dispatcher], `execute_async` returns a handle even if the call
+has no outputs or Ryft fails to reconstruct them after submission. Await the handle with `.r#await()?` before reusing
+storage borrowed by the call. It waits for all input producers and devices and reports a completion failure before any
+output error. Taking the outputs early or dropping the handle leaves submitted work running.
+
 ### What Gets Reused?
 
 The first type argument of `jit` describes static parameters. Here `()` means there are none. The two `ArrayType`
@@ -173,6 +178,86 @@ through the provider, including restored executables and programs submitted thro
 calling convention, buffer bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes.
 Exclude graph capture in shared contexts during launch and module cleanup, including session teardown.
 
+## Kernel Rules
+
+Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis
+to that call. Differentiation requires an explicit rule. Use the generated `call_with` function to supply one for a
+particular call without changing the kernel or its behavior in an ordinary forward pass.
+
+The directional derivative of `x²` in direction `dx` is `2 × x × dx`. In the [kernel rules example][example], `square`
+is a scalar kernel. The following lines trace a call to it and print the program that computes both the value and the
+derivative.
+
+```rust
+use ryft::xla::{ArrayTracer, KernelRules, trace_with_context};
+use ryft::{ArrayType, DataType};
+
+let rule = KernelRules::new().jvp(|x: ArrayTracer, dx| {
+    Ok((x.clone() * x.clone(), (x.clone() + x) * dx))
+});
+let program = trace_with_context(|_, x| square::call_with(&rule, &x), ArrayType::scalar(DataType::F32))?;
+println!("{}", program.into_flat_program().jvp()?);
+```
+
+Run the full example with `cargo run -p ryft --example kernel_rules` from a Ryft checkout. It needs the default `xla`
+feature and [native libraries][xla-sys-example]. Tracing and printing the program require no GPU. The printed program
+multiplies `x` by itself for the primal value and multiplies `x + x` by `dx` for the tangent. With `x = 3` and `dx = 2`,
+those two results would be 9 and 12.
+
+### Choosing a Rule
+
+Start with [`KernelRules::new()`][kernel-rules] to use the first argument's tracing context. Choose one of the following
+functions and pass its result to `call_with`. Borrow it with `&rule` to reuse it.
+
+- `stage()` stages the native call with ordinary batching and no derivative.
+- `jvp(rule)` supplies a Jacobian-vector product. The rule receives inputs and tangents and returns outputs and their
+  tangents. Ryft can transpose a linear tangent calculation to obtain a reverse rule.
+- `vjp(forward, backward)` supplies a vector-Jacobian product for reverse mode. The forward rule returns the outputs and
+  any intermediate values needed later, called _residuals_. The backward rule receives those residuals and the output
+  cotangents and returns one cotangent per input. For `square` you can save `x` as the only residual. A VJP alone
+  supports reverse mode only.
+- `fallback(function)` differentiates a pure computation you guarantee is equivalent to the kernel. Ryft traces it with
+  the call's placed inputs, preserving variation across manual axes. Ryft checks the signature and rejects observable
+  effects such as ordered assertions. The fallback cannot use references. An ordinary forward pass still calls the
+  kernel.
+- `batching(rule)` overrides how the kernel handles a batch. The rule receives inputs, their axes and the batch extent.
+  A shared input has a replicated axis. Return the batched outputs together with their axes. Ryft checks these when the
+  transform first requests the rule for that signature.
+- `custom(source)` accepts a custom rule source. Use a `CustomRuleRegistration` to combine a derivative and a batching
+  rule for one call. Retain the registration to reuse cached specializations.
+
+### Matching the Kernel Signature
+
+Pass the arguments to `call_with` in the same order as for a normal call. The rule receives inputs and `inout` values in
+declaration order followed by prefetched scalars. One value arrives directly as an `ArrayTracer`, several as a tuple and
+none as `()`. Return outputs and `inout` values in declaration order. Keep every tangent or cotangent slot, including
+those for inputs with a zero differential space. Use the rule arguments and constants created in its own trace.
+Capturing a tracer from another trace is invalid.
+
+For a kernel with no inputs, stage the primal inside `trace_with_context` using
+`one::call_with(KernelRules::in_context(context).stage())`. The explicit context belongs to that call. A JVP, fallback
+or VJP forward callback would receive only `()` arguments, so it cannot recover a tracer in its own context to construct
+results. Supply a separately traced program to `stage_kernel_with_jvp`, `stage_kernel_with_fallback` or
+`stage_kernel_with_vjp` in this case.
+
+For a [definition without a callable][kernel-definition], use the [staging functions][kernel-staging] directly. For
+example, `stage_kernel_with_fallback` accepts a program that matches the complete placed signature of the call. If you
+supply a program matching the unplaced kernel declaration, Ryft stages it again on the placed inputs. Use the placed
+signature directly for inputs that vary across manual axes.
+
+### Compiling and Tuning
+
+Verify that the selected compiler supports the kernel, including any operations in nested branches. An unsupported
+operation can identify the failing instruction and its source, including enclosing inline calls. Target or schedule
+checks can fail before the compiler has selected an instruction. During compilation or tuning,
+`KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the
+source to the adapter's concrete `KernelCompilationError` to inspect the request and missing capability.
+
+For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
+`KernelTuningBudget` limits the candidates, warmups, samples and elapsed time. Use `with_seed_inputs` to replace the
+default zeros with representative data. Give that workload its own identity so a cached measurement for different inputs
+cannot win. The [schedule comparison][schedules] shows how to measure execution separately from transfers and readback.
+
 ## Further Examples
 
 - The [compilation guide][compilation] explains when to use `stage` to compose functions or `compile` to prepare one
@@ -189,8 +274,14 @@ Exclude graph capture in shared contexts during launch and module cleanup, inclu
 [cuda-xla]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mod.rs
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [devices]: https://docs.rs/crate/ryft-xla/latest/source/src/devices.rs
+[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
 [dispatcher]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/functions.rs
+[example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
+[kernel-definition]: https://crates.io/crates/ryft-macros#choosing-what-to-specialize
+[kernel-example]: https://crates.io/crates/ryft-kernels#example
+[kernel-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/rules.rs
+[kernel-staging]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
 [mlir-example]: https://crates.io/crates/ryft-mlir#example
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
@@ -202,7 +293,9 @@ Exclude graph capture in shared contexts during launch and module cleanup, inclu
 [ryft]: https://crates.io/crates/ryft
 [ryft-core]: https://crates.io/crates/ryft-core
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
+[schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
+[tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
 [xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
 

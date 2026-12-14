@@ -3791,16 +3791,15 @@ mod tests {
     fn test_lower_scratch_budget() {
         let definition = scalar_copy(vec![], false);
         let kernel = definition.verify().unwrap();
-        assert!(matches!(
-            lower(
-                &kernel,
-                default_target(),
-                &Options::default(),
-                &KernelSchedule::default().with_maximum_scratch_bytes(0),
-            ),
-            Err(Error::Unsupported { operation: "kernel_call", reason })
-                if reason == "cuTile does not expose a validated compiler scratch-memory bound",
-        ));
+        // Even with no explicit scratch in the body, cuTile cannot guarantee a bound on compiler allocations.
+        for limit in [0, 1, usize::MAX] {
+            let schedule = KernelSchedule::default().with_maximum_scratch_bytes(limit);
+            assert!(matches!(
+                lower(&kernel, default_target(), &Options::default(), &schedule),
+                Err(Error::Unsupported { operation: "kernel_call", reason })
+                    if reason == "cuTile does not expose a validated compiler scratch-memory bound",
+            ));
+        }
 
         // Unspecialized scalar prefetch is rejected during kernel verification before cuTile lowering.
         let unspecialized_call = KernelCallOperation::from_windows(
@@ -3850,6 +3849,15 @@ mod tests {
         let options = Options::default().with_maximum_instructions(1).unwrap();
         assert!(matches!(
             lower(&kernel, default_target(), &options, &KernelSchedule::default()),
+            Err(Error::Invalid { message }) if message == "source construction exceeds the instruction budget",
+        ));
+
+        // The two scalar parameters leave exactly two instructions for the read and write.
+        let exact = Options::default().with_maximum_instructions(4).unwrap();
+        lower(&kernel, default_target(), &exact, &KernelSchedule::default()).unwrap();
+        let limited = Options::default().with_maximum_instructions(3).unwrap();
+        assert!(matches!(
+            lower(&kernel, default_target(), &limited, &KernelSchedule::default()).map_err(Error::into_cause),
             Err(Error::Invalid { message }) if message == "source construction exceeds the instruction budget",
         ));
     }
@@ -5617,6 +5625,7 @@ mod tests {
                 ),
             );
         }
+        lowered(&allocate(1_048_576, 16));
         assert_eq!(
             rejection(&allocate(1_048_577, 4)),
             ("scratch", "tile exceeds rank 4 or 1048576 physical elements".to_owned()),

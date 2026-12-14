@@ -100,7 +100,7 @@ impl KernelCodeGenerator {
         };
 
         let result = self.generate_call(call, scope, CallResults::Tuple(results))?;
-        Ok(self.generate_scoped_value(value.span(), result.tokens))
+        Ok(self.generate_scoped_value(value.span(), result.tokens, scope))
     }
 
     /// Supplies inferred arguments only for a path listed by this caller with explicit author arguments.

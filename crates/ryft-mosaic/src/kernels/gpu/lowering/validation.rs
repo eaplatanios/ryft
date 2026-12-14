@@ -109,9 +109,28 @@ impl Plan {
         let mut tmem_allocations = HashMap::<ValueId, usize>::new();
         let mut tmem_pending = HashMap::<ValueId, bool>::new();
         let mut uses_tmem = false;
+        let mut loop_bodies = vec![false; body.regions().len()];
+        for (_, instruction) in body.entry_region_ref().instructions_in_closure() {
+            if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
+                loop_bodies[instruction.regions()[1].index()] = true;
+            }
+        }
         for (region_index, region) in body.regions().iter().enumerate() {
             work = checked_work(work, region.instructions().len(), options.maximum_instructions())?;
             let views = scalar_views(body.region_ref(RegionId::new(region_index))?, options);
+            // Region inputs borrow the caller's storage. A loop body needs a snapshot only when it forwards an
+            // old input into another position. Multiple consumers of that input share the same snapshot.
+            let mut borrowed = vec![false; region.atoms().len()];
+            for input in region.input_ids() {
+                borrowed[input.index()] = true;
+            }
+            if loop_bodies[region_index] {
+                for (input, output) in region.input_ids().iter().zip(region.output_ids()) {
+                    if input != output {
+                        borrowed[output.index()] = false;
+                    }
+                }
+            }
             for (atom_index, atom) in region.atoms().iter().enumerate() {
                 let atom_type = atom.r#type();
                 if let Some(constant) = atom.as_constant() {
@@ -126,7 +145,7 @@ impl Plan {
                 }
                 if let ArrayIrType::Array(r#type) = atom_type.as_ref() {
                     checked_array(r#type)?;
-                    if views[atom_index] == 0 {
+                    if !borrowed[atom_index] && views[atom_index] == 0 {
                         storage
                             .push((ValueId::new(RegionId::new(region_index), AtomId::new(atom_index)), r#type.clone()));
                     }

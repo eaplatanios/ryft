@@ -49,12 +49,13 @@
 //! as inputs. Several block axes may use the same input. For example, diagonal element starts `(i, i)` with blocks of
 //! one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal. The
 //! [initialization analysis](crate::initialization) qualifies a parameter without enumerating the grid when its mapping
-//! is recognized and each selected grid coordinate occurs once, or when the parameter is not write-only and its mapping
-//! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead
-//! instructions), provided any non-atomic mutations of non-empty windows leave at most one varying grid axis
-//! unseparated and that axis is sequential. A varying grid axis is separated when some block axis advances along
-//! it by at least its block extent. Otherwise, it evaluates the mapping at every grid point, subject to the
-//! `maximum_programs` bound.
+//! is recognized and each selected grid coordinate occurs once. It also recognizes
+//! [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), where several grid coordinates supply one block index,
+//! as in `worker + workers * step`. Read-only and read-write parameters also qualify when their mapping starts are each
+//! affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions), provided any
+//! non-atomic mutations of non-empty windows leave at most one varying grid axis unseparated and that axis is
+//! sequential. A varying grid axis is separated when some block axis advances along it by at least its block extent.
+//! Otherwise, the analysis evaluates the mapping at every grid point, subject to the `maximum_programs` bound.
 //!
 //! # Specialization and Identity
 //!
@@ -91,6 +92,7 @@ use ryft_core::{
 use ryft_macros::Parameter;
 
 use crate::calls::KernelError;
+use crate::grids::Grid;
 use crate::serialization::KernelSerializationError;
 
 /// Errors from validating or specializing a block mapping and from selecting a concrete block window.
@@ -441,6 +443,118 @@ impl BlockMapping {
             .collect::<Option<Vec<_>>>()?;
 
         used_instructions.iter().all(|&used| used).then_some(input_indices)
+    }
+
+    /// Proves that the nonempty static `grid` tiles a rectangle of disjoint logical blocks starting at the origin,
+    /// combining two or more coordinates into at least one block index. For example, with four workers,
+    /// `worker + 4 * step` assigns consecutive blocks to successive workers and then starts the next group.
+    ///
+    /// Each varying coordinate must occur once across the starts. Within one start the smallest element stride must
+    /// equal the block extent. Each successive stride must equal the preceding stride times the corresponding grid
+    /// extent. The proof accepts sums and products by positive constants in either order and requires all instructions
+    /// to contribute. Use [`Self::tiling_axes`] for ordinary single-coordinate tilings.
+    ///
+    /// Call this with the grid of the owning [kernel call](crate::KernelCallOperation) after specialization. Compilers
+    /// can use this proof to rule out overlapping windows across iterations. Qualification must still check the array
+    /// bounds, masking policy and coverage of the actual array.
+    pub fn has_mixed_radix_tiling(&self, grid: &Grid) -> bool {
+        let Some(extents) = grid.static_extents() else { return false };
+        if extents.len() < 2 || extents.len() != self.program.input_ids().len() || extents.contains(&0) {
+            return false;
+        }
+
+        let mut inputs = vec![None; self.program.atoms().len()];
+        for (&input, &extent) in self.program.input_ids().iter().zip(&extents) {
+            inputs[input.index()] = Some(extent);
+        }
+
+        let mut producers = vec![None; self.program.atoms().len()];
+        for instruction in self.program.instructions() {
+            let [output] = instruction.outputs() else { return false };
+            producers[output.index()] = Some(instruction);
+        }
+
+        let constant = |atom: AtomId| match &self.program.atoms()[atom.index()] {
+            Atom::Constant(ArrayIrValue::Dimension(value)) => Some(value.extent()),
+            _ => match producers[atom.index()]?.operation() {
+                ArrayIrOperation::Dimension(DimensionOperation::Constant(value)) => Some(value.value().extent()),
+                _ => None,
+            },
+        };
+
+        // Walk each sum backwards, distributing scales. Only constants may be shared. Visiting another expression twice
+        // would reuse all its input digits and could leave holes in the rectangle.
+        let mut used = vec![false; self.program.atoms().len()];
+        let mut mixed = false;
+        for (&output, &block) in self.program.output_ids().iter().zip(&self.block_shape) {
+            if constant(output) == Some(0) {
+                used[output.index()] = true;
+                continue;
+            }
+
+            let mut digits = Vec::new();
+            let mut stack = vec![(output, 1usize)];
+            while let Some((atom, stride)) = stack.pop() {
+                if used[atom.index()] {
+                    return false;
+                }
+
+                used[atom.index()] = true;
+
+                if let Some(extent) = inputs[atom.index()] {
+                    digits.push((stride, extent));
+                    continue;
+                }
+
+                let Some(instruction) = producers[atom.index()] else { return false };
+                let &[left, right] = instruction.inputs() else { return false };
+
+                match instruction.operation() {
+                    ArrayIrOperation::Dimension(DimensionOperation::Add(_)) => {
+                        stack.push((left, stride));
+                        stack.push((right, stride));
+                    }
+                    ArrayIrOperation::Dimension(DimensionOperation::Mul(_)) => {
+                        let (factor, value, scale) = match (constant(left), constant(right)) {
+                            (Some(scale), None) => (left, right, scale),
+                            (None, Some(scale)) => (right, left, scale),
+                            _ => return false,
+                        };
+                        let Some(stride) = stride.checked_mul(scale) else { return false };
+                        used[factor.index()] = true;
+                        stack.push((value, stride));
+                    }
+                    _ => return false,
+                }
+            }
+
+            // Every digit appends adjacent copies of the rectangle already covered by the lower digits.
+            // Sort unit extents first on a tie, since they leave the next stride unchanged.
+            mixed |= digits.len() > 1;
+            digits.sort_unstable();
+            let mut span = block;
+            for (stride, extent) in digits {
+                if stride == 0 || stride != span {
+                    return false;
+                }
+
+                let Some(limit) = span.checked_mul(extent) else { return false };
+                if limit > MAX_DIMENSION_EXTENT {
+                    return false;
+                }
+
+                span = limit;
+            }
+        }
+
+        mixed
+            && self
+                .program
+                .input_ids()
+                .iter()
+                .zip(extents)
+                .all(|(input, extent)| extent == 1 || used[input.index()])
+            && self.program.instructions().iter().all(|instruction| used[instruction.outputs()[0].index()])
     }
 
     /// Interprets dimension bindings and intersects the resulting block with the concrete full array shape. The
@@ -1157,6 +1271,12 @@ mod tests {
         ZERO_OPERATION_NAME, ZeroOperation,
     };
 
+    use crate::authoring::MappingExpression::{Constant, GridCoordinate, Prefetch};
+    use crate::authoring::{MappingExpression, ParameterWindow};
+    use crate::calls::KernelCallOperation;
+    use crate::grids::GridAxis;
+    use crate::validation::KernelParameterAccess;
+
     use super::*;
 
     /// Builds an identity mapping over dimensions with independently bounded coordinate inputs.
@@ -1185,6 +1305,19 @@ mod tests {
                 DimensionValue::new(r#type, extent).unwrap()
             })
             .collect()
+    }
+
+    /// Builds a mapping through the block index API used by generated kernel definitions.
+    fn indexed_mapping(grid: &Grid, block_shape: Vec<usize>, indices: Vec<MappingExpression>) -> BlockMapping {
+        let r#type = ArrayType::new_static(DataType::I32, vec![1; block_shape.len()]);
+        let window = ParameterWindow::BlockIndices { block_shape, boundary: BoundaryPolicy::Masked, indices };
+        let call = KernelCallOperation::from_windows(
+            grid.clone(),
+            vec![(r#type, KernelParameterAccess::WriteOnly, window)],
+            vec![],
+        )
+        .unwrap();
+        call.parameters()[0].mapping().clone()
     }
 
     #[test]
@@ -1856,6 +1989,131 @@ mod tests {
         // A non-zero block index folds to a non-zero constant start, which the proof does not describe.
         let values = [8, 2].map(|extent| DimensionValue::constant(extent).unwrap());
         assert_eq!(mapping.specialize(&values).unwrap().tiling_axes(), None);
+    }
+
+    #[test]
+    fn test_block_mapping_has_mixed_radix_tiling() {
+        // The three digits have extents 3, 4 and 2. Their strides in elements are 4, 12 and 48.
+        let grid = Grid::new(vec![
+            GridAxis::parallel(3),
+            GridAxis::sequential(4),
+            GridAxis::parallel(2),
+            GridAxis::sequential(2),
+        ])
+        .unwrap();
+        let index = GridCoordinate(3) * Constant(12) + GridCoordinate(0) + Constant(3) * GridCoordinate(1);
+        let mapping = indexed_mapping(&grid, vec![4, 1, 1], vec![index, GridCoordinate(2), Constant(0)]);
+        assert!(mapping.has_mixed_radix_tiling(&grid));
+        assert_eq!(mapping.tiling_axes(), None);
+        let mut starts = Vec::new();
+        for point in grid.points(&[3, 4, 2, 2]).unwrap() {
+            let window = mapping.evaluate(&inputs(&mapping, &point), &[96, 2, 1]).unwrap();
+            starts.push(window.starts().to_vec());
+        }
+        starts.sort_unstable();
+        let expected = (0..24).flat_map(|i| [vec![4 * i, 0, 0], vec![4 * i, 1, 0]]).collect::<Vec<_>>();
+        assert_eq!(starts, expected);
+
+        let grid = Grid::new(vec![GridAxis::parallel(1), GridAxis::sequential(3)]).unwrap();
+        let mapping = indexed_mapping(&grid, vec![1], vec![GridCoordinate(1) + GridCoordinate(0)]);
+        assert!(mapping.has_mixed_radix_tiling(&grid));
+        let empty = Grid::new(vec![GridAxis::parallel(1), GridAxis::sequential(0)]).unwrap();
+        assert!(!mapping.has_mixed_radix_tiling(&empty));
+    }
+
+    #[test]
+    fn test_block_mapping_has_mixed_radix_tiling_invalid_digits() {
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(4)]).unwrap();
+        let index = GridCoordinate(0) + GridCoordinate(1) * Constant(3);
+        for invalid in [
+            GridCoordinate(0) + Constant(2) * GridCoordinate(1),
+            GridCoordinate(0) + Constant(4) * GridCoordinate(1),
+            GridCoordinate(0) * GridCoordinate(1),
+            GridCoordinate(0) + Constant(3) * GridCoordinate(0),
+            index.clone() + Constant(1),
+            index.clone() * Constant(2),
+        ] {
+            let mapping = indexed_mapping(&grid, vec![2], vec![invalid]);
+            assert!(!mapping.has_mixed_radix_tiling(&grid));
+        }
+
+        // Using a digit twice in different outputs leaves holes. Omitting a varying digit repeats windows.
+        let repeated = indexed_mapping(&grid, vec![1, 2], vec![index.clone(), GridCoordinate(0)]);
+        assert!(!repeated.has_mixed_radix_tiling(&grid));
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(4), GridAxis::sequential(2)]).unwrap();
+        let missing = indexed_mapping(&grid, vec![2], vec![index]);
+        assert!(!missing.has_mixed_radix_tiling(&grid));
+    }
+
+    #[test]
+    fn test_block_mapping_has_mixed_radix_tiling_dead_arithmetic() {
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let worker_type = DimensionType::new("worker", DimensionBounds::non_negative(Some(1)).unwrap());
+        let step_type = DimensionType::new("step", DimensionBounds::unbounded());
+        let worker = builder.add_input(worker_type.clone().into());
+        let step = builder.add_input(step_type.clone().into());
+        let start = builder
+            .add_instruction(
+                DimensionAddOperation::new(&worker_type, &step_type).unwrap(),
+                vec![],
+                vec![worker, step],
+                None,
+            )
+            .unwrap()[0];
+        // The start alone tiles correctly. An unrelated checked instruction could still fail during evaluation.
+        builder
+            .add_instruction(
+                DimensionMulOperation::new(&step_type, &step_type).unwrap(),
+                vec![],
+                vec![step, step],
+                None,
+            )
+            .unwrap();
+        let program = builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap();
+        let mapping = BlockMapping::new(program, vec![1], BoundaryPolicy::Masked).unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(1), GridAxis::sequential(MAX_DIMENSION_EXTENT)]).unwrap();
+        assert!(!mapping.has_mixed_radix_tiling(&grid));
+    }
+
+    #[test]
+    fn test_block_mapping_has_mixed_radix_tiling_specialization() {
+        let steps = DimensionVariable::new("steps", DimensionBounds::non_negative(Some(6)).unwrap());
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(Dimension::Dynamic(steps))]).unwrap();
+        let call = KernelCallOperation::from_windows(
+            grid,
+            vec![(
+                ArrayType::new_static(DataType::I32, [30]),
+                KernelParameterAccess::WriteOnly,
+                ParameterWindow::BlockIndices {
+                    block_shape: vec![2],
+                    boundary: BoundaryPolicy::Masked,
+                    indices: vec![GridCoordinate(0) + Prefetch(0) * GridCoordinate(1)],
+                },
+            )],
+            vec![ArrayType::scalar(DataType::U32)],
+        )
+        .unwrap();
+        let fixed = call.specialize_grid(&[3, 5]).unwrap();
+        assert!(!fixed.parameters()[0].mapping().has_mixed_radix_tiling(fixed.grid()));
+        let exact = fixed.specialize_prefetch(&[Array::scalar(3u32).unwrap()]).unwrap();
+        assert!(!exact.parameters()[0].mapping().has_mixed_radix_tiling(call.grid()));
+        assert!(exact.parameters()[0].mapping().has_mixed_radix_tiling(exact.grid()));
+        let gap = fixed.specialize_prefetch(&[Array::scalar(4u32).unwrap()]).unwrap();
+        assert!(!gap.parameters()[0].mapping().has_mixed_radix_tiling(gap.grid()));
+    }
+
+    #[test]
+    fn test_block_mapping_has_mixed_radix_tiling_window_limit_overflow() {
+        // The final start fits, but the end of the final block would exceed the dimension limit by one.
+        let steps = MAX_DIMENSION_EXTENT / 4 + 1;
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(steps)]).unwrap();
+        let index = GridCoordinate(0) + Constant(2) * GridCoordinate(1);
+        let mapping = indexed_mapping(&grid, vec![2], vec![index]);
+        assert!(!mapping.has_mixed_radix_tiling(&grid));
+        assert_eq!(
+            mapping.evaluate(&inputs(&mapping, &[1, steps - 1]), &[1]),
+            Err(BlockMappingError::WindowLimitOverflow { axis: 0, start: MAX_DIMENSION_EXTENT - 1, block_extent: 2 }),
+        );
     }
 
     #[test]

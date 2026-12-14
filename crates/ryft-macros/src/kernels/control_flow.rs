@@ -56,7 +56,7 @@ impl KernelCodeGenerator {
         let assigned = scope.merge_assignments(&region, None);
         let restoration = scope.generate_restoration(&inputs, &assigned);
         let names = inputs.iter().map(|&index| &scope.bindings[index].name).collect::<Vec<_>>();
-        let provenance = self.generate_provenance_scope(loop_expression.span());
+        let provenance = self.generate_provenance_scope(loop_expression.span(), scope);
         Ok(quote! {
             let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
                 #kernels::KernelContextExtension::for_loop(
@@ -110,7 +110,7 @@ impl KernelCodeGenerator {
         let assigned = scope.merge_assignments(&region, None);
         let restoration = scope.generate_restoration(&inputs, &assigned);
         let names = inputs.iter().map(|&index| &scope.bindings[index].name).collect::<Vec<_>>();
-        let provenance = self.generate_provenance_scope(loop_expression.while_token.span());
+        let provenance = self.generate_provenance_scope(loop_expression.while_token.span(), scope);
 
         // A counter used by the predicate often has no later use. Suppress warnings on generated restorations without
         // suppressing unused assignments in the body.
@@ -167,7 +167,7 @@ impl KernelCodeGenerator {
             let names = assigned.iter().map(|&index| &scope.bindings[index].name);
             quote!(::std::vec![#(#names.clone()),*])
         };
-        let provenance = self.generate_provenance_scope(condition.span());
+        let provenance = self.generate_provenance_scope(condition.span(), scope);
 
         Ok(quote! {
             let __kernel_predicate = #predicate;

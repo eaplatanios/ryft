@@ -357,7 +357,6 @@ impl KernelCompiler for Compiler {
                 || native.0.actual_warp_count <= 0
                 || native.0.actual_warp_count > 1024 / threads_per_warp
                 || !(0..=1024 * 1024).contains(&native.0.shared_memory_bytes)
-                || schedule.maximum_scratch_bytes().is_some_and(|limit| native.0.shared_memory_bytes as usize > limit)
             {
                 return Err(Error::Artifact {
                     message: "native metadata differs from the requested entry, target or resource contract".into(),
@@ -368,6 +367,17 @@ impl KernelCompiler for Compiler {
                 block_dimension_x: (native.0.actual_warp_count * threads_per_warp) as u32,
             };
             let shared_memory_bytes = native.0.shared_memory_bytes as u32;
+            // A program without explicit scratch can still require shared memory for native layout conversions.
+            if let Some(limit) = schedule.maximum_scratch_bytes()
+                && shared_memory_bytes as usize > limit
+            {
+                return Err(Error::Artifact {
+                    message: format!(
+                        "native kernel requires {shared_memory_bytes} shared memory bytes but the scratch budget is \
+                         {limit} bytes"
+                    ),
+                });
+            }
             let bytes = unsafe {
                 copy_native_bytes(native.0.artifact, native.0.artifact_size, options.maximum_artifact_bytes())?
             };
@@ -1092,6 +1102,38 @@ mod tests {
                 Err(KernelCompilationError::Compiler(Error::Invalid { message }))
                     if message == "recorded compiler configuration cannot compile new kernels"));
         }
+    }
+
+    #[test]
+    fn test_compiler_compile_native_scratch_budget() {
+        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let compiler = Compiler::new();
+        let r#type = ArrayType::new_static(DataType::F32, [64, 64]);
+        let definition = matrix::definition(&r#type, &r#type).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let output = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let Artifact::Cuda(artifact) = output.artifact() else { panic!("expected CUDA output") };
+        let bytes = artifact.launch_dimensions().dynamic_shared_memory_bytes() as usize;
+        assert!(bytes > 0);
+
+        // Only native compilation knows the scratch needed by this dot product. Admission alone cannot enforce it.
+        let exact = schedule.with_maximum_scratch_bytes(bytes);
+        compiler.compile(&kernel, &target, &options, &exact).unwrap();
+        let limit = bytes - 1;
+        let limited = schedule.with_maximum_scratch_bytes(limit);
+        compiler.admit(&kernel, &target, &options, &limited).unwrap();
+        assert!(matches!(
+            compiler.compile(&kernel, &target, &options, &limited),
+            Err(KernelCompilationError::Compiler(Error::Artifact { message }))
+                if message == format!(
+                    "native kernel requires {bytes} shared memory bytes but the scratch budget is {limit} bytes"
+                ),
+        ));
     }
 
     #[test]

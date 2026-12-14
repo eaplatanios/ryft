@@ -297,9 +297,15 @@ never overlap.
 - **For a device**, call `definition.verify()` to get a `VerifiedKernel`. Its `compile` method uses a
   [`KernelCompiler`][compiler] to check target support and compile the kernel for that device.
 
-Ryft can check many tiled kernels without visiting every grid point. If verification needs to examine more points
-than the default budget allows, it returns `KernelInitializationError::QualificationLimit`. Use
-`definition.verify_with_limit(maximum_programs)` to choose a different budget.
+Ryft can check many tiled kernels without visiting every grid point. For example, use
+`grid(worker = 4, step = sequential(3))` with `index = [worker + 4 * step]` to assign twelve tiles to four workers.
+Worker zero handles tiles 0, 4 and 8. Each step covers four consecutive tiles, so Ryft can prove that the windows cover
+the output without overlap by checking the strides and the final window. A masked boundary allows a partial last tile or
+idle workers at the end.
+
+If verification needs to examine more points than the default budget allows, it returns
+`KernelInitializationError::QualificationLimit`. Use `definition.verify_with_limit(maximum_programs)`
+to choose a different budget.
 
 When you trace a function that calls `square_samples`, Ryft records the kernel call in the surrounding program. To run
 it with [`ryft-xla`][xla-kernels], pass a `KernelCompilerBinding` in `CompilationOptions`. The binding specifies the

@@ -1,9 +1,9 @@
 //! Inline kernels use the body language of an ordinary kernel but stage directly into a caller's trace. Only projected
-//! arrays cross this boundary. The caller supplies the active context and operation family through the first input,
-//! including inside a nested region.
+//! arrays cross this boundary. The first input supplies the active context, including inside a nested region.
+//! Helpers that use operations from a specific family can require that family without fixing the context.
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 
 use crate::helpers::idents::same_name;
 use crate::kernels::{Binding, KernelCodeGenerator, KernelParser, Scope, ValueKind, unparen, unparen_type};
@@ -20,10 +20,6 @@ impl KernelParser {
 
         if let Some(requirement) = self.requirement.take() {
             self.add_error(requirement, "inline kernel functions cannot declare `requires`");
-        }
-
-        if let Some(extension) = self.extension.take() {
-            self.add_error(extension, "inline kernel functions inherit the operation family of their caller");
         }
 
         if signature.inputs.is_empty() {
@@ -62,6 +58,8 @@ impl KernelParser {
         let mut generator = KernelCodeGenerator::new(self.kernels, None, None, Vec::new());
         generator.generics = signature.generics.clone();
         generator.inline = Some(inputs);
+        generator.inline_helpers = self.inline_helpers;
+        generator.extension = self.extension;
         Ok(generator)
     }
 }
@@ -75,9 +73,17 @@ impl KernelCodeGenerator {
         let visibility = &function.vis;
         let attributes = &function.attrs;
         let first = &inputs[0];
-        let metadata = inputs.iter().map(|name| format_ident!("__kernel_{}_metadata", name));
         let parameters = self.generics.params.iter();
         let constraints = self.generics.where_clause.iter().flat_map(|clause| &clause.predicates);
+
+        let family = self.extension.as_ref().map_or_else(|| quote!(__KernelExtension), |path| quote!(#path));
+        let family_parameter = self.extension.is_none().then(|| quote!(, __KernelExtension));
+        let family_bound = self.extension.is_none().then(|| {
+            quote!(
+                __KernelExtension: #core::Operation<Type = #core::ArrayIrType>,
+            )
+        });
+
         let array = quote!(#core::ProjectedValue<#core::ArrayType, #core::Tracer<__KernelContext>>);
 
         let syn::ReturnType::Type(_, output) = &function.sig.output else {
@@ -128,31 +134,38 @@ impl KernelCodeGenerator {
             }
         };
 
+        let metadata = self.generate_metadata_bindings(&scope);
+        let context_import = scope.context_import(core);
+
         // Array arithmetic aligns manual variation using named axes, and staged branches need capture placement even
         // inside a nested region. Both capabilities are available on a kernel's outer and nested contexts.
         Ok(quote! {
             #(#attributes)*
             #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
-            #visibility fn #name<#(#parameters,)* __KernelContext, __KernelExtension>(#(#inputs: &#array),*)
+            #visibility fn #name<#(#parameters,)* __KernelContext #family_parameter>(#(#inputs: &#array),*)
                 -> ::core::result::Result<#result_type, #core::ProgramError>
             where
                 __KernelContext: #core::StagingContext<
                     Type = #core::ArrayIrType,
                     Constant = #core::ArrayIrValue<#core::Array>,
-                    Operation = #kernels::KernelOperation<__KernelExtension>,
+                    Operation = #kernels::KernelOperation<#family>,
                 > + #core::NamedAxes + #core::CapturePlacementContext,
-                __KernelExtension: #core::Operation<Type = #core::ArrayIrType>,
+                #family_bound
                 #(#constraints,)*
             {
-                #[allow(unused_imports)]
-                use #core::Context as _;
+                #context_import
+
                 let __kernel_context = #first.value().context().clone();
+
+                #metadata
+
                 #(
-                    let #metadata: &#core::ArrayType = &#core::Typed::r#type(#inputs);
                     #[allow(unused_variables)]
                     let #inputs = #kernels::__private::kernel_output(&__kernel_context, #inputs.clone())?;
                 )*
+
                 #body
+
                 ::core::result::Result::Ok(#value)
             }
         })
@@ -170,7 +183,7 @@ mod tests {
     fn test_kernel_parser_extract_inline() {
         let function = parse_quote! {
             fn shift<T: ArrayElement, const WIDTH: usize>(x: &Array, y: &self::Array) -> Array {
-                x + y
+                x + y + scalar::<T>(WIDTH)
             }
         };
         let generator = KernelParser::new(quote!(inline)).extract_inline(&function).unwrap();
@@ -235,6 +248,69 @@ mod tests {
                 T: super::ArrayElement,
         );
         assert_eq!(helper.sig, signature);
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_inline_extension() {
+        let output = KernelCodeGenerator::generate(
+            quote!(inline, extension = super::Family, crate = "self::alias"),
+            quote! {
+                #[inline]
+                pub(crate) fn product<T: super::ArrayElement>(x: &Array, y: &Array) -> Array {
+                    self::multiply::<T>(x, y)
+                }
+            },
+        )
+        .unwrap();
+        let helper: syn::ItemFn = syn::parse2(output).unwrap();
+        assert_eq!(helper.vis, parse_quote!(pub(crate)));
+        assert_eq!(helper.attrs[0], parse_quote!(#[inline]));
+        let core = quote!(self::alias::__private::core);
+        let array = quote!(#core::ProjectedValue<#core::ArrayType, #core::Tracer<__KernelContext>>);
+        let signature: syn::Signature = parse_quote!(
+            fn product<T: super::ArrayElement, __KernelContext>(x: &#array, y: &#array)
+                -> ::core::result::Result<#array, #core::ProgramError>
+            where
+                __KernelContext: #core::StagingContext<
+                    Type = #core::ArrayIrType,
+                    Constant = #core::ArrayIrValue<#core::Array>,
+                    Operation = self::alias::KernelOperation<super::Family>,
+                > + #core::NamedAxes + #core::CapturePlacementContext,
+        );
+        assert_eq!(helper.sig, signature);
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_inline_context_import() {
+        let imports = |body: TokenStream| {
+            let output = KernelCodeGenerator::generate(
+                quote!(inline, crate = "kernels"),
+                quote!(fn transform(x: &Array) -> Array { #body }),
+            )
+            .unwrap();
+            let helper: syn::ItemFn = syn::parse2(output).unwrap();
+            helper
+                .block
+                .stmts
+                .into_iter()
+                .filter_map(|statement| match statement {
+                    syn::Stmt::Item(syn::Item::Use(import)) => Some(import),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(imports(quote!(x.exp())).is_empty());
+        assert!(imports(quote!(for i in 0..2 {} x)).is_empty());
+        assert!(imports(quote!(#[unroll] for i in 0..2 { x.exp(); } x)).is_empty());
+        assert!(imports(quote!(#[specialize] if true { x.exp(); } x)).is_empty());
+
+        let expected: [syn::ItemUse; 1] = [parse_quote!(
+            use kernels::__private::core::Context as _;
+        )];
+        assert_eq!(imports(quote!(if x > 0 { x } else { -x })), expected);
+        assert_eq!(imports(quote!(#[bound(2)] while x > 0 {} x)), expected);
+        assert_eq!(imports(quote!(for i in 0..2 { if i != 1 { x.exp(); } } x)), expected);
     }
 
     #[test]

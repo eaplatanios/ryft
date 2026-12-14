@@ -20,14 +20,17 @@ Keep `--fused` and `--append-kernel` opt-in. The [host timeline](#where-the-host
 shorter GPU interval alone cannot predict single-call latency. A [full Mini step](#incremental-inkling-2-mini)
 now runs on one Spark with bounded dense state. A [separate paged comparison](#stateful-paged-attention-and-completion)
 qualifies cache mutation and dependent attention across three adapters. Cross-worker synchronization, graph
-replay, a serving allocator and traffic qualification remain open. A general device scheduler can wait.
+replay, a serving allocator and traffic qualification remain open.
+The [static assignment](#flat-workers-and-resource-use) now runs through all three adapters even for
+more than 10,000 tasks. The [queue comparison](#independent-task-scheduling)
+stopped at the first performance gate.
 
 | Mechanism                  | What it controls                               | Status here                |
 |----------------------------|------------------------------------------------|----------------------------|
 | XLA fusion                 | Compiler groups ordinary operations.           | Measured reference         |
 | Command-buffer replay      | Host resubmits recorded device operations.     | Disabled in the experiment |
 | Bounded static workers     | Each worker processes a finite list of tasks.  | Measured for paged decode  |
-| Dynamic device scheduling  | Workers claim tasks and publish their results. | Conditional in Stage 2B    |
+| Dynamic device scheduling  | Workers claim independent tasks.              | CUDA experiment only       |
 | Long-lived serving workers | Workers accept new requests across steps.      | Separate future protocol   |
 
 A logical worker need not correspond to a reserved SM. This experiment requires neither simultaneous residency
@@ -333,6 +336,190 @@ completion for post-submission failures with and without external references. In
 return a pending error drain before returning it. Await the execution when retiring external leases.
 An unresolved producer can delay that wait indefinitely. A timeout never establishes safe reuse.
 
+### Flat workers and resource use
+
+The [worker comparison](crates/experimental/README.md#sweeping-static-workers-and-page-schedules) uses
+`task = worker + workers * step`. On a specialized grid the low digit varies over the parallel workers
+and the high digit over sequential steps. A [checked proof](crates/ryft-kernels/src/mappings.rs) requires
+each varying coordinate exactly once and each successive stride to equal the span of the preceding digits.
+The maximal point bounds all accesses. [Initialization](crates/ryft-kernels/src/initialization.rs) still
+checks full output coverage and masking. Unknown strides, omitted digits, holes and collisions get no
+such exemption from enumeration. Triton uses the same proof when deciding where values can stay local.
+
+With 320,017 elements, 32-element blocks and 128 workers, the grid covers 10,112 program points in 79 steps.
+Only 17 lanes of task 10,000 are live and the final 111 tasks are entirely masked. The staging test
+round-trips the symbolic definition, specializes it and verifies it with zero enumeration budget.
+Triton, cuTile and Mosaic each ran a direct launch and three worker counts for each of three input
+geometries, plus two buffering controls. The controls change the relative order of the first store and
+the second load on independent streams. Triton rejects the generic buffering hint. The other two
+adapters ignore it. Changing source order alone does not guarantee a different native instruction order.
+With 128 workers and 128-element tiles, loading both streams first changed median host time by −8.5%
+and +1.2% on Triton, −2.6% and −1.2% on cuTile and −8.4% and +7.3% on Mosaic across two runs.
+
+[Mosaic](crates/ryft-mosaic/src/kernels/gpu/lowering.rs) now borrows region inputs and snapshots an
+old array only when the body forwards it to another carry position. It preserves swaps, snapshots
+a repeated source once and synchronizes all readers of the predicate before storage reuse, even on a
+false exit. The table compares the same eight-group, two-split definitions before and after lowering
+changes. Counts are static MLIR sites. Bytes include alignment in the compiler's admission estimate.
+
+| Program | Shared bytes at 16 tokens | At 32 tokens | At 64 tokens | Barriers | Loads | Stores |
+|---------|--------------------------:|-------------:|-------------:|---------:|------:|-------:|
+| Guarded | 32,336 → 19,664 | 33,888 → 21,216 | 36,992 → 24,320 | 85 → 74 | 99 → 87 | 85 → 73 |
+| Bounded | 23,872 → 17,536 | 25,424 → 19,088 | 28,528 → 22,192 | 76 → 65 | 90 → 78 | 76 → 64 |
+| Fused   | 43,808 → 31,200 | 45,360 → 32,752 | 48,464 → 35,856 | 116 → 98 | 139 → 119 | 116 → 96 |
+
+This leaves 13,296 bytes below Mosaic's 48 KiB limit at 64 tokens. Test both sides of the limit and
+respect target-specific accounting. The Triton native test compiles a matrix product with the exact
+dynamic shared memory budget and rejects one byte less. cuTile bounds tile and source sizes and has
+no user-controlled dynamic scratch budget.
+
+For the skewed three-row, two-group case with four single-page splits of 64 tokens, a separate CUDA
+profiler run recorded the loaded ELF modules. The table combines native allocations from the trace with
+the entry point's text section size. Blocks per SM are theoretical limits from the CUDA occupancy model
+at the default carveout. They exclude grid size and scheduling. Only six fused blocks launch in this case.
+
+| Fused configuration | Threads | Registers per thread | Shared bytes | Blocks per SM | Text bytes |
+|---------------------|--------:|---------------------:|-------------:|--------------:|-----------:|
+| Triton, four warps | 128 | 254 | 18,432 | 2 | 27,520 |
+| Triton, eight warps | 256 | 250 | 18,432 | 1 | 17,280 |
+| cuTile, level three | 128 | 255 | 17,996 | 2 | 64,896 |
+| Mosaic, one warp | 32 | 114 | 35,856 | 2 | 36,224 |
+| Mosaic, two warps | 64 | 115 | 35,856 | 2 | 37,376 |
+
+Disassembly of 343 loaded modules found local load and store instructions in nine cuTile modules for
+the 64-token case. The other cases had none. Nsight reported zero local bytes per thread throughout.
+Count static instruction sites separately from executed instructions, spill bytes and memory traffic.
+The fused cuTile entry had 60 `LDL` and 60 `STL` sites. The sequential control had 131 of each, 73,292
+shared bytes and 235,392 text bytes. Reducing the optimization level to two left the fused counts unchanged.
+
+In a separate cuTile build for this shape, replace the alternate optimization level with
+[`with_worker_warps(Some(8))`](crates/ryft-cuda/src/kernels/cutile/mod.rs), keeping level three.
+The fused block grew from 128 to 256 threads. Registers fell from 255 to 228, shared bytes rose from
+17,996 to 31,884 and theoretical capacity fell from two blocks to one per SM with the same number of
+resident warps. Text shrank from 64,896 to 42,368 bytes. The fused, bounded and guarded variants had
+no remaining `LDL` or `STL` sites. For the skewed fused case, median GPU time fell from 19.25 to
+13.68 µs in the trace. Host medians in two unprofiled processes improved by only 0.8% and 5.7%.
+The second p95 regressed by 6.1%. Keep the existing example policy.
+
+### Static attention sweep
+
+The [sweep](crates/experimental/src/kernels/sweep.rs) ran on the same GB10 with command buffers disabled,
+using the source tree at `f51e460e6` plus local changes. The 1,029-file build manifest has SHA-256 digest
+`015c86f5e8aa2905f2acfbbbcf015d38c822eaa9472ee20fcdbec42c71d02db6`. The seven shapes cover one to
+eight rows, one to eight KV heads, two to four physical splits, one to four slots per split and page
+sizes of 16, 32 and 64. The single-split control visits the same tokens but resets the running maximum
+less often. Its BF16 rounding reference is separate. Exclude it from decisions requiring the original
+split semantics.
+
+[Inputs](crates/experimental/src/kernels/workloads.rs) include empty and full tables, shared prefixes,
+permuted physical pages, partial tails, NaNs in unused storage, rising maxima and logits near BF16
+weight rounding boundaries. Each program returns only the normalized BF16 output. The scalar reference
+requires exact zeros and allows 1/128 relative error elsewhere. Read back and check all five inputs and
+the output outside each series of resident calls. Reload each program before measurement.
+
+Each of two independent processes measured 45,920 calls across 105 series and 1,260 combinations of
+workload and variant. The second reversed adapter, shape, pattern and within-round order. Each program ran
+in every position in a balanced cycle. Triton used four or eight warps and one, two or three pipeline stages.
+cuTile used optimization levels two and three. Mosaic used 32 or 64 threads per block. Both processes saw
+exact agreement in 2,358 of 2,520 checks. The other 162 checks had a maximum absolute error of 0.0078125.
+All zeros matched exactly. The host also checked the F32 intermediates for the split kernels.
+
+For each case, select the fastest guarded or bounded implementation and the fastest fused implementation
+by median in the forward run. Freeze those choices and compare them again in the reverse run. Only one
+case cleared 10% lower median latency in both processes. At four rows, three groups, three splits and
+three 32-token slots on skewed inputs, cuTile fusion beat guarded level two by 17.5% and 26.7%. The first
+process had a 17.2% p95 regression. The second improved the median over ordinary XLA by only 5.9%.
+No candidate cleared the complete screen. These are exploratory comparisons. Even an isolated win would
+need confirmation on a separate workload using only information available at dispatch.
+
+A separate Nsight Systems process matched 167,760 launches including warmups. The 45,920 measured
+calls accounted for 99,680 launches. No copy appeared inside a measurement window. The table reports
+median spans in µs from first kernel start to last completion, including gaps, on skewed inputs.
+Each shape lists rows, KV groups, splits, slots per split and tokens per page. The last two columns
+use the best measured span among the guarded or bounded schedules and among the fused schedules.
+These are descriptive minima. The host screen above freezes its first-process choices.
+
+| Adapter | Shape | XLA | Single | Guarded | Bounded | Sequential | Fused | Best split | Best fused |
+|---------|-------|----:|-------:|--------:|--------:|-----------:|------:|-----------:|-----------:|
+| Triton | 1 × 8 × 2 × 2 × 16 | 46.72 | 4.67 | 14.96 | 14.80 | 14.62 | 4.86 | 14.77 | 4.86 |
+| Triton | 4 × 8 × 4 × 4 × 32 | 64.30 | 21.76 | 13.17 | 14.30 | 24.03 | 20.24 | 13.17 | 20.19 |
+| cuTile | 1 × 8 × 2 × 2 × 16 | 45.46 | 6.85 | 16.37 | 16.00 | 15.95 | 7.14 | 16.00 | 7.14 |
+| cuTile | 4 × 8 × 4 × 4 × 32 | 71.65 | 28.29 | 17.97 | 17.62 | 41.12 | 28.48 | 17.34 | 28.48 |
+| Mosaic | 1 × 8 × 2 × 2 × 16 | 61.18 | 50.35 | 30.50 | 28.80 | 52.83 | 52.06 | 19.12 | 31.54 |
+| Mosaic | 4 × 8 × 4 × 4 × 32 | 72.64 | 503.52 | 139.41 | 137.98 | 514.13 | 510.77 | 93.55 | 280.59 |
+
+With two short splits on Triton and cuTile, removing the merge saves more than serial execution costs.
+With four busy splits, lost parallelism dominates. On the larger Mosaic case even the best split
+schedule trails ordinary XLA. A shorter device span alone cannot establish a benefit at the host.
+
+The trace labeled the last of nine ordinary XLA launches `ryft_kernel` during the one-row, eight-group,
+four-split cuTile series at 32 tokens per page. The other two adapters matched the complete ordered
+sequence of launch geometries and allocations and reported `fusion_87`. An isolated cuTile trace also
+reported `fusion_87` at that position for all five patterns, with the same 32 blocks, 64 threads,
+72 registers and 1,024 dynamic shared bytes. Some earlier matrix products changed configuration between
+processes. Keep the original label and the warning. All explicit entry names and grids matched.
+
+Two additional runs repeated the original 16-token screen against the default bounded parallel control.
+On `[19, 0]`, fused median changes were −2.9% and −3.2% on Triton, +15.0% and −3.6% on cuTile and
+−5.9% and +19.6% on Mosaic. On `[32, 21]`, they were −3.7% and −11.0%, −21.8% and −1.8%, and −4.8%
+and +8.9% respectively. All twelve descriptive 95% intervals from 2,000 resamples of paired four-round
+cycles included zero. Preserve explicit selection and the ordinary fallback.
+
+### Independent task scheduling
+
+The [bounded queue](crates/experimental/tools/megakernel_queue.cu) is a standalone CUDA 13.0 experiment
+on the GB10. It isolates scheduling from compiler differences. Each task owns a contiguous token range
+and 128 output channels. One block of 128 threads computes a weighted BF16 value reduction with F32
+accumulation. The inputs use exact dyadic weights and small integers, so every output can be compared
+exactly with the host. This models the value reduction in attention. It omits score computation, page
+indirection and the rest of the decode step.
+
+Compare five assignments with identical payloads. Launch one block per task, cycle through tasks by
+worker, assign descending lengths round-robin with stable ties, distribute two-task chunks cyclically,
+or take tickets. The ticket is a relaxed device-scope fetch-add by lane zero on a private global U32.
+A full block reads the returned index after a barrier and joins before scratch reuse. The last claim of
+each block is out of range. For N tasks and W blocks there are exactly N + W fetch-adds, including W
+terminal claims. Each valid claim removes one task and each terminal claim removes one worker. No block
+waits for another to become resident.
+
+Inputs are immutable before launch and only the host consumes the results, after successful completion.
+The [deterministic model](crates/experimental/src/kernels/queue.rs) enumerated 23,358 interleavings.
+It checks descriptor capacity, counter wraparound, divergent participation, missed and duplicate writes,
+stale generations, failed completion and premature reuse. The device audit checks owners, visit counts,
+terminal counters and exact output. Repeated plain launches start with poisoned output. The smoke suite
+passed Compute Sanitizer memory, synchronization and shared-memory race checks, including empty work
+and oversubscription.
+
+Two processes reversed the order of policies within cases. Each rotated schedules for ten warmup and 50
+measured rounds. CUDA events bracket batches of eight launches including reset, block synchronization
+and any submission gaps. Compare resident static plans and report sorting plus upload separately.
+An instrumented launch measures work distribution outside the timer. It adds a visit counter that can
+change ownership. Claim counts measure logical operations. Physical traffic and stall counters remain
+unavailable. All five plain kernels used 40 registers per thread and admitted 12 blocks per SM. The queue
+adds four shared bytes per block. A grid of 768 blocks exceeds the 576-block residency bound.
+
+Median µs per invocation at 192 workers are shown as forward / reverse. Direct launches always use
+one block per task. The skewed layout interleaves long, short and empty splits. The clustered layout
+places the same work in decreasing order. The full case assigns four pages to every task.
+
+| Workload | Direct | Cyclic | Bucketed | Pairs | Queue |
+|----------|-------:|-------:|---------:|------:|------:|
+| 256 full | 6.18 / 6.27 | 6.29 / 6.28 | 6.18 / 6.28 | 6.28 / 6.28 | 7.97 / 8.22 |
+| 256 skewed | 26.59 / 26.74 | 28.81 / 28.80 | 16.26 / 16.26 | 16.52 / 16.52 | 17.04 / 17.16 |
+| 4,097 skewed | 286.08 / 303.60 | 689.80 / 699.39 | 307.31 / 317.30 | 413.30 / 421.87 | 297.61 / 312.06 |
+| 4,097 clustered | 283.90 / 290.66 | 307.07 / 326.52 | 306.44 / 325.22 | 322.23 / 336.94 | 301.94 / 319.10 |
+
+In the 4,097-task skewed audit, cyclic assignment left 96 workers without live tokens. The busiest
+processed 11,264 of the 282,624 tokens. Bucketing reduced the maximum to 1,640 and the queue to 1,692,
+with zero idle workers in each. Bucketing cost 42–44 µs to prepare and upload 16,388 bytes of indices.
+The queue used 4,289 fetch-adds, including 192 terminal claims. The direct launch still finished sooner.
+For 256 skewed tasks, even two-task chunks beat the queue without sorting or extra metadata.
+
+Across 19 cases at 48, 192 and 768 workers, the queue never improved on the best resident static
+control by even 1% in both processes. The comparison included 17 tasks on 768 blocks and a separate
+empty-work correctness check. Retain direct and static assignments. This result applies to this payload
+and hardware. A different region would need its own comparison.
+
 ## 3. Contracts to preserve
 
 - **Authoring.** Use [`#[kernel]`](crates/ryft-macros/README.md), ordinary capability-based helpers and
@@ -358,9 +545,9 @@ An unresolved producer can delay that wait indefinitely. A timeout never establi
 
 ## 4. Implementation sequence and gates
 
-The bounded experiments exercise Stages 0 and 1 and part of Stage 2A. A check mark records evidence for
-the stated workload. The gates for a serving optimization still apply. Stage 2B, replay, distribution and
-outlining each need a separate measured reason. None blocks the inference plan's minimal engine.
+The bounded experiments cover Stages 0, 1 and 2A and the independent scheduling gate in Stage 2B.
+A check mark records evidence for the stated workload. Replay, distribution and outlining each need
+a separate measured reason. None blocks the inference plan's minimal engine.
 
 ### Stage 0 — locate a bottleneck in an actual decode step
 
@@ -413,56 +600,50 @@ serving traffic still belong to the inference plan.
 
 - [x] Map a bounded split list to independent workers, carry local state and compare parallel, sequential
       and fused schedules with matched final outputs. Validate empty and uneven inputs on device.
-- [ ] Sweep rows, head groups, live splits, page counts, more than two splits, tails, page permutations and
-      realistic cache distributions. Test large logits, repeated rescaling and precision near rounding boundaries.
-      Compare single-split, tuned guarded and bounded split, fused, ordinary XLA and qualified replay. Report
-      where lost parallelism dominates. Fit only choices that can be selected from bounded runtime metadata.
-- [ ] Prove flat static assignment `task = worker + worker_count × step` including a masked tail. A small
-      probe worked on the host and lowered through cuTile and Mosaic. The
-      [Triton adapter](crates/ryft-triton/src/kernels/lowering/memory.rs) conservatively rejects this mutable
-      mapping. A rectangular `[step, worker]` mapping works. Teach
-      [block mappings](crates/ryft-kernels/src/mappings.rs) and initialization analysis to recognize disjoint,
-      covering strides beyond the default 10,000-program enumeration budget. Share the proof with lowering.
-      Test holes, collisions, overflow, empty work, specialization and incomparable axes. Keep ambiguous
-      cases rejected. Expose a smaller authoring helper only if repeated uses warrant it.
-- [ ] Measure and reduce live ranges, scratch, shared-memory alignment, spills and redundant loads. Compare
-      worker count, tile shape, buffering, pipeline depth, occupancy and instruction footprint on
-      [Triton](crates/ryft-triton/src/kernels/mod.rs), [cuTile](crates/ryft-cuda/src/kernels/cutile/mod.rs)
-      and [Mosaic](crates/ryft-mosaic/src/kernels/gpu/mod.rs). Test admission just above and below limits,
-      retain precise diagnostics and verify generated native code on each target.
-- [ ] Use Mosaic's CTA or supported two-CTA cluster operations, asynchronous copies, TMA, WGMMA or tensor
-      memory only for a measured need. Check participation, completion and scratch reuse in simulation and
-      on compatible hardware. The [pinned tensor-memory path](crates/ryft-mosaic/src/kernels/gpu/lowering/tmem.rs)
-      requires compute capability 10.0, 10.1 or 11.0. GB10 cannot qualify that path.
+- [x] Sweep rows, head groups, one through four physical splits, live splits, slot counts, tails, shared
+      pages, permutations and skew. Check extreme logits, repeated rescaling and BF16 rounding. Compare
+      guarded, bounded, sequential, fused, single-split and ordinary XLA with balanced measurements.
+      [Replay](#stage-4--deploy-by-profile-and-qualify-replay-independently) still lacks a qualified launcher.
+- [x] Prove flat assignments with a masked tail beyond the default 10,000-program enumeration budget.
+      Share the [block proof](crates/ryft-kernels/src/mappings.rs) between
+      [initialization](crates/ryft-kernels/src/initialization.rs) and
+      [Triton](crates/ryft-triton/src/kernels/lowering/memory.rs). Test holes, collisions, empty work,
+      overflow, specialization and incomparable points. Keep the existing grid syntax.
+- [x] Vary worker count, tile width, input buffering and adapter settings. Check scratch budgets, alignment,
+      resource diagnostics and native code on the GB10. Reduce redundant Mosaic copies and preserve
+      synchronization on loop exit. See [resources](#flat-workers-and-resource-use) and
+      [schedule comparisons](#static-attention-sweep).
 
-**Exit.** Retain the smallest implementation whose repeated gains and regression bounds meet Stage 0 at
-matched semantics. Document losing cases and preserve a fallback for every excluded profile.
+**Decision.** Keep static workers available through the existing adapters and preserve the ordinary path.
+Require repeatable end-to-end evidence before installing a dispatch rule. No measured case requires an
+asynchronous transfer or a multi-CTA protocol. The
+[pinned tensor-memory path](crates/ryft-mosaic/src/kernels/gpu/lowering/tmem.rs) requires compute capability
+10.0, 10.1 or 11.0. The GB10 cannot qualify that path.
 
 ### Stage 2B — add dynamic scheduling only for demonstrated imbalance
 
-- [ ] Compare static bucketing and chunking against a bounded queue of independent tasks on skewed inputs.
-      Count scheduling work, idle workers, queue traffic and lost compute capacity. Stop here if balancing
-      cannot repay those costs. Add producer-consumer dependencies only if they unlock further measured overlap.
-- [ ] Specify typed task inputs, outputs, worker membership, maximum claims, queue capacity, scratch ownership,
-      completion generations and termination. [Atomic accumulation][atomic] returns no old value. A ticket
-      allocator needs a distinct operation with a returned value, supported dtype, address space, memory scope
-      and ordering. Give each operation effects, interpretation, serialization, verification, adapter admission
-      and hardware tests. Avoid hidden global state and undeclared pointer mutation.
-- [ ] Model publication and consumption separately from task claims. Define release and acquire at the actual
-      CTA, cluster or device scope, barrier participants, counter initialization, wraparound and retirement
-      after the last consumer, including asynchronous transfers. Extend the verifier and interleaving tests
-      only for those semantics. Check stale generations, queue exhaustion, duplicates, missed tasks, divergent
-      barriers, delayed producers and premature scratch reuse against a deterministic reference.
-- [ ] Prove forward progress under oversubscription. Ensure a runnable producer can always execute or enforce
-      a justified residency bound. For designs needing cooperative launch or runtime cluster configuration,
-      extend [CUDA launch validation](crates/ryft-cuda/src/drivers.rs) and its artifact contract first. The
-      current launcher supports neither. Reject unsupported geometry and resource demands before submission.
-      Stress adversarial schedules on hardware with bounded failure handling.
+- [x] Compare a bounded queue with direct launches, cyclic assignment, stable bucketing and fixed chunks
+      on skewed and uniform inputs. Account for reset, terminal claims, idle workers, lost parallelism,
+      plan construction and storage. See the [scheduling results](#independent-task-scheduling).
+- [x] Specify typed input descriptors, exclusive outputs, block membership, counter bounds, local scratch,
+      completion generations and retirement. Check deterministic interleavings, zero work and oversubscription.
+      Validate each result, claim count and owner on hardware. Run memory, barrier and race checks.
 
-**Exit.** Every task finishes exactly once, consumers see published data, and all workers terminate without
-depending on unspecified block scheduling. Include queue reset and synchronization costs in any claimed gain.
+**Stop at independent tasks.** The measured benefit does not warrant a portable ticket operation or
+inter-worker dependencies. Keep the following requirements for reopening this stage.
 
-[atomic]: crates/ryft-core/src/operations/references/reference_atomic_add_update.rs
+1. Require a repeatable gain over the strongest applicable static control. [Atomic accumulation][atomic]
+   returns no old value. A ticket needs a distinct returned value with a specified dtype, address space,
+   scope and ordering. Add effects, verification, interpretation, serialization, adapter admission and
+   hardware tests together. Keep all mutable state explicit.
+2. Add dependencies only for further measured overlap. Specify release and acquire at the actual CTA,
+   cluster or device scope. Model participants, initialization, wraparound and retirement after the last
+   asynchronous consumer. Extend the verifier and interleaving tests to delayed publication, stale reads,
+   early reuse, exhaustion and divergent barriers. A claim alone cannot publish a payload.
+3. Prove forward progress under oversubscription. If progress requires simultaneous residency, extend
+   [CUDA launch validation](crates/ryft-cuda/src/drivers.rs) and artifact identity before relying on a
+   cooperative launch or runtime cluster configuration. Reject unsupported geometry and resources before
+   submission and stress adversarial schedules with bounded failure handling.
 
 ### Stage 3 — grow one region at a time
 

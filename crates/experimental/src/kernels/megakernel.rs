@@ -23,12 +23,17 @@ use super::execution::{Backend, DeviceRunner, Program, run};
 use super::qualification::compare_attention;
 use super::qualification::{Case, Sample, attention, pages};
 
-/// The sequential control changes only the order of the split axis. It still writes the three intermediate
-/// arrays and uses the same merge. The fused worker keeps the split state local and normalizes once.
+/// Builds the original two-split comparison with one extra sample whose first split is empty.
 pub(super) fn implementations(size: usize) -> [Case; 3] {
     let mut parallel = attention::<1>(size);
     parallel.name = "parallel";
     parallel.samples.push(pages(size, [0, size]));
+    schedules(parallel)
+}
+
+/// The sequential control changes only the order of the split axis. It still writes the three intermediate
+/// arrays and uses the same merge. The fused worker keeps the split state local and normalizes once.
+pub(super) fn schedules(parallel: Case) -> [Case; 3] {
     let operation = parallel.definition.operation();
     let mut axes = operation.grid().axes().to_vec();
     let split = operation.grid().axis_index_by_name("split").unwrap();

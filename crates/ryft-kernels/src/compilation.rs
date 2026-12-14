@@ -59,14 +59,16 @@ use crate::memory::ScratchOperation;
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
-/// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::private_scratch`] and the memory,
-/// reference and initialization contracts it uses. Adapters that rely on this analysis should include this digest
-/// in their [configuration key](KernelCompiler::configuration_key) alongside their own lowering revision.
+/// Hexadecimal SHA-256 digest of the production sources for [`VerifiedKernel::private_scratch`], the
+/// [block mapping proofs](crate::BlockMapping) and their memory, reference and initialization contracts. Adapters
+/// relying on these analyses should include this digest in their [configuration key](KernelCompiler::configuration_key)
+/// alongside their own lowering revision.
 pub const PRIVATE_SCRATCH_SHA256: &str = sources_sha256!(
     include_str!("compilation.rs"),
     include_str!("memory.rs"),
     include_str!("validation.rs"),
     include_str!("initialization.rs"),
+    include_str!("mappings.rs"),
 );
 
 /// Compiler admission and invocation failures, distinct from invalid core semantics. Rejections distinguish unsupported
@@ -260,8 +262,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
     /// Performs the same checks as [`Self::verify`] with an explicit verification budget.
     ///
-    /// [Launch qualification](crate::initialization#launch-qualification) can prove separable tilings and certain
-    /// affine mappings without enumerating the grid. Other mappings require one check per grid point. Sequential axes
+    /// [Launch qualification](crate::initialization#launch-qualification) can prove separable and mixed-radix tilings
+    /// and some affine mappings without enumeration. Other mappings require one check per grid point. Sequential axes
     /// that carry a window may also require separate body checks for the first and later steps. These two checks each
     /// have their own limit of `maximum_programs`. A single body check is always permitted, even at zero. The limit
     /// affects verification only and contributes to neither the semantic key nor the compiler configuration.

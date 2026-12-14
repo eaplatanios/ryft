@@ -14,3 +14,8 @@
 - Added clipped tile stores through dynamic views and scalar lowering of BF16 matrix products with explicit F32
   accumulation for paged attention.
 - Preserved the failing instruction and its source scopes in compiler diagnostics when available.
+
+### Changed
+
+- Reduced shared memory and copies in bounded loops by reserving snapshots only for arrays forwarded to a different
+  carry position.

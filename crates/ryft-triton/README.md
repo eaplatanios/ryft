@@ -57,6 +57,10 @@ operation's element types and precision before generating code.
 
 ### Windows and Copies
 
+A flat block index such as `worker + workers * step` assigns consecutive blocks to parallel workers at each
+sequential step. Triton uses the shared mixed-radix tiling proof to check that every grid point addresses a
+distinct window. Masked windows allow a partial last block and idle workers in the last step.
+
 Masked loads and stores intersect the explicit mask with the valid part of the window. A dynamic reference index
 of type I32, I64 or U32 selects a position relative to the current view. A negative index adds the axis extent
 once before clamping. Tile coordinates are checked separately. An `inout` row of six elements can receive two
@@ -122,7 +126,7 @@ buffer ABI, including restored executables, and coordinates graph capture across
 
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
 architecture, warp count, pipeline stages and scratch budget. The lowering digest covers both the adapter and the
-shared private scratch analysis. It contains no executable hash or subprocess protocol.
+shared block mapping and private scratch analyses. It contains no executable hash or subprocess protocol.
 The [schedule comparison][schedules] uses the default of two pipeline stages and tries one and three stages.
 Triton accepts one through eight stages and rejects explicit buffering depth. The comparison also tries
 `Options::with_warp_count(8)` with the default schedule.

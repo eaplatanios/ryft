@@ -393,10 +393,11 @@
 //! independent of kernel identity.
 //!
 //! After prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes
-//! its mapping and each grid coordinate supplies at most one block axis, or if it is not write-only, its mapping
-//! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead
-//! instructions), and its non-atomic mutations leave at most one varying grid axis unseparated, which must then be
-//! sequential. For example, diagonal element starts `(i, i)` with blocks of one element yield
+//! its mapping and each grid coordinate supplies at most one block axis. [`BlockMapping::has_mixed_radix_tiling`]
+//! also qualifies disjoint blocks indexed by multiple coordinates, such as `worker + workers * step`. A read-only
+//! or read-write parameter qualifies when its starts are each affine in at most one input (i.e., built from `Constant`,
+//! `Add`, and `Mul` without dead instructions) and its non-atomic mutations leave at most one varying grid axis
+//! unseparated, which must then be sequential. For example, diagonal element starts `(i, i)` yield
 //! `Some(vec![Some(0), Some(0)])`. That mapping qualifies without enumeration on a read-only input at every budget,
 //! whereas it requires enumeration on a write-only output because both block axes use coordinate `i`. When any
 //! parameter requires enumeration, exceeding `maximum_programs` raises

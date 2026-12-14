@@ -196,7 +196,6 @@ impl KernelCodeGenerator {
     ///         )
     ///         .with_memory(input.memory());
     ///         let __kernel_operation = { /* Whole-array parameters on a rank-0 grid. */ };
-    ///         let __kernel_input_metadata = input;
     ///         ::ryft::kernels::__private::trace_kernel(
     ///             __kernel_operation,
     ///             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
@@ -453,9 +452,9 @@ impl KernelCodeGenerator {
             };
 
             let header = quote! {
-                /// Calls the kernel using a supplied binding function. It receives the definition and the placed inputs
-                /// in call order (inputs and inouts followed by prefetches). One input is passed directly, several as a
-                /// tuple, and no inputs as `()`. Return the outputs and inouts in declaration order.
+                /// Calls the kernel using a supplied binding function. It receives the definition and the placed
+                /// inputs in call order (inputs and inouts followed by prefetches). One input is passed directly,
+                /// several as a tuple, and no inputs as `()`. Return the outputs and inouts in declaration order.
                 ///
                 /// # Errors
                 ///
@@ -589,13 +588,10 @@ impl KernelCodeGenerator {
             are invalid, or tracing the body fails.",
         );
 
-        let arguments = self.arguments().map(|parameter| &parameter.name).collect::<Vec<_>>();
-        let inputs = arguments
-            .iter()
-            .map(|name| quote!(#name: &#core::ArrayType))
+        let inputs = self
+            .arguments()
+            .map(|Parameter { name, .. }| quote!(#name: &#core::ArrayType))
             .chain(variables.iter().map(|name| quote!(#name: &#core::DimensionVariable)));
-        let metadata =
-            arguments.iter().map(|argument| format_ident!("__kernel_{}_metadata", argument)).collect::<Vec<_>>();
 
         let checks = self.arguments().map(|parameter| {
             let Parameter { name, access, data_type, shape, .. } = parameter;
@@ -687,6 +683,8 @@ impl KernelCodeGenerator {
         );
 
         let body = self.generate_statements(&function.block.stmts, &mut scope)?;
+        let metadata = self.generate_metadata_bindings(&scope);
+        let context_import = scope.context_import(core);
         let companion = (!self.definition_only()).then(|| self.generate_callable(function, true));
 
         Ok(quote! {
@@ -709,12 +707,11 @@ impl KernelCodeGenerator {
                     #requirement
                     #(#output_types)*
                     let __kernel_operation = #operation;
-                    #(let #metadata = #arguments;)*
+                    #metadata
                     #kernels::__private::trace_kernel(
                         __kernel_operation,
                         |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
-                            use #core::Context as _;
-
+                            #context_import
                             let __kernel_context = __kernel_references[0].context().clone();
 
                             #(
@@ -889,7 +886,7 @@ impl KernelCodeGenerator {
         match unparen(expression) {
             syn::Expr::Call(call) => {
                 let result = self.generate_call(call, scope, CallResults::Statement)?;
-                let value = self.generate_scoped_value(expression.span(), result.tokens);
+                let value = self.generate_scoped_value(expression.span(), result.tokens, scope);
                 return Ok(quote!(#value;));
             }
             syn::Expr::Assign(assignment) => {
@@ -1060,7 +1057,7 @@ impl KernelCodeGenerator {
     /// scope that records the source location of the expression.
     fn generate_value(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
         let value = self.generate_unscoped_value(expression, scope)?;
-        let tokens = self.generate_scoped_value(expression.span(), value.tokens);
+        let tokens = self.generate_scoped_value(expression.span(), value.tokens, scope);
         Ok(GeneratedValue { tokens, kind: value.kind })
     }
 
@@ -1327,6 +1324,7 @@ impl KernelCodeGenerator {
                 let on_false = self.generate_value(&call.args[2], scope)?;
                 let selection = self.generate_inputs(
                     [(&call.args[1], on_true), (&call.args[2], on_false)],
+                    scope,
                     |[on_true, on_false]| {
                         quote!(<_ as #core::Select>::select(&__kernel_predicate, &(#on_true), &(#on_false))?)
                     },
@@ -1419,19 +1417,24 @@ impl KernelCodeGenerator {
             |[left, right]: [TokenStream; 2]| quote!(<_ as #core::#capability>::#function(&(#left), &(#right))?);
 
         if dimension {
-            let left = self.generate_dimension_input(left, left_value)?;
-            let right = self.generate_dimension_input(right, right_value)?;
+            let left = self.generate_dimension_input(left, left_value, scope)?;
+            let right = self.generate_dimension_input(right, right_value, scope)?;
             return Ok(GeneratedValue { tokens: generate([left, right]), kind: ValueKind::Dimension });
         }
 
-        let tokens = self.generate_inputs([(left, left_value), (right, right_value)], generate);
+        let tokens = self.generate_inputs([(left, left_value), (right, right_value)], scope, generate);
 
         Ok(GeneratedValue { tokens, kind: ValueKind::Other })
     }
 
     /// Generates the lowering of an input to a `Dimension` operation, lifting integer literals directly as
     /// `DimensionValue` constants rather than rank-0 arrays.
-    fn generate_dimension_input(&self, expression: &syn::Expr, value: GeneratedValue) -> syn::Result<TokenStream> {
+    fn generate_dimension_input(
+        &self,
+        expression: &syn::Expr,
+        value: GeneratedValue,
+        scope: &Scope,
+    ) -> syn::Result<TokenStream> {
         let core = &self.core;
         if let Some(literal) = integer_literal(expression) {
             let constant = parse_integer(literal)?;
@@ -1440,7 +1443,7 @@ impl KernelCodeGenerator {
                     #core::DimensionValue::constant(#constant)?,
                 ))?
             };
-            return Ok(self.generate_scoped_value(expression.span(), value));
+            return Ok(self.generate_scoped_value(expression.span(), value, scope));
         }
         Ok(value.tokens)
     }
@@ -1489,7 +1492,7 @@ impl KernelCodeGenerator {
 
         let direction = format_ident!("{}", direction);
 
-        Ok(self.generate_inputs([(&binary.left, left), (&binary.right, right)], |[left, right]| {
+        Ok(self.generate_inputs([(&binary.left, left), (&binary.right, right)], scope, |[left, right]| {
             quote! {
                 <_ as #core::Compare>::compare(
                     &(#left),
@@ -1643,6 +1646,7 @@ impl KernelCodeGenerator {
     fn generate_inputs<const N: usize>(
         &self,
         inputs: [(&syn::Expr, GeneratedValue); N],
+        scope: &Scope,
         generate: impl FnOnce([TokenStream; N]) -> TokenStream,
     ) -> TokenStream {
         let Self { kernels, core, .. } = self;
@@ -1666,7 +1670,7 @@ impl KernelCodeGenerator {
                     #kernels::__private::ScalarLiteral::#kind(#spelling).into_scalar_for_type(&__kernel_input_type)?
                 ))?
             };
-            self.generate_scoped_value(expression.span(), value)
+            self.generate_scoped_value(expression.span(), value, scope)
         });
 
         let operation = generate(inputs);
@@ -1680,9 +1684,9 @@ impl KernelCodeGenerator {
 
     /// Stages `value` under the provenance scope of its source expression, including when the surrounding operation
     /// determines the type of a literal.
-    fn generate_scoped_value(&self, span: Span, value: TokenStream) -> TokenStream {
+    fn generate_scoped_value(&self, span: Span, value: TokenStream, scope: &Scope) -> TokenStream {
         let core = &self.core;
-        let provenance = self.generate_provenance_scope(span);
+        let provenance = self.generate_provenance_scope(span, scope);
         quote! {
             __kernel_context.invoke_with_provenance_scope(
                 #provenance,
@@ -1694,10 +1698,17 @@ impl KernelCodeGenerator {
     /// Generates the construction of the provenance scope that records the source location at `span`. Only the location
     /// macros carry `span`, so that the rest of the generated code keeps call-site spans, which keeps lints that target
     /// user code from firing on generated code.
-    fn generate_provenance_scope(&self, span: Span) -> TokenStream {
+    fn generate_provenance_scope(&self, span: Span, scope: &Scope) -> TokenStream {
+        // Every staged expression calls `invoke_with_provenance_scope`. An inline helper's generic context
+        // already has the trait bound. Definitions and nested regions call the method on a concrete context.
+        if self.inline.is_none() || scope.captures.is_some() {
+            scope.needs_context_import.set(true);
+        }
+
         let core = &self.core;
         let location =
             quote_spanned!(span=> ::core::concat!(::core::file!(), ":", ::core::line!(), ":", ::core::column!()));
+
         quote!(#core::ProvenanceScope::new(#location))
     }
 }
@@ -2537,6 +2548,13 @@ struct Scope {
     /// Number of enclosing bindings whose assignments leave a specialized branch or unrolled iteration.
     static_boundary: usize,
 
+    /// Each top-level binding gets one flag shared by all regions. A shape read needs the original input type
+    /// even when the region never captures the staged value.
+    metadata: Rc<[Cell<bool>]>,
+
+    /// Whether any region calls a trait method on a concrete tracing context.
+    needs_context_import: Rc<Cell<bool>>,
+
     /// One flag per binding inherited from the enclosing staged scope. The two branches of a condition and
     /// all lexical blocks within a region share these flags. Each nested region starts its own capture set.
     captures: Option<Rc<[Cell<bool>]>>,
@@ -2546,6 +2564,8 @@ impl Scope {
     /// Creates a new top-level [`Scope`] with the provided [`Binding`]s.
     fn new(bindings: Vec<Binding>) -> Self {
         Self {
+            metadata: (0..bindings.len()).map(|_| Cell::new(false)).collect(),
+            needs_context_import: Rc::default(),
             bindings,
             tiles: Vec::new(),
             views: Vec::new(),
@@ -2553,6 +2573,11 @@ impl Scope {
             static_boundary: 0,
             captures: None,
         }
+    }
+
+    /// One import in the outer scope covers every nested region.
+    fn context_import(&self, core: &TokenStream) -> Option<TokenStream> {
+        self.needs_context_import.get().then(|| quote!(use #core::Context as _;))
     }
 
     /// Returns a copy of this [`Scope`] for the region of a staged loop or condition.
@@ -3172,7 +3197,6 @@ mod tests {
                             kernels::KernelCallOperation::new(kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
                         };
 
-                        let __kernel_input_metadata = input;
                         kernels::__private::trace_kernel(
                             __kernel_operation,
                             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
@@ -3529,12 +3553,9 @@ mod tests {
                         )
                         .with_memory(left.memory());
                         let __kernel_operation = #operation;
-                        let __kernel_left_metadata = left;
-                        let __kernel_indices_metadata = indices;
                         kernels::__private::trace_kernel(
                             __kernel_operation,
                             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
-                                use kernels::__private::core::Context as _;
                                 let __kernel_context = __kernel_references[0].context().clone();
                                 #[allow(unused_variables)]
                                 let left = __kernel_references[0usize].clone();
@@ -3601,13 +3622,9 @@ mod tests {
                         )
                         .with_memory(left.memory());
                         let __kernel_operation = #operation;
-                        let __kernel_left_metadata = left;
-                        let __kernel_offset_metadata = offset;
-                        let __kernel_state_metadata = state;
                         kernels::__private::trace_kernel(
                             __kernel_operation,
                             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
-                                use kernels::__private::core::Context as _;
                                 let __kernel_context = __kernel_references[0].context().clone();
                                 #[allow(unused_variables)]
                                 let left = __kernel_references[0usize].clone();
@@ -4481,7 +4498,10 @@ mod tests {
 
     #[test]
     fn test_kernel_code_generator_generate_provenance_scope() {
-        assert_eq!(generator().generate_provenance_scope(Span::call_site()).to_string(), provenance().to_string());
+        assert_eq!(
+            generator().generate_provenance_scope(Span::call_site(), &scope()).to_string(),
+            provenance().to_string(),
+        );
     }
 
     #[test]

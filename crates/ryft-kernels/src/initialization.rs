@@ -126,10 +126,11 @@
 //! grid extents. A launch is therefore deferred only for a body that satisfies them, and what remains undecided belongs
 //! to the reference accesses of the body and to the windows of the call, which simplification keeps. Qualification
 //! skips grid enumeration at every budget for a parameter when [`BlockMapping::tiling_axes`] recognizes its mapping
-//! and each grid coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid point
-//! checks every window's bounds and the coverage of a write-only output, and its mutable windows may repeat only along
-//! one sequential grid axis, which orders the grid points that share a window. Qualification likewise skips grid
-//! enumeration at every budget after structural validation for a read-only or read-write parameter whose mapping starts
+//! and each grid coordinate is used by at most one block axis. Mutable windows may then repeat only along one
+//! sequential grid axis, which orders the grid points that share a window. Qualification also skips enumeration
+//! for a [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), which never repeats a window. In either case,
+//! interpreting the mapping at the maximal grid point checks every window's bounds and the coverage of a write-only
+//! output. Qualification likewise skips grid enumeration for a read-only or read-write parameter whose mapping starts
 //! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions),
 //! provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that axis is
 //! sequential, where a varying grid axis is separated when some block axis advances along it by at least its logical
@@ -466,14 +467,14 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                     continue;
                 };
 
-                // Both proofs have monotone starts. Evaluating the maximal point checks bounds and arithmetic for the
+                // These proofs have monotone starts. Evaluating the maximal point checks bounds and arithmetic for the
                 // whole grid and gives the smallest valid masked extent along each axis.
                 let last = mapping.evaluate_window(maximal_point, shape.dimensions())?;
                 if mapping.boundary_policy() == BoundaryPolicy::Masked {
                     valid_shapes.insert(root, last.valid_shape());
                 }
 
-                if matches!(windows[parameter], WindowQualification::Separable(WindowOrder::Unordered))
+                if matches!(windows[parameter], WindowQualification::Tiled(WindowOrder::Unordered))
                     && non_atomic_mutable
                     && addressing.element_count() != 0
                     && !mapping.block_shape().contains(&0)
@@ -1735,8 +1736,8 @@ struct PendingCopy {
 /// How to check one parameter's windows over a static grid.
 #[derive(Clone, Copy)]
 enum WindowQualification {
-    /// A tiling uses each grid axis at most once, so unequal windows are disjoint.
-    Separable(WindowOrder),
+    /// A separable or mixed-radix tiling uses each grid axis at most once, so unequal windows are disjoint.
+    Tiled(WindowOrder),
 
     /// Affine starts prove bounds and any required ordering for a read-only or read-write parameter.
     Affine,
@@ -1756,10 +1757,14 @@ impl WindowQualification {
         if let Some(axes) = mapping.tiling_axes()
             && axes.into_iter().flatten().all(|axis| used_axes.insert(axis))
         {
-            return Self::Separable(WindowOrder::new(grid, |axis| used_axes.contains(&axis)));
+            return Self::Tiled(WindowOrder::new(grid, |axis| used_axes.contains(&axis)));
         }
 
-        // Only a separable tiling proves full output coverage without enumerating the grid.
+        if mapping.has_mixed_radix_tiling(grid) {
+            return Self::Tiled(WindowOrder::Disjoint);
+        }
+
+        // Without a tiling proof, full output coverage requires enumerating the grid.
         if declaration.access() == KernelParameterAccess::WriteOnly {
             return Self::Enumerate;
         }
@@ -1794,7 +1799,7 @@ impl WindowQualification {
     /// coordinate zero must initialize the window. Each later step can then read the values left by the preceding step.
     fn carry_axis(self, access: KernelParameterAccess) -> Option<usize> {
         match (self, access) {
-            (Self::Separable(WindowOrder::Sequential(axis)), KernelParameterAccess::WriteOnly) => Some(axis),
+            (Self::Tiled(WindowOrder::Sequential(axis)), KernelParameterAccess::WriteOnly) => Some(axis),
             _ => None,
         }
     }
@@ -2515,6 +2520,22 @@ mod tests {
         KernelCallOperation::new(
             base.grid().clone(),
             vec![KernelParameter::new(ArrayType::new_static(DataType::I32, vec![extent]), access, mapping).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// Assigns blocks of four elements to workers on the first axis, advancing by `stride` blocks at each step.
+    fn worker_call(grid: Grid, stride: usize, extent: usize, boundary: BoundaryPolicy) -> KernelCallOperation {
+        let index = MappingExpression::GridCoordinate(0)
+            + MappingExpression::Constant(stride) * MappingExpression::GridCoordinate(1);
+        KernelCallOperation::from_windows(
+            grid,
+            vec![(
+                ArrayType::new_static(DataType::I32, [extent]),
+                KernelParameterAccess::WriteOnly,
+                ParameterWindow::BlockIndices { block_shape: vec![4], boundary, indices: vec![index] },
+            )],
+            vec![],
         )
         .unwrap()
     }
@@ -7118,6 +7139,90 @@ mod tests {
     }
 
     #[test]
+    fn test_region_ref_validate_kernel_initialization_mixed_radix_tiling() {
+        let grid = Grid::new(vec![GridAxis::parallel(128), GridAxis::sequential(8193)]).unwrap();
+        let exact = worker_call(grid.clone(), 128, 128 * 8193 * 4, BoundaryPolicy::InBounds);
+        assert!(!exact.may_exceed_qualification_limit(0));
+        write_body(&exact).entry_region_ref().validate_kernel_initialization(&exact, 0).unwrap();
+
+        // In the final group, only one element of the first worker's window is live.
+        let tail = worker_call(grid.clone(), 128, 128 * 8192 * 4 + 1, BoundaryPolicy::Masked);
+        assert!(!tail.may_exceed_qualification_limit(0));
+        write_body(&tail).entry_region_ref().validate_kernel_initialization(&tail, 0).unwrap();
+
+        let extra = worker_call(grid, 128, 128 * 8193 * 4 + 1, BoundaryPolicy::Masked);
+        assert_eq!(
+            write_body(&extra).entry_region_ref().validate_kernel_initialization(&extra, 0),
+            Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_mixed_radix_tiling_bounds() {
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(2)]).unwrap();
+        let tail = worker_call(grid.clone(), 3, 21, BoundaryPolicy::InBounds);
+        assert_eq!(
+            write_body(&tail).entry_region_ref().validate_kernel_initialization(&tail, 0),
+            Err(KernelInitializationError::Mapping(BlockMappingError::OutOfBounds {
+                axis: 0,
+                start: 20,
+                limit: 24,
+                extent: 21,
+            })),
+        );
+
+        let masked = worker_call(grid, 3, 21, BoundaryPolicy::Masked);
+        let body = build_body::<NoKernelExtension>(&masked, |builder, inputs| {
+            let value = builder.add_constant(contents(&masked));
+            builder
+                .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
+                .unwrap();
+            builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap();
+        });
+        assert_eq!(
+            body.entry_region_ref().validate_kernel_initialization(&masked, 0),
+            Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
+                operation: REFERENCE_READ_OPERATION_NAME,
+            })),
+        );
+
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(0)]).unwrap();
+        let empty = worker_call(grid.clone(), 3, 0, BoundaryPolicy::Masked);
+        write_body(&empty).entry_region_ref().validate_kernel_initialization(&empty, 0).unwrap();
+        let missing = worker_call(grid, 3, 1, BoundaryPolicy::Masked);
+        assert_eq!(
+            write_body(&missing).entry_region_ref().validate_kernel_initialization(&missing, 0),
+            Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_mixed_radix_tiling_invalid_stride() {
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(2)]).unwrap();
+        let hole = worker_call(grid.clone(), 4, 28, BoundaryPolicy::InBounds);
+        assert!(hole.may_exceed_qualification_limit(5));
+        let body = write_body(&hole);
+        assert_eq!(
+            body.entry_region_ref().validate_kernel_initialization(&hole, 5),
+            Err(KernelInitializationError::QualificationLimit { programs: 6, maximum: 5 }),
+        );
+        assert_eq!(
+            body.entry_region_ref().validate_kernel_initialization(&hole, 6),
+            Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
+        );
+
+        // (2, 0) and (0, 1) collide even when both axes are sequential, since these points are incomparable.
+        let sequential = Grid::new(vec![GridAxis::sequential(3), GridAxis::sequential(2)]).unwrap();
+        for grid in [grid, sequential] {
+            let collision = worker_call(grid, 2, 20, BoundaryPolicy::Masked);
+            assert_eq!(
+                write_body(&collision).entry_region_ref().validate_kernel_initialization(&collision, 6),
+                Err(KernelInitializationError::OverlappingWindows { parameter: 0 }),
+            );
+        }
+    }
+
+    #[test]
     fn test_region_ref_validate_kernel_initialization_affine_windows_incomparable_coordinates() {
         // The constant start selects the same element at (0, 1) and (1, 0). Neither point precedes the other.
         let call = KernelCallOperation::from_windows(
@@ -7561,7 +7666,7 @@ mod tests {
             ],
         };
 
-        // Non-separable `WriteOnly` mappings always require enumeration above `maximum_programs`.
+        // A `WriteOnly` mapping without a tiling proof requires enumeration above `maximum_programs`.
         let non_separable_write_only = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(

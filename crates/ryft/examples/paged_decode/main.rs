@@ -62,27 +62,30 @@ pub(crate) fn partition(
 ) -> Result<[Array; 5], Box<dyn Error>> {
     let pool = keys.r#type().static_dimensions().unwrap();
     let shape = table.r#type().static_dimensions().unwrap();
-    let (&[8, pages, page_size, 128], &[batch, slots]) = (pool.as_slice(), shape.as_slice()) else {
+    let (&[groups, pages, page_size, 128], &[batch, slots]) = (pool.as_slice(), shape.as_slice()) else {
         return Err("expected a key pool and a rank-2 page table".into());
     };
+    if groups == 0 {
+        return Err("expected at least one key/value head".into());
+    }
+    if slots == 0 || splits.is_some_and(|count| count == 0 || count > slots) || !matches!(page_size, 16 | 32 | 64) {
+        return Err("invalid split count or page size".into());
+    }
     if lengths.r#type().static_dimensions().unwrap() != [batch] {
         return Err("expected one length per page table row".into());
     }
     let lengths = lengths.elements::<u32>()?;
     let splits = splits.unwrap_or_else(|| {
-        // On the Spark, aim for four programs per multiprocessor. With 48 multiprocessors and eight KV heads,
-        // one full row needs 24 splits. Scale down as more tokens are live across the batch. Rounding to a
-        // multiple of three lets even batches fill whole waves of 48 programs.
-        let capacity = slots * page_size;
+        // Aim for four programs per multiprocessor on the 48-SM Spark. Each split supplies one program per
+        // key/value head. For the example's eight heads this gives 24 splits for a single full row. Round up
+        // to a multiple of three so that even batches at that geometry can fill whole waves of 48 programs.
         let tokens = lengths.iter().map(|&length| length as usize).sum::<usize>();
         if tokens == 0 {
             return 1;
         }
-        (24 * capacity).div_ceil(tokens).next_multiple_of(3).min(24).min(slots)
+        let target = 192usize.div_ceil(groups);
+        (target * slots * page_size).div_ceil(tokens).next_multiple_of(3).min(target).min(slots)
     });
-    if splits == 0 || splits > slots || !matches!(page_size, 16 | 32 | 64) {
-        return Err("invalid split count or page size".into());
-    }
     let table = table.elements::<u32>()?;
     let slots_per_split = slots.div_ceil(splits);
     let mut indices = vec![0u32; batch * splits * slots_per_split];
@@ -200,10 +203,10 @@ pub(crate) mod cuda {
             PathBuf::from(std::env::var_os("RYFT_CUTILE_TILEIRAS").ok_or("`RYFT_CUTILE_TILEIRAS` is not set")?);
         let [queries, keys, values, table, lengths] = inputs;
 
-        // On GB10, eight worker warps reduced the 64-token page case from 300 to 272 µs. For smaller pages the
-        // compiler's default was faster. Keep this target-specific choice outside the portable kernel.
-        let page_size = keys.r#type().static_dimensions().unwrap()[2];
-        let warps = (!fused && capability == "12.1" && page_size == 64).then_some(8);
+        // On GB10, eight worker warps reduced the eight-group, 64-token page case from 300 to 272 µs. For
+        // smaller pages the compiler's default was faster. Keep this choice specific to the measured geometry.
+        let shape = keys.r#type().static_dimensions().unwrap();
+        let warps = (!fused && capability == "12.1" && matches!(shape.as_slice(), [8, _, 64, 128])).then_some(8);
         let binding = KernelCompilerBinding::new(
             Compiler::new(tileiras),
             Target::new(major.parse()?, minor.parse()?)?,
@@ -363,6 +366,34 @@ mod tests {
     }
 
     #[test]
+    fn test_paged_decode_head_groups() {
+        // Each group has a single physical page with a distinct constant value. Repeating the page in every
+        // slot should preserve that value for all four query heads, regardless of how the slots are split.
+        for groups in [1, 2, 3] {
+            let query = ArrayType::new_static(DataType::BF16, [1, 4 * groups, 128]);
+            let pool = ArrayType::new_static(DataType::BF16, [groups, 1, 16, 128]);
+            let values = |size| {
+                (1..=groups)
+                    .flat_map(|group| std::iter::repeat_n(bf16::from_f32(group as f32), size))
+                    .collect::<Vec<_>>()
+            };
+            let inputs = [
+                Array::from_elements(query.clone(), &vec![bf16::ZERO; groups * 4 * 128]).unwrap(),
+                Array::from_elements(pool.clone(), &vec![bf16::ZERO; groups * 16 * 128]).unwrap(),
+                Array::from_elements(pool, &values(16 * 128)).unwrap(),
+                Array::matrix(1, 4, vec![0u32; 4]).unwrap(),
+                Array::vector(vec![63u32]).unwrap(),
+            ];
+            let expected = Array::from_elements(query, &values(4 * 128)).unwrap();
+            for splits in 1..=4 {
+                let partitioned = partition(&inputs, Some(splits)).unwrap();
+                assert_eq!(host(&partitioned, false).unwrap(), expected);
+                assert_eq!(host(&partitioned, true).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn test_fused_paged_decode_three_splits() {
         // Zero queries give each token equal weight. The three splits contribute 16 × 1, 16 × 3 and 8 × 12.
         let mut inputs = example().unwrap();
@@ -395,17 +426,16 @@ mod tests {
     #[test]
     fn test_paged_decode_shape_requirement() {
         let pool = ArrayType::new_static(DataType::BF16, [8, 3, 16, 128]);
-        assert_eq!(
-            paged_decode::definition::<0>(
-                &ArrayType::new_static(DataType::BF16, [1, 31, 128]),
-                &pool,
-                &pool,
-                &ArrayType::new_static(DataType::U32, [1, 2, 1]),
-                &ArrayType::new_static(DataType::U32, [1, 2]),
-            )
-            .map(|_| ()),
-            Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))),
-        );
+        let table = ArrayType::new_static(DataType::U32, [1, 2, 1]);
+        let lengths = ArrayType::new_static(DataType::U32, [1, 2]);
+        let expected = Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied")));
+        for define in [paged_decode::definition::<0>, paged_decode::definition::<1>, fused_paged_decode::definition] {
+            let query = ArrayType::new_static(DataType::BF16, [1, 31, 128]);
+            assert_eq!(define(&query, &pool, &pool, &table, &lengths).map(|_| ()), expected);
+            let query = ArrayType::new_static(DataType::BF16, [1, 32, 128]);
+            let values = ArrayType::new_static(DataType::BF16, [7, 3, 16, 128]);
+            assert_eq!(define(&query, &pool, &values, &table, &lengths).map(|_| ()), expected);
+        }
     }
 
     #[test]
@@ -482,6 +512,16 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_shape_requirement() {
+        let maxima = ArrayType::new_static(DataType::F32, [1, 8, 3]);
+        let sums = ArrayType::new_static(DataType::F32, [1, 12, 3]);
+        let partials = ArrayType::new_static(DataType::F32, [1, 8, 3, 128]);
+        let expected = Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied")));
+        assert_eq!(merge::definition(&maxima, &sums, &partials).map(|_| ()), expected);
+        assert_eq!(merge::definition(&sums, &sums, &partials).map(|_| ()), expected);
+    }
+
+    #[test]
     fn test_partition() {
         let mut inputs = example().unwrap();
         let split_lengths = |inputs: &[Array; 5]| partition(inputs, None).unwrap()[4].elements::<u32>().unwrap();
@@ -491,6 +531,13 @@ mod tests {
         inputs[3] = Array::matrix(1, 48, vec![0u32; 48]).unwrap();
         inputs[4] = Array::vector(vec![768u32]).unwrap();
         assert_eq!(split_lengths(&inputs), [32; 24]);
+        // Halving the number of groups doubles the target split count.
+        let smaller_pool = ArrayType::new_static(DataType::BF16, [4, 1, 16, 128]);
+        inputs[0] =
+            Array::from_elements(ArrayType::new_static(DataType::BF16, [1, 16, 128]), &[bf16::ZERO; 2048]).unwrap();
+        inputs[1] = Array::from_elements(smaller_pool, &[bf16::ZERO; 4 * 16 * 128]).unwrap();
+        inputs[2] = inputs[1].clone();
+        assert_eq!(split_lengths(&inputs), [16; 48]);
         inputs[4] = Array::vector(vec![0u32]).unwrap();
         assert_eq!(split_lengths(&inputs), [0]);
     }
@@ -506,6 +553,9 @@ mod tests {
         inputs[4] = Array::vector(vec![19u32]).unwrap();
         inputs[3] = Array::matrix(1, 2, vec![2u32, 3]).unwrap();
         assert_eq!(partition(&inputs, Some(1)).unwrap_err().to_string(), "invalid physical page in row 0");
+        inputs[1] =
+            Array::from_elements(ArrayType::new_static(DataType::BF16, [0, 1, 16, 128]), &[] as &[bf16]).unwrap();
+        assert_eq!(partition(&inputs, None).unwrap_err().to_string(), "expected at least one key/value head");
     }
 
     #[cfg(feature = "cutile")]

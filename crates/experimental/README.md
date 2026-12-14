@@ -170,6 +170,72 @@ the paired samples in round order. The median and 95th percentile include host d
 synchronization. Inputs stay on the device and readback occurs outside the timer. The runner reports staging,
 lowering, compilation and the combined serialization and reload step separately.
 
+### Sweeping static workers and page schedules
+
+The [worker test](src/kernels/workers.rs) assigns task `worker + workers * step` to each program and masks
+the final group. It compares a direct launch with three worker counts. A separate two-stream control changes
+whether the second tile is loaded before or after the first store. The source order is explicit. A backend
+can still reschedule independent instructions.
+
+The [attention sweep](src/kernels/sweep.rs) varies rows, KV groups, splits, slots per split and tokens per page.
+For example, `r4g8s4n4p32` has four rows, eight groups, four splits, four slots per split and 32 tokens per page.
+Each compiled program sees full, empty, skewed, physically permuted and numerically challenging inputs. The
+[scalar reference](src/kernels/workloads.rs) checks padded storage, rescaling and BF16 rounding. The `single`
+control flattens the table and lengths. Its maximum resets only once, so it has its own rounding reference.
+Use the split programs for comparisons that must preserve all rounding points.
+
+Use the same CUDA installation and `RYFT_CUTILE_TILEIRAS` as above. Run the following from the repository root.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1
+RYFT_KERNEL_WORKERS=1 timeout 600 cargo test --locked --release -p ryft-experimental \
+  --features cuda-13,triton,cutile,mosaic-gpu --lib kernels::workers:: -- --nocapture --test-threads=1
+for direction in forward reverse; do
+  RYFT_KERNEL_SWEEP=$direction timeout 600 cargo test --locked --release -p ryft-experimental \
+    --features cuda-13,triton,cutile,mosaic-gpu --lib kernels::sweep::test_sweep_on_cuda \
+    -- --exact --nocapture --test-threads=1 > "$direction.log" 2>&1 || exit 1
+  python3 crates/experimental/tools/megakernel_sweep.py "$direction.log" \
+    --samples "$direction-samples.csv" > "$direction.csv" || exit 1
+done
+```
+
+Set `RYFT_KERNEL_SWEEP_SHAPE` and `RYFT_KERNEL_SWEEP_PATTERN` to isolate one case. The log records admissions,
+compiler settings, split lengths, warmups, balanced invocation order and raw resident-call times. Two uniquely
+sized readbacks bracket each series. To capture device execution, set `RYFT_KERNEL_SWEEP=forward` and run the
+compiled test binary directly under `nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite`
+with the same filter and test arguments. Pass its matching log and `--trace trace.sqlite --resources resources.csv`
+to the [analyzer](tools/megakernel_sweep.py). It checks launch counts, grids and explicit kernel names
+before reporting kernel intervals, gaps and resources. If an ordinary XLA launch carries another adapter's
+name, the analyzer preserves the label and warns only after an independent adapter confirms the entire
+sequence of launch geometries and allocations. Otherwise it rejects the trace. Keep profiled samples
+separate from ordinary host timings.
+
+### Comparing independent task schedulers
+
+The [Rust model](src/kernels/queue.rs) enumerates finite claim and completion orders. The standalone
+[CUDA experiment](tools/megakernel_queue.cu) compares scheduling costs on a weighted BF16 value reduction
+with independent F32 outputs. Run it on a GB10 with CUDA 13. Select a matching architecture on other devices.
+
+```sh
+directory=$(mktemp -d)
+timeout 600 nvcc -std=c++17 -O3 -arch=sm_121 -Xptxas=-v crates/experimental/tools/megakernel_queue.cu \
+  -o "$directory/queue"
+timeout 600 "$directory/queue" forward > queue-forward.log
+timeout 600 "$directory/queue" reverse > queue-reverse.log
+for tool in memcheck synccheck racecheck; do
+  timeout 600 compute-sanitizer --tool "$tool" --error-exitcode 54 "$directory/queue" smoke || exit 1
+done
+```
+
+Require a final `verified` line in both measurement logs. Each `sample` gives profile, task count, worker
+budget, policy, round, position and mean nanoseconds per invocation in a batch of eight. The timed queue
+includes reset and block synchronization. Static plans can be reused. Each `audit` appends actual blocks,
+total tokens, blocks without tasks, blocks without live tokens, maximum tokens per block, logical ticket
+operations and one-time bucket preparation plus upload time in nanoseconds to the same first four fields.
+The audit runs separately because its visit counters can affect assignment. Every task owns one output.
+The ticket grants ownership only. Results become available after successful stream completion.
+
 ### Timing submission and completion
 
 The [timeline test](src/kernels/timeline.rs) adds a fifth program, doubling the query tensor. The control

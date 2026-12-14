@@ -16,6 +16,8 @@
 - Support masked, indirect page loads, F32 maximum and reciprocal square root, and BF16 matrix products with F32
   accumulation, including the four-row tiles in the paged attention example.
 - Lower provably disjoint, clipped tile stores through dynamically indexed read-write windows.
+- Lower flat block indices combining parallel workers and sequential steps when the shared mixed-radix tiling proof
+  establishes disjoint windows, including masked tails.
 - Preserve source strides when copying from a read-only window projected along singleton batch axes.
 - Identify rejected instructions and their source scopes in compiler diagnostics when available.
 - XLA integration in `ryft_triton::xla` behind the `xla` feature, including `TritonCustomCallAdapter`, which moved from
@@ -23,6 +25,7 @@
 
 ### Changed
 
+- Report the native kernel's dynamic shared memory requirement and the configured limit when it exceeds the budget.
 - Include the shared private scratch analysis in the compiler configuration digest.
 - Updated ROCm PJRT platform admission to HIP 7.17 from TheRock 10.2.0.
 - Updated CUDA 13 compiler and PJRT platform admission to CUDA 13.4, retaining PTX 9.0 for assembler 13.0.88.

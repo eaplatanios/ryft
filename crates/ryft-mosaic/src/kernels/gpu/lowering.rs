@@ -1694,6 +1694,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     let predicate = self.region(&mut evaluate, region.with_id(instruction.regions()[0])?, &carries)?;
                     let zero = self.index(&mut evaluate, 0)?;
                     let predicate = self.load(&mut evaluate, predicate[0].array(), zero)?;
+                    // Every thread must read the predicate before any thread can reuse its storage, including
+                    // on a false exit followed by another invocation of the same region.
+                    self.barrier(&mut evaluate)?;
                     evaluate.append_operation(scf::r#yield(&[predicate], self.location)?)?;
                     let mut finished = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
                     let boolean_type = self.context.signless_integer_type(1);
@@ -1716,22 +1719,19 @@ impl<'c, 't> Lowering<'c, 't> {
                     let mut body = self.context.block(&[(index_type, self.location)]);
                     let counter = body.argument(0)?.as_ref();
                     let source_body = region.with_id(instruction.regions()[1])?;
-                    let next = self.region(&mut body, source_body, &carries)?;
-                    // Snapshot every next array into the already planned region-input storage before overwriting any
-                    // carry. Sequential copies directly into carries would corrupt swaps and other alias permutations.
-                    let mut snapshots = Vec::new();
-                    for (next, input) in next.iter().zip(source_body.input_ids()) {
-                        if let Lowered::Array(source) = next {
-                            let snapshot = self.storage[&ValueId::new(source_body.id(), *input)].clone();
-                            self.copy(&mut body, source, &snapshot)?;
-                            snapshots.push(Some(snapshot));
-                        } else {
-                            snapshots.push(None);
+                    self.region(&mut body, source_body, &carries)?;
+                    // Protect every old array forwarded to another position before updating any carry. Computed
+                    // results and constants already have independent storage. Views cannot escape the body.
+                    for (&input, carry) in source_body.input_ids().iter().zip(&carries) {
+                        if let Some(snapshot) = self.storage.get(&ValueId::new(source_body.id(), input)).cloned() {
+                            self.copy(&mut body, carry.array(), &snapshot)?;
                         }
                     }
-                    for (snapshot, carry) in snapshots.iter().zip(&carries) {
-                        if let Some(snapshot) = snapshot {
-                            self.copy(&mut body, snapshot, carry.array())?;
+                    let updates = source_body.input_ids().iter().zip(source_body.output_ids());
+                    for ((input, output), carry) in updates.zip(&carries) {
+                        if input != output {
+                            let source = self.storage[&ValueId::new(source_body.id(), *output)].clone();
+                            self.copy(&mut body, &source, carry.array())?;
                         }
                     }
                     let one = self.index(&mut body, 1)?;
@@ -3072,9 +3072,12 @@ mod tests {
         );
         let verified = definition.verify().unwrap();
         let context = Context::new();
-        let (module, _, _, _) =
+        let (module, _, _, bytes) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
+        // The load, loop result, predicate, increment and sum each occupy one aligned slot. The computed sum
+        // can be copied directly into the carry without allocating either region's input a second time.
+        assert_eq!(bytes, 5 * 16);
         let mut loop_signature = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             let name = operation.name().as_str().unwrap().to_owned();
@@ -3101,8 +3104,16 @@ mod tests {
             let context = references[0].context();
             let first = references[0].read()?;
             let second = context.lift(ArrayIrValue::Array(Array::scalar(11i64)?))?;
-            let outputs = context
-                .for_loop(0..1, vec![first, second], |_, inputs| Ok(vec![inputs[1].clone(), inputs[0].clone()]))?;
+            let enabled = context.lift(ArrayIrValue::Array(Array::scalar(true)?))?;
+            let outputs = context.while_loop(
+                3,
+                vec![first, second, enabled],
+                |_, inputs| Ok(inputs[2].clone()),
+                |_, mut inputs| {
+                    inputs.swap(0, 1);
+                    Ok(inputs)
+                },
+            )?;
             references[0].write(&outputs[0])?;
             Ok(())
         })
@@ -3113,9 +3124,70 @@ mod tests {
         );
         let verified = definition.verify().unwrap();
         let context = Context::new();
-        let (module, _, _, _) =
+        let (module, _, _, bytes) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
+        // Three initial values and three carries need only two snapshots. The unchanged predicate borrows
+        // its carry even though every iteration reads it.
+        assert_eq!(bytes, 8 * 16);
+        let mut copies = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            if operation.name().as_str() == Ok("scf.while") {
+                operation.walk(WalkOrder::PreOrder, |nested| {
+                    if nested.name().as_str() == Ok("memref.store") {
+                        let source = producer(nested.operand_value(0).unwrap());
+                        assert_eq!(source.name().as_str(), Ok("memref.load"));
+                        let source = source.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap();
+                        let destination = nested.operand_value(1).unwrap().cast::<BlockArgumentRef>().unwrap();
+                        copies.push((source.argument_index(), destination.argument_index()));
+                    }
+                    WalkResult::Advance
+                });
+            }
+            WalkResult::Advance
+        });
+        let [(first, left), (second, right), ..] = copies[..] else { panic!("missing swap snapshots") };
+        assert_ne!(first, second);
+        assert_ne!(left, right);
+        assert!(![first, second].contains(&left) && ![first, second].contains(&right));
+        assert_eq!(copies, [(first, left), (second, right), (right, first), (left, second)]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_module_while_repeated_results() {
+        let parameter =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter; 5]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            let inputs = references.iter().map(|reference| reference.read()).collect::<Result<Vec<_>, _>>()?;
+            let outputs = references[0].context().while_loop(
+                1,
+                inputs,
+                |context, _| context.lift(ArrayIrValue::Array(Array::scalar(true)?)),
+                |context, inputs| {
+                    let old = inputs[0].clone();
+                    let new = context.lift(ArrayIrValue::Array(Array::scalar(11i64)?))?;
+                    Ok(vec![new.clone(), old.clone(), old, new.clone(), new])
+                },
+            )?;
+            for (reference, output) in references.iter().zip(outputs) {
+                reference.write(&output)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let inputs = [7i64, 8, 9, 10, 11].map(|value| Array::scalar(value).unwrap()).to_vec();
+        let expected = [11i64, 7, 7, 11, 11].map(|value| Array::scalar(value).unwrap()).to_vec();
+        assert_eq!(definition.interpret(inputs, 1), Ok(expected));
+        let verified = definition.verify().unwrap();
+        let context = Context::new();
+        let (module, _, _, bytes) =
+            module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+                .unwrap();
+        // Five reads, five carries, a predicate and a constant. Both uses of the overwritten input need just
+        // one snapshot. The three uses of the constant share its own storage.
+        assert_eq!(bytes, 13 * 16);
         assert_serializes(&module);
     }
 
@@ -3974,19 +4046,40 @@ mod tests {
                 types.clone(),
             )?;
             let (_, body) = NestedTracingContext::trace(context.clone(), |inputs: Vec<_>| Ok(inputs), types)?;
-            context.bind(
-                ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(1)?),
+            let outputs = context.bind(
+                ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(3)?),
                 vec![condition, body],
                 &references,
             )?;
+            // Reading through the returned reference keeps this otherwise pure loop live.
+            references[0].write(&outputs[0].read()?)?;
             Ok(())
         })
         .unwrap();
         let verified = definition.verify().unwrap();
         let context = Context::new();
-        let (module, _, _, _) =
+        let (module, _, _, bytes) =
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
+        // Only the predicate and final read need storage. Both barriers must precede the decision to enter
+        // the body or leave the loop, even when every carry passes through unchanged.
+        assert_eq!(bytes, 2 * 16);
+        let mut operations = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            if operation.name().as_str() == Ok("scf.condition") {
+                let predicate = producer(operation.operand_value(0).unwrap());
+                assert_eq!(predicate.name().as_str(), Ok("scf.if"));
+                let evaluate = predicate.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+                for child in evaluate.operations().unwrap() {
+                    let name = child.unwrap().name().as_str().unwrap().to_owned();
+                    if matches!(name.as_str(), "gpu.barrier" | "memref.load" | "scf.yield") {
+                        operations.push(name);
+                    }
+                }
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(operations, ["gpu.barrier", "memref.load", "gpu.barrier", "scf.yield"]);
         assert_serializes(&module);
     }
 }

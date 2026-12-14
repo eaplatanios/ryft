@@ -1968,6 +1968,8 @@ dependencies = [
  "pretty_assertions",
  "ryft-checkpoints",
  "ryft-core",
+ "ryft-cuda",
+ "ryft-kernels",
  "ryft-macros",
  "ryft-models",
  "ryft-optimizers",

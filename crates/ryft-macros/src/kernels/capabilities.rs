@@ -345,6 +345,7 @@ impl KernelCodeGenerator {
                 // Evaluate the receiver first. The capability orders the operation inputs as lower, value, upper.
                 Ok(self.generate_inputs(
                     [(&call.receiver, receiver), (&call.args[0], minimum), (&call.args[1], maximum)],
+                    scope,
                     |[value, minimum, maximum]| {
                         quote!(<_ as #core::Clamp>::clamp(&(#value), &(#minimum), &(#maximum))?)
                     },

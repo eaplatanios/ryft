@@ -629,6 +629,13 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             continue;
         }
 
+        // A separable tiling identifies the axes along which this window changes. A mixed-radix tiling uses
+        // every varying grid coordinate, so no two steps can address the same window, even when several
+        // coordinates contribute to a single block index.
+        let tiling = parameter.mapping().tiling_axes();
+        let mixed_radix = tiling.is_none() && parameter.mapping().has_mixed_radix_tiling(call.grid());
+        let tiles = |index| mixed_radix || tiling.as_ref().is_some_and(|axes| axes.contains(&Some(index)));
+
         // The first reason, if any, why accessing the window through memory would need ordering.
         let reason = if let Some((instruction, _)) = parameter_accesses
             .iter()
@@ -647,8 +654,14 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         } else if call.grid().axes().iter().enumerate().any(|(index, axis)| {
             axis.execution() != GridExecution::Parallel
                 && !matches!(axis.extent(), Dimension::Static(1))
-                && !parameter.mapping().tiling_axes().is_some_and(|axes| axes.contains(&Some(index)))
+                && !tiles(index)
         }) {
+            if tiling.is_none() {
+                return Err(unsupported(
+                    "kernel_call",
+                    "cannot prove a separable or mixed-radix tiling for sequential writes",
+                ));
+            }
             Some(unordered("kernel_call", "windows that repeat along a sequential grid axis"))
         } else if let Some(instruction) = body.instructions().iter().enumerate().find_map(|(index, instruction)| {
             (!instruction.regions().is_empty()
@@ -679,12 +692,11 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         };
         match reason {
             None => {}
-            Some(reason) if partial.is_some() => return Err(reason),
+            Some(reason) if partial.is_some() || (tiling.is_none() && !mixed_radix) => return Err(reason),
             Some(reason) => {
                 // The window stays the same along every sequential axis from the axis that follows the last one that
                 // it tiles, so one SSA value can hold it across those axes. A window that some sequential axis tiles
                 // inside the loop of an axis along which it repeats changes inside that loop and keeps its reason.
-                let Some(tiling) = parameter.mapping().tiling_axes() else { return Err(reason) };
                 let mut axis = 0;
                 let mut repeats = false;
                 for (position, grid_axis) in call.grid().axes().iter().enumerate() {
@@ -693,7 +705,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
                     {
                         continue;
                     }
-                    if !tiling.contains(&Some(position)) {
+                    if !tiles(position) {
                         repeats = true;
                     } else if repeats {
                         return Err(reason);
@@ -842,8 +854,16 @@ fn unordered(operation: &'static str, accesses: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use ryft_core::{Add, ReferenceRead, ReferenceWrite};
+    use ryft_kernels::{
+        BoundaryPolicy, Grid, GridAxis, KernelDefinition, KernelInitializationError, MappingExpression, ParameterWindow,
+    };
     use ryft_macros::kernel;
+    use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
 
+    use crate::kernels::Options;
+
+    use super::super::lower;
     use super::super::tests::{lowered_module, rejection};
     use super::*;
 
@@ -858,6 +878,134 @@ mod tests {
         let source = values.tiles([4]).pad(0);
         destination.store([0i32], source.load([0i32]));
         destination.store([1i32], source.load([1i32]));
+    }
+
+    /// Copies a flat array in rounds of 128 workers, including any partial block and idle workers in the last round.
+    #[kernel(
+        crate = "ryft_kernels",
+        grid(worker = 128, step = sequential(input.shape()[0].div_ceil(32).div_ceil(128))),
+    )]
+    fn copy_flat(
+        #[input(data_type = U32, rank = 1, block = [32], index = [worker + 128 * step], boundary = masked)]
+        input: &Array,
+        #[output(
+            data_type = U32,
+            shape = [input.shape()[0]],
+            block = [32],
+            index = [worker + 128 * step],
+            boundary = masked,
+        )]
+        output: &mut Array,
+    ) {
+        output.store(input.load_or(0u32));
+    }
+
+    /// Doubles the same read-write window twice at each grid point. The second read needs the first write, so
+    /// lowering must either promote the window or reject the mapping.
+    fn flat_updates(axes: Vec<GridAxis>, stride: usize) -> KernelDefinition {
+        let worker = MappingExpression::GridCoordinate(0);
+        let step = MappingExpression::GridCoordinate(1);
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![2],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![worker + MappingExpression::Constant(stride) * step],
+        };
+        let call = KernelCallOperation::from_windows(
+            Grid::new(axes).unwrap(),
+            vec![(ArrayType::new_static(DataType::F32, [10]), KernelParameterAccess::ReadWrite, window)],
+            vec![],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let value = references[0].read()?;
+            references[0].write(&value.add(&value)?)?;
+            let value = references[0].read()?;
+            references[0].write(&value.add(&value)?)
+        })
+        .unwrap()
+    }
+
+    /// Returns the launch grid and the memory accesses in loop order. The number of inputs distinguishes
+    /// masked accesses from unmasked accesses and loops with carried values from those without.
+    fn loop_accesses(kernel: &VerifiedKernel<'_>) -> ([u32; 3], Vec<String>) {
+        let context = Context::new();
+        let lowered = lower(&context, kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let mut operations = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "scf.for" | "tt.load" | "tt.store" | "scf.yield") {
+                operations.push(format!("{name}({})", operation.operand_count()));
+            }
+            WalkResult::Advance
+        });
+        (lowered.grid, operations)
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_flat_workers() {
+        // 10,001 logical blocks exceed the enumeration budget. Only lane zero of block 10,000 is active, and
+        // the remaining workers in the final round have no elements to access.
+        let definition = copy_flat::definition(&ArrayType::new_static(DataType::U32, [320_001])).unwrap();
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert!(ordering.promotions.is_empty());
+        assert!(ordering.barriers_before.is_empty());
+
+        // The loop has only its three bounds and both accesses retain their masks.
+        let (grid, accesses) = loop_accesses(&verified);
+        assert_eq!(grid, [128, 1, 1]);
+        assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "tt.store(3)", "scf.yield(0)"]);
+
+        // A proof of disjointness does not relax Triton's signed indexing limit.
+        let oversized = copy_flat::definition(&ArrayType::new_static(DataType::U32, [i32::MAX as usize + 1])).unwrap();
+        assert_eq!(rejection(&oversized), ("array", "array extents exceed signed 32-bit indexing".to_owned()));
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_promotes_each_flat_step() {
+        let definition = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)], 2);
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert_eq!(ordering.promotions, [Promotion { parameter: 0, axis: 2 }]);
+        assert!(ordering.barriers_before.is_empty());
+
+        // Each step loads and stores only once. The two final elements are outside the four assigned blocks.
+        let input = Array::vector(vec![1.0f32; 10]).unwrap();
+        let expected = Array::vector(vec![4.0f32, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1.0]).unwrap();
+        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![expected]));
+        let (grid, accesses) = loop_accesses(&verified);
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "tt.store(3)", "scf.yield(0)"]);
+
+        // An empty grid launches one inactive program and must never store a promoted value at loop exit.
+        let empty = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(0usize)], 2);
+        let verified = empty.verify().unwrap();
+        assert!(validate_memory_ordering(&verified).unwrap().promotions.is_empty());
+        assert_eq!(loop_accesses(&verified).0, [1, 1, 1]);
+        let input = Array::vector(vec![1.0f32; 10]).unwrap();
+        assert_eq!(empty.interpret(vec![input.clone()], 1), Ok(vec![input]));
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_rejects_unproven_flat_steps() {
+        // Coordinates (1, 0) and (0, 1) are incomparable even when both axes are sequential.
+        let colliding = flat_updates(vec![GridAxis::sequential(2usize), GridAxis::sequential(2usize)], 1);
+        assert_eq!(colliding.verify().err(), Some(KernelInitializationError::OverlappingWindows { parameter: 0 }));
+
+        // Portable execution can enumerate these small read-write mappings. Neither a hole in the strides nor
+        // an unaccounted repetition qualifies for promotion through the mixed-radix proof.
+        let gapped = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)], 3);
+        let repeated = flat_updates(
+            vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize), GridAxis::sequential(2usize)],
+            2,
+        );
+        for definition in [&gapped, &repeated] {
+            assert_eq!(
+                rejection(definition),
+                ("kernel_call", "cannot prove a separable or mixed-radix tiling for sequential writes".to_owned()),
+            );
+        }
     }
 
     #[test]

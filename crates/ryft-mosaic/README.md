@@ -29,11 +29,15 @@ from the end of the current view before clamping. A pair of width-four stores to
 cache updates exactly that row. Admission checks the representable range of tile limits and requires unmasked
 accesses to fit their views.
 
-Bounded loops honor their iteration limit and update their carried arrays simultaneously. Checked scalar-to-dimension
-conversion emits a device trap on invalid input, reported through the native execution failure path. XLA preserves
-these ordered assertions with a token chain. Native buffer slots account for the input and result tokens without
-interpreting them as arrays. Dimension arithmetic requiring other runtime assertions is rejected before native
-construction.
+Bounded loops honor their iteration limit and update their carried arrays simultaneously. The predicate and body
+read the current carries directly. A computed result already has private storage, so each iteration copies it once
+into its carry. A swap snapshots both old values before either update. An array forwarded only to its original
+position, such as a query shared by all pages in a split, requires no per-iteration copy.
+
+Checked scalar-to-dimension conversion emits a device trap on invalid input, reported through the native execution
+failure path. XLA preserves these ordered assertions with a token chain. Native buffer slots account for the input
+and result tokens without interpreting them as arrays. Dimension arithmetic requiring other runtime assertions is
+rejected before native construction.
 
 Asynchronous copies require statically known global source windows and shared scratch destinations with matching
 4- or 8-byte elements. Batching can introduce a singleton axis into a source window. Selecting its only element
@@ -53,9 +57,10 @@ programs can vary, so choose comparisons that account for floating-point roundin
 
 The compiler reports conservative shared-memory requirements for all live source allocations and temporary arrays.
 `Target` and `KernelSchedule` constrain these allocations before compilation. Generated shared allocations have explicit
-native alignment. The XLA integration checks exact compute capability, pinned CUDA/PJRT compatibility and the physical
-argument layout; the native compilation provider validates the installed PTX assembler and driver. The source
-configuration key includes the pinned XLA/JAX revisions and Mosaic serialization versions.
+native alignment. The XLA integration admits at most 48 KiB of shared memory per block and checks exact compute
+capability, pinned CUDA/PJRT compatibility and the physical argument layout. The native compilation provider validates
+the installed PTX assembler and driver. The source configuration key includes the pinned XLA/JAX revisions and Mosaic
+serialization versions.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count
 for warpgroup matrix products and ignores the buffering depth hint. To vary the launch itself, the comparison also

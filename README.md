@@ -357,11 +357,11 @@ pretrained models or a kernel compiler to a project:
 - **Write a Kernel:** Start with [`#[kernel]`][kernel-example] to describe how each program reads and writes tiles.
   Share arithmetic with a [Rust helper][kernel-helpers] or write it in kernel syntax with
   [`#[kernel(inline)]`][kernel-inline]. Specialize element types, axes and tile sizes while tracing, or
-  [choose a bounded grid][kernel-grid] for an existing definition. [`ryft-kernels`][ryft-kernels] verifies the
-  definition and runs portable kernels on the host. The [`KernelCompiler`][kernels-compiler] adapters in
-  [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic] and [`ryft-triton`][ryft-triton] compile verified kernels.
-  See the [GPU adapter results][kernel-adapters] for tested operations, shapes and toolchains. `ryft-cuda` and
-  [`ryft-rocm`][ryft-rocm] also provide GPU launchers.
+  [choose a bounded grid][kernel-grid] for an existing definition. Use a [bounded `while` loop][kernel-loop] when an
+  input determines how long to run. [`ryft-kernels`][ryft-kernels] verifies the definition and runs portable kernels on
+  the host. The [`KernelCompiler`][kernels-compiler] adapters in [`ryft-cuda`][ryft-cuda], [`ryft-mosaic`][ryft-mosaic]
+  and [`ryft-triton`][ryft-triton] compile verified kernels. [`ryft-cuda`][ryft-cuda] and [`ryft-rocm`][ryft-rocm] also
+  provide GPU launchers.
 
 ## Further Examples
 
@@ -369,6 +369,9 @@ pretrained models or a kernel compiler to a project:
   run the same computation on arrays and record it as an array program.
 - The [optimizer example][ryft-optimizers] uses AdamW to minimize a quadratic with a known solution.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
+- The [kernel rules example][kernel-rules] supplies a forward derivative for a native kernel in an XLA trace.
+- The [paged attention example][paged-decode] uses a page table to read keys and values. It compares a fixed number
+  of loop iterations with a loop that stops at the last live page.
 - The [StableHLO matrix multiplication example][stablehlo-matmul] builds a matrix product operation directly in MLIR,
   compiles it through PJRT and checks the result on the CPU.
 
@@ -390,12 +393,16 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [kernel-grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
 [kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
 [kernel-inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
+[kernel-loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
+[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
+[kernel-schedules]: https://crates.io/crates/ryft-kernels#comparing-schedules
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-lib]: https://docs.rs/crate/ryft-macros/latest/source/src/lib.rs
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
 [optimizers-adam]: https://docs.rs/crate/ryft-optimizers/latest/source/src/optimizers/adam.rs
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
+[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
 [ryft-checkpoints]: https://crates.io/crates/ryft-checkpoints
 [ryft-core]: https://crates.io/crates/ryft-core
 [ryft-cuda]: https://crates.io/crates/ryft-cuda

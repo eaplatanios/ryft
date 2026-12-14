@@ -351,7 +351,13 @@ mod tests {
         let execution = facts_with("cuda 13040", later_version, true, "9.0");
         assert!(matches!(target.admit_execution(&execution), Err(KernelCallError::Invalid { message })
             if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI"));
-        assert!(matches!(target.with_maximum_shared_memory_bytes(49 * 1024).unwrap().admit_execution(&facts()),
+        target
+            .clone()
+            .with_maximum_shared_memory_bytes(48 * 1024 - 1)
+            .unwrap()
+            .admit_execution(&facts())
+            .unwrap();
+        assert!(matches!(target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&facts()),
             Err(KernelCallError::Invalid { message })
                 if message == "mosaic GPU execution admission currently supports at most 48 KiB shared memory"));
     }

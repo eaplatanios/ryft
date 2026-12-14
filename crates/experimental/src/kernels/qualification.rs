@@ -327,7 +327,7 @@ pub(super) fn attention<const BOUNDED: usize>(size: usize) -> Case {
 }
 
 /// Binds the exact input shapes supplied by the reference computation.
-fn decoder<const BOUNDED: usize>(name: &'static str, samples: Vec<Sample>) -> Case {
+pub(super) fn decoder<const BOUNDED: usize>(name: &'static str, samples: Vec<Sample>) -> Case {
     let [query, keys, values, table, lengths] = &samples[0].inputs[..] else { unreachable!() };
     let definition = paged_decode::definition::<BOUNDED>(
         &query.r#type(),

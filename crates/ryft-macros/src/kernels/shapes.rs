@@ -271,9 +271,18 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(&call.receiver, "unknown shape metadata input"));
         };
 
-        // Literal axes on ranked parameters are checked during expansion. A const parameter only has a value
-        // after specialization, and inline helpers only know the input rank when the caller traces the helper.
-        let input = if scope.is_some() { format_ident!("__kernel_{}_metadata", name) } else { name.clone() };
+        // Literal axes on ranked parameters are checked during expansion. A const parameter only has a value after
+        // specialization, and inline helpers only know the input rank when the caller traces the helper.
+        let input = if let Some(scope) = scope {
+            let Some(used) = scope.binding_index(&name).and_then(|index| scope.metadata.get(index)) else {
+                return Err(syn::Error::new_spanned(&call.receiver, "unknown shape metadata input"));
+            };
+            used.set(true);
+            format_ident!("__kernel_{}_metadata", name)
+        } else {
+            name.clone()
+        };
+
         let extent = if let (Some(rank), Some(literal)) = (rank, integer_literal(&index.index)) {
             let axis = parse_integer(literal)?;
             if axis >= rank {
@@ -310,6 +319,24 @@ impl KernelCodeGenerator {
         };
 
         Ok(self.generate_shape_result(result, scope.is_some()))
+    }
+
+    /// Saves each input type read by the body once, before staged bindings shadow the original arguments.
+    pub(super) fn generate_metadata_bindings(&self, scope: &Scope) -> TokenStream {
+        let core = &self.core;
+        let mut bindings = TokenStream::new();
+        for (binding, used) in scope.bindings.iter().zip(scope.metadata.iter()) {
+            if used.get() {
+                let name = &binding.name;
+                let metadata = format_ident!("__kernel_{}_metadata", name);
+                bindings.extend(if self.inline.is_some() {
+                    quote!(let #metadata: &#core::ArrayType = &#core::Typed::r#type(#name);)
+                } else {
+                    quote!(let #metadata = #name;)
+                });
+            }
+        }
+        bindings
     }
 
     /// Check the lexical binding even for a name declared as a const parameter. A view can hide it in a body.
@@ -626,6 +653,22 @@ mod tests {
         generator.generics = parse_quote!(<const call_with: usize>);
         scope.static_indices.push(parse_quote!(definition));
         assert_eq!(generate(&generator, Some(&scope)), quote!([r#call_with, definition]).to_string());
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_metadata_bindings() {
+        let generator = generator();
+        let scope = scope();
+        let shape = parse_quote!([left.shape()[0], r#left.shape()[1]]);
+        generator.generate_shape(&shape, None).unwrap();
+        assert!(generator.generate_metadata_bindings(&scope).is_empty());
+
+        // Both reads in the nested region share one saved type and leave the other inputs untouched.
+        generator.generate_shape(&shape, Some(&scope.region())).unwrap();
+        assert_eq!(
+            generator.generate_metadata_bindings(&scope).to_string(),
+            quote!(let __kernel_left_metadata = left;).to_string(),
+        );
     }
 
     #[test]

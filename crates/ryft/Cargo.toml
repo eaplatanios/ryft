@@ -60,3 +60,7 @@ required-features = ["ryft-mlir", "ryft-pjrt"]
 [[example]]
 name = "cutile_kernel"
 required-features = ["cutile"]
+
+[[example]]
+name = "kernel_rules"
+required-features = ["xla"]

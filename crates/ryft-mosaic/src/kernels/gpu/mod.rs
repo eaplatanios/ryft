@@ -846,6 +846,31 @@ mod tests {
     }
 
     #[test]
+    fn test_compiler_admit_shared_memory_limit() {
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+
+        // One U32 tile uses a single shared allocation. The first extra element rounds up to the next 16 bytes.
+        let below = copy_definition(ArrayType::new_static(DataType::U32, [12_284]));
+        let kernel = below.verify().unwrap();
+        assert_eq!(Compiler.compile(&kernel, &target, &options, &schedule).unwrap().shared_memory_bytes(), 49_136);
+        let exact = copy_definition(ArrayType::new_static(DataType::U32, [12_288]));
+        let kernel = exact.verify().unwrap();
+        assert_eq!(Compiler.compile(&kernel, &target, &options, &schedule).unwrap().shared_memory_bytes(), 49_152);
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &schedule.with_maximum_scratch_bytes(49_151)),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 49_152, maximum: 49_151 })),
+        ));
+        let above = copy_definition(ArrayType::new_static(DataType::U32, [12_289]));
+        let kernel = above.verify().unwrap();
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 49_168, maximum: 49_152 })),
+        ));
+    }
+
+    #[test]
     fn test_compiler_admit_unsupported_arrays() {
         // Well formed arrays that this adapter does not implement are unsupported, so that an adapter selector can
         // try its next adapter, while a malformed request remains invalid.

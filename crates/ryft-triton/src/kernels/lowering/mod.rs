@@ -22,7 +22,10 @@
 //! and a scalar update of either is broadcast to the window.
 //!
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
-//! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. Bounded
+//! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat
+//! block index such as `worker + workers * step` tiles both axes when
+//! [`BlockMapping::has_mixed_radix_tiling`](ryft_kernels::BlockMapping::has_mixed_radix_tiling) proves that every
+//! grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded
 //! `while` loops become `scf.while` loops and conditions become `scf.if` operations.
 //!
 //! The exponential takes and produces F32. Explicit conversions can widen an F32 tile for an F64 sum and narrow the

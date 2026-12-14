@@ -506,15 +506,15 @@ where
     /// Interprets this definition on host arrays after checking initialization, output coverage, and races. The inputs
     /// and outputs follow the functional signature, so [`KernelParameterAccess::WriteOnly`] parameters consume no input
     /// and [`KernelParameterAccess::ReadOnly`] parameters produce no output. A failure never publishes a partially
-    /// updated array or mutates an input. After scalar prefetch specialization, qualification enumerates the grid for a
-    /// parameter only when [`BlockMapping::tiling_axes`](crate::BlockMapping::tiling_axes) cannot recognize its mapping
-    /// or when multiple block axes use the same grid coordinate. Even then, a grid larger than `maximum_programs` is
-    /// not enumerated for a parameter that is not write-only and whose starts are affine in at most one input, under
-    /// the conditions of [launch qualification](crate::initialization). For example, with unit blocks and diagonal
-    /// element starts `(i, i)`, both block axes use `i`. A read-only parameter with that mapping qualifies with any
-    /// `maximum_programs`, while a write-only one requires enumerating the grid, because the union of its windows must
-    /// cover the output. Grid points are not capped when no parameter requires enumeration, and replay has no step
-    /// limit because kernel bodies admit only bounded loops. Use [`Self::interpret_with_options`] to bound both.
+    /// updated array or mutates an input. After scalar prefetch specialization,
+    /// [launch qualification](crate::initialization) skips enumeration for separable tilings using each grid
+    /// coordinate at most once, for [mixed-radix tilings](crate::BlockMapping::has_mixed_radix_tiling) and for certain
+    /// read-only and read-write parameters whose starts are affine in at most one input. For example, with unit blocks
+    /// and diagonal element starts `(i, i)`, both block axes use `i`. A read-only parameter with that mapping qualifies
+    /// with any `maximum_programs`, while a write-only one requires enumerating the grid, because the union of its
+    /// windows must cover the output. Grid points are not capped when no parameter requires enumeration, and replay
+    /// has no step limit because kernel bodies admit only bounded loops. Use [`Self::interpret_with_options`]
+    /// to bound both.
     ///
     /// # Parameters
     ///

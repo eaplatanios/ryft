@@ -125,8 +125,8 @@ pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter and the shared
-/// private scratch analysis, as recorded in compiler configurations. Native tool versions are recorded separately.
+/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter and the shared block
+/// mapping and private scratch analyses. Compiler configurations record native tool versions separately.
 pub fn lowering_sha256() -> String {
     lowering_sha256_with_scratch(PRIVATE_SCRATCH_SHA256)
 }

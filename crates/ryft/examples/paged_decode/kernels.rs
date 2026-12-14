@@ -16,20 +16,20 @@ const MAX_TOKEN_INDEX: usize = u32::MAX as usize;
 ///
 /// # Parameters
 ///
-///   - `queries`: One query per row and head, shaped `[batch, 32, 128]`.
-///   - `keys`: Physical pages shaped `[8, pages, tokens per page, 128]`.
+///   - `queries`: Four query heads per key/value head, shaped `[batch, 4 * groups, 128]`.
+///   - `keys`: Physical pages shaped `[groups, pages, tokens per page, 128]`.
 ///   - `values`: Values with the same shape and page order as `keys`.
 ///   - `table`: Physical page numbers in logical order, shaped `[batch, splits, slots per split]`.
 ///   - `lengths`: Number of live tokens in each split, shaped `[batch, splits]`.
-///   - `maxima`: Largest logit seen by each query in each split, shaped `[batch, 32, splits]`.
-///   - `sums`: Sums of weights relative to `maxima`, shaped `[batch, 32, splits]`.
-///   - `partials`: Unnormalized weighted values, shaped `[batch, 32, splits, 128]`.
+///   - `maxima`: Largest logit seen by each query in each split, shaped `[batch, 4 * groups, splits]`.
+///   - `sums`: Sums of weights relative to `maxima`, shaped `[batch, 4 * groups, splits]`.
+///   - `partials`: Unnormalized weighted values, shaped `[batch, 4 * groups, splits, 128]`.
 #[kernel(
-    grid(row = queries.shape()[0], head = 8, split = table.shape()[1]),
-    requires = queries.shape()[1] == 32 && queries.shape()[2] == 128
-        && keys.shape()[0] == 8 && keys.shape()[3] == 128
+    grid(row = queries.shape()[0], head = keys.shape()[0], split = table.shape()[1]),
+    requires = queries.shape()[1] == 4 * keys.shape()[0] && queries.shape()[2] == 128
+        && keys.shape()[0] > 0 && keys.shape()[3] == 128
         && (keys.shape()[2] == 16 || keys.shape()[2] == 32 || keys.shape()[2] == 64)
-        && values.shape()[0] == 8 && values.shape()[1] == keys.shape()[1]
+        && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && values.shape()[2] == keys.shape()[2] && values.shape()[3] == 128
         && table.shape()[0] == queries.shape()[0] && lengths.shape()[0] == queries.shape()[0]
         && lengths.shape()[1] == table.shape()[1] && table.shape()[2] <= MAX_TOKEN_INDEX / keys.shape()[2] + 1
@@ -43,21 +43,21 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
     #[input(data_type = U32, rank = 2, block = [1, 1], index = [row, split])] lengths: &Array,
     #[output(
         data_type = F32,
-        shape = [queries.shape()[0], 32, table.shape()[1]],
+        shape = [queries.shape()[0], queries.shape()[1], table.shape()[1]],
         block = [1, 4, 1],
         index = [row, head, split],
     )]
     maxima: &mut Array,
     #[output(
         data_type = F32,
-        shape = [queries.shape()[0], 32, table.shape()[1]],
+        shape = [queries.shape()[0], queries.shape()[1], table.shape()[1]],
         block = [1, 4, 1],
         index = [row, head, split],
     )]
     sums: &mut Array,
     #[output(
         data_type = F32,
-        shape = [queries.shape()[0], 32, table.shape()[1], 128],
+        shape = [queries.shape()[0], queries.shape()[1], table.shape()[1], 128],
         block = [1, 4, 1, 128],
         index = [row, head, split, 0],
     )]
@@ -74,7 +74,6 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
     let mut normalizer = zeros::<f32>([4, 1]);
     let mut weighted = zeros::<f32>([4, 128]);
     let score_scale = 128.0f32.rsqrt();
-    let offsets = iota::<u32>(keys.shape()[2]);
     let page_size = scalar::<u32>(keys.shape()[2]);
     #[specialize]
     if BOUNDED == 1 && table.shape()[2] > 0 {
@@ -87,7 +86,7 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
             let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
             let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
 
-            let live = offsets + start < length;
+            let live = iota::<u32>(keys.shape()[2]) + start < length;
             (maximum, normalizer, weighted) =
                 attend_page(query, key, value, live, score_scale, maximum, normalizer, weighted);
             slot += 1u32;
@@ -99,7 +98,7 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
                 let page = pages.load([row, split, slot as u32]).reshape([]);
                 let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
                 let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
-                let live = offsets + start < length;
+                let live = iota::<u32>(keys.shape()[2]) + start < length;
                 (maximum, normalizer, weighted) =
                     attend_page(query, key, value, live, score_scale, maximum, normalizer, weighted);
             }
@@ -117,18 +116,18 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
 ///
 /// # Parameters
 ///
-///   - `queries`: One query per row and head, shaped `[batch, 32, 128]`.
-///   - `keys`: Physical pages shaped `[8, pages, tokens per page, 128]`.
+///   - `queries`: Four query heads per key/value head, shaped `[batch, 4 * groups, 128]`.
+///   - `keys`: Physical pages shaped `[groups, pages, tokens per page, 128]`.
 ///   - `values`: Values with the same shape and page order as `keys`.
 ///   - `table`: Physical page numbers in logical order, shaped `[batch, splits, slots per split]`.
 ///   - `lengths`: Number of live tokens in each split, shaped `[batch, splits]`.
-///   - `output`: Normalized values shaped `[batch, 32, 128]`.
+///   - `output`: Normalized values shaped `[batch, 4 * groups, 128]`.
 #[kernel(
-    grid(row = queries.shape()[0], head = 8),
-    requires = queries.shape()[1] == 32 && queries.shape()[2] == 128
-        && keys.shape()[0] == 8 && keys.shape()[3] == 128
+    grid(row = queries.shape()[0], head = keys.shape()[0]),
+    requires = queries.shape()[1] == 4 * keys.shape()[0] && queries.shape()[2] == 128
+        && keys.shape()[0] > 0 && keys.shape()[3] == 128
         && (keys.shape()[2] == 16 || keys.shape()[2] == 32 || keys.shape()[2] == 64)
-        && values.shape()[0] == 8 && values.shape()[1] == keys.shape()[1]
+        && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && values.shape()[2] == keys.shape()[2] && values.shape()[3] == 128
         && table.shape()[0] == queries.shape()[0] && lengths.shape()[0] == queries.shape()[0]
         && lengths.shape()[1] == table.shape()[1] && table.shape()[2] <= MAX_TOKEN_INDEX / keys.shape()[2] + 1
@@ -140,7 +139,12 @@ pub(crate) fn fused_paged_decode(
     #[input(data_type = BF16, rank = 4)] values: &Array,
     #[input(data_type = U32, rank = 3)] table: &Array,
     #[input(data_type = U32, rank = 2)] lengths: &Array,
-    #[output(data_type = BF16, shape = [queries.shape()[0], 32, 128], block = [1, 4, 128], index = [row, head, 0])]
+    #[output(
+        data_type = BF16,
+        shape = [queries.shape()[0], queries.shape()[1], 128],
+        block = [1, 4, 128],
+        index = [row, head, 0],
+    )]
     output: &mut Array,
 ) {
     let query = queries.load().reshape([4, 128]);
@@ -243,13 +247,25 @@ where
 
 /// Combines independent page ranges for one query. Changing the reference maximum rescales each split's
 /// unnormalized weights in exactly the same way as adding another page.
-#[kernel(grid(row = maxima.shape()[0], head = 32))]
+#[kernel(
+    grid(row = maxima.shape()[0], head = maxima.shape()[1]),
+    requires = maxima.shape()[2] > 0
+        && sums.shape()[0] == maxima.shape()[0] && sums.shape()[1] == maxima.shape()[1]
+        && sums.shape()[2] == maxima.shape()[2]
+        && partials.shape()[0] == maxima.shape()[0] && partials.shape()[1] == maxima.shape()[1]
+        && partials.shape()[2] == maxima.shape()[2] && partials.shape()[3] == 128,
+)]
 pub(crate) fn merge(
     #[input(data_type = F32, rank = 3, block = [1, 1, maxima.shape()[2]], index = [row, head, 0])] maxima: &Array,
     #[input(data_type = F32, rank = 3, block = [1, 1, maxima.shape()[2]], index = [row, head, 0])] sums: &Array,
     #[input(data_type = F32, rank = 4, block = [1, 1, maxima.shape()[2], 128], index = [row, head, 0, 0])]
     partials: &Array,
-    #[output(data_type = BF16, shape = [maxima.shape()[0], 32, 128], block = [1, 1, 128], index = [row, head, 0])]
+    #[output(
+        data_type = BF16,
+        shape = [maxima.shape()[0], maxima.shape()[1], 128],
+        block = [1, 1, 128],
+        index = [row, head, 0],
+    )]
     output: &mut Array,
 ) {
     let maximum = maxima.load().reshape([maxima.shape()[2]]);

@@ -44,8 +44,12 @@ mod execution;
 mod leases;
 mod megakernel;
 mod qualification;
+mod queue;
+mod sweep;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod timeline;
+mod workers;
+mod workloads;
 
 /// Adds independently loaded tiles, including a partially populated final output tile.
 #[kernel(requires = left.shape()[0] == right.shape()[0])]
