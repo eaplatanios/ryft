@@ -1,20 +1,14 @@
 error: inline kernel functions cannot declare a grid
  --> tests/kernels/error_inline.rs:3:23
   |
-3 | #[kernel(inline, grid(i = 1), requires = true, extension = Family)]
+3 | #[kernel(inline, grid(i = 1), requires = true)]
   |                       ^
 
 error: inline kernel functions cannot declare `requires`
  --> tests/kernels/error_inline.rs:3:42
   |
-3 | #[kernel(inline, grid(i = 1), requires = true, extension = Family)]
+3 | #[kernel(inline, grid(i = 1), requires = true)]
   |                                          ^^^^
-
-error: inline kernel functions inherit the operation family of their caller
- --> tests/kernels/error_inline.rs:3:60
-  |
-3 | #[kernel(inline, grid(i = 1), requires = true, extension = Family)]
-  |                                                            ^^^^^^
 
 error: duplicate ryft attribute `inline`
  --> tests/kernels/error_inline.rs:8:18
@@ -108,3 +102,85 @@ error: inline kernel results must be arrays
    |
 66 |     (x, storage)
    |         ^^^^^^^
+
+error: inline kernel results must be arrays
+  --> tests/kernels/error_inline.rs:84:5
+   |
+84 |     from.copy_to(to)
+   |     ^^^^^^^^^^^^^^^^
+
+error: duplicate kernel inline helper path
+  --> tests/kernels/error_inline.rs:87:50
+   |
+87 | #[kernel(inline, inline_helpers(scale, extension(r#scale)))]
+   |                                                  ^^^^^^^
+
+error: duplicate ryft attribute `inline_helpers`
+  --> tests/kernels/error_inline.rs:92:41
+   |
+92 | #[kernel(inline, inline_helpers(scale), inline_helpers(shift))]
+   |                                         ^^^^^^^^^^^^^^
+
+error: kernel inline helper paths cannot use reserved `__kernel_` names
+  --> tests/kernels/error_inline.rs:97:39
+   |
+97 | #[kernel(inline, inline_helpers(math::__kernel_scale))]
+   |                                       ^^^^^^^^^^^^^^
+
+error[E0271]: type mismatch resolving `<__KernelContext as Domain>::Operation == KernelOperation`
+  --> tests/kernels/error_inline.rs:76:19
+   |
+74 | #[kernel(inline, crate = "ryft_kernels")]
+   | ----------------------------------------- found this type parameter
+75 | fn incompatible(x: &Array) -> Array {
+76 |     portable_only(x)
+   |     ------------- ^ expected `KernelOperation`, found `KernelOperation<__KernelExtension>`
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = note: expected enum `KernelOperation<NoKernelExtension>`
+              found enum `KernelOperation<__KernelExtension>`
+note: required by a bound in `portable_only`
+  --> tests/kernels/error_inline.rs:69:1
+   |
+69 | #[kernel(inline, crate = "ryft_kernels", extension = ryft_kernels::NoKernelExtension)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `portable_only`
+70 | fn portable_only(x: &Array) -> Array {
+   = note: this error originates in the attribute macro `kernel` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0107]: function takes 4 generic arguments but 3 generic arguments were supplied
+   --> tests/kernels/error_inline.rs:109:5
+    |
+109 |     scale::<f32>(x)
+    |     ^^^^^   ---
+    |     |       |
+    |     |       supplied 3 generic arguments
+    |     expected 4 generic arguments
+    |
+note: function defined here, with 4 generic parameters: `T`, `WIDTH`, `__KernelContext`, `__KernelExtension`
+   --> tests/kernels/error_inline.rs:103:4
+    |
+102 | #[kernel(inline, crate = "ryft_kernels")]
+    | -----------------------------------------
+103 | fn scale<T: ryft_core::ArrayElement, const WIDTH: usize>(x: &Array) -> Array {
+    |    ^^^^^ -                           ------------------
+help: add missing generic argument
+    |
+109 |     scale::<f32, __KernelExtension>(x)
+    |                +++++++++++++++++++
+
+error[E0107]: function takes 4 generic arguments but 5 generic arguments were supplied
+   --> tests/kernels/error_inline.rs:114:5
+    |
+114 |     scale::<f32, 4, _>(x)
+    |     ^^^^^           - help: remove the unnecessary generic argument
+    |     |
+    |     expected 4 generic arguments
+    |
+note: function defined here, with 4 generic parameters: `T`, `WIDTH`, `__KernelContext`, `__KernelExtension`
+   --> tests/kernels/error_inline.rs:103:4
+    |
+102 | #[kernel(inline, crate = "ryft_kernels")]
+    | -----------------------------------------
+103 | fn scale<T: ryft_core::ArrayElement, const WIDTH: usize>(x: &Array) -> Array {
+    |    ^^^^^ -                           ------------------

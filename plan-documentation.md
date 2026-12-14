@@ -61,7 +61,7 @@ interpretation. XLA adds device arrays, lowering, compilation and execution. The
 The array IR representations let a program also carry dimensions and references. XLA on the CPU and built-in
 arrays on the same machine still take different paths.
 
-Keep the distinction between examples and products clear. [Paged decode](crates/ryft/examples/paged_decode.rs)
+Keep the distinction between examples and products clear. [Paged decode](crates/ryft/examples/paged_decode/main.rs)
 demonstrates two attention kernels. The [Mini importer](crates/ryft-models/src/inkling2/importer.rs) reads
 decoder parameters into FP32 masters and skips the vision tower. The [trainer](crates/ryft-experiments/src/inkling2.rs)
 runs supervised updates and checkpoints. Document each at its actual boundary. The [inference engine](plan-inference.md)
@@ -166,7 +166,7 @@ start with either one.
 | [`ryft`](README.md) | Train the [XOR model](#3-the-first-training-example) with built-in arrays and Adam. Check all four signs and values. | Trace shapes, gradients and one update. Link to the XLA variant, the larger MLP and the extension map. |
 | [`ryft-core`](crates/ryft-core/README.md) | Evaluate, trace, differentiate and batch one sum of squares. Check the replay on a new vector and the gradient against `2x`. | Explain how capability bounds let arrays and tracers use the same function. Compare reducing a matrix directly with mapping over its rows. |
 | [`ryft-macros`](crates/ryft-macros/README.md) | Introduce the [seven macros](crates/ryft-macros/src/lib.rs) by input and purpose. Group examples under Parameters, Operations, Kernels, Documentation and Sources. | Explain how Ryft preserves the layer's structure in its gradients, forwards operations and projects capabilities. Check both kernel entry points, the rendered diagram and which edits change the digest. |
-| [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/cutile_kernel.rs) and [paged attention](crates/ryft/examples/paged_decode.rs). |
+| [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/cutile_kernel.rs) and [paged attention](crates/ryft/examples/paged_decode/main.rs). |
 | [`ryft-xla`](crates/ryft-xla/README.md) | Place three recordings on the CPU and run `energy` through one dispatcher. Change the data, then the shape. Check energies, hits and misses. | Follow the array and the [compiled function](crates/ryft-xla/src/compilation/mod.rs) to the same device. Explain placement, lowering, specialization, session caching and readback. |
 | [`ryft-optimizers`](crates/ryft-optimizers/README.md) | Minimize the existing quadratic with AdamW and check how close both parameters get to three. | Follow gradient, update, parameters and optimizer state through one step. Link to [schedules](crates/ryft-optimizers/src/schedules.rs) and the training loop. |
 | [`ryft-checkpoints`](crates/ryft-checkpoints/README.md) | Save and reload a small parameter structure in a temporary directory and assert equality. List `tempfile` and the chosen array and format dependencies. | Show paths, leaves and what a successful save commits. Follow with [training checkpoints](crates/ryft-checkpoints/src/training) and the optional [remote importer](crates/ryft-checkpoints/examples/hugging_face.rs). |
@@ -765,7 +765,7 @@ and code copying. If a plugin cannot preserve those properties, ship ordinary he
 Start with the interpreter result and the verified definition. Use a separate `kernel-compiler` key only
 when the reader has multiple qualified implementations of the same calculation. A compiler choice includes
 the exact manifest, target, options, runtime setup and complete call. Keep the comparison to the host result
-visible. With only one qualified path show one section. Prefer [`vector_add`](crates/experimental/src/kernels.rs)
+visible. With only one qualified path show one section. Prefer [`vector_add`](crates/experimental/src/kernels/mod.rs)
 as the first comparison after reproducing the case as a public consumer. Use the signal example for teaching
 masking even when a target cannot admit it.
 
@@ -778,7 +778,8 @@ masking even when a target cannot admit it.
 Follow the [staging API](crates/ryft-xla/src/kernels/staging.rs) used in the program being taught. A traced
 kernel call can use a session binding. The cuTile example demonstrates explicit `stage_kernel`. Show the
 appropriate `stage_kernel_with_*` variant for custom derivatives or a pure fallback. A device comparison must
-verify that a fallback did not satisfy the test. Extend the lesson with [paged decode](crates/ryft/examples/paged_decode.rs).
+verify that a fallback did not satisfy the test. Extend the lesson with
+[paged decode](crates/ryft/examples/paged_decode/main.rs).
 A zero query gives equal weights to 19 live values. The result `(16 × 1 + 3 × 20) / 19 = 4` lets a reader
 check the page table, tail mask and split reduction independently of timing.
 
@@ -802,7 +803,7 @@ implementation, compiler, native archive or plugin changes. Keep historical resu
   completion and numerical result. A skipped test, a zero test count or automatic fallback cannot qualify it.
   Use a successful completion record from inside the guarded path. Include switches such as
   `RYFT_PJRT_RUN_CUTILE_KERNELS=1`, `RYFT_PJRT_RUN_TRITON_KERNELS=1` or `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1`
-  where the [integration cases](crates/experimental/src/kernels.rs) require them.
+  where the [integration cases](crates/experimental/src/kernels/mod.rs) require them.
 - Separate XLA on ROCm, producing a Triton HSACO artifact and launching it on AMD hardware. Likewise, the
   Mosaic TPU dialect alone establishes no device compiler path. Track Metal and MPS independently. MPS has
   one device and rejects `shard_map` regions. Never infer device execution from the existence of a Cargo feature.

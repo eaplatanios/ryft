@@ -32,8 +32,8 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(loop_expression, "kernel loops require an unlabeled half-open range"));
         }
 
-        let start = self.generate_shape_expression(start, true, Some(scope))?;
-        let end = self.generate_shape_expression(end, true, Some(scope))?;
+        let start = self.generate_size(start, Some(scope))?;
+        let end = self.generate_size(end, Some(scope))?;
         let index = scope.validate_new_name(index, "loop indices", false)?.clone();
 
         Ok((index, start, end))
@@ -72,7 +72,68 @@ impl KernelCodeGenerator {
                 )
             })?;
 
-            #restoration
+            // A loop-carried value can feed its next iteration without being read after the loop.
+            #[allow(unused_assignments)]
+            { #restoration }
+        })
+    }
+
+    /// Traces a predicate and body over the same ordered state. The predicate can read a binding that the body never
+    /// uses, so both traces share the capture set. Only the body can assign to a carried local.
+    pub(super) fn generate_while_loop(
+        &self,
+        loop_expression: &syn::ExprWhile,
+        scope: &mut Scope,
+    ) -> syn::Result<TokenStream> {
+        let kernels = &self.kernels;
+        let Some(attribute) = loop_expression.attrs.first() else {
+            return Err(syn::Error::new_spanned(
+                loop_expression.while_token,
+                "kernel `while` loops require `#[bound(...)]`",
+            ));
+        };
+
+        if let Some(label) = &loop_expression.label {
+            return Err(syn::Error::new_spanned(label, "kernel `while` loops cannot have labels"));
+        }
+
+        if let syn::Expr::Let(pattern) = unparen(&loop_expression.cond) {
+            return Err(syn::Error::new_spanned(pattern, "kernel `while` loops require a Boolean predicate"));
+        }
+
+        let bound = self.generate_size(&attribute.parse_args()?, Some(scope))?;
+        let mut region = scope.region();
+        let predicate = self.generate_value(&loop_expression.cond, &region)?;
+        let body = self.generate_statements(&loop_expression.body.stmts, &mut region)?;
+        let inputs = scope.region_inputs(&region);
+        let initialization = scope.generate_initialization(&inputs);
+        let assigned = scope.merge_assignments(&region, None);
+        let restoration = scope.generate_restoration(&inputs, &assigned);
+        let names = inputs.iter().map(|&index| &scope.bindings[index].name).collect::<Vec<_>>();
+        let provenance = self.generate_provenance_scope(loop_expression.while_token.span());
+
+        // A counter used by the predicate often has no later use. Suppress warnings on generated restorations without
+        // suppressing unused assignments in the body.
+        Ok(quote! {
+            let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
+                #kernels::KernelContextExtension::while_loop(
+                    &__kernel_context,
+                    #bound,
+                    ::std::vec![#(#names.clone()),*],
+                    |__kernel_context, __kernel_values| {
+                        #initialization
+                        ::core::result::Result::Ok(#predicate)
+                    },
+                    |__kernel_context, __kernel_values| {
+                        #initialization
+                        #body
+                        ::core::result::Result::Ok(::std::vec![#(#names.clone()),*])
+                    },
+                )
+            })?;
+
+            #[allow(unused_assignments)]
+            { #restoration }
         })
     }
 
@@ -295,7 +356,7 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_generate_loop() {
         let generator = generator();
-        let blocks = generator.generate_shape(&parse_quote!(left.shape()[1].div_ceil(32)), true).unwrap();
+        let blocks = generator.generate_size(&parse_quote!(left.shape()[1].div_ceil(32)), Some(&scope())).unwrap();
         let provenance = provenance();
         let left = scoped(quote!(left.clone()));
         let load = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#left))?));
@@ -331,7 +392,8 @@ mod tests {
                         },
                     )
                 })?;
-                accumulator = __kernel_carried[1usize].clone();
+                #[allow(unused_assignments)]
+                { accumulator = __kernel_carried[1usize].clone(); }
             }
             .to_string(),
         );
@@ -347,6 +409,81 @@ mod tests {
         );
         assert_eq!(error(parse_quote!(for left in 0..1 {})), "kernel loop indices cannot shadow an existing binding");
         assert_eq!(error(parse_quote!(for mut depth in 0..1 {})), "kernel loop indices cannot be mutable");
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_while_loop() {
+        let generator = generator();
+        let mut scope = scope();
+        let statement = parse_quote! {
+            #[bound(LIMIT)]
+            while indices.load() {
+                accumulator = left.load();
+            }
+        };
+        let provenance = provenance();
+        let indices = scoped(quote!(indices.clone()));
+        let predicate = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#indices))?));
+        let left = scoped(quote!(left.clone()));
+        let load = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#left))?));
+        let initialization = quote! {
+            #[allow(unused_variables, unused_mut)]
+            let left = __kernel_values[0usize].clone();
+            #[allow(unused_variables, unused_mut)]
+            let indices = __kernel_values[1usize].clone();
+            #[allow(unused_variables, unused_mut)]
+            let mut accumulator = __kernel_values[2usize].clone();
+        };
+        assert_eq!(
+            generator.generate_statement(&statement, &mut scope).unwrap().to_string(),
+            quote! {
+                let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
+                    kernels::KernelContextExtension::while_loop(
+                        &__kernel_context,
+                        LIMIT,
+                        ::std::vec![left.clone(), indices.clone(), accumulator.clone()],
+                        |__kernel_context, __kernel_values| {
+                            #initialization
+                            ::core::result::Result::Ok(#predicate)
+                        },
+                        |__kernel_context, __kernel_values| {
+                            #initialization
+                            accumulator = #load;
+                            ::core::result::Result::Ok(::std::vec![left.clone(), indices.clone(), accumulator.clone()])
+                        },
+                    )
+                })?;
+                #[allow(unused_assignments)]
+                { accumulator = __kernel_carried[2usize].clone(); }
+            }
+            .to_string(),
+        );
+        assert!(scope.binding(&format_ident!("accumulator")).unwrap().assigned);
+        assert!(!scope.binding(&format_ident!("left")).unwrap().assigned);
+        assert!(!scope.binding(&format_ident!("indices")).unwrap().assigned);
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_while_loop_validation() {
+        let generator = generator();
+        let error = |statement| generator.generate_statement(&statement, &mut scope()).unwrap_err().to_string();
+        assert_eq!(error(parse_quote!(while true {})), "kernel `while` loops require `#[bound(...)]`");
+        assert_eq!(
+            error(parse_quote! {
+                #[bound(accumulator)]
+                while true {}
+            }),
+            "staged kernel binding cannot be used as static shape metadata",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[bound(2)]
+                while true {
+                    break;
+                }
+            }),
+            "kernel control flow does not support `break`, `continue`, or `return`",
+        );
     }
 
     #[test]

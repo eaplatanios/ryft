@@ -228,6 +228,60 @@ error: a kernel copy token cannot cross a staged region boundary
 303 |         token.wait();
     |         ^^^^^
 
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:314:15
+    |
+314 |         input.store(0);
+    |               ^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:325:11
+    |
+325 |     first.store_where(1, true);
+    |           ^^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:335:44
+    |
+335 |     output.store(alias.dynamic_index(0, 0).swap(1));
+    |                                            ^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:344:35
+    |
+344 |     output.store(view.index(0, 0).swap_where(1, true, 0));
+    |                                   ^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:354:27
+    |
+354 |         input.index(0, i).accumulate(1);
+    |                           ^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:367:14
+    |
+367 |     selected.atomic_accumulate(1);
+    |              ^^^^^^^^^^^^^^^^^
+
+error: cannot write to read-only kernel input `input`, use an `inout` parameter
+   --> tests/kernels/error_bodies.rs:377:21
+    |
+377 |     row.index(0, 0).atomic_accumulate_where(1, true);
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `wait` requires a copy token
+   --> tests/kernels/error_bodies.rs:383:11
+    |
+383 |     state.wait();
+    |           ^^^^
+
+error: a copy token only supports completion with `token.wait()`
+   --> tests/kernels/error_bodies.rs:392:11
+    |
+392 |     token.load();
+    |           ^^^^
+
 error[E0308]: mismatched types
    --> tests/kernels/error_bodies.rs:259:48
     |

@@ -122,4 +122,81 @@ fn invalid_shape_axis_suffix(
     output.store(input.load());
 }
 
+const WIDTH: usize = 2;
+
+#[kernel(crate = "ryft_kernels")]
+fn hidden_constant(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = F32, shape = [WIDTH])] output: &mut Array,
+) {
+    let WIDTH = input.slice([0..2]);
+    output.store(zeros::<f32>([WIDTH]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn hidden_in_tile_shape(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let WIDTH = state.tiles([1]).pad(0);
+    let tiles = state.tiles([1 + WIDTH.min(2)]).pad(0);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn hidden_in_alignment(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let WIDTH = state.index(0, 0);
+    let scratch = scratch_aligned::<i32>([1], 2 * WIDTH);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn hidden_in_broadcast(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let WIDTH = state.slice([..]);
+    #[specialize]
+    if false {
+        state.store(state.load().broadcast([r#WIDTH], [0]));
+    }
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn hidden_const_axis<const AXIS: usize>(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let AXIS = state.slice([..]);
+    state.store(state.load().sum_keep_dims([AXIS]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn hidden_shape_axis<const AXIS: usize>(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let AXIS = state.slice([..]);
+    state.store(ones::<i32>([state.shape()[AXIS]]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn staged_size(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let size = state.index(0, 0).load();
+    state.store(iota::<i32>(size + 1));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn scratch_size(#[output(data_type = I32, shape = [2])] output: &mut Array) {
+    let scratch = scratch::<i32>([2]);
+    output.store(zeros::<i32>([scratch]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn token_size(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [2])] output: &mut Array,
+) {
+    let token = input.copy_to(output);
+    let data = scratch::<i32>([token]);
+    token.wait();
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 1))]
+fn dimension_alias(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let coordinate = i;
+    state.store(state.load().reshape([coordinate]));
+}
+
+#[kernel(inline, crate = "ryft_kernels")]
+fn inline_extent(input: &Array) -> Array {
+    ones::<i32>([input])
+}
+
 fn main() {}

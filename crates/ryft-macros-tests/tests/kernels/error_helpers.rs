@@ -171,4 +171,66 @@ fn discarded_host_number(#[output(data_type = I32, shape = [])] output: &mut Arr
     output.store(1);
 }
 
+fn identity<V: Clone>(value: &V) -> Result<V, ProgramError> {
+    Ok(value.clone())
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unborrowed_output(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    identity(output);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unborrowed_alias(
+    #[input(data_type = I32, rank = 0)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let alias = input;
+    #[specialize]
+    if false {
+        let value = identity(alias);
+        output.store(value);
+    }
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 1))]
+fn unborrowed_masked_input(
+    #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] input: &Array,
+    #[output(data_type = I32, shape = [2])] output: &mut Array,
+) {
+    identity(input);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unborrowed_view(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
+    let first = state.index(0, 0);
+    identity(first);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unborrowed_scratch(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    let temporary = scratch::<i32>([]);
+    identity(temporary);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unnamed_scratch(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    identity(scratch::<i32>([]));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unborrowed_token(
+    #[input(data_type = I32, rank = 0)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let pending = input.copy_to(output);
+    identity(pending);
+    pending.wait();
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 1))]
+fn dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] output: &mut Array) {
+    identity(i);
+}
+
 fn main() {}

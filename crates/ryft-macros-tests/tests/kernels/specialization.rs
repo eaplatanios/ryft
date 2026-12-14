@@ -7,10 +7,27 @@ use ryft_core::{
     DimensionBounds, DimensionVariable, InstructionId, Operation, ProgramError, ReferenceRoot, Shape, TypeError, Typed,
     bf16,
 };
-use ryft_kernels::{KernelError, KernelInitializationError, WAIT_OPERATION_NAME};
+use ryft_kernels::{KernelDefinition, KernelError, KernelInitializationError, WAIT_OPERATION_NAME};
 use ryft_macros::kernel;
 
 use super::helpers::{CALLS, count};
+
+/// A use that disappears during tracing leaves both the executable and the private allocation proof unchanged.
+fn check_specialized_scratch(expected: &KernelDefinition, actual: &KernelDefinition, result: f32, private: bool) {
+    assert_eq!(actual.body().to_string(), expected.body().to_string());
+    assert_eq!(actual.references(), expected.references());
+    assert_eq!(actual.semantic_key().unwrap(), expected.semantic_key().unwrap());
+    let restored = KernelDefinition::from_source(actual.to_source().unwrap()).unwrap();
+    assert_eq!(restored.body().to_string(), actual.body().to_string());
+    assert_eq!(restored.references(), actual.references());
+    assert_eq!(restored.semantic_key().unwrap(), actual.semantic_key().unwrap());
+    for definition in [actual, &restored] {
+        let allocation = InstructionId::new(definition.body().entry_region_ref().id(), 0);
+        assert_eq!(definition.verify().unwrap().private_scratch(allocation).is_some(), private);
+        let input = Array::scalar(3.0f32).unwrap();
+        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::scalar(result).unwrap()]));
+    }
+}
 
 /// Uses a shared input type and a separate accumulation type, with a static tile size on all three axes.
 #[kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
@@ -78,9 +95,26 @@ fn shift<const BLOCK: usize, T: ArrayElement>(
     output.store(input.load_or(0) + scalar::<T>(BLOCK));
 }
 
-/// Checks that a relative trait path in a `where` clause resolves in the caller's module.
+/// Checks resolution of relative paths and unqualified constants in the caller's module.
 mod nested {
     use ryft_macros::kernel;
+
+    /// Number of programs, deliberately named after the generated callback.
+    #[allow(non_upper_case_globals)]
+    const call_with: usize = 2;
+
+    /// Number of elements per program, also named after a generated function.
+    #[allow(non_upper_case_globals)]
+    const definition: usize = 3;
+
+    /// Resolves both constants in the launch metadata and the traced body.
+    #[kernel(crate = "kernels_alias", grid(i = call_with))]
+    pub(super) fn blocks(
+        #[output(data_type = I32, shape = [call_with * definition], block = [definition], index = [i])]
+        output: &mut Array,
+    ) {
+        output.store(iota::<i32>(definition) + scalar::<i32>(call_with));
+    }
 
     /// Copies one selected block into the state.
     #[kernel(crate = "kernels_alias", grid(i = 1))]
@@ -179,6 +213,11 @@ fn test_kernel_specialized_grid() {
         shift::definition::<0, i32>(&input.r#type()).unwrap_err(),
         KernelError::Type(TypeError::invalid("kernel shape ceiling division requires a positive divisor")),
     );
+}
+
+#[test]
+fn test_kernel_specialized_constants() {
+    assert_eq!(nested::blocks::<Array>(), Ok(Array::vector(vec![2i32, 3, 4, 2, 3, 4]).unwrap()));
 }
 
 #[test]
@@ -331,6 +370,138 @@ fn test_kernel_unrolled_program() {
         .map(|instruction| instruction.provenance().as_scope().unwrap().0.name())
         .collect::<Vec<_>>();
     assert_eq!(locations, vec![format!("{}:{PREFIX_ADD_LINE}:13", file!()); 3]);
+}
+
+#[test]
+fn test_kernel_specialized_loop_captures() {
+    /// The only use of the allocation in a loop occurs in an optional update.
+    #[kernel(crate = "kernels_alias")]
+    fn specialized<const ENABLED: usize>(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let slot = scratch::<f32>([]);
+        slot.store(input.load());
+        let mut total = zeros::<f32>([]);
+        for i in 0..2 {
+            #[specialize]
+            if ENABLED == 1 {
+                total += count(slot.load());
+            }
+            total += 1.0f32;
+        }
+        output.store(slot.load() + total);
+    }
+
+    /// A nonempty unrolled range has the same dependencies as the corresponding specialized branch.
+    #[kernel(crate = "kernels_alias")]
+    fn unrolled<const COUNT: usize>(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let slot = scratch::<f32>([]);
+        slot.store(input.load());
+        let mut total = zeros::<f32>([]);
+        for i in 0..2 {
+            #[unroll]
+            for j in 0..COUNT {
+                total += count(slot.load());
+            }
+            total += 1.0f32;
+        }
+        output.store(slot.load() + total);
+    }
+
+    /// The loop carries only its index and total.
+    #[kernel(crate = "kernels_alias")]
+    fn baseline(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let slot = scratch::<f32>([]);
+        slot.store(input.load());
+        let mut total = zeros::<f32>([]);
+        for i in 0..2 {
+            total += 1.0f32;
+        }
+        output.store(slot.load() + total);
+    }
+
+    let scalar = ArrayType::scalar(DataType::F32);
+    let expected = baseline::definition(&scalar).unwrap();
+    CALLS.set(0);
+    check_specialized_scratch(&expected, &specialized::definition::<0>(&scalar).unwrap(), 5.0, true);
+    check_specialized_scratch(&expected, &unrolled::definition::<0>(&scalar).unwrap(), 5.0, true);
+    assert_eq!(CALLS.get(), 0);
+    let enabled = specialized::definition::<1>(&scalar).unwrap();
+    let nonempty = unrolled::definition::<1>(&scalar).unwrap();
+    assert_ne!(expected.semantic_key().unwrap(), enabled.semantic_key().unwrap());
+    check_specialized_scratch(&enabled, &nonempty, 11.0, false);
+    assert_eq!(CALLS.get(), 2);
+}
+
+#[test]
+fn test_kernel_specialized_condition_captures() {
+    /// The update to `other` survives only in the enabled specialization. In the other case both arms of
+    /// the staged condition return the original `other` and neither arm needs the allocation.
+    #[kernel(crate = "kernels_alias")]
+    fn specialized<const ENABLED: usize>(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let slot = scratch::<f32>([]);
+        slot.store(input.load());
+        let mut total = zeros::<f32>([]);
+        let mut other = ones::<f32>([]);
+        if input.load() > 0.0 {
+            #[specialize]
+            if ENABLED == 1 {
+                other += count(slot.load());
+            }
+            total += 1.0f32;
+        } else {
+            total -= 1.0f32;
+        }
+        let adjustment = if total > 0.0 {
+            #[specialize]
+            let value = if ENABLED == 1 { count(slot.load()) } else { 2.0f32 };
+            value
+        } else {
+            -1.0f32
+        };
+        output.store(slot.load() + total + other + adjustment);
+    }
+
+    /// The last condition only needs its predicate to create its nested contexts.
+    #[kernel(crate = "kernels_alias")]
+    fn baseline(
+        #[input(data_type = F32, rank = 0)] input: &Array,
+        #[output(data_type = F32, shape = [])] output: &mut Array,
+    ) {
+        let slot = scratch::<f32>([]);
+        slot.store(input.load());
+        let mut total = zeros::<f32>([]);
+        let other = ones::<f32>([]);
+        if input.load() > 0.0 {
+            total += 1.0f32;
+        } else {
+            total -= 1.0f32;
+        }
+        let adjustment = if total > 0.0 { 2.0f32 } else { -1.0f32 };
+        output.store(slot.load() + total + other + adjustment);
+    }
+
+    let scalar = ArrayType::scalar(DataType::F32);
+    let expected = baseline::definition(&scalar).unwrap();
+    CALLS.set(0);
+    check_specialized_scratch(&expected, &specialized::definition::<0>(&scalar).unwrap(), 7.0, true);
+    assert_eq!(CALLS.get(), 0);
+    let enabled = specialized::definition::<1>(&scalar).unwrap();
+    assert_eq!(CALLS.get(), 2);
+    let allocation = InstructionId::new(enabled.body().entry_region_ref().id(), 0);
+    assert_eq!(enabled.verify().unwrap().private_scratch(allocation), None);
+    assert_eq!(enabled.interpret(vec![Array::scalar(3.0f32).unwrap()], 1), Ok(vec![Array::scalar(11.0f32).unwrap()]));
+    assert_eq!(enabled.interpret(vec![Array::scalar(-3.0f32).unwrap()], 1), Ok(vec![Array::scalar(-4.0f32).unwrap()]));
 }
 
 #[test]

@@ -15,6 +15,7 @@ use crate::helpers::idents::{IdentHelpers, same_name};
 use crate::helpers::symbols::Symbol;
 use crate::helpers::tokens::TokensHelpers;
 use crate::kernels::functions::CallResults;
+use crate::kernels::generics::InlineHelper;
 use crate::kernels::shapes::{integer_literal, parse_integer};
 use crate::kernels::views::{TileView, View};
 
@@ -29,6 +30,7 @@ mod views;
 
 const CRATE_ARGUMENT: Symbol = Symbol::new("crate");
 const INLINE_ARGUMENT: Symbol = Symbol::new("inline");
+const INLINE_HELPERS_ARGUMENT: Symbol = Symbol::new("inline_helpers");
 const EXTENSION_ARGUMENT: Symbol = Symbol::new("extension");
 const REQUIRES_ARGUMENT: Symbol = Symbol::new("requires");
 const GRID_ARGUMENT: Symbol = Symbol::new("grid");
@@ -108,6 +110,9 @@ pub(crate) struct KernelCodeGenerator {
     /// Array inputs to an inline helper, whose ranks are known only when called in an enclosing trace.
     inline: Option<Vec<syn::Ident>>,
 
+    /// Helper paths that take only the author-declared generic arguments at their call sites.
+    inline_helpers: Vec<InlineHelper>,
+
     /// Operation family selected by `extension = ...`. Only the default family supports the generated callable.
     extension: Option<syn::Path>,
 
@@ -176,6 +181,7 @@ impl KernelCodeGenerator {
     /// pub mod copy {
     ///     use super::*;
     ///
+    ///     // The companion `call_with` accepts a custom binding function for the same definition.
     ///     pub fn definition(
     ///         input: &core::ArrayType,
     ///     ) -> ::core::result::Result<::ryft::kernels::KernelDefinition, ::ryft::kernels::KernelError> {
@@ -191,7 +197,7 @@ impl KernelCodeGenerator {
     ///         .with_memory(input.memory());
     ///         let __kernel_operation = { /* Whole-array parameters on a rank-0 grid. */ };
     ///         let __kernel_input_metadata = input;
-    ///         ::ryft::kernels::KernelDefinition::trace_with_prefetch(
+    ///         ::ryft::kernels::__private::trace_kernel(
     ///             __kernel_operation,
     ///             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
     ///                 use core::Context as _;
@@ -230,6 +236,7 @@ impl KernelCodeGenerator {
             kernels,
             core,
             inline: None,
+            inline_helpers: Vec::new(),
             extension: None,
             generics: syn::Generics::default(),
             requirement,
@@ -246,7 +253,7 @@ impl KernelCodeGenerator {
         if let Some(inputs) = &generator.inline {
             return generator.generate_inline(&function, inputs);
         }
-        let callable = (!generator.definition_only()).then(|| generator.generate_callable(&function));
+        let callable = (!generator.definition_only()).then(|| generator.generate_callable(&function, false));
         generator.rebase_definition_paths(&mut function.block);
         let definition = generator.generate_definition(&function)?;
         Ok(quote!(#callable #definition))
@@ -276,6 +283,16 @@ impl KernelCodeGenerator {
                 self.visit_qualified_path(&mut expression.qself, &mut expression.path);
             }
 
+            fn visit_meta_list_mut(&mut self, list: &mut syn::MetaList) {
+                // Attribute arguments are opaque tokens. A loop bound uses the same paths as a range endpoint.
+                if list.path.is_ident("bound")
+                    && let Ok(mut expression) = list.parse_args::<syn::Expr>()
+                {
+                    self.visit_expr_mut(&mut expression);
+                    list.tokens = expression.into_token_stream();
+                }
+            }
+
             fn visit_path_mut(&mut self, path: &mut syn::Path) {
                 syn::visit_mut::visit_path_mut(self, path);
                 if path.leading_colon.is_none()
@@ -302,6 +319,10 @@ impl KernelCodeGenerator {
 
         if let Some(extension) = extension {
             DefinitionPaths.visit_path_mut(extension);
+        }
+
+        for helper in &mut self.inline_helpers {
+            DefinitionPaths.visit_path_mut(&mut helper.path);
         }
 
         if let Some(requirement) = requirement {
@@ -360,6 +381,17 @@ impl KernelCodeGenerator {
         self.extension.is_some() || self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
     }
 
+    /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import.
+    /// Inline helpers stay in the author's module and only portable kernels generate `call_with`. A const parameter
+    /// or an unrolled index already resolves inside the definition.
+    fn shadows_parent_item(&self, name: &syn::Ident, scope: Option<&Scope>) -> bool {
+        let name = name.unraw();
+        self.inline.is_none()
+            && (name == "definition" || name == "call_with" && !self.definition_only())
+            && !scope.is_some_and(|scope| scope.contains(&name))
+            && !self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name))
+    }
+
     /// A dimension variable constrains the launch and cannot determine a static buffer or window shape.
     fn is_symbolic_extent(&self, name: &syn::Ident) -> bool {
         self.axes()
@@ -379,15 +411,14 @@ impl KernelCodeGenerator {
     /// which receives the `input` and `inout` arguments in declaration order followed by the `prefetch` arguments,
     /// each with its own sharding. The callable returns its one result directly and several results as a tuple, in
     /// the declaration order of the `output` and `inout` parameters. It allows the Clippy lint that passing a single
-    /// cloned argument triggers.
-    fn generate_callable(&self, function: &syn::ItemFn) -> TokenStream {
+    /// cloned argument triggers. The companion `call_with` replaces only the binding step with a caller-supplied
+    /// function. Generate it after rebasing paths because it belongs to the definition module.
+    fn generate_callable(&self, function: &syn::ItemFn, custom: bool) -> TokenStream {
         let Self { kernels, core, .. } = self;
 
         // The lint attribute of the generated function goes below its documentation and above its other attributes.
         let (documentation, attributes): (Vec<_>, Vec<_>) =
             function.attrs.iter().partition(|attribute| attribute.path().is_ident("doc"));
-        let visibility = &function.vis;
-        let name = &function.sig.ident;
         let parameters = self.generics.params.iter();
         let (_, specialization, constraints) = self.generics.split_for_impl();
         let specialization = specialization.as_turbofish();
@@ -397,7 +428,8 @@ impl KernelCodeGenerator {
             .arguments()
             .filter(|parameter| parameter.access != Access::Prefetch)
             .chain(self.prefetches())
-            .map(|parameter| &parameter.name);
+            .map(|parameter| &parameter.name)
+            .collect::<Vec<_>>();
         let count = self.parameters.iter().filter(|parameter| parameter.is_result()).count();
 
         // Destructure the owned outputs in declaration order. Converting the vector to an array checks its length
@@ -412,11 +444,67 @@ impl KernelCodeGenerator {
 
         let count = Literal::usize_unsuffixed(count);
 
+        let (header, definition, call) = if custom {
+            let (input_type, input) = if let [input] = inputs.as_slice() {
+                (quote!(__KernelValue), quote!(#input.clone()))
+            } else {
+                let types = inputs.iter().map(|_| quote!(__KernelValue));
+                (quote!((#(#types),*)), quote!((#(#inputs.clone()),*)))
+            };
+
+            let header = quote! {
+                /// Calls the kernel using a supplied binding function. It receives the definition and the placed inputs
+                /// in call order (inputs and inouts followed by prefetches). One input is passed directly, several as a
+                /// tuple, and no inputs as `()`. Return the outputs and inouts in declaration order.
+                ///
+                /// # Errors
+                ///
+                /// Returns an error for invalid definitions, failed calls or mismatched result counts or types.
+                pub fn call_with<#(#parameters,)* __KernelValue: #kernels::KernelCall>(
+                    __kernel_call: impl ::core::ops::FnOnce(&#kernels::KernelDefinition, #input_type)
+                        -> ::core::result::Result<::std::vec::Vec<__KernelValue>, #core::ProgramError>,
+                    #(#arguments: &__KernelValue),*
+                )
+            };
+
+            let call = quote! {
+                let __kernel_expected = __kernel_definition.operation().output_types_for(&[
+                    #(#core::ArrayIrType::Array(#core::Typed::r#type(#inputs).into_owned())),*
+                ])?;
+                let __kernel_outputs = __kernel_call(&__kernel_definition, #input)?;
+                for (__kernel_output, __kernel_type) in __kernel_outputs.iter().zip(__kernel_expected) {
+                    if #core::ArrayIrType::Array(#core::Typed::r#type(__kernel_output).into_owned()) != __kernel_type {
+                        return ::core::result::Result::Err(#core::TypeError::invalid(
+                            "kernel callback result type does not match the kernel signature",
+                        ).into());
+                    }
+                }
+            };
+            (header, quote!(self::definition), call)
+        } else {
+            let visibility = &function.vis;
+            let name = &function.sig.ident;
+            let header = quote! {
+                #(#documentation)*
+                #[allow(clippy::cloned_ref_to_slice_refs)]
+                #(#attributes)*
+                #visibility fn #name<#(#parameters,)* __KernelValue: #kernels::KernelCall>(
+                    #(#arguments: &__KernelValue),*
+                )
+            };
+
+            let call = quote! {
+                let __kernel_outputs = <__KernelValue as #kernels::KernelCall>::call_kernel(
+                    &__kernel_definition,
+                    &[#(#inputs.clone()),*],
+                )?;
+            };
+
+            (header, quote!(#name::definition), call)
+        };
+
         quote! {
-            #(#documentation)*
-            #[allow(clippy::cloned_ref_to_slice_refs)]
-            #(#attributes)*
-            #visibility fn #name<#(#parameters,)* __KernelValue: #kernels::KernelCall>(#(#arguments: &__KernelValue),*)
+            #header
                 -> ::core::result::Result<#result, #core::ProgramError>
             #constraints
             {
@@ -427,13 +515,9 @@ impl KernelCodeGenerator {
                         .map_err(#core::TypeError::from)?;
                 )*
 
-                let __kernel_definition = #name::definition #specialization(#(&#types),*)
+                let __kernel_definition = #definition #specialization(#(&#types),*)
                     .map_err(#core::ProgramError::custom)?;
-
-                let __kernel_outputs = <__KernelValue as #kernels::KernelCall>::call_kernel(
-                    &__kernel_definition,
-                    &[#(#inputs.clone()),*],
-                )?;
+                #call
 
                 let [#(#outputs),*] = <[__KernelValue; #count] as ::core::convert::TryFrom<_>>::try_from(
                     __kernel_outputs,
@@ -542,7 +626,7 @@ impl KernelCodeGenerator {
         let requirement = self
             .requirement
             .as_ref()
-            .map(|requirement| self.generate_shape(requirement, false))
+            .map(|requirement| self.generate_predicate(requirement, None))
             .transpose()?
             .map(|requirement| {
                 quote! {
@@ -570,7 +654,7 @@ impl KernelCodeGenerator {
                 let name = &parameter.name;
                 let data_type = parameter.generate_data_type(core);
                 let r#type = format_ident!("__kernel_{}_type", name);
-                let shape = self.generate_shape(shape, false)?;
+                let shape = self.generate_shape(shape, None)?;
                 let memory = memory_source.map(|argument| quote!(.with_memory(#argument.memory())));
                 Ok(quote! {
                     let #r#type =
@@ -603,6 +687,7 @@ impl KernelCodeGenerator {
         );
 
         let body = self.generate_statements(&function.block.stmts, &mut scope)?;
+        let companion = (!self.definition_only()).then(|| self.generate_callable(function, true));
 
         Ok(quote! {
             #[doc = #module_documentation]
@@ -610,6 +695,8 @@ impl KernelCodeGenerator {
             #visibility mod #name {
                 #[allow(unused_imports)]
                 use super::*;
+
+                #companion
 
                 #[doc = #definition_documentation]
                 #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
@@ -623,7 +710,7 @@ impl KernelCodeGenerator {
                     #(#output_types)*
                     let __kernel_operation = #operation;
                     #(let #metadata = #arguments;)*
-                    #kernels::KernelDefinition::trace_with_prefetch(
+                    #kernels::__private::trace_kernel(
                         __kernel_operation,
                         |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
                             use #core::Context as _;
@@ -682,7 +769,7 @@ impl KernelCodeGenerator {
             // The output keeps its declared position among the references, which the body binds in declaration order.
             let output_index =
                 self.references().position(|parameter| same_name(&parameter.name, &output.name)).unwrap();
-            let tile = self.generate_shape(tile, false)?;
+            let tile = self.generate_shape(tile, None)?;
             let boundary = boundary.generate(kernels);
             return Ok(quote!(
                 #kernels::KernelCallOperation::from_tiled_output(
@@ -717,7 +804,7 @@ impl KernelCodeGenerator {
             .map(|GridAxis { name, extent, sequential }| {
                 let extent = match extent {
                     GridExtent::Static(shape) => {
-                        let shape = self.generate_shape(shape, false)?;
+                        let shape = self.generate_size(shape, None)?;
                         quote!(#core::Dimension::Static(#shape))
                     }
                     GridExtent::Symbolic(name) => quote!(#core::Dimension::Dynamic(::core::clone::Clone::clone(#name))),
@@ -743,7 +830,7 @@ impl KernelCodeGenerator {
                     Window::WholeArray => quote!(#kernels::ParameterWindow::WholeArray),
                     Window::Tiled(_) => unreachable!(),
                     Window::Block(Block { shape, boundary, expressions, starts }) => {
-                        let shape = self.generate_shape(shape, false)?;
+                        let shape = self.generate_shape(shape, None)?;
                         let boundary = boundary.generate(kernels);
                         let expressions = expressions
                             .iter()
@@ -812,6 +899,7 @@ impl KernelCodeGenerator {
                 return self.generate_unrolled_loop(loop_expression, scope);
             }
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
+            syn::Expr::While(loop_expression) => return self.generate_while_loop(loop_expression, scope),
             syn::Expr::If(condition) if !condition.attrs.is_empty() => {
                 return self.generate_specialized_condition(condition, scope, false);
             }
@@ -1029,8 +1117,17 @@ impl KernelCodeGenerator {
             syn::Expr::Lit(literal) if is_scalar_literal(expression) => quote! {
                 __kernel_context.lift(#core::ArrayIrValue::Array(#core::Array::scalar(#literal)?))?
             },
-            syn::Expr::Loop(_) | syn::Expr::While(_) => {
+            syn::Expr::Loop(_) => {
                 return Err(syn::Error::new_spanned(expression, "kernel loops require a bounded half-open range"));
+            }
+            syn::Expr::While(_) => {
+                return Err(syn::Error::new_spanned(expression, "kernel `while` loops must be statements"));
+            }
+            syn::Expr::Break(_) | syn::Expr::Continue(_) | syn::Expr::Return(_) => {
+                return Err(syn::Error::new_spanned(
+                    expression,
+                    "kernel control flow does not support `break`, `continue`, or `return`",
+                ));
             }
             _ => return Err(syn::Error::new_spanned(expression, "unsupported kernel expression")),
         };
@@ -1123,11 +1220,11 @@ impl KernelCodeGenerator {
         let mut kind = ValueKind::Other;
         let tokens = match helper {
             Helper::Zeros | Helper::Ones => {
-                let shape = self.generate_shape(&call.args[0], true)?;
+                let shape = self.generate_shape(&call.args[0], Some(scope))?;
                 quote!(#kernels::KernelContextExtension::#name::<#element>(&__kernel_context, #shape)?)
             }
             Helper::Full => {
-                let shape = self.generate_shape(&call.args[0], true)?;
+                let shape = self.generate_shape(&call.args[0], Some(scope))?;
                 let value = &call.args[1];
 
                 if !is_scalar_literal(value) {
@@ -1154,25 +1251,25 @@ impl KernelCodeGenerator {
                 if let Some(element @ syn::Type::Infer(_)) = element {
                     return Err(syn::Error::new_spanned(element, "kernel `scalar` requires one explicit element type"));
                 }
-                let value = self.generate_shape_expression(&call.args[0], true, Some(scope))?;
+                let value = self.generate_size(&call.args[0], Some(scope))?;
                 quote!(#kernels::KernelContextExtension::scalar::<#element>(&__kernel_context, #value)?)
             }
             Helper::Iota => {
-                let extent = self.generate_shape(&call.args[0], true)?;
+                let extent = self.generate_size(&call.args[0], Some(scope))?;
                 quote!(#kernels::KernelContextExtension::iota::<#element>(&__kernel_context, [#extent], 0)?)
             }
             Helper::IotaNd => {
-                let shape = self.generate_shape(&call.args[0], true)?;
-                let axis = self.generate_shape_expression(&call.args[1], true, Some(scope))?;
+                let shape = self.generate_shape(&call.args[0], Some(scope))?;
+                let axis = self.generate_size(&call.args[1], Some(scope))?;
                 quote!(#kernels::KernelContextExtension::iota::<#element>(&__kernel_context, #shape, #axis)?)
             }
             Helper::Scratch | Helper::ScratchAligned => {
                 let index = self.next_scratch.get();
                 self.next_scratch.set(index + 1);
                 kind = ValueKind::Scratch(index);
-                let shape = self.generate_shape(&call.args[0], true)?;
+                let shape = self.generate_shape(&call.args[0], Some(scope))?;
                 let alignment = match call.args.get(1) {
-                    Some(alignment) => self.generate_shape(alignment, true)?,
+                    Some(alignment) => self.generate_size(alignment, Some(scope))?,
                     None => quote!(::core::mem::align_of::<#element>()),
                 };
                 quote! {
@@ -1198,7 +1295,7 @@ impl KernelCodeGenerator {
                     .iter()
                     .map(|input| self.generate_value(input, scope))
                     .collect::<syn::Result<Vec<_>>>()?;
-                let axis = self.generate_shape_expression(&call.args[1], true, Some(scope))?;
+                let axis = self.generate_size(&call.args[1], Some(scope))?;
 
                 // Kernel concatenation has a static result extent and validates the axis even for a single input.
                 // The mixed array IR capability computes an extent and skips a singleton concatenation.
@@ -1614,7 +1711,10 @@ struct KernelParser {
     /// Whether the function stages array operations directly in its caller's trace.
     inline: bool,
 
-    /// Explicit operation family for the kernel definition, if provided.
+    /// Complete paths listed in `inline_helpers(...)`.
+    inline_helpers: Vec<InlineHelper>,
+
+    /// Explicit operation family for the kernel definition or inline helper, if provided.
     extension: Option<syn::Path>,
 
     /// Optional constraint on the shapes of the arguments.
@@ -1630,20 +1730,28 @@ struct KernelParser {
 impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), and `inline` selects helper generation.
-    /// For a launch, `extension` selects an operation family, `requires` sets a shape constraint, and `grid(...)`
-    /// declares the grid axes. Each [`GridAxis`] has a unique name and is written as `name = extent`,
-    /// `name = parallel(extent)`, or `name = sequential(extent)`, where `extent` is shape metadata or
-    /// `symbolic(name)`. Argument errors are collected for [`Self::extract_code_generator`] to report
-    /// alongside errors in the function.
+    /// Both modes support `inline_helpers(...)` and an explicit operation family in `extension`. For a launch,
+    /// `requires` sets a shape constraint and `grid(...)` declares the grid axes. Each [`GridAxis`] has a unique
+    /// name and is written as `name = extent`, `name = parallel(extent)`, or `name = sequential(extent)`, where
+    /// `extent` is shape metadata or `symbolic(name)`. Argument errors are collected for
+    /// [`Self::extract_code_generator`] to report alongside errors in the function.
     fn new(attributes: TokenStream) -> Self {
         let mut kernels = Attribute::<syn::Path>::new(CRATE_ARGUMENT);
         let mut inline = Attribute::<bool>::new(INLINE_ARGUMENT);
+        let mut inline_helpers = None;
         let mut extension = None;
         let mut requirement = Attribute::<syn::Expr>::new(REQUIRES_ARGUMENT);
         let mut grid = None::<Vec<GridAxis>>;
         let parser = syn::meta::parser(|meta| match &meta.path {
             path if path == &CRATE_ARGUMENT => kernels.set(&meta),
             path if path == &INLINE_ARGUMENT => inline.set(&meta),
+            path if path == &INLINE_HELPERS_ARGUMENT => {
+                if inline_helpers.is_some() {
+                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `inline_helpers`"));
+                }
+                inline_helpers = Some(InlineHelper::parse(&meta)?);
+                Ok(())
+            }
             path if path == &EXTENSION_ARGUMENT => {
                 if extension.is_some() {
                     return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `extension`"));
@@ -1698,8 +1806,8 @@ impl KernelParser {
                 Ok(())
             }
             _ => Err(meta.error(format_args!(
-                "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `extension = ...`, \
-                `requires = ...`, or `grid(...)`)",
+                "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+                `extension = ...`, `requires = ...`, or `grid(...)`)",
                 meta.path.to_compact_string(),
             ))),
         });
@@ -1709,6 +1817,7 @@ impl KernelParser {
         Self {
             kernels: kernels.get().unwrap_or_else(|| syn::parse_quote!(::ryft::kernels)),
             inline: inline.get().unwrap_or(false),
+            inline_helpers: inline_helpers.unwrap_or_default(),
             extension,
             requirement: requirement.get(),
             grid,
@@ -1756,6 +1865,7 @@ impl KernelParser {
 
         let mut generator = KernelCodeGenerator::new(self.kernels, self.requirement, self.grid, parameters);
         generator.generics = function.sig.generics.clone();
+        generator.inline_helpers = self.inline_helpers;
         generator.extension = self.extension;
         Ok(generator)
     }
@@ -1795,6 +1905,19 @@ impl KernelParser {
         impl<'ast> Visit<'ast> for BodyValidator {
             fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
                 if std::mem::take(&mut self.directive) {
+                    if attribute.path().is_ident("bound") {
+                        match attribute.parse_args::<syn::Expr>() {
+                            Ok(expression) => self.visit_expr(&expression),
+                            Err(_) => {
+                                self.error.get_or_insert_with(|| {
+                                    syn::Error::new_spanned(
+                                        attribute,
+                                        "kernel `#[bound(...)]` requires one static extent",
+                                    )
+                                });
+                            }
+                        }
+                    }
                     return;
                 }
 
@@ -1803,6 +1926,8 @@ impl KernelParser {
                         "use a single `#[specialize]` on an `if` statement or a `let` initialized by an `if`"
                     } else if attribute.path().is_ident("unroll") {
                         "use a single `#[unroll]` on a `for` loop"
+                    } else if attribute.path().is_ident("bound") {
+                        "use a single `#[bound(...)]` on a `while` loop"
                     } else {
                         "kernel body attributes are unsupported"
                     };
@@ -2965,6 +3090,53 @@ mod tests {
                     #[allow(unused_imports)]
                     use super::*;
 
+                    /// Calls the kernel using a supplied binding function. It receives the definition and the placed
+                    /// inputs in call order (inputs and inouts followed by prefetches). One input is passed directly,
+                    /// several as a tuple, and no inputs as `()`. Return the outputs and inouts in declaration order.
+                    ///
+                    /// # Errors
+                    ///
+                    /// Returns an error for invalid definitions, failed calls or mismatched result counts or types.
+                    pub fn call_with<__KernelValue: kernels::KernelCall>(
+                        __kernel_call: impl ::core::ops::FnOnce(&kernels::KernelDefinition, __KernelValue)
+                            -> ::core::result::Result<
+                                ::std::vec::Vec<__KernelValue>, kernels::__private::core::ProgramError
+                            >,
+                        input: &__KernelValue
+                    ) -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError> {
+                        let __kernel_input_type = kernels::__private::core::Typed::r#type(input)
+                            .into_owned()
+                            .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
+                            .map_err(kernels::__private::core::TypeError::from)?;
+                        let __kernel_definition = self::definition(&__kernel_input_type)
+                            .map_err(kernels::__private::core::ProgramError::custom)?;
+                        let __kernel_expected = __kernel_definition.operation().output_types_for(&[
+                            kernels::__private::core::ArrayIrType::Array(
+                                kernels::__private::core::Typed::r#type(input).into_owned()
+                            )
+                        ])?;
+
+                        let __kernel_outputs = __kernel_call(&__kernel_definition, input.clone())?;
+                        for (__kernel_output, __kernel_type) in __kernel_outputs.iter().zip(__kernel_expected) {
+                            if kernels::__private::core::ArrayIrType::Array(
+                                kernels::__private::core::Typed::r#type(__kernel_output).into_owned()
+                            ) != __kernel_type {
+                                return ::core::result::Result::Err(kernels::__private::core::TypeError::invalid(
+                                    "kernel callback result type does not match the kernel signature",
+                                ).into());
+                            }
+                        }
+
+                        let [__kernel_output_0] = <[__KernelValue; 1] as ::core::convert::TryFrom<_>>::try_from(
+                            __kernel_outputs,
+                        ).map_err(|__kernel_outputs| kernels::__private::core::ProgramError::InvalidOutputCount {
+                            expected: 1,
+                            actual: __kernel_outputs.len(),
+                        })?;
+
+                        ::core::result::Result::Ok(__kernel_output_0)
+                    }
+
                     #[doc = #definition_documentation]
                     #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
                     pub fn definition(input: &kernels::__private::core::ArrayType)
@@ -2979,11 +3151,13 @@ mod tests {
                                 ),
                             ));
                         }
+
                         let __kernel_output_type = kernels::__private::core::ArrayType::new_static(
                             kernels::__private::core::DataType::F32,
                             [#extent?]
                         )
                         .with_memory(input.memory());
+
                         let __kernel_operation = {
                             let __kernel_parameters = ::std::vec![
                                 kernels::KernelParameter::whole_array(
@@ -2997,8 +3171,9 @@ mod tests {
                             ];
                             kernels::KernelCallOperation::new(kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
                         };
+
                         let __kernel_input_metadata = input;
-                        kernels::KernelDefinition::trace_with_prefetch(
+                        kernels::__private::trace_kernel(
                             __kernel_operation,
                             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
                                 use kernels::__private::core::Context as _;
@@ -3211,7 +3386,7 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_generate_callable() {
         assert_eq!(
-            generator().generate_callable(&function()).to_string(),
+            generator().generate_callable(&function(), false).to_string(),
             quote! {
                 /// Gathers rows.
                 #[allow(clippy::cloned_ref_to_slice_refs)]
@@ -3248,7 +3423,7 @@ mod tests {
 
         // The call receives the prefetched values last, and several results are returned as a tuple.
         assert_eq!(
-            mapped_generator().generate_callable(&mapped_function()).to_string(),
+            mapped_generator().generate_callable(&mapped_function(), false).to_string(),
             quote! {
                 #[allow(clippy::cloned_ref_to_slice_refs)]
                 pub fn update<__KernelValue: kernels::KernelCall>(
@@ -3305,6 +3480,7 @@ mod tests {
         let count = input_extent("indices", 0);
         let operation = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("gather");
+        let companion = generator.generate_callable(&function(), true);
         assert_eq!(
             generator.generate_definition(&function()).unwrap().to_string(),
             quote! {
@@ -3313,6 +3489,8 @@ mod tests {
                 pub mod gather {
                     #[allow(unused_imports)]
                     use super::*;
+
+                    #companion
 
                     #[doc = #definition_documentation]
                     #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
@@ -3353,7 +3531,7 @@ mod tests {
                         let __kernel_operation = #operation;
                         let __kernel_left_metadata = left;
                         let __kernel_indices_metadata = indices;
-                        kernels::KernelDefinition::trace_with_prefetch(
+                        kernels::__private::trace_kernel(
                             __kernel_operation,
                             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
                                 use kernels::__private::core::Context as _;
@@ -3381,6 +3559,7 @@ mod tests {
         let generator = mapped_generator();
         let operation = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("update");
+        let companion = generator.generate_callable(&mapped_function(), true);
         let rows = input_extent("left", 0);
         let check = |name: &str, kind: &str, data_type: &str, rank: usize| {
             let name = format_ident!("{}", name);
@@ -3406,6 +3585,8 @@ mod tests {
                     #[allow(unused_imports)]
                     use super::*;
 
+                    #companion
+
                     #[doc = #definition_documentation]
                     #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
                     pub fn definition(
@@ -3423,7 +3604,7 @@ mod tests {
                         let __kernel_left_metadata = left;
                         let __kernel_offset_metadata = offset;
                         let __kernel_state_metadata = state;
-                        kernels::KernelDefinition::trace_with_prefetch(
+                        kernels::__private::trace_kernel(
                             __kernel_operation,
                             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
                                 use kernels::__private::core::Context as _;
@@ -3487,7 +3668,7 @@ mod tests {
 
         // Every other kernel constructs a mapped call over its grid.
         let generator = mapped_generator();
-        let blocks = generator.generate_shape(&parse_quote!(left.shape()[0].div_ceil(8)), false).unwrap();
+        let blocks = generator.generate_size(&parse_quote!(left.shape()[0].div_ceil(8)), None).unwrap();
         assert_eq!(
             generator.generate_operation().unwrap().to_string(),
             quote! {
@@ -4305,8 +4486,10 @@ mod tests {
 
     #[test]
     fn test_kernel_parser_new() {
-        let KernelParser { kernels, inline, extension, requirement, grid, errors } = KernelParser::new(quote!());
+        let KernelParser { kernels, inline, inline_helpers, extension, requirement, grid, errors } =
+            KernelParser::new(quote!());
         assert!(!inline);
+        assert!(inline_helpers.is_empty());
         assert!(errors.is_empty());
         assert_eq!(kernels.to_compact_string(), "::ryft::kernels");
         assert!(extension.is_none());
@@ -4353,8 +4536,8 @@ mod tests {
         assert_eq!(error(quote!(crate = kernels)), "expected ryft `crate` attribute to be a string: `crate = \"...\"`");
         assert_eq!(
             error(quote!(schedule = [1])),
-            "unsupported `kernel` argument `schedule` (expected `crate = \"...\"`, `inline`, `extension = ...`, \
-            `requires = ...`, or `grid(...)`)",
+            "unsupported `kernel` argument `schedule` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+            `extension = ...`, `requires = ...`, or `grid(...)`)",
         );
         assert_eq!(error(quote!(grid(i = 1), grid(j = 1))), "duplicate ryft attribute `grid`");
         assert_eq!(error(quote!(grid(i = 1, i = 2))), "kernel grid axis names must be unique");

@@ -304,4 +304,93 @@ fn cross_region_wait(
     }
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn read_only_store(
+    #[input(data_type = I32, rank = 0)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    #[specialize]
+    if false {
+        input.store(0);
+    }
+    output.store(input.load());
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_store_where(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let first = input.index(0, 0);
+    first.store_where(1, true);
+    output.store(first.load());
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_swap(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let alias = input;
+    output.store(alias.dynamic_index(0, 0).swap(1));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_swap_where(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let view = input.slice([..]);
+    output.store(view.index(0, 0).swap_where(1, true, 0));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_accumulate(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    #[unroll]
+    for i in 0..0 {
+        input.index(0, i).accumulate(1);
+    }
+    output.store(0);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_atomic(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let mut alias = input;
+    let selected = alias.index(0, 0);
+    alias = scratch::<i32>([1]);
+    selected.atomic_accumulate(1);
+    output.store(0);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_only_atomic_where(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let row = input.slice([..]);
+    row.index(0, 0).atomic_accumulate_where(1, true);
+    output.store(0);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn wait_on_reference(#[inout(data_type = I32, rank = 0)] state: &mut Array) {
+    state.wait();
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn read_token(
+    #[input(data_type = I32, rank = 0)] input: &Array,
+    #[output(data_type = I32, shape = [])] output: &mut Array,
+) {
+    let token = input.copy_to(output);
+    token.load();
+    token.wait();
+}
+
 fn main() {}

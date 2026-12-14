@@ -1,234 +1,850 @@
 # Ryft megakernels
 
-Use the [inference plan](plan-inference.md) for worker ownership, profile selection and full-model acceptance.
+[Spark results](#2-what-ran-on-the-spark) · [Stages](#4-implementation-sequence-and-gates) ·
+[Size estimates](#6-implementation-size-estimate) · [Files](#files-and-ownership)
 
-## 1. Decision and motivation
+## 1. Decision and current status
 
-Retain XLA as the outer compilation and execution system. Make selected regions of a Ryft program eligible for
-specialized implementations that own their internal tiling, synchronization, and scheduling. A region may become an
-ordinary fused kernel, a bounded persistent kernel, or a device task graph, depending on hardware and workload evidence.
+Keep XLA in charge of the surrounding program. Let a selected region own its internal work distribution, storage
+and synchronization. Preserve one ordinary Ryft implementation as the semantic reference and fallback. Choose
+an implementation explicitly when compiling or warming a profile. Use the [inference plan](plan-inference.md)
+for worker ownership, serving policy and full-model acceptance.
 
-Megakernels are relevant because they can remove coarse operation boundaries and overlap computation, memory traffic,
-and communication at finer granularity. XLA fusion and command-buffer replay already address some overhead, but they
-are not equivalent to a persistent task scheduler. The opportunity is to compose these mechanisms through a measured
-region boundary, while keeping one model implementation and the inference plan's resource protocol.
+**Ryft can already run a useful bounded region in one GPU launch.** The
+[paged decode example](crates/ryft/examples/paged_decode/kernels.rs) assigns a worker to each row and KV head.
+That worker visits its splits, runs a bounded loop over live pages, merges the split results locally and writes
+four normalized query heads. It shares no mutable state with any other worker. The same `#[kernel]` definition
+ran on the host and on a DGX Spark through Triton, cuTile and Mosaic GPU.
 
-Ryft should make kernel authoring, verification, compilation, deployment, and comparison easier. It should not promise
-that ordinary model code automatically becomes an efficient whole-model megakernel. Region selection and schedules are
-initially explicit, with automatic outlining considered only after successful concrete implementations.
+Keep `--fused` and `--append-kernel` opt-in. The [host timeline](#where-the-host-time-goes) shows why a
+shorter GPU interval alone cannot predict single-call latency. A [full Mini step](#incremental-inkling-2-mini)
+now runs on one Spark with bounded dense state. A [separate paged comparison](#stateful-paged-attention-and-completion)
+qualifies cache mutation and dependent attention across three adapters. Cross-worker synchronization, graph
+replay, a serving allocator and traffic qualification remain open. A general device scheduler can wait.
 
-## 2. Terminology and tradeoffs
+| Mechanism                  | What it controls                               | Status here                |
+|----------------------------|------------------------------------------------|----------------------------|
+| XLA fusion                 | Compiler groups ordinary operations.           | Measured reference         |
+| Command-buffer replay      | Host resubmits recorded device operations.     | Disabled in the experiment |
+| Bounded static workers     | Each worker processes a finite list of tasks.  | Measured for paged decode  |
+| Dynamic device scheduling  | Workers claim tasks and publish their results. | Conditional in Stage 2B    |
+| Long-lived serving workers | Workers accept new requests across steps.      | Separate future protocol   |
 
-| Mechanism                   | Execution boundary                                        | Main opportunity                                                                         |
-|-----------------------------|-----------------------------------------------------------|------------------------------------------------------------------------------------------|
-| XLA fusion                  | Compiler-selected group of operations                     | Remove intermediate work and storage; generate efficient kernels.                        |
-| Command-buffer/graph replay | Recorded sequence of device operations                    | Reduce repeated submission overhead while retaining operation boundaries.                |
-| Bounded persistent kernel   | Workers remain active for a finite region                 | Pipeline tasks and reuse resources without repeated kernel boundaries.                   |
-| Device task graph           | Explicit tasks and readiness dependencies within a kernel | Schedule work at tile granularity across workers, potentially overlapping communication. |
-| Long-lived serving kernel   | Device workers span multiple externally admitted steps    | Requires a separate host/device control protocol; outside the initial scope.             |
+A logical worker need not correspond to a reserved SM. This experiment requires neither simultaneous residency
+nor cooperative launch. More general designs must prove progress for their actual launch and waiting rules.
 
-A megakernel need not cover a full model or many generated tokens. One persistent decode-step implementation is already
-a meaningful experiment. Persistence does not require cooperative launch in every design, but each design must prove
-its own residency and progress assumptions.
+## 2. What ran on the Spark
 
-The expected benefit depends on the bottleneck. Low-concurrency decode can suffer from execution gaps and weight-memory
-stalls; larger workloads may benefit from overlapping complementary compute and communication. Costs include scheduler
-workers, barriers, queue traffic, register pressure, shared-memory demand, instruction footprint, and lost opportunities
-to use specialized library kernels. Global-memory traffic does not disappear simply because operations share a launch.
+### Reproduction and numerical contract
 
-Compare against the best qualified XLA path, including graph replay where supported. Measure end-to-end results
-before attributing a benefit to fewer launches.
+Use the [comparison commands](crates/experimental/README.md#comparing-single-gpu-decode-regions) and the
+[experiment](crates/experimental/src/kernels/megakernel.rs). The December 13, 2026 run used one NVIDIA GB10
+(compute capability 12.1), driver 580.173.02, CUDA 13.4, `tileiras` 13.3.36, Rust 1.100.1 and release builds.
+XLA was `81e0dbf11b269cffad51cfc546dab6f078249227` and Triton was `5155a9a3901a8243f36b6af3377d8260c6e8405a`.
+The source snapshot overlays the kernel work on `f6af43d7390fbe698fd2b77c6c2ccfd1d9560af4` and excludes
+concurrent participant-validation edits. Its 1,020-file SHA-256 manifest has digest
+`d5a6a00a5d62a39916a96c62147076c534f69bb2cee89a4a3d6344f35c2328d4`.
 
-## 3. Existing Ryft substrate and limits
+The five inputs are queries, keys, values, a page table and split lengths. Each implementation returns only
+the final BF16 array of shape `[1, 32, 128]`. The test uses eight KV heads, four queries per KV head, two
+splits, two page slots per split and page sizes `S` of 16, 32 and 64 tokens. The four length pairs are
+`[S + 3, 0]`, `[2S, S + 5]`, `[0, 0]` and `[0, S]`. They cover partial pages, empty splits, repeated physical
+pages, changing lengths and NaNs in unused storage.
 
-These observations describe the current checkout; revalidate them before implementation, especially where concurrent
-kernel work changes the support matrix.
+Preserve BF16 inputs and rounded weights, F32 dot accumulation, running maxima, normalizers and weighted sums.
+Reset page state at each split. Carrying a previous split's maximum into the next page would change BF16 rounding.
+Rescale each split's F32 contribution before combining. Mask logits and padded values and return zeros for an
+empty row. More than two splits can change F32 addition order. The three-split host test does not establish
+numerical equivalence for arbitrary reductions.
 
-| Existing owner | Useful foundation | Boundary |
-|---|---|---|
-| [Portable kernels](crates/ryft-kernels/src/lib.rs) | `#[kernel]`, canonical Ryft programs, typed tiles and references, bounded control flow, interpretation, verification, scheduling and compilation contracts. | `KernelDefinition::verify` checks the supported execution model. Its guarantee excludes arbitrary device code and unmodeled global schedulers. |
-| [XLA kernel integration](crates/ryft-xla/src/kernels/mod.rs) | Adapting compiled kernels to custom calls, executable caching, AOT, and completion ownership. | The compiled region is opaque to general XLA optimization, so alias and effect declarations must describe all external accesses. |
-| [Mosaic GPU](crates/ryft-mosaic/src/kernels/gpu/mod.rs) | CTA-local and two-CTA cluster execution, TMA/WGMMA/TMEM capabilities, resource checks, and synchronization simulation. | Local/cluster synchronization does not establish arbitrary cross-SM task scheduling. |
-| [Triton adapter](crates/ryft-triton/src/kernels/mod.rs) | Typed compilation of an admitted portable kernel subset. | Current admission is restricted; upstream Triton capabilities do not establish adapter support for persistent state, barriers, atomics, or scratch. |
-| [CUDA artifacts and launch](crates/ryft-cuda/src/lib.rs) | Producer-neutral PTX/cubin artifacts, checked launch frames, borrowed streams, and module ownership. | Current launcher rejects graph capture and excludes cooperative launches and runtime cluster configuration. |
+| Program      | Work distribution for one row                                 | Observed launches |
+|--------------|---------------------------------------------------------------|-------------------|
+| `xla`        | Batched array operations over both slots, with masked results | 7                 |
+| `parallel`   | 16 split programs, then a merge with 32 programs              | 2                 |
+| `sequential` | 8 programs visit both splits, then the same merge             | 2                 |
+| `fused`      | 8 programs visit both splits and normalize locally            | 1                 |
 
-Reuse these owners. Extend existing modules when practical; do not create a parallel kernel language, artifact cache,
-or generic device-runtime crate before a concrete implementation requires it. Follow the owning operation, native
-wrapper, and compiler-maintenance skills when implementation reaches those contracts.
+The [ordinary XLA body](crates/experimental/src/kernels/attention_xla.rs) gathers both slots and masks dead
+lanes. The explicit kernels skip dead pages. Compare the two split schedules to isolate work distribution.
+Compare sequential with fused to study local merging, including changed code generation. At two splits the
+three F32 intermediates occupy `32 × 2 × (128 + 2) × 4 = 33,280` bytes per row. Eliminating a write and read
+removes 65 KiB of logical traffic. Cache behavior, spills and physical memory traffic require separate measurements.
+The example defaults to the original guarded split loop. The measured split controls use bounded loops.
 
-## 4. Region architecture
+For each adapter and page size, the runner compiled each program once and reloaded it in a fresh session.
+Before and after timing, the runner checked the result type, shape and all 4,096 values against the
+[scalar oracle](crates/experimental/src/kernels/qualification.rs) and read back every input to detect mutation.
+All 576 output checks across the two initial processes had zero maximum absolute error. The fixture permits
+relative error up to 1/128 for nonzero BF16 results and requires exact zero otherwise. These are synthetic inputs.
 
-The intended composition is:
+### Timings and decision
 
-```text
-Shared Ryft model/program
-  -> explicitly selected semantic region
-     -> ordinary Ryft/XLA implementation
-     -> specialized kernel-region implementation
-  -> common physical buffers, state leases, and completion protocol
-```
+Two fresh processes ran uncaptured with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`. Each case used four
+warmups and 64 paired rounds per program with balanced order, for 18,432 timed calls in total. The
+[runner](crates/experimental/src/kernels/execution.rs) timed host dispatch, result allocation and the wait
+for output readiness. Input upload and readback were outside the timer. Compile costs were separate. Across
+the two runs, fused lowering took 175–227 ms on Triton, 340–547 ms on cuTile and 11–12 ms on Mosaic.
+Subsequent XLA compilation took 4–5, 5–6 and 139–154 ms respectively. Cache state and autotuning affect startup.
 
-The region's reference body defines inputs, outputs, state updates, and numerical semantics. Its selected implementation
-may combine several existing operations without duplicating the model architecture. Preserve the canonical body for
-reference execution, interpretation, and fallback. Initially bind implementations explicitly; avoid a broad
-graph-pattern rewriter until region identity and legality have been demonstrated on real examples.
+The registered screen required at least 10% lower median latency than `parallel` on `[19, 0]` in both runs
+on the same adapter and at most a 5% regression on `[32, 21]`. Both use 16-token pages. The table shows
+percentage changes in synchronized host latency for `fused` relative to `parallel`. Negative values are faster.
 
-A provider must declare:
+| Adapter    | Short, run 1 | Short, run 2 | Busy, run 1 | Busy, run 2 | Initial screen      |
+|------------|-------------:|-------------:|------------:|------------:|---------------------|
+| Triton     |      −16.47% |      −10.13% |      +2.65% |     +15.67% | Missed busy bound   |
+| cuTile     |      −15.67% |      −14.32% |      +3.26% |      −3.50% | Passed on medians   |
+| Mosaic GPU |       −8.05% |       −5.34% |      −1.49% |      −5.31% | Missed short target |
 
-- model/operation semantics, numerical mode, valid shape ranges, and target capabilities;
-- physical layouts, alignments, logical-length metadata, masks, and inactive-lane behavior;
-- all state inputs/outputs, aliases, effects, scratch, and completion dependencies;
-- task/worker resources, supported synchronization scopes, and termination assumptions;
-- graph compatibility, workspace stability, artifact identity, and compiler/runtime requirements.
+For the short cuTile case, the medians in µs were 45.06 and 58.02 for XLA, 38.45 and 52.46 for parallel,
+38.57 and 52.51 for sequential, and 32.42 and 44.94 for fused. Fused p95 was 34.11 and 46.88 µs. Busy
+fused medians were 743.53 and 307.46 µs. Resampling the 16 paired four-round cycles 2,000 times gave
+descriptive 95% intervals of [−23.34%, +22.67%] and [−44.83%, +19.25%] for the busy change. Both include
+regressions beyond the limit. Two additional processes restricted to CPUs `5-9,15-19` saw short cuTile
+changes of −16.77% and **+6.03%**. Keep these sensitivity checks separate from the original runs.
 
-An implementation is selected during profile compilation or warmup. Logical request lengths and task metadata may vary
-within bounded capacities; request identities and prefix contents do not create new compilation keys. Selection includes
-ordinary XLA and smaller fused alternatives so a larger region can be disabled outside its measured envelope.
+### Launch and resource evidence
 
-Ryft transformations remain centered on the semantic body. A serving implementation need not have a backward kernel
-when training can use the ordinary differentiable implementation. Unsupported transformation combinations must fail
-explicitly or select a supported implementation; differentiation through an opaque binary is not automatic.
+An untimed Nsight Systems 2025.3.2 CUDA trace showed the launch counts above in all 72 invocations per
+program. Group by the output and five input readbacks to exclude initialization and autotuning. No graph
+launch appeared. A separate profiled run matched 9,216 timed calls to their kernel intervals by round and
+execution order. The medians below measure the span from first kernel start to last kernel end in µs,
+including gaps. Profiling can perturb submission. Compare within the trace and keep host timings separate.
 
-XLA sees dependencies at the custom-call boundary. If an optimization needs tile-level producer/consumer overlap,
-include both sides within the region. A separate custom call for each operation cannot generally expose that schedule.
-Precompiled host-launched kernels also cannot simply be concatenated into a device task runtime; task implementations
-need a compatible calling convention, resource model, and synchronization discipline.
+| Adapter and lengths   | Page size | XLA   | Parallel | Sequential | Fused  |
+|-----------------------|----------:|------:|---------:|-----------:|-------:|
+| Triton, [19, 0]       |        16 | 39.31 |    14.38 |      14.21 |   3.30 |
+| cuTile, [19, 0]       |        16 | 37.25 |    16.03 |      15.86 |   4.35 |
+| cuTile, [32, 21]      |        16 | 37.15 |    14.21 |      14.18 |   7.07 |
+| cuTile, [128, 69]     |        64 | 21.57 |    14.29 |      23.70 |  19.07 |
+| Mosaic GPU, [32, 21]  |        16 | 40.78 |    31.14 |      56.22 |  56.42 |
+| Mosaic GPU, [128, 69] |        64 | 40.80 |   133.78 |     261.84 | 262.61 |
 
-## 5. Device execution and correctness contracts
+For short cuTile, the parallel kernels themselves summed to a median 5.15 µs with a 10.90 µs median gap.
+The fused kernel took 4.35 µs. For busy 64-token pages the parallel kernels summed to 12.26 µs and the
+fused kernel took 19.07 µs. Much of the short-case opportunity lies between launches. Serializing two live
+splits can cost more than the saved merge. The follow-up below measures the wait outside these spans.
 
-Start with a finite task set and bounded execution. Specify task inputs/outputs, storage regions, readiness counters,
-worker membership, and completion generations. A device dependency must establish memory visibility at the correct
-CTA, cluster, device, or peer-device scope, not merely increment a counter. Readiness and scratch reuse must account
-for every consumer, including asynchronous transfers.
+The trace reported 184, 219 and 255 registers per thread for fused cuTile at increasing page sizes. Mosaic
+reported 37,504, 39,056 and 42,160 bytes of static shared memory per block. The compiler's shared-memory
+estimates were 43,808, 45,360 and 48,464 bytes, leaving just 688 bytes at the largest size under the
+[Mosaic XLA limit](crates/ryft-mosaic/src/xla.rs) of 48 KiB. Keep tile-local temporaries in their narrowest
+scope. Check emitted resource use as well as compiler admission before enlarging the region.
 
-Progress is a separate obligation from data-race safety. Resident workers must not wait for producers that cannot be
-scheduled because waiting blocks occupy all resources. Use a justified residency bound, an appropriate cooperative
-mechanism, or a work-queue protocol that guarantees runnable producers can execute. Reject unsupported launch modes
-before submission. Do not infer GPU progress or memory ordering from Rust ownership or from an acyclic abstract graph.
+### Where the host time goes
 
-Extend verification only for modeled semantics. Useful checks include initialization, disjoint writes, dependency
-coverage, counter generations, queue bounds, barrier participation, and scratch lifetimes. Simulation and static checks
-are evidence within that model; hardware stress and numerical tests remain necessary.
+The [timeline experiment](crates/experimental/README.md#timing-submission-and-completion) added a control
+that doubles the query. All five programs return 8,192 bytes. Each of four fresh processes exercised the
+three adapters on both lengths at page sizes 16 and 64, with ten warmup rounds and 60 measured rounds per
+case. The 14,400 measured calls use resident inputs. Reversing the adapter order and restricting the process
+to CPUs 5–9 and 15–19 changed latency. They did not establish a single cause for that variation.
 
-Expose model state and metadata as ordinary explicit buffers with validated aliases and effects. Hidden global queues,
-raw-pointer mutation outside declared state, or undocumented cross-launch communication would defeat compiler ordering
-and cancellation safety. Retain task metadata, scratch, modules, weights, and state leases until device completion.
-Distinguish successful submission from successful completion and apply the inference plan's failure/quarantine rules.
+These are pooled host times in µs, with equal weight for each case. The last column pairs fused and XLA
+observations from the same round. Its 95% interval resamples ten-round blocks within each case 2,000 times.
+This describes uncertainty within one process. Use the range across processes to assess reproducibility.
 
-Cancellation initially suppresses publication and further launches while the bounded region finishes. A timeout does
-not prove device quiescence. Later stop/yield points require a defined consistent frontier; a stop flag alone cannot
-safely interrupt arbitrary collectives or leave a partial state update publishable. Choose region duration so admission,
-streaming, fairness, and weight publication remain responsive.
+| Placement and order    | Double p50 | Fused p50 | Fused p95 | Fused wait p50 | Median paired difference vs XLA |
+|------------------------|-----------:|----------:|----------:|---------------:|--------------------------------:|
+| Default, forward       |     883.56 |    993.29 |  1,952.03 |         850.12 |        −13.90 [−16.04, 10.18] |
+| Default, reverse       |     800.70 |    858.76 |  1,970.12 |         720.25 |          16.23 [−14.90, 45.55] |
+| Restricted, forward    |     687.97 |    876.85 |  1,504.41 |         728.70 |         119.91 [99.55, 150.00] |
+| Restricted, reverse    |     674.72 |    747.30 |  1,567.82 |         604.20 |           24.95 [−2.74, 41.58] |
 
-Multi-GPU regions are a later capability. They require a compatible device communication mechanism, peer-memory
-visibility, rank participation, and coherent failure handling. A host NCCL call cannot simply execute inside a kernel.
-Coordinate internal communication with surrounding XLA collectives and avoid incompatible ordering or resource usage.
+The extra callback observer changes the measurement protocol. In a separate forward process Nsight Systems
+matched 3,600 measured calls by readback boundaries, caller and launch sequence. Median fused latency was
+823.23 µs. Between the last driver launch and the next allocation the submitting thread spent 662.10 µs
+in observed waits, close to the 668.74 µs fence wait. That window can also include output release and
+joining the callback observer. The doubling control spent 526.11 µs blocked for 0.86 µs of GPU activity. In the
+unprofiled processes, the median fused interval from return of submission to the callback ranged from
+506 to 652 µs. The median signed time from the callback to the caller waking ranged from 90 to 109 µs.
+The caller sometimes won that race. A fence wait includes device work and notification latency.
 
-## 6. Authoring and integration ergonomics
+| Program      | Allocations   | Allocation µs | Launch API µs | First launch to GPU µs | GPU active µs | GPU gaps µs |
+|--------------|--------------:|--------------:|--------------:|-----------------------:|--------------:|------------:|
+| XLA          |             2 |          8.21 |         40.62 |                  15.54 |          8.93 |       25.31 |
+| Parallel     |             2 |          8.24 |         24.56 |                  15.55 |         11.81 |        2.75 |
+| Sequential   |             2 |          8.19 |         24.22 |                  15.42 |         10.62 |        2.48 |
+| Fused        |             1 |          2.24 |         20.83 |                  15.99 |         10.43 |        0.00 |
+| Double       |             1 |          2.24 |         20.80 |                  16.09 |          0.86 |        0.00 |
 
-Build on the current kernel authoring APIs. A first user should be able to retain a normal reference body, attach one
-specialized implementation, compile it once for a bounded profile, and obtain a numerical comparison and execution
-trace. The design should make layouts, resource bounds, dependencies, and unsupported cases inspectable.
+These are medians of overlapping intervals. First launch to GPU includes driver work. The trace cannot
+separate scheduler delay from the cost of the runtime's notifications. Sampling before the repeat processes
+showed load averages of 1.40–1.77, GPU temperatures of 38–42 °C and GPU clocks of 208–2,489 MHz. These
+snapshots describe initial conditions. We changed neither power policy nor clocks. These tests use the CUDA
+asynchronous allocator. Mini uses BFC, so the isolated allocation cost does not transfer. Removing a small launch
+changes only a fraction of the observed interval. Avoid synchronizing after each operation in the real step.
+A separate monitored repeat after the completion changes observed P0 and 2,411–2,476 MHz. Across 3,600 more
+calls, fused p50 was 740.52 µs, of which the fence wait had a median of 603.64 µs. This run is separate
+from the four initial processes because monitoring adds host work.
 
-Separate semantic choices from tuning. Tile shapes, worker allocation, buffering depth, and static versus dynamic task
-schedules may be tuned, but a tuning parameter cannot invent synchronization, relax numerical requirements, or change
-state identity. Artifact/cache keys include all semantic and execution-relevant choices.
+### Incremental Inkling 2 Mini
 
-Support external CUDA implementations through the same deployment contract where useful. Generated or handwritten
-artifacts are equally subject to ABI, ownership, numerical, and synchronization validation. Preserve an escape hatch
-for hardware-specific implementations rather than requiring every experiment to pass through a new universal DSL.
+The [decoder](crates/ryft-models/src/inkling2/decoder.rs) now exposes `decode_step` and
+`decode_step_with_append`. The ordinary body uses Ryft operations throughout. Each row holds one document
+with a signed 32-bit length, a dense cache and four convolution histories per layer visit. Repeated visits
+share weights and have independent state. Paused, full and invalid rows keep their previous state and
+return zero logits. Attention masks unused slots but still scores the fixed capacity. One-row Mini decode
+gathers the eight selected experts in expert order. Larger batches and full sequences evaluate all experts.
 
-For graph capture, preinitialize modules and bounded workspace before capture, retain referenced modules for the graph's
-lifetime, and validate replay with changed metadata and supported addresses. The current launcher must be extended or
-another qualified integration used; advertising FFI capture compatibility cannot bypass its rejection. Avoid allocation,
-module eviction, or context-wide synchronization inside a captured launch path. Compare eager and captured results and
-traces, including replay after profile and weight changes.
+The [benchmark](crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step) uses deterministic
+teacher-forced text tokens, floating BF16 expert projections and F32 master weights for the other parameters.
+It verifies the release file and loads one leaf at a time. This differs from packed NVFP4/MXFP8 execution.
+The Mini checkpoint and tokenizer revision is `ed40e7da625f594fc9c4990f5f66be24873c22d7`.
+Synthetic IDs bypass tokenization and sampling.
+The device and compiler versions above apply, with PJRT API 0.120, disabled graph capture and a single rank.
 
-## 7. Staged execution plan
+The initial preflight budgeted 65,536 MiB for weights and two caches. This is an estimate. PJRT's allocator
+limit was 91.27 GiB. The paired benchmark also budgets a third cache during validation. A 1 Hz monitor
+terminates the workload if available host memory falls below 12 GiB. The exploratory
+budget is 100 ms p95 for a single row and 250 ms for packed controls. Pursue specialization only with at
+least 10% repeatable median step improvement, at most 5% p95 regression on controls, finite logits, matching
+greedy tokens and matching state. These limits apply to resident model calls. They exclude import,
+compilation, uploads, prefix construction, sampling, output transfer and serving queueing.
 
-### Stage 0 — select a bottleneck and register the experiment
+For one row at capacity eight, one prefix token and 48 layer visits, the ordinary step took **99.85 ms
+p50 and 102.20 ms p95** across 16 calls. It missed the exploratory p95 target. Every call reused the same
+immutable prefix without donation. Submission p50 was 58.00 ms and additional wait p50 was 41.85 ms.
+Device work can overlap submission. With 16 samples the nearest-rank p95 is the maximum.
+The warmup and last logits were identical. The greedy token matched full-sequence evaluation over 200,058
+logits with maximum absolute error 0.08552 and RMS error 0.02008. Import took 295.49 s, compilation 26.72 s.
+The weights used 55,359,178,752 bytes and each cache 3,489,796 bytes. PJRT reported a resident measurement
+peak of 56,508,381,184 bytes. The monitor saw at least 41 GiB available throughout the run.
 
-- [ ] Pin hardware, numerical policy, profile shapes, workload, compiler revision, and memory budget.
-- [ ] Profile the ordinary XLA path and any qualified graph variants. Identify launch gaps, memory traffic,
-      synchronization or communication a region could improve. Estimate the end-to-end benefit before building it.
-- [ ] Select a bounded region with a reusable semantic body. Mini candidates include residual reads and loop
-      controllers, normalization and projections, routed experts, and attention output processing.
-- [ ] Record unsupported modes and success/regression budgets before tuning.
+The [cuTile update](crates/ryft-experiments/src/inkling2_decode.rs) is an explicit alternative for
+`[batch, capacity, KV heads, head width]` dense BF16 keys and values. New vectors have one token. One
+program owns both updates for a row and head, using its pre-step length and Boolean mask. XLA passes
+contiguous arrays with the last dimension minor. The kernel requires only element alignment, has no
+caller scratch and permits only the corresponding key and value aliases. It runs on the supplied stream
+without capture. Select the ordinary body before staging for other numeric modes, transformations and
+unsupported layouts. A pending or failed update cannot fall back by resubmitting the old donated handles.
 
-Proceed with a falsifiable performance hypothesis and a reference implementation. Use synthetic cases for
-mechanics. Full-model claims require the [Mini workload](plan-inference.md#18-benchmark-and-acceptance-strategy).
+#### Numerical gates
 
-### Stage 1 — physical integration proof
+The earlier one-row baseline selected the new vector by broadcasting it over the entire cache. A traced
+comparison with the released weights rejected cuTile because the two incremental paths first differed at
+`visits[41].values`. The trace is useful for diagnosis only. It cannot support a speedup claim or identify
+which calculation produced the first differing value. The ordinary one-row body now selects at token width
+and performs a single contiguous dynamic update. The batched body retains the per-row mask. The paired benchmark
+rebuilds the ordinary prefix independently, checks the cache bytes and compares all logits.
 
-- [ ] Implement the smallest useful region with the existing kernel path or an external artifact provider.
-- [ ] Prove XLA buffer aliases, state mutation, stream ordering, repeated launches, and completion-safe resource reuse.
-- [ ] Qualify the required graph path, module lifetime, workspace, and replay behavior; expose unsupported launches.
-- [ ] Test numerical agreement, inactive lanes, changed metadata, delayed completion, and cancellation after submission.
+In the **final unprofiled Mini comparison**, the ordinary and cuTile steps produced identical cache bytes
+and logits. cuTile ran first. The ordinary baseline used a contiguous update. Both started from empty
+storage with the same weights, position and tokens. Each timed series reused its own prefix 16 times.
 
-Exit: an executable bounded region that composes with XLA and has an explained time/memory breakdown. It need not use
-persistent workers yet; establish deployment before introducing device scheduling complexity.
+| Body             | Submission p50 | Wait p50 | Total p50 | Total p95 | Peak bytes in use |
+|------------------|---------------:|---------:|----------:|----------:|------------------:|
+| cuTile           |       59.54 ms | 43.06 ms | 102.50 ms | 104.08 ms |    56,508,406,016 |
+| Ordinary         |       61.10 ms | 42.36 ms | 103.82 ms | 104.70 ms |    56,511,861,760 |
 
-### Stage 2 — bounded persistent scheduling
+The 1.27% median advantage falls short of 10% and both p95s exceed 100 ms. The shift between ordinary
+runs exceeds the measured advantage. The baseline changed between runs, so they cannot isolate process
+variance. The final greedy choice again matched full-sequence evaluation, but the maximum absolute logit
+error was 1.4223, RMS error 0.2380 and total variation 0.0511. This is larger than the first run's logit
+discrepancy. Exact agreement between incremental implementations does not qualify either for serving.
 
-- [ ] Add persistent execution only where Stage 0 identified a remaining opportunity. Compare static task schedules
-      with a dynamic queue before selecting a general scheduler.
-- [ ] Model task dependencies, memory ordering, worker resources, and progress. Add adversarial queue/barrier tests.
-- [ ] Measure scheduler work, occupied SMs, queue traffic, synchronization, register pressure, and spill/scratch costs.
-- [ ] Compare ordinary XLA, supported graph replay, the smaller fusion and persistent execution at matched semantics.
+The following BF16 controls used 16 resident calls per implementation in one process per row of the table.
+The first three used an eight-layer test checkpoint. They include skew, a paused row during prefix construction,
+common token prefixes and a full final slot. Identical tokens in dense state do not imply physical page sharing.
+The last used the deterministic reduced model with 48 visits and the original one-row baseline. Timings are
+nearest-rank p50/p95 in ms. The last two columns compare against the **full-sequence** reference.
 
-Exit: repeated measurements demonstrate an attributable benefit without violating correctness or serving budgets.
-If persistence loses, retain a useful smaller fusion and record the limiting cost.
+| Batch × slots | Prefix lengths | Shared | Ordinary     | cuTile       | Greedy matches | Max TV |
+|---------------|----------------|-------:|-------------:|-------------:|---------------:|-------:|
+| 4 × 16        | 0, 1, 7, 15    |      0 | 4.760/5.394  | 2.870/2.963  |            3/4 | 0.290  |
+| 4 × 64        | 4, 7, 31, 63   |      4 | 3.762/4.899  | 2.972/3.745  |            1/4 | 0.347  |
+| 8 × 64        | All 63         |      3 | 3.395/4.416  | 2.897/3.203  |            4/8 | 0.383  |
+| 1 × 16        | 3              |      0 | 12.244/13.073| 10.722/12.923|            0/1 | 0.301  |
 
-### Stage 3 — serving integration and larger regions
+Both incremental implementations agreed exactly on the state and logits in each control. Full-sequence
+greedy disagreement and the maximum total variation distance at unit temperature rule out treating the
+observed differences as harmless. The runs used fixed implementation order. Reversing order and repeating
+would be necessary before adopting a winner even if all numerical checks passed.
+Repeating the two 64-slot controls with ordinary F32 steps on the Spark restored all 12 greedy matches.
+Maximum total variation fell to 0.00877 for four rows and 0.01891 for eight rows.
 
-- [ ] Advertise qualified variants in the warmed profile catalog. The scheduler chooses a compatible fallback
-      outside each variant's envelope and the executor validates its bindings before submission.
-- [ ] Integrate dynamic arrivals, mixed prefill/decode, speculation, cancellation, and weight churn incrementally.
-- [ ] Expand to multiple layers or a full decode step only when dependency and resource analysis supports it.
-- [ ] Meet the registered full-checkpoint Mini SLOs before claiming engine-level improvement.
+On CPU the reduced one-row case reproduced the greedy change. F32 gave maximum absolute error 0.0000613
+and matched the greedy token. Disabling the YNN reduction fusion in a diagnostic BF16 process reduced
+total variation from 0.30045 to 0.00305. Separate controls also showed differences between single-row and
+batched projections. These tests isolate a sensitivity to reduction and contraction shapes on CPU. They
+do not establish the cause of any GPU difference. The experiment leaves the backend settings unchanged.
 
-Exit: improved end-to-end latency or goodput with stable memory and bounded fairness/cancellation behavior. This work
-can follow the inference plan's physical proof and minimal engine; it does not delay their exit gates.
+#### Cost of the whole step
 
-### Stage 4 — optional distributed task regions and automatic outlining
+The rejected Mini trace bracketed each 16-call series with two 800,232-byte logits downloads. All launches
+ran on one stream. The following intervals are nearest-rank p50s in ms. Summed driver time overlaps device
+work. The gaps between kernels include copies and the inter-call interval includes the host benchmark loop.
 
-- [ ] Prototype fused compute/communication on a measured topology bottleneck with explicit communication ownership.
-- [ ] Validate peer visibility, rank failure, collective ordering, and graph/profile transitions.
-- [ ] Consider automatic region discovery only after several explicit regions demonstrate common legal boundaries.
+| Body     | Launches | First start to last end | GPU kernels | Gaps  | Driver calls | Between calls |
+|----------|---------:|------------------------:|------------:|------:|-------------:|--------------:|
+| Ordinary |    3,079 |                  96.587 |      96.034 | 0.556 |       30.759 |         5.100 |
+| cuTile   |    3,031 |                  97.217 |      96.569 | 0.644 |       34.756 |         5.223 |
 
-Exit: the broader mechanism earns its complexity through reproducible gains. Neither a multi-GPU device runtime nor
-a long-lived serving kernel is a prerequisite for successful bounded region support.
+The 48 custom appends together took 0.074 ms p50. Keeping the prefix immutable added 96 copies of
+16,384 bytes each, or 1.5 MiB per step. Total copy time rose from 0.087 to 0.198 ms. Eliminating **all**
+ordinary gaps would remove only about 0.6% of a 100 ms step with kernel times held fixed. Even removing the
+whole inter-call interval would recover about 5% in this benchmark. CUDA graph capture is unsupported for the
+custom launcher. We have no qualified replay variant. Hardware counter profiling requires admin access on
+this Spark. Nsight Systems measures launch gaps and explicit transfers, leaving DRAM traffic and warp stalls
+unresolved.
 
-## 8. Measurement and acceptance
+The largest measured cost is **materializing the selected expert weights**. XLA's optimized HLO and launch
+list for both implementations map `loop_gather_fusion_23` to a gather from `BF16[128, 2304, 2304]` by
+eight sorted route IDs. The output is `BF16[8, 1, 2304, 2304]`, or 81 MiB of gate and up-projection weights
+per visit. The trace matches the 82,944-block grid 48 times, for 3.797 GiB of logical outputs per token.
+This gather alone averaged 31.76 ms per ordinary step. A second launch, `loop_slice_fusion`, slices and
+converts the vocabulary projection from `F32[201024, 2304]` to `BF16[200058, 2304]`. It averaged 11.65 ms.
+The projection itself runs separately. Actual savings depend on the cost of the replacement.
 
-Use the inference plan's controlled numerical and quality-constrained tracks. Hold checkpoint, precision, sampling,
-state layout, resource budget, and workload constant when attributing a mechanism's effect. Report any differences.
+**Next experiment.** Compare the existing sorted gather followed by the shared projection against a projection
+that reads selected expert rows directly, starting with the same one-token Mini profile. Preserve route IDs,
+expert order, BF16 rounding and the independent ordinary body. Price any repacking, extra reads, synchronization
+and loss of matrix multiplication throughput. A 10% step improvement requires saving about 10 ms net, or
+roughly a third of the observed gather time if nothing else changes. As a smaller independent control, prepare
+the vocabulary projection once per immutable weight generation and charge its storage and refresh costs. Do
+not extend a megakernel across either boundary until the numerical and repeated timing gates pass.
 
-Compare ordinary uncaptured execution, captured XLA, a conventional fused region, and persistent execution as
-applicable. Separate kernel quality from scheduling gains; include compilation, autotuning, capture, startup, and
-resident memory. Benchmark low concurrency, saturated batches, varied context lengths, and mixed traffic. Do not assume
-either latency or throughput is the only potential benefit.
+### Stateful paged attention and completion
 
-Record full-step latency, sessions meeting SLOs per GPU-second, output gaps, GPU idle time, HBM traffic,
-register spills, shared memory, utilization, synchronization stalls, communication overlap and cancellation
-and drain delay. For rollout claims, measure [time to consume complete groups](plan-inference.md#counting-useful-work)
-and useful actions per GPU-second. Charge schedule construction, scratch initialization and discarded work.
-Launch counts alone cannot establish byte savings or occupancy.
+The [paged experiment](crates/experimental/README.md#appending-and-reading-a-paged-cache) exercises
+the physical cache contract separately from dense Mini. It uses two rows, eight KV heads, four physical
+pages of 16 BF16 tokens and width 128, with one read-only prefix page. The two `[8, 4, 16, 128]` arrays
+use head-major layout. An append owns a complete page per head and writes at most one token. The following
+attention consumes both replacements on the same stream. Nsight confirmed this order for all 21 append and
+attention pairs, including the calls submitted concurrently. The four-step comparison covers a page boundary,
+a paused row and a new request reusing a retired tail. Each restored executable checks every cache byte
+and compares attention against a scalar calculation. Both ordinary XLA and the three kernel adapters passed.
 
-Stage 0 sets a minimum worthwhile gain and a regression bound using measured baseline variance. Promotion requires
-repeated-run uncertainty supporting the gain and an explained breakdown. The inference plan's competitive and leadership
-criteria continue to govern engine claims; microbenchmark improvements cannot replace them.
+With sole ownership, both device addresses survived every donation. Retaining both input handles at step
+one moved both outputs and preserved the inputs. Across the six executable runs the trace recorded exactly
+12 device-to-device transfers of 131,072 bytes, consistent with one copied pair per retained step. Compiled
+input, output and alias bytes were 286,800, 278,552 and 262,144. Device temporary storage was 306,272 bytes
+for ordinary XLA and 16 bytes for the kernel path. The allocator's cumulative high water mark included
+compilation (302,139,904 bytes). Bytes in use returned to zero after cancellation and concurrent calls.
 
-## 9. Primary sources and evidence limits
+The [lease tests](crates/experimental/src/kernels/leases.rs) require a matching generation, exclude
+overlapping writers and permit shared reads. A failed or unwound submission quarantines uncertain pages.
+Cancellation drains the submitted call and suppresses publication. When it discards the only replacements,
+the entire donated pool retires. Concurrent calls use independent physical allocations. The experiment
+does not grant simultaneous writers to disjoint pages of one donated PJRT buffer.
+
+[PJRT submission](crates/ryft-pjrt/src/programs.rs) distinguishes rejection from an accepted execution
+whose output handles could not be converted. [XLA](crates/ryft-xla/src/execution.rs) preserves joined
+completion for post-submission failures with and without external references. Interfaces that cannot
+return a pending error drain before returning it. Await the execution when retiring external leases.
+An unresolved producer can delay that wait indefinitely. A timeout never establishes safe reuse.
+
+## 3. Contracts to preserve
+
+- **Authoring.** Use [`#[kernel]`](crates/ryft-macros/README.md), ordinary capability-based helpers and
+  `#[kernel(inline)]` for shared tile code. Use explicit references, views, shape requirements, specialization,
+  sequential axes, tuple carries and bounded loops. Keep [portable definitions](crates/ryft-kernels/src/lib.rs)
+  interpretable. Introduce target-specific operations through the owning extension only where needed.
+- **Identity and legality.** [Verification](crates/ryft-kernels/src/initialization.rs) checks modeled bounds,
+  initialization, full output coverage and races. [Grid order](crates/ryft-kernels/src/grids.rs) is partial.
+  Different parallel coordinates are unordered. Sequential coordinates must agree in direction. Overlapping
+  unordered mutations require exclusively atomic accumulations. A serial interpreter run cannot prove progress.
+- **Variants.** A [`KernelSchedule`](crates/ryft-kernels/src/compilation.rs) may hint at buffering, pipeline
+  depth or scratch budgets. Changes to worker membership, synchronization, atomics or precision require explicit
+  semantics, a distinct definition and fresh verification. Admit each variant before artifact lookup. Include
+  lowering, target, options, schedule, ABI and execution requirements in the appropriate configuration keys.
+- **Staging.** [XLA](crates/ryft-xla/src/kernels/mod.rs) retains the body until lowering to a custom call.
+  Keep the reference for fallback, transformations and diagnostics. Supply explicit
+  [derivative rules](crates/ryft-xla/src/kernels/rules.rs) or a supported pure fallback where needed. Reject
+  unsupported transformations. A serving specialization need not supply its own training implementation.
+- **Execution.** Put both ends of a tile dependency in the same region when overlap requires it. XLA sees
+  only declared effects, aliases and dependencies at its boundary. Host-launched binaries cannot be joined into
+  a device schedule without compatible device code, storage, synchronization and calling conventions. External
+  [CUDA artifacts](crates/ryft-cuda/src/lib.rs) must satisfy the same ABI, trust and lifetime checks.
+
+## 4. Implementation sequence and gates
+
+The bounded experiments exercise Stages 0 and 1 and part of Stage 2A. A check mark records evidence for
+the stated workload. The gates for a serving optimization still apply. Stage 2B, replay, distribution and
+outlining each need a separate measured reason. None blocks the inference plan's minimal engine.
+
+### Stage 0 — locate a bottleneck in an actual decode step
+
+- [x] Register and run the isolated comparison above, including a separate scheduling control and device traces.
+- [x] In [`ryft-experimental`](crates/experimental/src/kernels/timeline.rs), instrument host submission,
+      queueing, allocation, driver launches, GPU start/end, completion callbacks and host wakeup. Compare a
+      minimal operation, the four programs, repeated resident calls and a whole step. Record CPU placement,
+      clocks, contention and power state. Vary process and adapter order. Reconcile host and device timelines
+      with unprofiled repeats. Preserve raw paired samples, percentiles, independent runs and uncertainty.
+- [x] Register the [Mini workload](plan-inference.md#18-benchmark-and-acceptance-strategy) before tuning.
+      Pin device, checkpoint, tokenizer, compiler and plugin revisions, numerical and sampling policy, traffic,
+      state layout, memory budget, SLOs and minimum worthwhile gain and regression limits. Include one row,
+      packed batches, short and long contexts, skewed lengths, shared prefixes and saturated controls.
+- [x] Trace the ordinary single-rank XLA step and compare the smaller cuTile update. Attribute major
+      kernels, measure launch gaps and explicit copies, account for logical traffic and bound the possible
+      full-step gain. No qualified graph variant is available for this launcher.
+- [ ] Where counters are available, measure physical traffic and warp stalls. Reassess replay when the
+      [deployment prerequisites](#stage-4--deploy-by-profile-and-qualify-replay-independently) hold.
+
+**Decision.** Stop expanding the KV update. The [whole-step profile](#cost-of-the-whole-step) identifies
+the next region and its budget. Qualify longer released contexts, packed release workloads and production
+precision before making a serving decision. The reduced controls are insufficient for that decision.
+
+### Stage 1 — establish a stateful region boundary
+
+- [x] Stage an explicit, pure five-input region. Verify, compile, reload, change lengths without recompiling,
+      compare all outputs and validate that inputs remain unchanged on three adapters.
+- [x] Bind the selected region to its ordinary body in the model. Describe dtype, precision, masks, inactive
+      lanes, alignment, physical layout, capacities, scratch, allowed aliases, effects, launch requirements
+      and unsupported modes. Reuse [kernel staging](crates/ryft-xla/src/kernels/staging.rs) and explicit
+      compiler bindings. Test transformations, direct execution, restored artifacts and rejection before launch.
+- [x] Exercise a real cache update under the [physical ABI](plan-inference.md#static-physical-abi). Append KV,
+      read it in a dependent operation, then reuse pages after completion. Prove buffer identity or account for
+      copies. Test donation, read-only shared prefixes, partial tails, stale generations, rejected indices,
+      inactive rows, concurrent disjoint writes and a rejected overlap. Check actual bytes and stream ordering.
+- [x] Audit [execution completion](crates/ryft-xla/src/execution.rs) with PJRT. Inject late failures on both
+      pure and stateful paths. Return joined completion or drain the submission before reporting failure.
+      Test delayed devices, zero outputs, dropped handles, failed callbacks and teardown.
+- [x] Keep metadata, modules, scratch, donated buffers, weights and state leases alive through the last use.
+      Suppress publication and further launches on cancellation. Drain submitted work or quarantine uncertain
+      state. A timeout cannot establish quiescence. Allow fallback only before submission or after recovery
+      to a known committed generation.
+
+**Exit met for the bounded experiment.** Repeated stateful runs matched the reference and preserved unrelated
+bytes. The measurements above account for copies, peak memory and release after cancellation. Delayed and
+failed completions were injected in local tests. Shared-slab scheduling, general recovery and arbitrary
+serving traffic still belong to the inference plan.
+
+### Stage 2A — improve static workers and their proofs
+
+- [x] Map a bounded split list to independent workers, carry local state and compare parallel, sequential
+      and fused schedules with matched final outputs. Validate empty and uneven inputs on device.
+- [ ] Sweep rows, head groups, live splits, page counts, more than two splits, tails, page permutations and
+      realistic cache distributions. Test large logits, repeated rescaling and precision near rounding boundaries.
+      Compare single-split, tuned guarded and bounded split, fused, ordinary XLA and qualified replay. Report
+      where lost parallelism dominates. Fit only choices that can be selected from bounded runtime metadata.
+- [ ] Prove flat static assignment `task = worker + worker_count × step` including a masked tail. A small
+      probe worked on the host and lowered through cuTile and Mosaic. The
+      [Triton adapter](crates/ryft-triton/src/kernels/lowering/memory.rs) conservatively rejects this mutable
+      mapping. A rectangular `[step, worker]` mapping works. Teach
+      [block mappings](crates/ryft-kernels/src/mappings.rs) and initialization analysis to recognize disjoint,
+      covering strides beyond the default 10,000-program enumeration budget. Share the proof with lowering.
+      Test holes, collisions, overflow, empty work, specialization and incomparable axes. Keep ambiguous
+      cases rejected. Expose a smaller authoring helper only if repeated uses warrant it.
+- [ ] Measure and reduce live ranges, scratch, shared-memory alignment, spills and redundant loads. Compare
+      worker count, tile shape, buffering, pipeline depth, occupancy and instruction footprint on
+      [Triton](crates/ryft-triton/src/kernels/mod.rs), [cuTile](crates/ryft-cuda/src/kernels/cutile/mod.rs)
+      and [Mosaic](crates/ryft-mosaic/src/kernels/gpu/mod.rs). Test admission just above and below limits,
+      retain precise diagnostics and verify generated native code on each target.
+- [ ] Use Mosaic's CTA or supported two-CTA cluster operations, asynchronous copies, TMA, WGMMA or tensor
+      memory only for a measured need. Check participation, completion and scratch reuse in simulation and
+      on compatible hardware. The [pinned tensor-memory path](crates/ryft-mosaic/src/kernels/gpu/lowering/tmem.rs)
+      requires compute capability 10.0, 10.1 or 11.0. GB10 cannot qualify that path.
+
+**Exit.** Retain the smallest implementation whose repeated gains and regression bounds meet Stage 0 at
+matched semantics. Document losing cases and preserve a fallback for every excluded profile.
+
+### Stage 2B — add dynamic scheduling only for demonstrated imbalance
+
+- [ ] Compare static bucketing and chunking against a bounded queue of independent tasks on skewed inputs.
+      Count scheduling work, idle workers, queue traffic and lost compute capacity. Stop here if balancing
+      cannot repay those costs. Add producer-consumer dependencies only if they unlock further measured overlap.
+- [ ] Specify typed task inputs, outputs, worker membership, maximum claims, queue capacity, scratch ownership,
+      completion generations and termination. [Atomic accumulation][atomic] returns no old value. A ticket
+      allocator needs a distinct operation with a returned value, supported dtype, address space, memory scope
+      and ordering. Give each operation effects, interpretation, serialization, verification, adapter admission
+      and hardware tests. Avoid hidden global state and undeclared pointer mutation.
+- [ ] Model publication and consumption separately from task claims. Define release and acquire at the actual
+      CTA, cluster or device scope, barrier participants, counter initialization, wraparound and retirement
+      after the last consumer, including asynchronous transfers. Extend the verifier and interleaving tests
+      only for those semantics. Check stale generations, queue exhaustion, duplicates, missed tasks, divergent
+      barriers, delayed producers and premature scratch reuse against a deterministic reference.
+- [ ] Prove forward progress under oversubscription. Ensure a runnable producer can always execute or enforce
+      a justified residency bound. For designs needing cooperative launch or runtime cluster configuration,
+      extend [CUDA launch validation](crates/ryft-cuda/src/drivers.rs) and its artifact contract first. The
+      current launcher supports neither. Reject unsupported geometry and resource demands before submission.
+      Stress adversarial schedules on hardware with bounded failure handling.
+
+**Exit.** Every task finishes exactly once, consumers see published data, and all workers terminate without
+depending on unspecified block scheduling. Include queue reset and synchronization costs in any claimed gain.
+
+[atomic]: crates/ryft-core/src/operations/references/reference_atomic_add_update.rs
+
+### Stage 3 — grow one region at a time
+
+- [ ] Follow the measured dependency chain. Candidates include attention and output projection, residual
+      reads with normalization and projection, loop controllers, and grouped routed experts. Derive each
+      reference from the shared model. Identify where a reduction needs data from several workers and choose
+      local regrouping, a separate launch or a qualified Stage 2B dependency.
+- [ ] Compare each expansion with its best smaller decomposition and specialized library kernels. Recheck
+      reduction order, transforms, numerical quality, state aliases, scratch, code size, startup, memory
+      bandwidth, occupancy and cancellation latency. Include metadata preparation and weight reads.
+- [ ] Attempt a block, multiple layers or a full decode step only while gains survive. Specify a consistent
+      state frontier before allowing a stop or yield. An interrupt flag alone cannot safely stop a collective
+      or publish a partial state update. Keeping workers alive across serving steps needs a separate design
+      for admission, backpressure, progress, publication and shutdown.
+
+**Exit.** A bounded region improves the measured step within its resource and responsiveness budgets. Stop
+expanding at the first boundary where specialization loses its advantage.
+
+### Stage 4 — deploy by profile and qualify replay independently
+
+- [ ] Publish validated shapes, layouts, numerical policy, hardware, occupancy range, graph mode, scratch
+      limits, startup and measured costs in the
+      [warmed catalog](plan-inference.md#profile-selection-for-serving-and-rollouts).
+      Select only compatible variants and revalidate actual bindings before submission. Logical lengths, page
+      numbers, request identities and prefix contents stay out of compilation keys within a profile. Test
+      transitions, misses, invalidation and fallback without per-token compilation.
+- [ ] Start uncaptured. The [CUDA driver](crates/ryft-cuda/src/drivers.rs) rejects stream capture and the
+      [runtime](crates/ryft-cuda/src/xla/mod.rs) excludes graph references to cached modules. This affects
+      Triton and cuTile. Qualify native Mosaic separately. Compare ordinary XLA replay, segmented replay around
+      unsupported calls and whole-step replay only where the actual path supports them.
+- [ ] For capture, initialize modules and stable workspace beforehand, retain modules and bindings through
+      graph destruction and prohibit eviction, allocation and context-wide synchronization in the captured
+      launch. Verify emitted commands, metadata and address changes, cache mutation, repeated replay, graph
+      eviction, new weights, session teardown and failure. Include graph memory and capture costs.
+- [ ] Introduce changing batch membership, mixed prefill and decode, speculative rollback, shared-prefix
+      churn, cancellation, streaming, dynamic arrivals and policy updates incrementally. Pin each weight
+      generation through completion. Measure starvation, drain time, fairness and delay to publish new weights.
+
+**Exit.** Meet the [full-checkpoint criteria](plan-inference.md#18-benchmark-and-acceptance-strategy) on the
+same hardware and workload. Separate controlled numerics from quality-constrained comparisons. Report time to
+first token, inter-token gaps, full-step and end-to-end tails, SLO goodput per GPU-second, peak and steady
+memory, GPU idle time and discarded work. For rollouts measure
+[complete groups and useful actions](plan-inference.md#counting-useful-work), including retries and lag.
+An isolated attention speedup cannot establish an engine improvement.
+
+### Stage 5 — optional distribution and automatic outlining
+
+- [ ] Start from a topology-specific communication bottleneck. [Native XLA kernels][xla] require a fully
+      addressable mesh and local inputs. The experimental distributed wrapper exchanges data through the
+      host. Neither provides device-side peer synchronization. Keep surrounding XLA collectives as the baseline.
+- [ ] For an explicit device communication provider, specify peer registration, rank and transport ownership,
+      remote visibility, compatible collective order, overlap and progress. Test skew, absent ranks, failed
+      peers, cancellation, graph rebuilds and coordinated recovery. A host collective cannot run inside a
+      device task. Require measured gains including communication and retained resources.
+- [ ] Consider automatic outlining only after several explicit regions show common boundaries. Prove legality
+      from shapes, aliases, effects, precision, control flow and transformations. Retain semantic identity,
+      inspectable selection reasons and the original program. Test missed and rejected matches, compilation
+      cost, cache behavior and fallback. Compare against the explicit implementations.
+
+**Exit.** Adopt each mechanism independently only if its incremental benefit survives end-to-end measurement.
+Neither distributed scheduling nor automatic rewriting is required to author bounded single-GPU kernels.
+
+[xla]: crates/ryft-xla/src/kernels/mod.rs
+
+## 5. Further reading
+
+These references motivate experiments. Only the recorded Ryft runs above support the local measurements.
+Pin each implementation revision and reproduce the relevant behavior before selecting a provider.
 
 - [Mirage persistent-kernel compiler and runtime](https://arxiv.org/abs/2512.22219)
 - [Mirage implementation](https://github.com/mirage-project/mirage)
 - [Hazy Research low-latency megakernel](https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles)
-- [Hazy Research throughput-oriented tensor-parallel megakernel](https://hazyresearch.stanford.edu/blog/2025-09-28-tp-llama-main)
+- [Hazy Research tensor-parallel megakernel](https://hazyresearch.stanford.edu/blog/2025-09-28-tp-llama-main)
 - [Hazy Research implementation](https://github.com/HazyResearch/Megakernels)
 - [XLA custom-call and GPU-stream integration](https://openxla.org/xla/custom_call)
 - [XLA command-buffer tuning](https://openxla.org/xla/command_buffer_tutorial)
 - [CUDA graph execution model](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html)
 
-These sources establish mechanisms and research precedents, not expected Ryft speedups. No megakernel benchmark was
-run for this plan. Pin implementation revisions and reproduce relevant behavior when selecting a provider.
+## 6. Implementation size estimate
+
+These are the **original planning estimates** before Stages 0 and 1. The 28,620 lines across 106 files
+for one static single-GPU serving variant include the first timing study and the shared work described below.
+Re-estimate the next region after applying the [measurement gates](#4-implementation-sequence-and-gates).
+Do not treat the cumulative estimates as remaining work.
+
+### Cumulative estimates
+
+These rows include shared work and overlap with one another. Each row counts a destination file once.
+The last row assumes every conditional branch proceeds, including distributed execution and automatic outlining.
+
+| Scope                       | Files | Production | Tests  | Docs  | Total  | Range          |
+|-----------------------------|------:|-----------:|-------:|------:|-------:|---------------:|
+| Immediate timing study      |    16 |        170 |  1,010 |   135 |  1,315 |      800–2,000 |
+| Stage 0 including Mini      |    24 |        250 |  1,730 |   260 |  2,240 |    1,400–3,300 |
+| Through Stage 2A            |    95 |      4,170 | 12,895 | 2,215 | 19,280 |  12,500–28,000 |
+| One static serving variant  |   106 |      6,305 | 19,070 | 3,245 | 28,620 |  18,600–41,500 |
+| Stages 0–4 with all options |   152 |     15,640 | 39,240 | 7,265 | 62,145 | 37,000–103,600 |
+| All branches                |   164 |     19,045 | 46,685 | 8,695 | 74,425 | 43,700–126,300 |
+
+The static variant includes A–F, J, L and M below. It extends paged attention through one projection and
+qualifies it under traffic without requiring dynamic queues or capture. Stage 0 may identify a different first
+region. Re-estimate J against that region before implementation. The other seven items add **45,805 lines**.
+
+### Overlap with the inference plan
+
+The [inference budget](plan-inference.md#21-implementation-size-estimate) covers the general submission and
+reclamation contract and the profile that hosts a megakernel. Reserve C and L against that work once. The
+5,355-line overlap is an estimate of the relevant changes under this plan's counting convention. The inference
+plan uses different rules for examples and blank lines.
+
+| Scope                           | Files | Production | Tests  | Docs  | Total  | Range          |
+|---------------------------------|------:|-----------:|-------:|------:|-------:|---------------:|
+| Shared work, C and L            |    27 |      1,290 |  3,465 |   600 |  5,355 |    3,400–7,800 |
+| Static variant beyond inference |   100 |      5,015 | 15,605 | 2,645 | 23,265 |  15,100–33,800 |
+| All branches beyond inference   |   162 |     17,755 | 43,220 | 8,095 | 69,070 | 40,300–118,500 |
+
+These estimates assume that the ordinary incremental Mini decoder, state pools, engine, general benchmark
+harness and traffic generators come from the [inference plan](plan-inference.md). Stage 0 supplied the bounded
+incremental decoder and a single-rank benchmark. There is no `ryft-inference` crate yet. M uses the planned
+engine to test membership changes, rollback, cancellation and weight churn. Building those facilities from
+scratch would exceed this estimate.
+
+### Work by stage
+
+File counts overlap across stages and items. Each line belongs to one item. A–P identify the items in the
+[file table](#files-and-ownership).
+
+| Stage | Items | Files | Production | Tests  | Docs  | Total  |
+|-------|-------|------:|-----------:|-------:|------:|-------:|
+| 0     | A B   |    24 |        250 |  1,730 |   260 |  2,240 |
+| 1     | C D   |    48 |      2,010 |  5,865 |   970 |  8,845 |
+| 2A    | E F   |    52 |      1,910 |  5,300 |   985 |  8,195 |
+| 2B    | G–I   |    62 |      4,780 | 10,410 | 2,075 | 17,265 |
+| 3     | J K   |    45 |      3,895 |  8,110 | 1,540 | 13,545 |
+| 4     | L–N   |    61 |      2,795 |  7,825 | 1,435 | 12,055 |
+| 5     | O P   |    60 |      3,405 |  7,445 | 1,430 | 12,280 |
+| Total | A–P   |   164 |     19,045 | 46,685 | 8,695 | 74,425 |
+
+| Item | Stage | Work                                              | Files | Production | Tests | Docs  | Total |
+|------|-------|---------------------------------------------------|------:|-----------:|------:|------:|------:|
+| A    | 0     | Trace dispatch, GPU execution and wakeup          |    16 |        170 | 1,010 |   135 | 1,315 |
+| B    | 0     | Profile the Mini step and set budgets             |    13 |         80 |   720 |   125 |   925 |
+| C    | 1     | Shared submission, leases and completion          |    20 |        815 | 2,330 |   370 | 3,515 |
+| D    | 1     | Bind the region and prove safe cache updates      |    39 |      1,195 | 3,535 |   600 | 5,330 |
+| E    | 2A    | Prove flat worker mappings and tails              |    25 |        670 | 1,860 |   365 | 2,895 |
+| F    | 2A    | Tune and qualify three static adapters            |    43 |      1,240 | 3,440 |   620 | 5,300 |
+| G    | 2B    | Claim independent tasks and model a bounded queue |    47 |      1,555 | 3,620 |   705 | 5,880 |
+| H    | 2B    | Publish dependencies and verify progress          |    49 |      2,495 | 5,220 | 1,010 | 8,725 |
+| I    | 2B    | Support cooperative or cluster launch             |    23 |        730 | 1,570 |   360 | 2,660 |
+| J    | 3     | Fuse one projection with attention                |    32 |      1,135 | 2,660 |   510 | 4,305 |
+| K    | 3     | Extend through experts, blocks and a decode step  |    38 |      2,760 | 5,450 | 1,030 | 9,240 |
+| L    | 4     | Shared decode profile and fallback selection      |    15 |        475 | 1,135 |   230 | 1,840 |
+| M    | 4     | Qualify the variant under serving traffic         |    21 |        525 | 2,380 |   290 | 3,195 |
+| N    | 4     | Retain resources for graph replay                 |    49 |      1,795 | 4,310 |   915 | 7,020 |
+| O    | 5     | Qualify one peer communication provider           |    44 |      2,275 | 4,715 |   960 | 7,950 |
+| P    | 5     | Outline a small set of proven regions             |    27 |      1,130 | 2,730 |   470 | 4,330 |
+
+- F covers static execution on Triton, cuTile and Mosaic GPU. G and H assume one CUDA implementation through
+  Triton with explicit rejection elsewhere. G covers independent claims. H adds ordering, task dependencies,
+  interleaving tests and progress. I is needed only for a design that depends on a special launch mode.
+- K budgets for a single Mini configuration, including residuals, normalization, routed experts, loop control
+  and block composition through an attempted bounded step. It assumes reusable projection and expert operations.
+  N includes one capture-capable CUDA path and separate qualification or rejection of other paths.
+- O covers one topology and one existing device communication mechanism. P covers a few explicit patterns with
+  legality checks. Neither allowance covers a general-purpose compiler or communication stack. A cross-request
+  device service, new backends, upstream XLA changes and toolchain upgrades remain outside the plan.
+
+### Counting and uncertainty
+
+Estimates count additions and substantial rewrites against the working tree after the Spark experiment on
+`f6af43d73`. Exclude completed work, unchanged moves, deleted lines, generated code and profiles, unrelated
+changes and planning files. Production includes handwritten code, macro templates, manifests and executable
+examples. Tests include colocated tests, device qualification, benchmarks, fixtures and expected diagnostics.
+Documentation includes rustdoc, comments on production invariants, guides and changelogs.
+
+The preceding kernel composition project used 10,118 lines against an estimate of 20,027. Shared fixtures
+and existing lowerings accounted for much of the difference. These estimates assume we reuse the existing
+runner, operation families, adapters and PJRT fences. The largest uncertainties are device synchronization,
+native launch and replay lifetime, the final region boundary and peer communication. Allow 65–145% of each
+static-path item and 55–185% of each conditional item, sum the bounds and round outward to hundreds. These are
+planning ranges. Profiling, access to compatible hardware and failed experiments can dominate elapsed time
+even when they leave little code. Revisit the estimates after Stages 0 and 1.
+
+### Files and ownership
+
+<details>
+<summary>All branches by crate</summary>
+
+| Owner             | Files | Production | Tests  | Docs  | Total  |
+|-------------------|------:|-----------:|-------:|------:|-------:|
+| Repository root   |     1 |          0 |      0 |    30 |     30 |
+| ryft              |     5 |        305 |    250 |   145 |    700 |
+| ryft-core         |     9 |        490 |  1,235 |   215 |  1,940 |
+| ryft-cuda         |    20 |      3,105 |  5,555 | 1,265 |  9,925 |
+| ryft-experimental |    18 |          0 |  5,355 |   415 |  5,770 |
+| ryft-experiments  |     5 |         15 |  1,675 |   190 |  1,880 |
+| ryft-inference    |    19 |      3,845 |  8,020 | 1,385 | 13,250 |
+| ryft-kernels      |    24 |      4,855 |  9,060 | 1,995 | 15,910 |
+| ryft-macros       |     6 |        145 |    300 |   145 |    590 |
+| ryft-macros-tests |     4 |          0 |    495 |     0 |    495 |
+| ryft-models       |     6 |        540 |    995 |   255 |  1,790 |
+| ryft-mosaic       |    12 |        945 |  2,515 |   445 |  3,905 |
+| ryft-pjrt         |     6 |        340 |    750 |   150 |  1,240 |
+| ryft-triton       |     8 |      1,345 |  2,775 |   590 |  4,710 |
+| ryft-xla          |    21 |      3,115 |  7,705 | 1,470 | 12,290 |
+| Total             |   164 |     19,045 | 46,685 | 8,695 | 74,425 |
+
+</details>
+
+<details>
+<summary>Production, test and documentation lines for each of the 164 destination files</summary>
+
+Crate paths are relative to `crates/`. The standalone `README.md` is at the repository root.
+**Existing** identifies 120 files in this checkout. **New** marks 30 proposed files. **Planned** marks 14
+future destinations owned by the inference plan. For those files, only the changes needed here count. Names and
+module boundaries are provisional, especially in later stages. Each letter identifies a [work item](#work-by-stage).
+
+| Destination                                           | Status   | Items             | Prod. | Tests | Docs | Total |
+|-------------------------------------------------------|----------|-------------------|------:|------:|-----:|------:|
+| `README.md`                                           | Existing | D E J M           |     0 |     0 |   30 |    30 |
+| `ryft/CHANGELOG.md`                                   | Existing | E–G               |     0 |     0 |   15 |    15 |
+| `ryft/Cargo.toml`                                     | Existing | E                 |     5 |     0 |    0 |     5 |
+| `ryft/examples/bounded_workers.rs`                    | New      | E G H             |   200 |   165 |   90 |   455 |
+| `ryft/examples/paged_decode/kernels.rs`               | Existing | F                 |    65 |     0 |   20 |    85 |
+| `ryft/examples/paged_decode/main.rs`                  | Existing | F                 |    35 |    85 |   20 |   140 |
+| `ryft-core/CHANGELOG.md`                              | Existing | C G H P           |     0 |     0 |   20 |    20 |
+| `ryft-core/src/compilation/functions.rs`              | Existing | C                 |    55 |   180 |   25 |   260 |
+| `ryft-core/src/programs/effects.rs`                   | Existing | G H               |   115 |   255 |   70 |   440 |
+| `ryft-core/src/programs/references/analysis.rs`       | Existing | G H               |   100 |   230 |   30 |   360 |
+| `ryft-core/src/programs/references/discharge.rs`      | Existing | G H               |    45 |   125 |   15 |   185 |
+| `ryft-core/src/programs/references/operations.rs`     | Existing | G H               |    35 |   100 |   10 |   145 |
+| `ryft-core/src/programs/regions.rs`                   | Existing | P                 |    40 |    85 |   15 |   140 |
+| `ryft-core/src/programs/serialization.rs`             | Existing | G H               |    40 |   115 |   15 |   170 |
+| `ryft-core/src/programs/transforms.rs`                | Existing | P                 |    60 |   145 |   15 |   220 |
+| `ryft-cuda/CHANGELOG.md`                              | Existing | F I N O           |     0 |     0 |   20 |    20 |
+| `ryft-cuda/README.md`                                 | Existing | E–G I N O         |     0 |     0 |  225 |   225 |
+| `ryft-cuda/src/artifacts.rs`                          | Existing | I N O             |   195 |   420 |   65 |   680 |
+| `ryft-cuda/src/drivers.rs`                            | Existing | I N O             |   505 |   915 |  150 | 1,570 |
+| `ryft-cuda/src/errors.rs`                             | Existing | I N O             |    60 |   120 |   20 |   200 |
+| `ryft-cuda/src/ffi.rs`                                | Existing | I N O             |   230 |   135 |   70 |   435 |
+| `ryft-cuda/src/graphs.rs`                             | New      | N                 |   250 |   355 |   85 |   690 |
+| `ryft-cuda/src/kernels/cutile/compiler.rs`            | Existing | F                 |    25 |    75 |   10 |   110 |
+| `ryft-cuda/src/kernels/cutile/lowering/memory.rs`     | Existing | E–H               |   105 |   285 |   35 |   425 |
+| `ryft-cuda/src/kernels/cutile/lowering/mod.rs`        | Existing | F J K             |   160 |   350 |   40 |   550 |
+| `ryft-cuda/src/kernels/cutile/mod.rs`                 | Existing | F J               |    20 |   130 |   10 |   160 |
+| `ryft-cuda/src/kernels/mod.rs`                        | Existing | O                 |     5 |     0 |    5 |    10 |
+| `ryft-cuda/src/kernels/peers.rs`                      | New      | O                 |   240 |   285 |   60 |   585 |
+| `ryft-cuda/src/launchers.rs`                          | Existing | I N O             |   335 |   690 |  110 | 1,135 |
+| `ryft-cuda/src/launches.rs`                           | Existing | I N O             |   160 |   355 |   55 |   570 |
+| `ryft-cuda/src/lib.rs`                                | Existing | I N O             |    30 |     0 |   55 |    85 |
+| `ryft-cuda/src/peers.rs`                              | New      | O                 |   310 |   450 |   95 |   855 |
+| `ryft-cuda/src/xla/cutile.rs`                         | Existing | N                 |    25 |    85 |   10 |   120 |
+| `ryft-cuda/src/xla/mod.rs`                            | Existing | A I N O           |   380 |   750 |  120 | 1,250 |
+| `ryft-cuda/src/xla/pjrt.rs`                           | Existing | N O               |    70 |   155 |   25 |   250 |
+| `experimental/Cargo.toml`                             | Existing | B O               |     0 |    20 |    0 |    20 |
+| `experimental/README.md`                              | Existing | A B D–K N–P       |     0 |     0 |  415 |   415 |
+| `experimental/benchmarks/megakernel_trace.py`         | New      | A B F N           |     0 |   380 |    0 |   380 |
+| `experimental/src/kernels/attention_xla.rs`           | Existing | F                 |     0 |    75 |    0 |    75 |
+| `experimental/src/kernels/benchmarks.rs`              | Existing | A F               |     0 |   165 |    0 |   165 |
+| `experimental/src/kernels/blocks.rs`                  | New      | K                 |     0 |   510 |    0 |   510 |
+| `experimental/src/kernels/cache.rs`                   | New      | D                 |     0 |   415 |    0 |   415 |
+| `experimental/src/kernels/execution.rs`               | Existing | A D F N           |     0 |   375 |    0 |   375 |
+| `experimental/src/kernels/megakernel.rs`              | Existing | A B F N           |     0 |   365 |    0 |   365 |
+| `experimental/src/kernels/mod.rs`                     | Existing | A D–K N–P         |     0 |    60 |    0 |    60 |
+| `experimental/src/kernels/outlining.rs`               | New      | P                 |     0 |   190 |    0 |   190 |
+| `experimental/src/kernels/peers.rs`                   | New      | O                 |     0 |   515 |    0 |   515 |
+| `experimental/src/kernels/projections.rs`             | New      | J                 |     0 |   285 |    0 |   285 |
+| `experimental/src/kernels/qualification.rs`           | Existing | D F               |     0 |   255 |    0 |   255 |
+| `experimental/src/kernels/queues.rs`                  | New      | G–I               |     0 |   740 |    0 |   740 |
+| `experimental/src/kernels/replay.rs`                  | New      | N                 |     0 |   360 |    0 |   360 |
+| `experimental/src/kernels/timeline.rs`                | New      | A B N             |     0 |   300 |    0 |   300 |
+| `experimental/src/kernels/workers.rs`                 | New      | E F               |     0 |   345 |    0 |   345 |
+| `ryft-experiments/Cargo.toml`                         | Existing | B M               |    10 |     0 |    0 |    10 |
+| `ryft-experiments/README.md`                          | Existing | B J K M O         |     0 |     0 |  190 |   190 |
+| `ryft-experiments/src/bin/inkling2_decode.rs`         | New      | B J K M           |     0 |   440 |    0 |   440 |
+| `ryft-experiments/src/inkling2_decode.rs`             | New      | B D J K M–O       |     0 | 1,235 |    0 | 1,235 |
+| `ryft-experiments/src/lib.rs`                         | Existing | B                 |     5 |     0 |    0 |     5 |
+| `ryft-inference/CHANGELOG.md`                         | Planned  | C D L–O           |     0 |     0 |   30 |    30 |
+| `ryft-inference/Cargo.toml`                           | Planned  | D N O             |    20 |     0 |    0 |    20 |
+| `ryft-inference/README.md`                            | Planned  | C D L–O           |     0 |     0 |  215 |   215 |
+| `ryft-inference/src/conformance.rs`                   | Planned  | C L M O           |     0 |   740 |    0 |   740 |
+| `ryft-inference/src/engines.rs`                       | Planned  | M                 |    20 |   155 |   10 |   185 |
+| `ryft-inference/src/executors.rs`                     | Planned  | C L–O             |   240 |   520 |   85 |   845 |
+| `ryft-inference/src/rollouts.rs`                      | Planned  | M                 |    10 |   105 |    5 |   120 |
+| `ryft-inference/src/scheduling.rs`                    | Planned  | L M               |   115 |   325 |   30 |   470 |
+| `ryft-inference/src/speculation.rs`                   | Planned  | M                 |    10 |   120 |    5 |   135 |
+| `ryft-inference/src/states.rs`                        | Planned  | C D K M           |   155 |   465 |   55 |   675 |
+| `ryft-inference/src/xla/execution.rs`                 | Planned  | C D L–O           |   410 |   905 |  125 | 1,440 |
+| `ryft-inference/src/xla/megakernels/attention.rs`     | New      | D F J             |   465 |   660 |  140 | 1,265 |
+| `ryft-inference/src/xla/megakernels/blocks.rs`        | New      | K                 |   345 |   440 |   85 |   870 |
+| `ryft-inference/src/xla/megakernels/experts.rs`       | New      | K                 |   285 |   370 |   70 |   725 |
+| `ryft-inference/src/xla/megakernels/mod.rs`           | New      | D J K M–P         |   625 | 1,095 |  195 | 1,915 |
+| `ryft-inference/src/xla/megakernels/steps.rs`         | New      | K                 |   315 |   405 |   80 |   800 |
+| `ryft-inference/src/xla/mod.rs`                       | Planned  | B–D L–O           |   180 |   270 |   65 |   515 |
+| `ryft-inference/src/xla/profiles.rs`                  | Planned  | B L–P             |   380 |   750 |  110 | 1,240 |
+| `ryft-inference/src/xla/states.rs`                    | Planned  | C D K M           |   270 |   695 |   80 | 1,045 |
+| `ryft-kernels/CHANGELOG.md`                           | Existing | D–K P             |     0 |     0 |   45 |    45 |
+| `ryft-kernels/README.md`                              | Existing | D–K P             |     0 |     0 |  390 |   390 |
+| `ryft-kernels/src/authoring/mod.rs`                   | Existing | G H               |    55 |   115 |   20 |   190 |
+| `ryft-kernels/src/authoring/references.rs`            | Existing | G H               |   115 |   225 |   45 |   385 |
+| `ryft-kernels/src/calls.rs`                           | Existing | D G H P           |   145 |   345 |   45 |   535 |
+| `ryft-kernels/src/compilation.rs`                     | Existing | D F–I O           |   265 |   580 |   90 |   935 |
+| `ryft-kernels/src/grids.rs`                           | Existing | E H               |    85 |   220 |   30 |   335 |
+| `ryft-kernels/src/indexing.rs`                        | Existing | E                 |    40 |   110 |   15 |   165 |
+| `ryft-kernels/src/initialization.rs`                  | Existing | E G H             |   415 |   955 |  115 | 1,485 |
+| `ryft-kernels/src/interpretation.rs`                  | Existing | G H               |   235 |   470 |   70 |   775 |
+| `ryft-kernels/src/lib.rs`                             | Existing | D E G H J P       |    40 |     0 |   65 |   105 |
+| `ryft-kernels/src/mappings.rs`                        | Existing | E                 |   180 |   345 |   60 |   585 |
+| `ryft-kernels/src/memory.rs`                          | Existing | G H               |   325 |   600 |  100 | 1,025 |
+| `ryft-kernels/src/operations.rs`                      | Existing | G H               |   220 |   310 |   75 |   605 |
+| `ryft-kernels/src/regions/attention.rs`               | New      | D F J             |   395 |   630 |  115 | 1,140 |
+| `ryft-kernels/src/regions/experts.rs`                 | New      | K                 |   305 |   390 |   95 |   790 |
+| `ryft-kernels/src/regions/mod.rs`                     | New      | D J K             |   190 |   305 |   60 |   555 |
+| `ryft-kernels/src/regions/normalization.rs`           | New      | J K               |   185 |   325 |   50 |   560 |
+| `ryft-kernels/src/regions/projections.rs`             | New      | J K               |   295 |   400 |   95 |   790 |
+| `ryft-kernels/src/scheduling.rs`                      | Existing | G H               |   405 |   740 |  105 | 1,250 |
+| `ryft-kernels/src/serialization.rs`                   | Existing | G H               |   135 |   280 |   35 |   450 |
+| `ryft-kernels/src/tasks.rs`                           | New      | G H               |   440 |   710 |  150 | 1,300 |
+| `ryft-kernels/src/transforms.rs`                      | Existing | D G H P           |   100 |   330 |   35 |   465 |
+| `ryft-kernels/src/validation.rs`                      | Existing | D E G H P         |   285 |   675 |   90 | 1,050 |
+| `ryft-macros/CHANGELOG.md`                            | Existing | G H               |     0 |     0 |   10 |    10 |
+| `ryft-macros/README.md`                               | Existing | G H               |     0 |     0 |   55 |    55 |
+| `ryft-macros/src/kernels/capabilities.rs`             | Existing | G H               |    40 |    85 |   10 |   135 |
+| `ryft-macros/src/kernels/mod.rs`                      | Existing | G H               |    40 |    75 |   10 |   125 |
+| `ryft-macros/src/kernels/views.rs`                    | Existing | G H               |    65 |   140 |   15 |   220 |
+| `ryft-macros/src/lib.rs`                              | Existing | G H               |     0 |     0 |   45 |    45 |
+| `ryft-macros-tests/tests/kernels/error_bodies.rs`     | Existing | G H               |     0 |    80 |    0 |    80 |
+| `ryft-macros-tests/tests/kernels/error_bodies.stderr` | Existing | G H               |     0 |    85 |    0 |    85 |
+| `ryft-macros-tests/tests/kernels/mod.rs`              | Existing | G                 |     0 |     5 |    0 |     5 |
+| `ryft-macros-tests/tests/kernels/tasks.rs`            | New      | G H               |     0 |   325 |    0 |   325 |
+| `ryft-models/CHANGELOG.md`                            | Existing | D J K             |     0 |     0 |   15 |    15 |
+| `ryft-models/README.md`                               | Existing | D J K             |     0 |     0 |   70 |    70 |
+| `ryft-models/src/experts.rs`                          | Existing | K                 |    95 |   190 |   30 |   315 |
+| `ryft-models/src/inkling2/decoder.rs`                 | Existing | D J K             |   315 |   610 |   90 | 1,015 |
+| `ryft-models/src/inkling2/mod.rs`                     | Existing | D K               |    20 |     0 |   20 |    40 |
+| `ryft-models/src/layers.rs`                           | Existing | J K               |   110 |   195 |   30 |   335 |
+| `ryft-mosaic/CHANGELOG.md`                            | Existing | F J K N           |     0 |     0 |   20 |    20 |
+| `ryft-mosaic/README.md`                               | Existing | E F J K N         |     0 |     0 |  115 |   115 |
+| `ryft-mosaic/src/kernels/gpu/authoring.rs`            | Existing | K                 |    45 |    95 |   15 |   155 |
+| `ryft-mosaic/src/kernels/gpu/lowering.rs`             | Existing | F J K             |   165 |   385 |   55 |   605 |
+| `ryft-mosaic/src/kernels/gpu/lowering/arrays.rs`      | Existing | F J               |   100 |   220 |   25 |   345 |
+| `ryft-mosaic/src/kernels/gpu/lowering/memory.rs`      | Existing | E F               |    80 |   195 |   25 |   300 |
+| `ryft-mosaic/src/kernels/gpu/lowering/mma.rs`         | Existing | J K               |   125 |   250 |   40 |   415 |
+| `ryft-mosaic/src/kernels/gpu/lowering/tmem.rs`        | Existing | K                 |    65 |   165 |   20 |   250 |
+| `ryft-mosaic/src/kernels/gpu/lowering/validation.rs`  | Existing | F–H               |   130 |   315 |   40 |   485 |
+| `ryft-mosaic/src/kernels/gpu/mod.rs`                  | Existing | E–H J K           |   105 |   435 |   35 |   575 |
+| `ryft-mosaic/src/kernels/gpu/synchronization.rs`      | Existing | F K               |    85 |   265 |   30 |   380 |
+| `ryft-mosaic/src/xla.rs`                              | Existing | F N               |    45 |   190 |   25 |   260 |
+| `ryft-pjrt/CHANGELOG.md`                              | Existing | A C N O           |     0 |     0 |   20 |    20 |
+| `ryft-pjrt/src/buffers.rs`                            | Existing | C                 |    35 |   100 |   15 |   150 |
+| `ryft-pjrt/src/events.rs`                             | Existing | A C               |    40 |   100 |   15 |   155 |
+| `ryft-pjrt/src/extensions/ffi/handlers.rs`            | Existing | N                 |    40 |   100 |   15 |   155 |
+| `ryft-pjrt/src/extensions/profiler.rs`                | Existing | A                 |    20 |    35 |   10 |    65 |
+| `ryft-pjrt/src/programs.rs`                           | Existing | A C N O           |   205 |   415 |   75 |   695 |
+| `ryft-triton/CHANGELOG.md`                            | Existing | E–I N             |     0 |     0 |   30 |    30 |
+| `ryft-triton/README.md`                               | Existing | E–I N             |     0 |     0 |  145 |   145 |
+| `ryft-triton/src/kernels/compiler.rs`                 | Existing | F–I               |   125 |   300 |   35 |   460 |
+| `ryft-triton/src/kernels/lowering/arrays.rs`          | Existing | F J K             |   230 |   440 |   65 |   735 |
+| `ryft-triton/src/kernels/lowering/memory.rs`          | Existing | E–H               |   500 |   865 |  145 | 1,510 |
+| `ryft-triton/src/kernels/lowering/mod.rs`             | Existing | E–H J K           |   295 |   660 |   90 | 1,045 |
+| `ryft-triton/src/kernels/mod.rs`                      | Existing | E–I               |   120 |   310 |   50 |   480 |
+| `ryft-triton/src/xla.rs`                              | Existing | I N               |    75 |   200 |   30 |   305 |
+| `ryft-xla/CHANGELOG.md`                               | Existing | A C D F H I L N–P |     0 |     0 |   50 |    50 |
+| `ryft-xla/README.md`                                  | Existing | A C D F H L N–P   |     0 |     0 |  355 |   355 |
+| `ryft-xla/src/compilation/analysis.rs`                | Existing | P                 |    85 |   220 |   25 |   330 |
+| `ryft-xla/src/compilation/functions.rs`               | Existing | C D P             |   130 |   310 |   45 |   485 |
+| `ryft-xla/src/compilation/keys.rs`                    | Existing | L N–P             |   110 |   310 |   40 |   460 |
+| `ryft-xla/src/compilation/options.rs`                 | Existing | L N P             |   105 |   225 |   30 |   360 |
+| `ryft-xla/src/compilation/persistence.rs`             | Existing | D N–P             |    95 |   440 |   35 |   570 |
+| `ryft-xla/src/compilation/profiling.rs`               | Existing | A B               |    60 |   125 |   25 |   210 |
+| `ryft-xla/src/distributed.rs`                         | Existing | O                 |    75 |   160 |   20 |   255 |
+| `ryft-xla/src/execution.rs`                           | Existing | A C D M–O         |   370 | 1,095 |  110 | 1,575 |
+| `ryft-xla/src/kernels/compilation.rs`                 | Existing | D F H I L N–P     |   335 |   830 |  110 | 1,275 |
+| `ryft-xla/src/kernels/distributed.rs`                 | Existing | O                 |    95 |   210 |   35 |   340 |
+| `ryft-xla/src/kernels/mod.rs`                         | Existing | D H L N–P         |   135 |   265 |   75 |   475 |
+| `ryft-xla/src/kernels/outlining.rs`                   | New      | P                 |   385 |   730 |  120 | 1,235 |
+| `ryft-xla/src/kernels/peers.rs`                       | New      | O                 |   215 |   375 |   75 |   665 |
+| `ryft-xla/src/kernels/rules.rs`                       | Existing | D J K P           |   105 |   515 |   40 |   660 |
+| `ryft-xla/src/kernels/staging.rs`                     | Existing | D J K P           |   250 |   580 |   75 |   905 |
+| `ryft-xla/src/kernels/tuning.rs`                      | Existing | F K–M             |   205 |   445 |   70 |   720 |
+| `ryft-xla/src/lib.rs`                                 | Existing | N–P               |    15 |     0 |   15 |    30 |
+| `ryft-xla/src/lowering/programs.rs`                   | Existing | C D N             |    95 |   355 |   35 |   485 |
+| `ryft-xla/src/sessions/runtimes.rs`                   | Existing | C N O             |   250 |   515 |   85 |   850 |
+
+</details>

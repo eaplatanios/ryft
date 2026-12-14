@@ -1,4 +1,4 @@
-error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `inline`, `extension = ...`, `requires = ...`, or `grid(...)`)
+error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `inline`, `inline_helpers(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)
  --> tests/kernels/error_signatures.rs:3:34
   |
 3 | #[kernel(crate = "ryft_kernels", schedule = [1])]

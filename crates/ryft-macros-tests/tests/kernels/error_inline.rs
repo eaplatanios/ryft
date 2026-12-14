@@ -1,6 +1,6 @@
 use ryft_macros::kernel;
 
-#[kernel(inline, grid(i = 1), requires = true, extension = Family)]
+#[kernel(inline, grid(i = 1), requires = true)]
 fn launch(x: &Array) -> Array {
     x
 }
@@ -64,6 +64,54 @@ fn single(x: &Array) -> (Array, Array) {
 fn escaped(x: &Array) -> (Array, Array) {
     let storage = scratch::<i32>([]);
     (x, storage)
+}
+
+#[kernel(inline, crate = "ryft_kernels", extension = ryft_kernels::NoKernelExtension)]
+fn portable_only(x: &Array) -> Array {
+    x
+}
+
+#[kernel(inline, crate = "ryft_kernels")]
+fn incompatible(x: &Array) -> Array {
+    portable_only(x)
+}
+
+#[kernel(inline, extension = ryft_kernels::NoKernelExtension)]
+fn token(x: &Array) -> Array {
+    let from = scratch::<i32>([]);
+    let to = scratch::<i32>([]);
+    from.store(x);
+    from.copy_to(to)
+}
+
+#[kernel(inline, inline_helpers(scale, extension(r#scale)))]
+fn conflicting(x: &Array) -> Array {
+    x
+}
+
+#[kernel(inline, inline_helpers(scale), inline_helpers(shift))]
+fn duplicate_list(x: &Array) -> Array {
+    x
+}
+
+#[kernel(inline, inline_helpers(math::__kernel_scale))]
+fn reserved_path(x: &Array) -> Array {
+    x
+}
+
+#[kernel(inline, crate = "ryft_kernels")]
+fn scale<T: ryft_core::ArrayElement, const WIDTH: usize>(x: &Array) -> Array {
+    x * scalar::<T>(WIDTH)
+}
+
+#[kernel(inline, crate = "ryft_kernels", inline_helpers(scale))]
+fn missing_size(x: &Array) -> Array {
+    scale::<f32>(x)
+}
+
+#[kernel(inline, crate = "ryft_kernels", inline_helpers(scale))]
+fn extra_argument(x: &Array) -> Array {
+    scale::<f32, 4, _>(x)
 }
 
 fn main() {}

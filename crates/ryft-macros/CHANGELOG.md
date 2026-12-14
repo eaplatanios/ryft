@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `#[capability]` attribute macro, which validates the conventions of capability traits and, for each
   `projection(Family => Member)` argument, implements the capability for values of the `Family` universe by
   projecting them onto their `Member` values.
+- TODO(eaplatanios): Reorganize the `#[kernel]` items under a single cohesive item.
 - Added `#[kernel]` for tracing kernels over array references. Kernels can specialize on `ArrayElement` types and
   `usize` constants, call Rust helpers that return one or several arrays, and borrow reference views. The macro supports
   `scalar::<T>` for static extents, composed slices and indices, dynamic tile loads and stores, configurable dot
@@ -33,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `symbolic(name)` to grid declarations. The generated definition accepts bounded dimension variables, so a caller
   can specialize the grid without tracing the body again.
 - Added `window_mask` and `copy_to` on named and inline reference views, including indexed and sliced windows.
+- Added `#[bound(limit)]` on `while` to stop at a runtime predicate or a static iteration limit.
+- Added `#[kernel(inline, extension = E)]` for inline helpers that use a specific operation family. Callers can list
+  `inline_helpers(scale, extension(product))` to provide just the helpers' declared generic arguments.
+- Added `name::call_with` to supply a binding function for an ordinary portable kernel, including typed XLA rules.
+- Added diagnostics for unborrowed references, tokens and grid dimensions passed as arrays and for writes through
+  read-only input views.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in
   `mermaid` code fences in rustdoc comments, choosing a light or dark diagram theme to match the rustdoc theme. It is
   meant to be applied as `#[cfg_attr(doc, mermaid)]`. It loads a vendored Mermaid bundle that it writes into the
@@ -40,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Avoided a spurious unused assignment warning for a kernel `for` loop whose state is needed only between iterations.
+- Fixed static metadata referring to a hidden constant when a local binding has the same name.
+- Fixed inactive static branches and empty unrolls adding captures to surrounding staged conditions and loops.
 - Fixed staged conditions and loops capturing unrelated bindings, including copy tokens that had already been consumed.
   Assignments now update the corresponding locals through nested regions.
 - Fixed invalid integer suffixes being accepted in ranks, shape axes, dimension arithmetic and comparisons.

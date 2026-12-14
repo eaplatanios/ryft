@@ -60,54 +60,51 @@ impl KernelCodeGenerator {
                 Ok(quote!(#receiver.#method(#argument)))
             }
             _ => {
-                let constant = self.generate_shape(expression, false)?;
+                let constant = self.generate_size(expression, None)?;
                 Ok(quote!(#kernels::MappingExpression::Constant(#constant)))
             }
         }
     }
 
-    /// Generates the evaluation of a shape metadata expression, which consists of integer literals, path constants,
-    /// arrays, argument extents written as `argument.shape()[axis]`, integer arithmetic (`+`, `-`, `*`, `/`, `%`,
-    /// `div_ceil`, `min`, `max`, and `saturating_sub`), comparisons, and logical conjunctions and disjunctions.
-    /// Argument extents are read from argument types, with literal or const parameter axes checked against the
-    /// input rank before indexing. Arithmetic that overflows or divides by zero returns an error.
-    ///
-    /// # Parameters
-    ///
-    ///   - `expression`: Shape metadata expression to evaluate.
-    ///   - `traced`: Indicates whether the expression is evaluated inside the traced kernel body, where the argument
-    ///     types are bound to `__kernel_<argument>_metadata` because the argument names are bound to references, and
-    ///     where errors are converted into `ProgramError`s. Otherwise, the expression is evaluated in the `definition`
-    ///     function.
-    pub(super) fn generate_shape(&self, expression: &syn::Expr, traced: bool) -> syn::Result<TokenStream> {
-        self.generate_shape_expression(expression, traced, None)
+    /// Generates a shape list or a named shape constant. Each element must be a scalar size. Launch metadata has no
+    /// body scope. Inside a trace, even a view with no corresponding Rust variable shadows a Rust constant with the
+    /// same name.
+    pub(super) fn generate_shape(&self, expression: &syn::Expr, scope: Option<&Scope>) -> syn::Result<TokenStream> {
+        match expression {
+            syn::Expr::Array(array) => {
+                let elements =
+                    array.elems.iter().map(|item| self.generate_size(item, scope)).collect::<syn::Result<Vec<_>>>()?;
+                Ok(quote!([#(#elements),*]))
+            }
+            syn::Expr::Paren(syn::ExprParen { expr, .. }) | syn::Expr::Group(syn::ExprGroup { expr, .. }) => {
+                let expression = self.generate_shape(expr, scope)?;
+                Ok(quote!((#expression)))
+            }
+            _ => self.generate_size(expression, scope),
+        }
     }
 
-    /// Generates a static branch condition with the same checked arithmetic and predicates as `requires`.
-    pub(super) fn generate_static_condition(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<TokenStream> {
-        self.generate_metadata(expression, true, Some(scope), true)
+    /// Generates a static branch condition or a launch requirement, allowing comparisons and short-circuit logic.
+    pub(super) fn generate_predicate(&self, expression: &syn::Expr, scope: Option<&Scope>) -> syn::Result<TokenStream> {
+        self.generate_metadata(expression, scope, true)
     }
 
-    /// A scoped scalar or view index must compute a static `usize`, excluding comparisons and logical operators.
-    pub(super) fn generate_shape_expression(
-        &self,
-        expression: &syn::Expr,
-        traced: bool,
-        scope: Option<&Scope>,
-    ) -> syn::Result<TokenStream> {
-        self.generate_metadata(expression, traced, scope, scope.is_none())
+    /// Generates a single static size, axis, index, or bound, excluding arrays and predicates.
+    pub(super) fn generate_size(&self, expression: &syn::Expr, scope: Option<&Scope>) -> syn::Result<TokenStream> {
+        self.generate_metadata(expression, scope, false)
     }
 
-    /// Check staged bindings at each node so diagnostics point at the offending name in nested expressions.
+    /// Generates checked arithmetic over integer literals, path constants and static argument extents. The scope
+    /// determines which bindings are visible and how to propagate errors, independently of whether the surrounding
+    /// expression permits predicates.
     fn generate_metadata(
         &self,
         expression: &syn::Expr,
-        traced: bool,
         scope: Option<&Scope>,
         predicates: bool,
     ) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
-        let generate = |input| self.generate_metadata(input, traced, scope, predicates);
+        let generate = |input| self.generate_metadata(input, scope, predicates);
         match expression {
             syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal), .. }) => {
                 validate_integer(literal)?;
@@ -153,21 +150,13 @@ impl KernelCodeGenerator {
                         ));
                     }
 
-                    if let Some(scope) = scope
-                        && scope.contains_staged(name)
-                    {
-                        return Err(syn::Error::new_spanned(
-                            name,
-                            "staged kernel binding cannot be used as static shape metadata",
-                        ));
+                    Self::validate_static_name(name, scope)?;
+                    if self.shadows_parent_item(name, scope) {
+                        return Ok(quote!(super::#path));
                     }
                 }
 
                 Ok(quote!(#path))
-            }
-            syn::Expr::Array(array) if scope.is_none() => {
-                let elements = array.elems.iter().map(generate).collect::<syn::Result<Vec<_>>>()?;
-                Ok(quote!([#(#elements),*]))
             }
             syn::Expr::Paren(syn::ExprParen { expr, .. }) | syn::Expr::Group(syn::ExprGroup { expr, .. }) => {
                 let expression = generate(expr)?;
@@ -214,9 +203,9 @@ impl KernelCodeGenerator {
                     })
                 });
 
-                Ok(self.generate_shape_result(result, traced))
+                Ok(self.generate_shape_result(result, scope.is_some()))
             }
-            syn::Expr::Index(index) => self.generate_shape_extent(index, traced),
+            syn::Expr::Index(index) => self.generate_shape_extent(index, scope),
             syn::Expr::MethodCall(call)
                 if call.method == "div_ceil" && call.args.len() == 1 && call.turbofish.is_none() =>
             {
@@ -234,7 +223,7 @@ impl KernelCodeGenerator {
                         ),
                     }
                 };
-                Ok(self.generate_shape_result(result, traced))
+                Ok(self.generate_shape_result(result, scope.is_some()))
             }
             syn::Expr::MethodCall(call)
                 if (call.method == "min" || call.method == "max")
@@ -259,7 +248,7 @@ impl KernelCodeGenerator {
 
     /// Generates the evaluation of an argument extent written as `argument.shape()[axis]` in shape metadata.
     /// Refer to [`KernelCodeGenerator::generate_shape`] for more information.
-    fn generate_shape_extent(&self, index: &syn::ExprIndex, traced: bool) -> syn::Result<TokenStream> {
+    fn generate_shape_extent(&self, index: &syn::ExprIndex, scope: Option<&Scope>) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let syn::Expr::MethodCall(call) = unparen(&index.expr) else {
             return Err(syn::Error::new_spanned(index, "shape metadata requires `input.shape()[axis]`"));
@@ -284,7 +273,7 @@ impl KernelCodeGenerator {
 
         // Literal axes on ranked parameters are checked during expansion. A const parameter only has a value
         // after specialization, and inline helpers only know the input rank when the caller traces the helper.
-        let input = if traced { format_ident!("__kernel_{}_metadata", name) } else { name.clone() };
+        let input = if scope.is_some() { format_ident!("__kernel_{}_metadata", name) } else { name.clone() };
         let extent = if let (Some(rank), Some(literal)) = (rank, integer_literal(&index.index)) {
             let axis = parse_integer(literal)?;
             if axis >= rank {
@@ -296,7 +285,7 @@ impl KernelCodeGenerator {
             quote!(#input.shape().dimensions()[#axis])
         } else {
             let axis =
-                self.generate_axis(&index.index, "shape axis must be an integer literal or a const parameter")?;
+                self.generate_axis(&index.index, "shape axis must be an integer literal or a const parameter", scope)?;
             let name = name.to_string();
             let result = quote!({
                 let __kernel_axis = #axis;
@@ -308,7 +297,7 @@ impl KernelCodeGenerator {
                     )))
                 })
             });
-            self.generate_shape_result(result, traced)
+            self.generate_shape_result(result, scope.is_some())
         };
 
         // Only the selected axis needs a static extent, even when other axes are dynamic.
@@ -320,21 +309,34 @@ impl KernelCodeGenerator {
             })
         };
 
-        Ok(self.generate_shape_result(result, traced))
+        Ok(self.generate_shape_result(result, scope.is_some()))
     }
 
-    /// Returns a bare `const AXIS: usize` parameter. Staged names and arbitrary host expressions cannot select axes.
-    fn const_axis(&self, expression: &syn::Expr) -> Option<syn::Ident> {
-        let name = identifier(expression)?;
-        self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name)).then_some(name)
+    /// Check the lexical binding even for a name declared as a const parameter. A view can hide it in a body.
+    fn validate_static_name(name: &syn::Ident, scope: Option<&Scope>) -> syn::Result<()> {
+        if scope.is_some_and(|scope| scope.contains_staged(name)) {
+            return Err(syn::Error::new_spanned(name, "staged kernel binding cannot be used as static shape metadata"));
+        }
+        Ok(())
+    }
+
+    /// Returns a bare `const AXIS: usize` parameter. Arbitrary host expressions cannot select axes.
+    fn const_axis(&self, expression: &syn::Expr, scope: Option<&Scope>) -> syn::Result<Option<syn::Ident>> {
+        if let Some(name) = identifier(expression)
+            && self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name))
+        {
+            Self::validate_static_name(&name, scope)?;
+            return Ok(Some(name));
+        }
+        Ok(None)
     }
 
     /// Emits a single unsigned axis, normalizing literal spellings to `usize`.
-    fn generate_axis(&self, expression: &syn::Expr, expected: &str) -> syn::Result<TokenStream> {
+    fn generate_axis(&self, expression: &syn::Expr, expected: &str, scope: Option<&Scope>) -> syn::Result<TokenStream> {
         if let Some(literal) = integer_literal(expression) {
             let axis = parse_integer(literal)?;
             Ok(quote!(#axis))
-        } else if let Some(axis) = self.const_axis(expression) {
+        } else if let Some(axis) = self.const_axis(expression, scope)? {
             Ok(quote!(#axis))
         } else {
             Err(syn::Error::new_spanned(expression, expected))
@@ -342,19 +344,24 @@ impl KernelCodeGenerator {
     }
 
     /// Lowers the explicit axes of a shape operation, preserving their order for the operation's own validation.
-    pub(super) fn generate_axes(&self, expression: &syn::Expr, kind: &str) -> syn::Result<Vec<TokenStream>> {
+    pub(super) fn generate_axes(
+        &self,
+        expression: &syn::Expr,
+        kind: &str,
+        scope: &Scope,
+    ) -> syn::Result<Vec<TokenStream>> {
         let syn::Expr::Array(axes) = unparen(expression) else {
             return Err(syn::Error::new_spanned(expression, format!("kernel {kind} require an array of axes")));
         };
         let expected = format!("kernel {kind} require integer literals or const parameters");
-        axes.elems.iter().map(|axis| self.generate_axis(axis, &expected)).collect()
+        axes.elems.iter().map(|axis| self.generate_axis(axis, &expected, Some(scope))).collect()
     }
 
     /// `argmax` accepts signed literals. The core `Axis` conversion widens `usize` losslessly to `i128`, so even
     /// `usize::MAX` is checked as a positive axis against the rank instead of wrapping to a negative index.
-    pub(super) fn generate_argmax_axis(&self, expression: &syn::Expr) -> syn::Result<TokenStream> {
+    pub(super) fn generate_argmax_axis(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<TokenStream> {
         let axis = unparen(expression);
-        if let Some(parameter) = self.const_axis(axis) {
+        if let Some(parameter) = self.const_axis(axis, Some(scope))? {
             return Ok(quote!(#parameter));
         }
 
@@ -470,9 +477,10 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_generate_shape() {
         let generator = generator();
-        let shape = |expression, traced| {
+        let scope = scope();
+        let shape = |expression, traced: bool| {
             generator
-                .generate_shape(&expression, traced)
+                .generate_shape(&expression, traced.then_some(&scope))
                 .map(|shape| shape.to_string())
                 .map_err(|error| error.to_string())
         };
@@ -502,14 +510,15 @@ mod tests {
         // errors to `ProgramError`s without evaluating the right-hand side of a short-circuiting operator eagerly.
         let rows = input_extent("__kernel_left_metadata", 0);
         let count = input_extent("__kernel_indices_metadata", 0);
+        let predicate = parse_quote!(left.shape()[0] == indices.shape()[0] && true);
         assert_eq!(
-            shape(parse_quote!(left.shape()[0] == indices.shape()[0] && true), true),
-            Ok(quote! {
+            generator.generate_predicate(&predicate, Some(&scope)).unwrap().to_string(),
+            quote! {
                 #rows.map_err(kernels::__private::core::ProgramError::custom)?
                     == #count.map_err(kernels::__private::core::ProgramError::custom)?
                     && true
             }
-            .to_string()),
+            .to_string(),
         );
 
         // Each nested arithmetic expression occurs once, including when its result is part of a diagnostic.
@@ -586,31 +595,108 @@ mod tests {
             "shape axis `1` is out of bounds for kernel input `indices` with rank `1`",
         );
         assert_eq!(
-            mapped_generator().generate_shape(&parse_quote!(k), false).unwrap_err().to_string(),
+            mapped_generator().generate_size(&parse_quote!(k), None).unwrap_err().to_string(),
             "kernel grid coordinate cannot be used as static shape metadata",
         );
         assert_eq!(
-            mapped_generator().generate_shape(&parse_quote!(offset), true).unwrap_err().to_string(),
+            mapped_generator().generate_size(&parse_quote!(offset), Some(&scope)).unwrap_err().to_string(),
             "prefetched kernel value cannot be used as static shape metadata",
         );
     }
 
     #[test]
-    fn test_kernel_code_generator_generate_static_condition() {
+    fn test_kernel_code_generator_generate_shape_name_resolution() {
+        let mut generator = generator();
+        let mut scope = scope();
+        let shape = parse_quote!([r#call_with, definition]);
+        let generate = |generator: &KernelCodeGenerator, scope: Option<&Scope>| {
+            generator.generate_shape(&shape, scope).unwrap().to_string()
+        };
+        assert_eq!(generate(&generator, None), quote!([super::r#call_with, super::definition]).to_string());
+
+        // No callback is generated for an extension. Inline helpers introduce neither function.
+        generator.extension = Some(parse_quote!(Extension));
+        assert_eq!(generate(&generator, None), quote!([r#call_with, super::definition]).to_string());
+        generator.extension = None;
+        generator.inline = Some(vec![]);
+        assert_eq!(generate(&generator, Some(&scope)), quote!([r#call_with, definition]).to_string());
+
+        // In a portable kernel, a const parameter and an unrolled index take precedence over the functions.
+        generator.inline = None;
+        generator.generics = parse_quote!(<const call_with: usize>);
+        scope.static_indices.push(parse_quote!(definition));
+        assert_eq!(generate(&generator, Some(&scope)), quote!([r#call_with, definition]).to_string());
+    }
+
+    #[test]
+    fn test_kernel_code_generator_scoped_metadata() {
+        let mut generator = generator();
+        generator.generics = parse_quote!(<const WIDTH: usize>);
+        let mut scope = scope();
+        generator.generate_statement(&parse_quote!(let WIDTH = left.slice([.., ..]);), &mut scope).unwrap();
+        generator
+            .generate_statement(&parse_quote!(let tiles = left.tiles([1, 1]).pad(0);), &mut scope)
+            .unwrap();
+        generator.generate_statement(&parse_quote!(let buffer = scratch::<f32>([1]);), &mut scope).unwrap();
+        generator.generate_statement(&parse_quote!(let token = left.copy_to(output);), &mut scope).unwrap();
+
+        // Views do not create a Rust binding with the source name. A visible constant must never take its place.
+        for expression in [
+            parse_quote!(zeros::<f32>([WIDTH])),
+            parse_quote!(ones::<f32>([(1 + r#WIDTH).min(3)])),
+            parse_quote!(full::<f32>([tiles], 1.0)),
+            parse_quote!(scratch::<f32>([accumulator])),
+            parse_quote!(scratch_aligned::<f32>([1], buffer)),
+            parse_quote!(iota::<i32>(WIDTH)),
+            parse_quote!(iota_nd::<i32>([token, 1], 0)),
+            parse_quote!(iota_nd::<i32>([1], WIDTH)),
+            parse_quote!(concatenate([accumulator], WIDTH)),
+            parse_quote!(accumulator.reshape([WIDTH])),
+            parse_quote!(accumulator.broadcast([1, WIDTH], [0])),
+            parse_quote!(accumulator.broadcast([1], [WIDTH])),
+            parse_quote!(accumulator.transpose([WIDTH])),
+            parse_quote!(accumulator.reverse([WIDTH])),
+            parse_quote!(accumulator.sum([WIDTH])),
+            parse_quote!(accumulator.argmax(WIDTH)),
+            parse_quote!(accumulator.dot(accumulator, contracting = ([0], [WIDTH]))),
+            parse_quote!(scalar::<i32>(left.shape()[WIDTH])),
+            parse_quote!(left.slice([0..WIDTH, ..]).load()),
+            parse_quote!(left.index(WIDTH, 0).load()),
+            parse_quote!(left.dynamic_index(WIDTH, accumulator).load()),
+        ] {
+            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
+            assert_eq!(error.to_string(), "staged kernel binding cannot be used as static shape metadata");
+        }
+
+        for statement in [
+            parse_quote!(let blocks = left.tiles([1, WIDTH]).pad(0);),
+            parse_quote!(for step in 0..WIDTH {}),
+            parse_quote!(
+                #[specialize]
+                if WIDTH == 1 {}
+            ),
+        ] {
+            let error = generator.generate_statement(&statement, &mut scope).unwrap_err();
+            assert_eq!(error.to_string(), "staged kernel binding cannot be used as static shape metadata");
+        }
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_predicate() {
         let mut scope = scope();
         scope.static_indices.push(format_ident!("iteration"));
         let generator = generator();
-        let predicate = generator.generate_static_condition(&parse_quote!(iteration < WIDTH && true), &scope).unwrap();
+        let predicate = generator.generate_predicate(&parse_quote!(iteration < WIDTH && true), Some(&scope)).unwrap();
         assert_eq!(predicate.to_string(), quote!(iteration < WIDTH && true).to_string());
-        let error = generator.generate_static_condition(&parse_quote!(1 + accumulator == 2), &scope).unwrap_err();
+        let error = generator.generate_predicate(&parse_quote!(1 + accumulator == 2), Some(&scope)).unwrap_err();
         assert_eq!(error.to_string(), "staged kernel binding cannot be used as static shape metadata");
     }
 
     #[test]
-    fn test_kernel_code_generator_generate_shape_expression() {
+    fn test_kernel_code_generator_generate_size() {
         let generator = generator();
         let scope = scope();
-        let expression = |value| generator.generate_shape_expression(&value, true, Some(&scope));
+        let expression = |value| generator.generate_size(&value, Some(&scope));
         assert_eq!(expression(parse_quote!(WIDTH)).unwrap().to_string(), "WIDTH");
         assert_eq!(
             expression(parse_quote!(WIDTH == 1)).unwrap_err().to_string(),
@@ -620,12 +706,29 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_code_generator_metadata_grammar() {
+        let generator = generator();
+        let scope = scope();
+        for scope in [None, Some(&scope)] {
+            let shape = parse_quote!([1, WIDTH]);
+            let predicate = parse_quote!(WIDTH > 0 && true);
+            assert!(generator.generate_shape(&shape, scope).is_ok());
+            assert!(generator.generate_size(&shape, scope).is_err());
+            assert!(generator.generate_predicate(&shape, scope).is_err());
+            assert!(generator.generate_predicate(&predicate, scope).is_ok());
+            assert!(generator.generate_size(&predicate, scope).is_err());
+            assert!(generator.generate_shape(&parse_quote!([WIDTH > 0]), scope).is_err());
+            assert!(generator.generate_shape(&parse_quote!([[WIDTH]]), scope).is_err());
+        }
+    }
+
+    #[test]
     fn test_kernel_code_generator_generate_axes() {
         let mut generator = generator();
         generator.generics = parse_quote!(<T: ArrayElement, const FIRST: usize, const LAST: usize>);
         let axes = |expression| {
             generator
-                .generate_axes(&expression, "transpose axes")
+                .generate_axes(&expression, "transpose axes", &scope())
                 .map(|axes| quote!([#(#axes),*]).to_string())
                 .map_err(|error| error.to_string())
         };
@@ -655,7 +758,7 @@ mod tests {
         generator.generics = parse_quote!(<const LAST: usize>);
         let axis = |expression| {
             generator
-                .generate_argmax_axis(&expression)
+                .generate_argmax_axis(&expression, &scope())
                 .map(|axis| axis.to_string())
                 .map_err(|error| error.to_string())
         };

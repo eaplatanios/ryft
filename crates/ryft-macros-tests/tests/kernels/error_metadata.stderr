@@ -130,6 +130,72 @@ error: invalid kernel integer suffix `typo`
 120 |     #[output(data_type = I32, shape = [input.shape()[0typo]])] output: &mut Array,
     |                                                      ^^^^^
 
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:133:32
+    |
+133 |     output.store(zeros::<f32>([WIDTH]));
+    |                                ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:139:34
+    |
+139 |     let tiles = state.tiles([1 + WIDTH.min(2)]).pad(0);
+    |                                  ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:145:51
+    |
+145 |     let scratch = scratch_aligned::<i32>([1], 2 * WIDTH);
+    |                                                   ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:153:45
+    |
+153 |         state.store(state.load().broadcast([r#WIDTH], [0]));
+    |                                             ^^^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:160:45
+    |
+160 |     state.store(state.load().sum_keep_dims([AXIS]));
+    |                                             ^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:166:44
+    |
+166 |     state.store(ones::<i32>([state.shape()[AXIS]]));
+    |                                            ^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:172:29
+    |
+172 |     state.store(iota::<i32>(size + 1));
+    |                             ^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:178:32
+    |
+178 |     output.store(zeros::<i32>([scratch]));
+    |                                ^^^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:187:32
+    |
+187 |     let data = scratch::<i32>([token]);
+    |                                ^^^^^
+
+error: staged kernel binding cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:194:39
+    |
+194 |     state.store(state.load().reshape([coordinate]));
+    |                                       ^^^^^^^^^^
+
+error: kernel parameter cannot be used directly as shape metadata, so use `input.shape()[axis]`
+   --> tests/kernels/error_metadata.rs:199:18
+    |
+199 |     ones::<i32>([input])
+    |                  ^^^^^
+
 error[E0425]: cannot find value `j` in this scope
   --> tests/kernels/error_metadata.rs:60:62
    |

@@ -211,7 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### How the Kernel Call and Definition Work
 
-By default, [`#[kernel]`][kernel] reads the input and output annotations and generates two entry points with the
+By default, [`#[kernel]`][kernel] reads the input and output annotations and generates a callable and a module with the
 same name.
 
 - `square_samples::definition` uses the input type to determine the output shape and trace the body into a Ryft program.
@@ -220,6 +220,9 @@ same name.
 - `square_samples(&samples)` builds the definition from its argument's type and runs it with the reference interpreter
   for concrete arrays. The caller supplies only the input. The `#[output]` parameter becomes the return value on
   success.
+- `square_samples::call_with(rule, &samples)` builds the same definition and lets `rule` decide how to invoke it.
+  For instance, `|definition, input| definition.interpret(vec![input], 1)` runs this single program with a verification
+  budget of one. With XLA tracers, pass [typed rules][rules] for differentiation or batching.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
@@ -341,6 +344,96 @@ An ordinary Rust function can still call the two kernels in sequence.
   by a compiler adapter, use `#[kernel(extension = E)]`. Both forms generate only the definition module. Each adapter
   checks which operations it can compile, including those in nested conditions and loops.
 
+Static expressions respect local bindings. A view called `WIDTH` hides a constant of the same name in
+`zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions
+inside an inactive static branch, but a binding used only there adds no input to an enclosing staged loop.
+
+### Combining a Generic Helper with a Runtime Loop
+
+Suppose the signal buffer holds up to three samples and the number of live samples arrives at runtime. The kernel below
+reads one live sample at a time. Its inline helper computes a small integer power, here the square of a single sample.
+The exponent is fixed while tracing. The number of samples can change on every call.
+
+```rust
+use ryft::{Array, ProgramError, kernel};
+
+#[kernel(inline)]
+fn power<const EXPONENT: usize>(value: &Array) -> Array {
+    let mut result = ones::<f32>([]);
+    #[unroll]
+    for i in 0..EXPONENT {
+        result *= value;
+    }
+    result
+}
+
+#[kernel(inline_helpers(power))]
+fn prefix_energy(
+    #[input(data_type = F32, rank = 1)]
+    samples: &Array,
+    #[input(data_type = U32, rank = 0)]
+    length: &Array,
+    #[output(data_type = F32, shape = [])]
+    total: &mut Array,
+) {
+    let mut sum = zeros::<f32>([]);
+    #[specialize]
+    if samples.shape()[0] > 0 {
+        let mut index = 0u32;
+        let count = length.load();
+        #[bound(samples.shape()[0])]
+        while index < count {
+            sum += power::<2>(samples.dynamic_index(0, index).load());
+            index += 1u32;
+        }
+    }
+    total.store(sum);
+}
+
+fn main() -> Result<(), ProgramError> {
+    let samples = Array::vector(vec![-2.0f32, 1.0, 3.0])?;
+    assert_eq!(prefix_energy(&samples, &Array::scalar(0u32)?)?, Array::scalar(0.0f32)?);
+    assert_eq!(prefix_energy(&samples, &Array::scalar(2u32)?)?, Array::scalar(5.0f32)?);
+    assert_eq!(prefix_energy(&samples, &Array::scalar(5u32)?)?, Array::scalar(14.0f32)?);
+    let empty = Array::vector(Vec::<f32>::new())?;
+    assert_eq!(prefix_energy(&empty, &Array::scalar(2u32)?)?, Array::scalar(0.0f32)?);
+    Ok(())
+}
+```
+
+`inline_helpers(power)` supplies the inferred staging context and operation family at `power::<2>`. Without that option,
+use `power::<2, _, _>`. Paths match exactly, so list an alias if you call through that alias. Ordinary generic Rust
+functions keep their own argument lists. For an inline helper with `extension = E`, use
+`inline_helpers(extension(product))` on the caller. The family is fixed and only the context needs inference.
+
+The bound limits body executions. With length five, three iterations run and there is no fourth predicate check. With
+length zero, the first check fails and the kernel stores the initial zero. A bound must be positive, so the specialized
+branch omits the loop for an empty buffer. The array index comes from a staged scalar. To pass a grid coordinate to a
+helper as an array, cast it first (e.g., `i as i64`).
+
+### Expansion and Compilation
+
+To compare a generic Rust helper with an inline helper, a consumer crate computed a stable softmax over each row of the
+`F32` matrix `[[1000, 1002], [1002, 1000]]`. Both helpers produced the same kernel body, semantic key and numerical
+results. Defining the inline helper locally expanded more code. Importing it from a dependency moved that expansion out
+of the caller's crate.
+
+| Helper definition     | Form         | Expanded bytes | Median check (ms) | Range (ms)   |
+|-----------------------|--------------|----------------|-------------------|--------------|
+| In the caller's crate | Generic Rust | 11,645         | 111.47            | 89.85–133.20 |
+| In the caller's crate | Inline       | 22,874         | 113.59            | 91.53–137.14 |
+| In a dependency       | Generic Rust | 11,246         | 110.29            | 88.24–134.78 |
+| In a dependency       | Inline       | 11,245         | 108.00            | 88.87–128.84 |
+
+The measurements used Rust 1.100.1 on macOS arm64 with default features disabled and `debug = 0` in the development
+profile. The size is the caller's `cargo expand --offline --lib` output. Each form had 12 warm
+`cargo check --offline --lib` runs, alternating the order within pairs. The ranges overlap.
+
+A second kernel called two generic inline helpers from another crate to compute `x + 4 × (x + 1)`. One helper had a
+fixed operation family and the other inferred it. Both the full and short spellings expanded to 16,378 bytes. Only three
+source column numbers differed. Under the same conditions the full form took a median of 126 ms (98–161 ms) and the
+short form 124 ms (96–168 ms). Choose the spelling that makes the calls easier to read.
+
 ## Documentation
 
 Show how a signal's energy is computed on the rustdoc page for `energy`. Put this example in `src/lib.rs`, run
@@ -407,7 +500,7 @@ Comments and whitespace in the production code count toward the digest.
 - The [array operation families][families] show how `ArrayIrOperation` combines array and dimension operations.
   [`Dot`][dot] uses a capability projection for matrix multiplication.
 - The [kernel example][kernels] divides `square_samples` into tiles and compiles it with a GPU compiler adapter.
-- The [Triton adapter][triton] combines a digest of three source files with the digest of the scratch analysis it uses
+- The [Triton adapter][triton] combines a digest of its lowering sources with the digest of the scratch analysis it uses
   when lowering a kernel.
 - The [macro reference][index] documents all seven macros and their supported attributes and inputs.
 
@@ -424,6 +517,7 @@ Comments and whitespace in the production code count toward the digest.
 [parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
 [parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
+[rules]: https://crates.io/crates/ryft-xla#kernel-rules
 [ryft]: https://crates.io/crates/ryft
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
 [triton]: https://docs.rs/crate/ryft-triton/latest/source/src/kernels/mod.rs

@@ -3,18 +3,24 @@ use quote::quote;
 
 use super::{GeneratedValue, KernelCodeGenerator, Scope, ValueKind};
 
-/// The only supported statement attributes are a single bare `#[specialize]` or `#[unroll]` in the appropriate
-/// position. The body validator rejects all subsequent attributes, including a duplicate of the first.
+/// Accepts a single bare `#[specialize]` or `#[unroll]`, or a parenthesized `#[bound(...)]` on a `while` loop.
+/// The body validator rejects all subsequent attributes, including a duplicate of the first.
 pub(super) fn has_directive(statement: &syn::Stmt) -> bool {
     let (attributes, expected) = match statement {
         syn::Stmt::Local(local) => (&local.attrs, "specialize"),
         syn::Stmt::Expr(syn::Expr::If(condition), _) => (&condition.attrs, "specialize"),
         syn::Stmt::Expr(syn::Expr::ForLoop(loop_expression), _) => (&loop_expression.attrs, "unroll"),
+        syn::Stmt::Expr(syn::Expr::While(loop_expression), _) => (&loop_expression.attrs, "bound"),
         _ => return false,
     };
     attributes.first().is_some_and(|attribute| {
         matches!(attribute.style, syn::AttrStyle::Outer)
-            && matches!(&attribute.meta, syn::Meta::Path(path) if path.is_ident(expected))
+            && attribute.path().is_ident(expected)
+            && match &attribute.meta {
+                syn::Meta::Path(_) => expected != "bound",
+                syn::Meta::List(list) => expected == "bound" && matches!(list.delimiter, syn::MacroDelimiter::Paren(_)),
+                syn::Meta::NameValue(_) => false,
+            }
     })
 }
 
@@ -27,7 +33,7 @@ impl KernelCodeGenerator {
         scope: &mut Scope,
         returns_value: bool,
     ) -> syn::Result<TokenStream> {
-        let predicate = self.generate_static_condition(&condition.cond, scope)?;
+        let predicate = self.generate_predicate(&condition.cond, Some(scope))?;
         let mut then_scope = scope.specialized();
         let mut else_scope = scope.specialized();
         let then_body = self.generate_specialized_block(&condition.then_branch, &mut then_scope, returns_value)?;
@@ -153,6 +159,10 @@ mod tests {
                 #[unroll]
                 for i in 0..2 {}
             ),
+            parse_quote!(
+                #[bound(input.shape()[0])]
+                while running {}
+            ),
         ] {
             assert!(has_directive(&statement));
             assert!(KernelParser::validate_body(&parse_quote!(fn example() { #statement })).is_ok());
@@ -172,6 +182,18 @@ mod tests {
                 for i in 0..2 {}
             ),
             parse_quote!(#[specialize] value = 1;),
+            parse_quote!(
+                #[bound]
+                while true {}
+            ),
+            parse_quote!(
+                #[bound = 2]
+                while true {}
+            ),
+            parse_quote!(
+                #[bound(2)]
+                for i in 0..2 {}
+            ),
         ] {
             assert!(!has_directive(&statement));
             assert!(KernelParser::validate_body(&parse_quote!(fn example() { #statement })).is_err());
@@ -199,6 +221,38 @@ mod tests {
                     }
                 }
             )),
+            "kernel body attributes are unsupported",
+        );
+    }
+
+    #[test]
+    fn test_has_directive_bound_arguments() {
+        let error = |function| KernelParser::validate_body(&function).unwrap_err().to_string();
+        assert_eq!(
+            error(parse_quote! {
+                fn example() {
+                    #[bound(1, 2)]
+                    while false {}
+                }
+            }),
+            "kernel `#[bound(...)]` requires one static extent",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                fn example() {
+                    #[bound(size!())]
+                    while false {}
+                }
+            }),
+            "kernel body macros are unsupported",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                fn example() {
+                    #[bound(#[cfg(any())] 3)]
+                    while false {}
+                }
+            }),
             "kernel body attributes are unsupported",
         );
     }

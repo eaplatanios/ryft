@@ -7,7 +7,58 @@ use syn::ext::IdentExt;
 
 use crate::helpers::idents::{IdentHelpers, same_name};
 
-use super::{ELEMENT_TYPES, KernelParser, Parameter, identifier, is_reserved, scalar_type_name};
+use super::{ELEMENT_TYPES, EXTENSION_ARGUMENT, KernelParser, Parameter, identifier, is_reserved, scalar_type_name};
+
+/// A caller's explicit choice to infer the generated arguments of one inline helper.
+pub(super) struct InlineHelper {
+    /// Complete path to the function, rebased with the body when generating a definition module.
+    pub(super) path: syn::Path,
+
+    /// A helper with a fixed operation family has only the context left to infer.
+    pub(super) extension: bool,
+}
+
+impl InlineHelper {
+    /// Parses `inline_helpers(scale, math::shift, extension(product))`. The paths refer to the names visible at the
+    /// call site, so a renamed import needs no information about its original declaration.
+    pub(super) fn parse(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<Vec<Self>> {
+        let mut helpers = Vec::<Self>::new();
+
+        let mut add = |path: syn::Path, extension| {
+            if helpers.iter().any(|helper| helper.matches(&path)) {
+                return Err(syn::Error::new_spanned(path, "duplicate kernel inline helper path"));
+            }
+            if let Some(segment) = path.segments.iter().find(|segment| is_reserved(&segment.ident)) {
+                return Err(syn::Error::new_spanned(
+                    &segment.ident,
+                    "kernel inline helper paths cannot use reserved `__kernel_` names",
+                ));
+            }
+            helpers.push(Self { path, extension });
+            Ok(())
+        };
+
+        meta.parse_nested_meta(|helper| {
+            if helper.path == EXTENSION_ARGUMENT && helper.input.peek(syn::token::Paren) {
+                helper.parse_nested_meta(|typed| add(typed.path, true))
+            } else {
+                add(helper.path, false)
+            }
+        })?;
+
+        Ok(helpers)
+    }
+
+    /// Compares complete paths, ignoring raw identifier escapes and the generic arguments of the final segment.
+    pub(super) fn matches(&self, path: &syn::Path) -> bool {
+        self.path.leading_colon.is_some() == path.leading_colon.is_some()
+            && self.path.segments.len() == path.segments.len()
+            && self.path.segments.iter().zip(&path.segments).enumerate().all(|(index, (expected, actual))| {
+                (actual.arguments.is_none() || index + 1 == path.segments.len())
+                    && same_name(&expected.ident, &actual.ident)
+            })
+    }
+}
 
 impl KernelParser {
     /// Accepts `const BLOCK: usize` and element types with one `ArrayElement` bound, either inline or in a
@@ -168,6 +219,33 @@ mod tests {
         let mut parser = KernelParser::new(quote!());
         parser.validate_generics(&signature, std::iter::empty());
         parser.errors.into_iter().map(|error| error.to_string()).collect()
+    }
+
+    #[test]
+    fn test_inline_helper_parse() {
+        let parser = KernelParser::new(quote!(inline_helpers(scale, math::shift, extension(self::first, second))));
+        assert!(parser.errors.is_empty());
+        let paths = parser.inline_helpers.iter().map(|helper| helper.path.to_compact_string()).collect::<Vec<_>>();
+        assert_eq!(paths, ["scale", "math::shift", "self::first", "second"]);
+        let fixed = parser.inline_helpers.iter().map(|helper| helper.extension).collect::<Vec<_>>();
+        assert_eq!(fixed, [false, false, true, true]);
+
+        let repeated = KernelParser::new(quote!(inline_helpers(scale, extension(r#scale))));
+        assert_eq!(repeated.errors[0].to_string(), "duplicate kernel inline helper path");
+        let reserved = KernelParser::new(quote!(inline_helpers(math::r#__kernel_scale)));
+        assert_eq!(reserved.errors[0].to_string(), "kernel inline helper paths cannot use reserved `__kernel_` names");
+    }
+
+    #[test]
+    fn test_inline_helper_matches() {
+        let helper = InlineHelper { path: parse_quote!(math::scale), extension: false };
+        assert!(helper.matches(&parse_quote!(math::scale::<f32, 4>)));
+        assert!(helper.matches(&parse_quote!(r#math::r#scale)));
+        assert!(!helper.matches(&parse_quote!(scale)));
+        assert!(!helper.matches(&parse_quote!(::math::scale)));
+        assert!(!helper.matches(&parse_quote!(self::math::scale)));
+        assert!(!helper.matches(&parse_quote!(other::scale)));
+        assert!(!helper.matches(&parse_quote!(math::<f32>::scale::<4>)));
     }
 
     #[test]

@@ -136,8 +136,8 @@ fn butterfly(x: &Array, y: &Array) -> (Array, Array) {
     (x + y, x - y)
 }
 
-/// Uses a nested inline call in a staged branch of a loop.
-#[kernel(inline, crate = "kernels_alias")]
+/// Calls a family-generic helper from a branch of a staged loop in a fixed operation family.
+#[kernel(inline, extension = self::Family, crate = "kernels_alias")]
 fn transform(a: &Array, b: &Array) -> (Array, Array) {
     let mut x = a;
     let mut y = b;
@@ -298,6 +298,113 @@ fn test_kernel_inline_specialization() {
             "shape axis `1` is out of bounds for kernel input `input` with rank `1`",
         )))),
     );
+}
+
+/// Names a generic helper through a module and a re-export, preserving the corresponding type namespace.
+mod arithmetic {
+    use ryft_macros::kernel;
+
+    /// An existing type may share an inline helper's name.
+    #[allow(non_camel_case_types)]
+    pub(super) type scale = i32;
+
+    /// Scales a value by a static integer in the given element type.
+    #[kernel(inline, crate = "super::kernels_alias")]
+    pub(super) fn scale<T: super::ArrayElement, const WIDTH: usize>(value: &Array) -> Array {
+        value * scalar::<T>(WIDTH)
+    }
+
+    pub(super) use scale as multiply;
+
+    /// Exercises a helper with only a const parameter.
+    #[kernel(inline, crate = "super::kernels_alias")]
+    pub(super) fn shift<const OFFSET: usize>(value: &Array) -> Array {
+        value + scalar::<i32>(OFFSET)
+    }
+
+    /// Calls two family-generic helpers while constraining the caller's operation family.
+    #[kernel(
+        inline,
+        crate = "super::kernels_alias",
+        extension = super::Family,
+        inline_helpers(self::multiply, shift),
+    )]
+    #[inline]
+    pub(super) fn pair<T: super::ArrayElement, const WIDTH: usize>(value: &Array) -> (Array, Array) {
+        let scaled = self::multiply::<T, WIDTH>(value);
+        (scaled, shift::<2>(scaled))
+    }
+}
+
+/// A same-named generic Rust function outside the listed module retains its own arity.
+mod ordinary {
+    use ryft_core::ProgramError;
+
+    /// Forwards an array unchanged.
+    pub(super) fn scale<V: Clone>(value: &V) -> Result<V, ProgramError> {
+        Ok(value.clone())
+    }
+}
+
+#[test]
+fn test_kernel_inline_helper_paths() {
+    /// Retains the full generic arguments for both family-generic helpers.
+    #[kernel(crate = "kernels_alias")]
+    fn explicit(#[inout(data_type = I32, rank = 0)] input: &mut Array) {
+        let scaled = arithmetic::scale::<i32, 4, _, _>(input.load());
+        let shifted = arithmetic::shift::<2, _, _>(scaled);
+        input.store(shifted + scaled);
+    }
+
+    /// Infers the generated arguments for precisely the two listed paths.
+    #[kernel(crate = "kernels_alias", inline_helpers(self::arithmetic::scale, arithmetic::shift))]
+    fn compact<const WIDTH: usize>(#[inout(data_type = I32, rank = 0)] input: &mut Array) {
+        let value = ordinary::scale::<_>(input.load());
+        let scaled = self::arithmetic::scale::<i32, WIDTH>(value);
+        let shifted = arithmetic::shift::<2>(scaled);
+        input.store(shifted + scaled);
+    }
+
+    /// Infers only the context of a helper whose family is fixed.
+    #[kernel(crate = "kernels_alias", extension = Family, inline_helpers(extension(arithmetic::pair)))]
+    fn typed(#[inout(data_type = I32, rank = 0)] input: &mut Array) {
+        let (scaled, shifted) = arithmetic::pair::<i32, 4>(input.load());
+        input.store(shifted + scaled);
+    }
+
+    /// The complete spelling remains available on any path outside the opt-in.
+    #[kernel(crate = "kernels_alias", extension = self::Family)]
+    fn typed_explicit(#[inout(data_type = I32, rank = 0)] input: &mut Array) {
+        let (scaled, shifted) = self::arithmetic::pair::<i32, 4, _>(input.load());
+        input.store(shifted + scaled);
+    }
+
+    let value: arithmetic::multiply = 3;
+    let input = Array::scalar(value).unwrap();
+    let result = Array::scalar(26i32).unwrap();
+    let expected = explicit::definition(&input.r#type()).unwrap();
+    expected.verify().unwrap();
+    assert_eq!(
+        expected.body().to_string(),
+        indoc! {"
+            lambda %0:ref<i32[]> .
+            let %1:i32[] = reference_read %0
+                %2:i32[] = const 4
+                %3:i32[] = mul %1 %2
+                %4:i32[] = const 2
+                %5:i32[] = add %3 %4
+                %6:i32[] = add %5 %3
+                () = reference_write %0 %6
+            in ()"
+        },
+    );
+    assert_eq!(explicit(&input), Ok(result.clone()));
+    assert_eq!(compact::<4, _>(&input), Ok(result.clone()));
+    check_definition(&expected, compact::definition::<4>(&input.r#type()).unwrap());
+    check_definition(&expected, typed_explicit::definition(&input.r#type()).unwrap());
+    let definition = typed::definition(&input.r#type()).unwrap();
+    assert_eq!(definition.interpret(vec![input], 1), Ok(vec![result]));
+    check_definition(&expected, definition);
 }
 
 /// Counts iterations without adding instructions to the body.

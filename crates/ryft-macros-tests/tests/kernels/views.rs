@@ -11,6 +11,33 @@ use ryft_kernels::{
 };
 use ryft_macros::kernel;
 
+/// Width of one tile in the lexical metadata test.
+const WIDTH: usize = 2;
+
+#[test]
+#[allow(non_snake_case)] // The view deliberately uses the exact spelling of the constant.
+fn test_view_shape_scope() {
+    /// The definition resolves `WIDTH` before the body introduces its view. Inside the body a qualified path
+    /// still names the Rust constant, and the bare name selects the view.
+    #[kernel(crate = "kernels_alias", requires = input.shape()[AXIS] == 2 * WIDTH)]
+    fn sum_tiles<const AXIS: usize>(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [WIDTH])] output: &mut Array,
+    ) {
+        let WIDTH = input.slice([..]);
+        let tiles = WIDTH.tiles([self::WIDTH]).pad(0);
+        let mut total = zeros::<i32>([self::WIDTH]);
+        #[unroll]
+        for i in 0..input.shape()[AXIS] / self::WIDTH {
+            total += tiles.load([scalar::<i32>(i)]).reshape([self::WIDTH]);
+        }
+        output.store(total);
+    }
+
+    let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
+    assert_eq!(sum_tiles::<0, _>(&input), Ok(Array::vector(vec![4i32, 6]).unwrap()));
+}
+
 /// Updates six elements of one cache row. Both accesses to the second tile cross the end of their view.
 #[kernel(crate = "kernels_alias")]
 pub(super) fn update_cache(

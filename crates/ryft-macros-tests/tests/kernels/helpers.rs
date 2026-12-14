@@ -505,43 +505,26 @@ fn test_kernel_helper_nested_call() {
 }
 
 #[test]
-fn test_kernel_helper_rejects_non_arrays() {
-    /// Passes a parameter reference directly.
+fn test_kernel_helper_unknown_reference() {
+    /// A static branch may replace a reference with an array. Projection still checks the actual tracer.
     #[kernel(crate = "ryft_kernels")]
-    fn reference(#[output(data_type = I32, shape = [])] y: &mut Array) {
-        identity(y);
-        y.store(1);
+    fn joined<const LOAD: usize>(
+        #[input(data_type = I32, rank = 0)] x: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let mut argument = x;
+        #[specialize]
+        if LOAD == 1 {
+            argument = x.load();
+        }
+        output.store(identity(argument));
     }
 
-    /// Passes a scratch reference directly.
-    #[kernel(crate = "ryft_kernels")]
-    fn scratch_reference(#[output(data_type = I32, shape = [])] y: &mut Array) {
-        identity(scratch::<i32>([]));
-        y.store(1);
-    }
-
-    /// Passes the reference token of a pending copy.
-    #[kernel(crate = "ryft_kernels")]
-    fn copy(#[input(data_type = I32, rank = 0)] x: &Array, #[output(data_type = I32, shape = [])] y: &mut Array) {
-        let token = x.copy_to(y);
-        identity(token);
-        token.wait();
-    }
-
-    /// Passes a grid coordinate directly.
-    #[kernel(crate = "ryft_kernels", grid(i = 1))]
-    fn dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] y: &mut Array) {
-        identity(i);
-        y.store(ones::<i32>([1]));
-    }
-
-    let error =
-        KernelError::Program(ProgramError::Type(TypeError::invalid("expected array type but got reference type")));
-    assert_eq!(reference::definition().map(|_| ()), Err(error.clone()));
-    assert_eq!(scratch_reference::definition().map(|_| ()), Err(error.clone()));
-    assert_eq!(copy::definition(&ArrayType::scalar(DataType::I32)).map(|_| ()), Err(error));
-    let error = TypeError::invalid("expected array type but got dimension type");
-    assert_eq!(dimension::definition().map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
+    let value = Array::scalar(17i32).unwrap();
+    assert_eq!(joined::<1, _>(&value), Ok(value));
+    let scalar = ArrayType::scalar(DataType::I32);
+    let error = TypeError::invalid("expected array type but got reference type");
+    assert_eq!(joined::definition::<0>(&scalar).map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
 }
 
 #[test]

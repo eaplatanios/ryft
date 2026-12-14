@@ -143,7 +143,7 @@ impl KernelCodeGenerator {
             return Ok(declaration);
         };
 
-        let shape = self.generate_shape(shape, true)?;
+        let shape = self.generate_shape(shape, Some(scope))?;
         let shape_binding = format_ident!("__kernel_{}_shape", name);
         declaration.extend(quote!(let #shape_binding: &[::core::primitive::usize] = &(#shape)[..];));
         let padding = if let Some(value) = padding {
@@ -220,11 +220,11 @@ impl KernelCodeGenerator {
             let transform = match call.method.to_string().as_str() {
                 "slice" if call.args.len() == 1 => Transform::Slice(self.generate_ranges(&call.args[0], scope)?),
                 "index" if call.args.len() == 2 => Transform::Index {
-                    axis: self.generate_shape_expression(&call.args[0], true, Some(scope))?,
-                    index: self.generate_shape_expression(&call.args[1], true, Some(scope))?,
+                    axis: self.generate_size(&call.args[0], Some(scope))?,
+                    index: self.generate_size(&call.args[1], Some(scope))?,
                 },
                 "dynamic_index" if call.args.len() == 2 => Transform::DynamicIndex {
-                    axis: self.generate_shape_expression(&call.args[0], true, Some(scope))?,
+                    axis: self.generate_size(&call.args[0], Some(scope))?,
                     index: self.generate_value(&call.args[1], scope)?.tokens,
                 },
                 _ => {
@@ -262,8 +262,8 @@ impl KernelCodeGenerator {
                     limits: syn::RangeLimits::HalfOpen(_),
                     ..
                 }) => {
-                    let start = self.generate_shape_expression(start, true, Some(scope))?;
-                    let end = self.generate_shape_expression(end, true, Some(scope))?;
+                    let start = self.generate_size(start, Some(scope))?;
+                    let end = self.generate_size(end, Some(scope))?;
                     Ok(quote!(::core::option::Option::Some(#start..#end)))
                 }
                 _ => Err(syn::Error::new_spanned(range, "kernel slice ranges must be `start..end` or `..`")),

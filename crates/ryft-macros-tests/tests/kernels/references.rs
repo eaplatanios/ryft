@@ -90,6 +90,19 @@ fn test_kernel_reference_helper_aliases() {
         left.store(add(&right, &data.slice([2..4])));
     }
 
+    /// The first selection keeps its original read-only root. The second inherits the new root's write access.
+    #[kernel(crate = "kernels_alias")]
+    fn rebound(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[inout(data_type = I32, rank = 1)] state: &mut Array,
+    ) {
+        let mut root = input;
+        let source = root.slice([0..2]);
+        root = state;
+        let destination = root.slice([2..4]);
+        copy(&source, &mut destination);
+    }
+
     /// Two region arguments can denote overlapping parts of the same parameter.
     #[kernel(crate = "kernels_alias")]
     fn overlap(#[inout(data_type = I32, rank = 1)] data: &mut Array) {
@@ -123,6 +136,8 @@ fn test_kernel_reference_helper_aliases() {
 
     let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
     assert_eq!(disjoint(&input), Ok(Array::vector(vec![2i32, 4, 1, 2]).unwrap()));
+    let state = Array::vector(vec![9i32, 8, 7, 6]).unwrap();
+    assert_eq!(rebound(&input, &state), Ok(Array::vector(vec![9i32, 8, 1, 2]).unwrap()));
     let vector = ArrayType::new_static(DataType::I32, [4]);
     let error = KernelError::Program(ProgramError::Type(TypeError::invalid(
         "kernel helper references must be statically disjoint when either is mutable",

@@ -127,6 +127,64 @@ fn test_kernel_copy_across_loop() {
 }
 
 #[test]
+fn test_kernel_copy_across_inactive_view_access() {
+    /// A read through a borrowed view is observable even when the caller discards its result. An empty unrolled
+    /// range never performs that read, so neither the condition nor the loop needs the reserved destination.
+    #[kernel(crate = "kernels_alias")]
+    fn optional<const COUNT: usize>(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let staging = scratch::<i32>([2]);
+        let selected = staging.index(0, 1);
+        let token = input.copy_to(staging);
+        let mut total = 0i32;
+        for i in 0..2 {
+            if i > 0 {
+                #[unroll]
+                for j in 0..COUNT {
+                    read(&selected);
+                }
+                total += 1;
+            }
+        }
+        token.wait();
+        output.store(total + selected.load());
+    }
+
+    /// The same copy and computation without the optional access.
+    #[kernel(crate = "kernels_alias")]
+    fn baseline(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let staging = scratch::<i32>([2]);
+        let selected = staging.index(0, 1);
+        let token = input.copy_to(staging);
+        let mut total = 0i32;
+        for i in 0..2 {
+            if i > 0 {
+                total += 1;
+            }
+        }
+        token.wait();
+        output.store(total + selected.load());
+    }
+
+    let vector = ArrayType::new_static(DataType::I32, [2]);
+    let expected = baseline::definition(&vector).unwrap();
+    let empty = optional::definition::<0>(&vector).unwrap();
+    empty.verify().unwrap();
+    assert_eq!(empty.body().to_string(), expected.body().to_string());
+    assert_eq!(empty.semantic_key().unwrap(), expected.semantic_key().unwrap());
+    assert_eq!(empty.references(), expected.references());
+    let input = Array::vector(vec![42i32, 7]).unwrap();
+    assert_eq!(empty.interpret(vec![input], 1), Ok(vec![Array::scalar(8i32).unwrap()]));
+    let accessed = optional::definition::<1>(&vector).unwrap();
+    assert!(matches!(accessed.verify(), Err(KernelInitializationError::CrossRegionCopy { .. })));
+}
+
+#[test]
 fn test_kernel_empty_captures() {
     /// All constants in the nested branches must use the innermost tracing context.
     #[kernel(crate = "kernels_alias")]

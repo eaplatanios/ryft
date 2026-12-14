@@ -279,14 +279,14 @@ numerical tests. These sources motivate two implementation gates.
 
 ## 4. What Ryft can run today
 
-The repository holds the full-sequence Inkling 2 decoder, its release importer, tokenizer and
-renderer, and a resumable trainer. It has no inference engine. The first full Inkling generation still needs the
-vision tower and image processor, incremental sequence state, a forward step measured on the full checkpoint, and
-everything in `ryft-inference`. These are separate deliverables from tuning or production serving.
+The repository holds the full-sequence Inkling 2 decoder, a bounded incremental text step, its release
+importer, tokenizer and renderer, and a resumable trainer. The [Spark experiment](plan-megakernels.md)
+ran a teacher-forced step on the pinned Mini checkpoint with floating expert projections. Full generation
+still needs the vision tower and image processor, a serving cache and the engine in `ryft-inference`.
 
 | Reusable today | Where it helps | Evidence |
 |---|---|---|
-| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | I1 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. The decoder exposes no incremental state yet, so I2 adds the prefill and decode entry points. | [Decoder](crates/ryft-models/src/inkling2/decoder.rs), [importer](crates/ryft-models/src/inkling2/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
+| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | I1 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. I2 can build on the fixed-capacity text step. It still needs efficient prefill and serving state. | [Decoder](crates/ryft-models/src/inkling2/decoder.rs), [importer](crates/ryft-models/src/inkling2/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
 | Checkpointing, optimizers and a resumable trainer | Save and load sharded parameter trees through XLA leaf handlers. `Inkling2Trainer` steps, saves and loads, which is the producer side of the weight-publication protocol. | [Checkpoints](crates/ryft-checkpoints/src/lib.rs), [optimizers](crates/ryft-optimizers/src/lib.rs), [trainer](crates/ryft-experiments/src/inkling2.rs) |
 | Typed, traversable parameter trees, reverse-mode AD and loss operations | Share weights between training, scoring and decoding. An MLP example trains with gradient descent. A synthetic F32 GPT benchmark passes weights as runtime inputs to a compiled forward pass. | [Parameter trees](crates/ryft-core/src/parameters.rs), [losses](crates/ryft-core/src/operations/softmax.rs), [MLP](crates/ryft/examples/mlp.rs), [transformer benchmark](crates/ryft/examples/transformer_benchmark.rs) |
 | Reference attention, selected cuDNN forward/backward paths and sampling primitives | Build an oracle from dense math. A CPU fixture compiles a fixed decode loop and compares greedy, top-k and custom-call attention paths to a reference. The cuDNN configuration uses dense state, with one segment per row. | [Attention semantics](crates/ryft-core/src/operations/attention.rs), [cuDNN eligibility and ABI](crates/ryft-xla/src/operations/attention.rs), [decode fixture](crates/ryft-xla/src/operations/control_flow/while.rs) |
@@ -299,9 +299,11 @@ everything in `ryft-inference`. These are separate deliverables from tuning or p
 
 - **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) expands experts to FP32 masters
   and skips the vision tower. The [decoder](crates/ryft-models/src/inkling2/decoder.rs) selects eight experts
-  per token but evaluates all 128 and produces logits for every input row. The dense
-  [`ExpertProjector`](crates/ryft-models/src/experts.rs) receives no route IDs. Its block-scaled path quantizes
-  masters on each call. Use these paths as references. A serving path needs routed execution and packed import.
+  per token. A one-row incremental step gathers the selected weights in expert order. Full sequences and
+  multi-row decode still evaluate all 128. The [`ExpertProjector`](crates/ryft-models/src/experts.rs) receives
+  no route IDs. Its block-scaled path quantizes masters on each call. A serving path needs efficient batched
+  routing and packed import. The [benchmark](crates/ryft-experiments/src/bin/inkling2_decode.rs) instead
+  loads floating expert weights into BF16 one leaf at a time.
 - **Learning.** [`Inkling2Trainer`](crates/ryft-experiments/src/inkling2.rs) differentiates mean cross-entropy
   and requests parameter donation. Tests must also exercise a learner that consumes behavior scores and publishes
   a consistent snapshot while the next update waits or uses independent storage.
@@ -316,18 +318,20 @@ everything in `ryft-inference`. These are separate deliverables from tuning or p
   read-only replicated state on a fully addressable single-process mesh. Prove arena address stability, copy volume
   and safe disjoint-page overlap with the chosen kernel before depending on them.
   [External reference ABI](crates/ryft-xla/src/compilation/functions.rs) and [execution](crates/ryft-xla/src/execution.rs).
-- **Asynchronous completion.** [XLA execution](crates/ryft-xla/src/execution.rs) obtains native completion before
-  output reconstruction. On the path without external references, reconstruction failure can surface as an
-  already-ready error. Internal resource retention alone gives the engine no proof that its leases can retire.
-  Preserve a joined fence at submission even on conversion errors.
-  [`Execution::pending`](crates/ryft-core/src/compilation/functions.rs) can represent failure with outstanding work.
+- **Asynchronous completion.** [PJRT submission](crates/ryft-pjrt/src/programs.rs) distinguishes rejected
+  launches from errors converting accepted outputs. [XLA execution](crates/ryft-xla/src/execution.rs) preserves
+  joined completion across reconstruction errors, including on the path without external references. Entry
+  points that cannot expose pending errors drain the work first. The engine must still await the returned
+  [execution](crates/ryft-core/src/compilation/functions.rs) before retiring leases. Extracting its output
+  alone does not establish quiescence.
 - **Distributed launches.** The XLA execution wrapper forwards the extension-provided context and retains resources
   on the fence. It currently submits launch ID zero and defaults for device override and incarnations. The serving
   executor needs rank-consistent launches, error propagation and a single publication decision after all ranks are ready.
   [XLA submission](crates/ryft-xla/src/execution.rs) and [PJRT executable API](crates/ryft-pjrt/src/programs.rs).
-- **Missing product surfaces.** The workspace has no vision tower or image processor, no incremental decode state
-  in the model, no drafter, and no transactional weight publisher. No forward or training step has run on the full
-  checkpoint, and its memory use is unmeasured. Continuous admission, paged attention and allocation, prefix
+- **Missing product surfaces.** The workspace has no vision tower or image processor, drafter or transactional
+  weight publisher. Full-checkpoint training and release-precision serving remain unmeasured. The dense
+  incremental cache and the [paged update experiment](crates/experimental/src/kernels/cache.rs) have distinct
+  layouts. Continuous admission, paged attention and allocation in the engine, prefix
   accounting, request-local sampling and stopping, streaming and rollout provenance also require implementation.
   Adaptive replacement of a compiled executable concerns its code, independently of the model weights bound to an
   invocation. [Workspace](Cargo.toml) and [profile-guided compilation](crates/ryft-xla/src/compilation/profiling.rs).

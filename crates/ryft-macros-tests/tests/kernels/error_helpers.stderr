@@ -88,11 +88,11 @@ error: cannot mutably borrow kernel input `x`
 115 |     change(&mut first);
     |            ^^^^^^^^^^
 
-error: kernel borrows require a parameter, scratch allocation, or view
-   --> tests/kernels/error_helpers.rs:122:10
+error: a copy token is not a kernel helper argument, complete the copy with `token.wait()`
+   --> tests/kernels/error_helpers.rs:122:11
     |
 122 |     read(&token);
-    |          ^^^^^^
+    |           ^^^^^
 
 error: kernel tuples require at least two results
    --> tests/kernels/error_helpers.rs:141:9
@@ -105,6 +105,54 @@ error: kernel tuples require at least two results
     |
 148 |     (value,) = duplicate(value);
     |     ^^^^^^^^
+
+error: kernel helper argument is an output reference, borrow it with `&mut output`
+   --> tests/kernels/error_helpers.rs:180:14
+    |
+180 |     identity(output);
+    |              ^^^^^^
+
+error: kernel helper argument is a reference, use `alias.load()` or borrow it with `&alias`
+   --> tests/kernels/error_helpers.rs:191:30
+    |
+191 |         let value = identity(alias);
+    |                              ^^^^^
+
+error: kernel helper argument is a reference, use `input.load_or(fill)` or borrow it with `&input`
+   --> tests/kernels/error_helpers.rs:201:14
+    |
+201 |     identity(input);
+    |              ^^^^^
+
+error: kernel helper arguments must borrow views explicitly, as in `&view`
+   --> tests/kernels/error_helpers.rs:207:14
+    |
+207 |     identity(first);
+    |              ^^^^^
+
+error: kernel helper argument is a scratch reference, borrow it with `&temporary` or `&mut temporary`
+   --> tests/kernels/error_helpers.rs:213:14
+    |
+213 |     identity(temporary);
+    |              ^^^^^^^^^
+
+error: bind the scratch allocation and pass `&scratch` or `&mut scratch`
+   --> tests/kernels/error_helpers.rs:218:14
+    |
+218 |     identity(scratch::<i32>([]));
+    |              ^^^^^^^^^^^^^^^^^^
+
+error: a copy token is not a kernel helper argument, complete the copy with `pending.wait()`
+   --> tests/kernels/error_helpers.rs:227:14
+    |
+227 |     identity(pending);
+    |              ^^^^^^^
+
+error: kernel helper argument is a dimension, cast it to a scalar array with `i as i64`
+   --> tests/kernels/error_helpers.rs:233:14
+    |
+233 |     identity(i);
+    |              ^
 
 error[E0425]: cannot find function `duplciate` in this scope
   --> tests/kernels/error_helpers.rs:14:18

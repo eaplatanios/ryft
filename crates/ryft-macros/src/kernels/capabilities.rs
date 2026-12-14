@@ -131,6 +131,32 @@ impl KernelCodeGenerator {
     ) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let parameter = receiver.kind.parameter(&self.parameters);
+        if let Some(parameter) = parameter
+            && !parameter.is_result()
+            && matches!(
+                access,
+                ReferenceAccess::Store
+                    | ReferenceAccess::StoreWhere
+                    | ReferenceAccess::Swap
+                    | ReferenceAccess::SwapWhere
+                    | ReferenceAccess::Accumulate
+                    | ReferenceAccess::AtomicAccumulate
+                    | ReferenceAccess::AtomicAccumulateWhere
+            )
+        {
+            return Err(syn::Error::new_spanned(
+                &call.method,
+                format!("cannot write to read-only kernel input `{}`, use an `inout` parameter", parameter.name),
+            ));
+        }
+
+        if receiver.kind == ValueKind::Token {
+            return Err(syn::Error::new_spanned(
+                &call.method,
+                "a copy token only supports completion with `token.wait()`",
+            ));
+        }
+
         if access == ReferenceAccess::Load
             && let Some(parameter) = parameter
             && parameter.boundary() == Boundary::Masked
@@ -251,16 +277,21 @@ impl KernelCodeGenerator {
     ) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         match capability {
-            Capability::Wait => Ok(quote!(#kernels::KernelContextExtension::wait(&__kernel_context, &(#receiver))?)),
+            Capability::Wait => {
+                if !matches!(receiver.kind, ValueKind::Token | ValueKind::Other) {
+                    return Err(syn::Error::new_spanned(&call.method, "`wait` requires a copy token"));
+                }
+                Ok(quote!(#kernels::KernelContextExtension::wait(&__kernel_context, &(#receiver))?))
+            }
             Capability::Dot => self.generate_dot(call, receiver, scope),
             Capability::ArgMax => {
-                let axis = self.generate_argmax_axis(&call.args[0])?;
+                let axis = self.generate_argmax_axis(&call.args[0], scope)?;
                 Ok(quote!(#core::ArgMax::argmax(&(#receiver), #axis)?))
             }
             Capability::Reshape | Capability::Broadcast => {
                 // Stage explicit shape operations even when the requested transformation is an identity. The
                 // corresponding value capabilities can elide these instructions from the kernel body.
-                let shape = self.generate_shape(&call.args[0], true)?;
+                let shape = self.generate_shape(&call.args[0], Some(scope))?;
                 let (message, operation) = if capability == Capability::Reshape {
                     let operation = quote! {
                         #core::ArrayOperation::Reshape(#core::ReshapeOperation::new(
@@ -270,7 +301,7 @@ impl KernelCodeGenerator {
                     };
                     ("kernel `reshape` requires an array input", operation)
                 } else {
-                    let axes = self.generate_axes(&call.args[1], "broadcast axes")?;
+                    let axes = self.generate_axes(&call.args[1], "broadcast axes", scope)?;
                     let operation = quote! {
                         #core::ArrayOperation::Broadcast(#core::BroadcastOperation::new(
                             #core::ArrayType::new_static(__kernel_array_type.data_type(), __kernel_shape)
@@ -302,7 +333,7 @@ impl KernelCodeGenerator {
                     };
                     ("reverse axes", operation)
                 };
-                let axes = self.generate_axes(&call.args[0], name)?;
+                let axes = self.generate_axes(&call.args[0], name, scope)?;
                 Ok(quote!({
                     let __kernel_axes: &[::core::primitive::usize] = &[#(#axes),*];
                     __kernel_context.bind(#operation, ::std::vec![], &[#receiver])?.remove(0)
@@ -321,12 +352,13 @@ impl KernelCodeGenerator {
             }
             Capability::RoundWithMethod => {
                 let argument = unparen(&call.args[0]);
-                let syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) = argument else {
+                let syn::Expr::Path(path @ syn::ExprPath { qself: None, .. }) = argument else {
                     return Err(syn::Error::new_spanned(
                         argument,
                         "kernel rounding methods require a path to a `RoundingMethod` value",
                     ));
                 };
+                let path = self.generate_option_path(path, scope)?;
                 Ok(quote!(<_ as #core::Round>::round_with_method(&(#receiver), #path)?))
             }
             Capability::Unary(capability) => {
@@ -335,9 +367,31 @@ impl KernelCodeGenerator {
                 Ok(quote!(<_ as #core::#capability>::#method(&(#receiver))?))
             }
             Capability::Reduction { kind, keep_dimensions } => {
-                self.generate_reduction(receiver, kind, &call.args[0], keep_dimensions)
+                self.generate_reduction(receiver, kind, &call.args[0], keep_dimensions, scope)
             }
         }
+    }
+
+    /// Precision and rounding options are Rust paths. A bare name must not resolve past a kernel view just because its
+    /// generated code uses different names for the captured metadata.
+    fn generate_option_path(&self, path: &syn::ExprPath, scope: &Scope) -> syn::Result<TokenStream> {
+        if let Some(segment) = path.path.segments.iter().find(|segment| is_reserved(&segment.ident)) {
+            return Err(syn::Error::new_spanned(&segment.ident, "kernel bodies cannot use reserved `__kernel_` names"));
+        }
+        if path.qself.is_none()
+            && let Some(name) = path.path.get_ident()
+        {
+            if scope.contains_staged(name) {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    "staged kernel binding cannot be used as an operation option",
+                ));
+            }
+            if self.shadows_parent_item(name, Some(scope)) {
+                return Ok(quote!(super::#path));
+            }
+        }
+        Ok(quote!(#path))
     }
 
     /// Lowers `left.dot::<T>(right, ...)`. The optional element type selects accumulation and result types, while
@@ -352,7 +406,7 @@ impl KernelCodeGenerator {
         // Preserve the pairing order of the two axis lists for each dimension option.
         let axes = |expression: &syn::Expr, kind: &str| match unparen(expression) {
             syn::Expr::Tuple(pair) if pair.elems.len() == 2 => {
-                Ok((self.generate_axes(&pair.elems[0], kind)?, self.generate_axes(&pair.elems[1], kind)?))
+                Ok((self.generate_axes(&pair.elems[0], kind, scope)?, self.generate_axes(&pair.elems[1], kind, scope)?))
             }
             _ => Err(syn::Error::new_spanned(expression, format!("kernel {kind} require a pair of axis arrays"))),
         };
@@ -448,12 +502,7 @@ impl KernelCodeGenerator {
         let precision = match precision {
             None => quote!(#core::DotPrecision::default()),
             Some(syn::Expr::Path(path)) => {
-                if let Some(segment) = path.path.segments.iter().find(|segment| is_reserved(&segment.ident)) {
-                    return Err(syn::Error::new_spanned(
-                        &segment.ident,
-                        "kernel bodies cannot use reserved `__kernel_` names",
-                    ));
-                }
+                let path = self.generate_option_path(path, scope)?;
                 quote!(::core::convert::Into::<#core::DotPrecision>::into(#path))
             }
             Some(value) => return Err(syn::Error::new_spanned(value, "kernel `dot` precision requires a path")),
@@ -479,9 +528,10 @@ impl KernelCodeGenerator {
         kind: &str,
         axes: &syn::Expr,
         keep_dimensions: bool,
+        scope: &Scope,
     ) -> syn::Result<TokenStream> {
         let core = &self.core;
-        let axes = self.generate_axes(axes, "reduction axes")?;
+        let axes = self.generate_axes(axes, "reduction axes", scope)?;
         let kind = format_ident!("{kind}");
         let input = if keep_dimensions { quote!(__kernel_value) } else { receiver.tokens.clone() };
 
@@ -638,6 +688,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
 
+    use crate::kernels::Access;
     use crate::kernels::tests::{
         generator, mapped_generator, mapped_scope, scope, scoped, scoped_input_literal, with_input,
     };
@@ -672,7 +723,8 @@ mod tests {
 
         // Parenthesized receivers and local parameter aliases preserve parameter provenance.
         assert_eq!(mapped_call(parse_quote!((left).load_or(-1.0))), mapped_call(parse_quote!(left.load_or(-1.0))));
-        let generator = mapped_generator();
+        let mut generator = mapped_generator();
+        generator.parameters[0].access = Access::Inout;
         let mut aliased = mapped_scope();
         let alias = scoped(quote!(alias.clone()));
         let state = scoped(quote!(state.clone()));
@@ -738,6 +790,25 @@ mod tests {
             error(parse_quote!(left.reduce_max([axis]))),
             "kernel reduction axes require integer literals or const parameters"
         );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_option_path() {
+        let generator = generator();
+        let mut scope = scope();
+        generator.generate_statement(&parse_quote!(let MODE = left.slice([.., ..]);), &mut scope).unwrap();
+        for expression in [
+            parse_quote!(accumulator.round_with_method(MODE)),
+            parse_quote!(accumulator.dot(accumulator, precision = MODE)),
+        ] {
+            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
+            assert_eq!(error.to_string(), "staged kernel binding cannot be used as an operation option");
+        }
+        let option = |path| generator.generate_option_path(&path, &scope).unwrap().to_string();
+        assert_eq!(option(parse_quote!(self::MODE)), quote!(self::MODE).to_string());
+        assert_eq!(option(parse_quote!(call_with)), quote!(super::call_with).to_string());
+        assert_eq!(option(parse_quote!(definition)), quote!(super::definition).to_string());
+        assert_eq!(option(parse_quote!(<T>::definition)), quote!(<T>::definition).to_string());
     }
 
     #[test]
@@ -819,12 +890,7 @@ mod tests {
         );
         assert_eq!(
             mapped_call(parse_quote!(left.accumulate(state))),
-            Ok(quote! {
-                kernels::KernelContextExtension::accumulate(
-                    &__kernel_context, &(#left), &(#state), kernels::BoundaryPolicy::Masked
-                )?
-            }
-            .to_string()),
+            Err("cannot write to read-only kernel input `left`, use an `inout` parameter".to_string()),
         );
         assert_eq!(
             mapped_call(parse_quote!(offset.accumulate(state))),
@@ -876,13 +942,32 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_code_generator_read_only_accesses() {
+        let generator = mapped_generator();
+        let mut scope = mapped_scope();
+        generator.generate_statement(&parse_quote!(let alias = left;), &mut scope).unwrap();
+        generator.generate_statement(&parse_quote!(let row = alias.index(0, 0);), &mut scope).unwrap();
+        for expression in [
+            parse_quote!(left.store(state)),
+            parse_quote!(alias.store_where(state, offset)),
+            parse_quote!(row.swap(state)),
+            parse_quote!(row.slice([..]).swap_where(state, offset, 0)),
+            parse_quote!(left.accumulate(state)),
+            parse_quote!(left.dynamic_index(0, offset).atomic_accumulate(state)),
+            parse_quote!(alias.index(0, 0).atomic_accumulate_where(state, offset)),
+        ] {
+            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
+            assert_eq!(error.to_string(), "cannot write to read-only kernel input `left`, use an `inout` parameter");
+        }
+    }
+
+    #[test]
     fn test_kernel_code_generator_generate_reference_access_tiled_store() {
         // Stores into a tiled output write the complete window of the current program through the same reference
         // write as stores elsewhere.
         let generator = generator();
         let scope = scope();
         let output = scoped(quote!(output.clone()));
-        let left = scoped(quote!(left.clone()));
         let accumulator = scoped(quote!(accumulator.clone()));
         assert_eq!(
             generator
@@ -895,18 +980,19 @@ mod tests {
         assert_eq!(
             generator
                 .generate_unscoped_value(&parse_quote!(left.store(accumulator)), &scope)
-                .unwrap()
-                .tokens
+                .unwrap_err()
                 .to_string(),
-            quote!(kernels::__private::core::ReferenceWrite::write(&(#left), &(#accumulator))?).to_string(),
+            "cannot write to read-only kernel input `left`, use an `inout` parameter",
         );
     }
 
     #[test]
     fn test_kernel_code_generator_generate_reference_access_slice() {
-        let generator = generator();
+        let mut generator = generator();
+        generator.parameters[0].access = Access::Inout;
         let mut scope = scope();
         generator.generate_statement(&parse_quote!(let head = left.slice([..]);), &mut scope).unwrap();
+        generator.generate_statement(&parse_quote!(let index = indices.slice([..]);), &mut scope).unwrap();
         generator.generate_statement(&parse_quote!(let tiles = output.tiles([8, 32]);), &mut scope).unwrap();
         let access = |expression| {
             generator
@@ -985,12 +1071,12 @@ mod tests {
             .to_string()),
         );
         assert_eq!(
-            access(parse_quote!(head.copy_to(left))).unwrap_err(),
-            "kernel copy destination `left` is read-only",
+            access(parse_quote!(head.copy_to(indices))).unwrap_err(),
+            "kernel copy destination `indices` is read-only",
         );
         assert_eq!(
-            access(parse_quote!(output.copy_to(head))).unwrap_err(),
-            "kernel copy destination `left` is read-only",
+            access(parse_quote!(output.copy_to(index))).unwrap_err(),
+            "kernel copy destination `indices` is read-only",
         );
         assert_eq!(
             access(parse_quote!(head.copy_to((tiles)))).unwrap_err(),

@@ -3,13 +3,13 @@
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
-use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 
 use crate::helpers::idents::same_name;
 
 use super::{
-    Binding, Boundary, GeneratedValue, KernelCodeGenerator, Scope, ValueKind, identifier, is_reserved, unparen,
+    Access, Binding, Boundary, GeneratedValue, KernelCodeGenerator, Scope, ValueKind, identifier, is_reserved, unparen,
+    views,
 };
 
 /// Result contract imposed by the surrounding kernel syntax.
@@ -103,6 +103,21 @@ impl KernelCodeGenerator {
         Ok(self.generate_scoped_value(value.span(), result.tokens))
     }
 
+    /// Supplies inferred arguments only for a path listed by this caller with explicit author arguments.
+    /// Ordinary Rust helpers and calls without a turbofish go through Rust's usual inference unchanged.
+    fn inline_helper_path(&self, path: &syn::Path) -> Option<syn::Path> {
+        let helper = self.inline_helpers.iter().find(|helper| helper.matches(path))?;
+        let mut path = path.clone();
+        let last = path.segments.last_mut()?;
+        let syn::PathArguments::AngleBracketed(arguments) = &mut last.arguments else { return None };
+        let span = arguments.args.last()?.span();
+        arguments.args.push(syn::parse_quote_spanned!(span=> _));
+        if !helper.extension {
+            arguments.args.push(syn::parse_quote_spanned!(span=> _));
+        }
+        Some(path)
+    }
+
     /// Calls a Rust function once with borrowed projected arrays. Evaluate the arguments in order, then check every
     /// result before destructuring it, even when the caller discards the whole call or an individual tuple member.
     pub(super) fn generate_function(
@@ -120,6 +135,8 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(path, "kernel functions require at least one staged argument"));
         }
 
+        let specialized = self.inline_helper_path(path);
+        let path = specialized.as_ref().unwrap_or(path);
         let bare = path.segments.first().filter(|_| path.leading_colon.is_none() && path.segments.len() == 1);
         let function = if let Some(segment) = bare {
             let name = &segment.ident;
@@ -130,8 +147,7 @@ impl KernelCodeGenerator {
                 ));
             }
 
-            // Only the generated definition module introduces a function that can hide this glob import.
-            if self.inline.is_none() && name.unraw() == "definition" { quote!(super::#path) } else { quote!(#path) }
+            if self.shadows_parent_item(name, Some(scope)) { quote!(super::#path) } else { quote!(#path) }
         } else {
             quote!(#path)
         };
@@ -160,7 +176,20 @@ impl KernelCodeGenerator {
                 return Err(syn::Error::new_spanned(argument, "kernel functions require staged values as arguments"));
             }
 
+            if views::is_view(argument)
+                || identifier(argument).is_some_and(|name| scope.tile(&name).is_some() || scope.view(&name).is_some())
+            {
+                return Err(syn::Error::new_spanned(
+                    argument,
+                    "kernel helper arguments must borrow views explicitly, as in `&view`",
+                ));
+            }
+
             let value = self.generate_value(argument, scope)?;
+            if value.kind != ValueKind::Other {
+                return Err(self.invalid_function_argument(argument, value.kind));
+            }
+
             inputs.extend(quote!(let #name = #kernels::__private::kernel_input(&__kernel_context, #value)?;));
             arguments.push(quote_spanned!(argument.span()=> &#name));
         }
@@ -219,10 +248,7 @@ impl KernelCodeGenerator {
             }
             ValueKind::Scratch(index) => (self.parameters.len() + index, Boundary::InBounds),
             ValueKind::Token | ValueKind::Dimension | ValueKind::Other => {
-                return Err(syn::Error::new_spanned(
-                    reference,
-                    "kernel borrows require a parameter, scratch allocation, or view",
-                ));
+                return Err(self.invalid_function_argument(&reference.expr, target.kind));
             }
         };
 
@@ -234,6 +260,41 @@ impl KernelCodeGenerator {
                 .with_identity(#identity) #tiles
         })
     }
+
+    /// Diagnoses an unborrowed reference or an argument that cannot be borrowed. Values of unknown origin
+    /// may still be arrays, so only an explicit borrow rejects them before runtime projection.
+    fn invalid_function_argument(&self, argument: &syn::Expr, kind: ValueKind) -> syn::Error {
+        let message = match (kind, identifier(argument)) {
+            (ValueKind::Parameter(index), name) => {
+                let parameter = &self.parameters[index];
+                let name = name.as_ref().unwrap_or(&parameter.name);
+                if parameter.access == Access::Output {
+                    format!("kernel helper argument is an output reference, borrow it with `&mut {name}`")
+                } else {
+                    let load = if parameter.boundary() == Boundary::Masked { "load_or(fill)" } else { "load()" };
+                    format!("kernel helper argument is a reference, use `{name}.{load}` or borrow it with `&{name}`")
+                }
+            }
+            (ValueKind::Scratch(_), Some(name)) => {
+                format!("kernel helper argument is a scratch reference, borrow it with `&{name}` or `&mut {name}`")
+            }
+            (ValueKind::Scratch(_), None) => {
+                "bind the scratch allocation and pass `&scratch` or `&mut scratch`".to_owned()
+            }
+            (ValueKind::Token, Some(token)) => {
+                format!("a copy token is not a kernel helper argument, complete the copy with `{token}.wait()`")
+            }
+            (ValueKind::Token, None) => "complete the copy with `.wait()` before calling a helper".to_owned(),
+            (ValueKind::Dimension, Some(name)) => {
+                format!("kernel helper argument is a dimension, cast it to a scalar array with `{name} as i64`")
+            }
+            (ValueKind::Dimension, None) => {
+                "cast the dimension to a scalar array with `as i64` before calling a helper".to_owned()
+            }
+            (ValueKind::Other, _) => "kernel borrows require a parameter, scratch allocation, or view".to_owned(),
+        };
+        syn::Error::new_spanned(argument, message)
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +302,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
 
+    use crate::kernels::KernelParser;
     use crate::kernels::tests::{generator, scope, scoped};
 
     use super::*;
@@ -280,6 +342,32 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_code_generator_inline_helper_path() {
+        let mut generator = generator();
+        generator.inline_helpers =
+            KernelParser::new(quote!(inline_helpers(scale, self::math::shift, extension(super::product))))
+                .inline_helpers;
+        let specialize = |path| generator.inline_helper_path(&path);
+        assert_eq!(specialize(parse_quote!(scale::<f32, 4>)), Some(parse_quote!(scale::<f32, 4, _, _>)));
+        assert_eq!(specialize(parse_quote!(self::math::shift::<N>)), Some(parse_quote!(self::math::shift::<N, _, _>)));
+        assert_eq!(specialize(parse_quote!(super::product::<T>)), Some(parse_quote!(super::product::<T, _>)));
+        assert_eq!(specialize(parse_quote!(scale)), None);
+        assert_eq!(specialize(parse_quote!(self::scale::<i32, 2, _, _>)), None);
+        assert_eq!(specialize(parse_quote!(math::shift::<N>)), None);
+        assert_eq!(specialize(parse_quote!(ordinary::<V>)), None);
+
+        generator.rebase_definition_paths(&mut parse_quote!({}));
+        assert_eq!(
+            generator.inline_helper_path(&parse_quote!(super::math::shift::<N>)),
+            Some(parse_quote!(super::math::shift::<N, _, _>)),
+        );
+        assert_eq!(
+            generator.inline_helper_path(&parse_quote!(super::super::product::<T>)),
+            Some(parse_quote!(super::super::product::<T, _>)),
+        );
+    }
+
+    #[test]
     fn test_kernel_code_generator_generate_function() {
         let generator = generator();
         let scope = scope();
@@ -294,6 +382,33 @@ mod tests {
         assert_eq!(
             call(parse_quote!(empty())).unwrap_err().to_string(),
             "kernel functions require at least one staged argument",
+        );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_function_input_kinds() {
+        let generator = generator();
+        let mut scope = scope();
+        generator.generate_statement(&parse_quote!(let temp = scratch::<f32>([1]);), &mut scope).unwrap();
+        generator
+            .generate_statement(&parse_quote!(let pending = left.copy_to(output);), &mut scope)
+            .unwrap();
+        let error = |expression| generator.generate_unscoped_value(&expression, &scope).unwrap_err().to_string();
+        assert_eq!(
+            error(parse_quote!(helper(left))),
+            "kernel helper argument is a reference, use `left.load()` or borrow it with `&left`",
+        );
+        assert_eq!(
+            error(parse_quote!(helper(output))),
+            "kernel helper argument is an output reference, borrow it with `&mut output`",
+        );
+        assert_eq!(
+            error(parse_quote!(helper(temp))),
+            "kernel helper argument is a scratch reference, borrow it with `&temp` or `&mut temp`",
+        );
+        assert_eq!(
+            error(parse_quote!(helper(pending))),
+            "a copy token is not a kernel helper argument, complete the copy with `pending.wait()`",
         );
     }
 

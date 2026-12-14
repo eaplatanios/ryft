@@ -2770,5 +2770,6 @@ fn test_errors() {
     test_cases.compile_fail("tests/kernels/error_helpers.rs");
     test_cases.compile_fail("tests/kernels/error_inline.rs");
     test_cases.compile_fail("tests/kernels/error_specialization.rs");
+    test_cases.compile_fail("tests/kernels/error_while.rs");
     test_cases.compile_fail("tests/kernels/error_extensions.rs");
 }
