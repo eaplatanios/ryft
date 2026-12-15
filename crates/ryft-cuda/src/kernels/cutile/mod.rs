@@ -40,6 +40,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
 use ryft_core::{
     ArrayType, DataType, InstructionId, Memory, MeshAxisType, ProgramError, Provenance, ShardingDimension, TypeError,
     Typed,
@@ -49,9 +53,6 @@ use ryft_kernels::{
     VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::kernels::{CUTILE_BLOCK_ELEMENTS, REVIEWED_CUTILE_LOWERING_SHA256};
 use crate::{
@@ -65,17 +66,13 @@ pub mod tiles;
 
 pub use compiler::Compiler;
 
-// TODO(eaplatanios): Review this module.
-
 /// Compiler configuration, capability, subprocess, and artifact failures.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("{source} at {location}")]
     Instruction {
-        /// Exact instruction and its recorded source scopes.
         location: KernelInstructionLocation,
 
-        /// Original compiler diagnostic.
         #[source]
         source: Box<Self>,
     },
@@ -147,6 +144,7 @@ pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 /// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract and the
 /// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). This always identifies the current sources, even when the compiler
 /// configuration retains an earlier digest for compatibility.
+#[inline]
 pub fn lowering_sha256() -> String {
     lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
 }
@@ -397,6 +395,7 @@ impl Options {
 }
 
 impl Default for Options {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -852,8 +851,10 @@ impl Parameter {
         if shape.dimensions().is_empty() {
             return Ok(Self { data_type, shape: vec![1], strides: vec![1] });
         }
+
         let strides = shape.row_major_strides().into_iter().map(|stride| stride as i32).collect();
         let shape = shape.dimensions().iter().map(|&extent| extent as i32).collect();
+
         Ok(Self { data_type, shape, strides })
     }
 }
@@ -1071,6 +1072,7 @@ pub(crate) mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, Context, Dimension, DimensionBounds, DimensionVariable, DotAlgorithmPreset,
         DotOperation, Layout, LogicalMesh, MeshAxis, ReferenceRead, ReferenceWrite, Shape, Sharding, TiledLayout,

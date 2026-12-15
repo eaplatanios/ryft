@@ -4,10 +4,8 @@
 //! to launch it. Compilation owns no CUDA contexts, streams, or device allocations.
 //! [`CudaKernelLauncher`](crate::CudaKernelLauncher) loads and executes the artifact independently of the compiler.
 //!
-//! Enable the `cutile` feature to lower kernels to Tile IR, assemble cubins with the CUDA toolkit's `tileiras`, or
-//! validate an existing cubin against the lowering without invoking the assembler.
-
-// TODO(eaplatanios): Review this module.
+//! Enable the `cutile` feature to lower kernels to Tile IR, assemble cubins with the CUDA toolkit's `tileiras`,
+//! or validate an existing cubin against the lowering without invoking the assembler.
 
 #[cfg(feature = "cutile")]
 pub mod cutile;

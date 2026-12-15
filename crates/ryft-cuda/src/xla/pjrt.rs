@@ -260,7 +260,7 @@ pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, 
         })
         .ok_or_else(|| {
             Error::integration(format!(
-                "invalid CUDA PJRT platform version `{platform_version}`, expected `cuda <encoded-version>`",
+                "invalid CUDA PJRT platform version `{platform_version}`, expected `CUDA <encoded-version>`",
             ))
         })?;
 
@@ -549,7 +549,7 @@ mod tests {
                 parse_cuda_version(malformed),
                 Err(Error::Integration { message, .. })
                     if message == format!(
-                        "invalid CUDA PJRT platform version `{malformed}`, expected `cuda <encoded-version>`",
+                        "invalid CUDA PJRT platform version `{malformed}`, expected `CUDA <encoded-version>`",
                     ),
             ));
         }
