@@ -73,7 +73,7 @@ use ryft_core::{
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
 use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
-use crate::grids::{Grid, GridAxis};
+use crate::grids::{Grid, GridAxis, GridExecution};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::initialization::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError};
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
@@ -311,11 +311,7 @@ impl CyclicAxis {
 
     /// Returns the task index for block mappings.
     pub fn mapping(&self) -> MappingExpression {
-        let mut task = MappingExpression::GridCoordinate(self.worker + 1);
-        for (axis, radix) in self.digits() {
-            task = task * MappingExpression::Constant(radix) + MappingExpression::GridCoordinate(axis);
-        }
-        task
+        axis_mapping(self.worker + 1, self.digits())
     }
 
     /// Stages the same task index in a kernel body traced over the expanded grid.
@@ -328,28 +324,88 @@ impl CyclicAxis {
         &self,
         coordinates: &[KernelTracer<Extension>],
     ) -> Result<KernelTracer<Extension>, ProgramError> {
-        let coordinate = |axis: usize| {
-            coordinates.get(axis).ok_or_else(|| {
-                TypeError::invalid(format!(
-                    "cyclic grid axis {} is missing from {} coordinates",
-                    axis,
-                    coordinates.len()
-                ))
-            })
-        };
-
-        let mut task = coordinate(self.worker + 1)?.clone();
-        for (axis, radix) in self.digits() {
-            let factor = task.context().lift(ArrayIrValue::Dimension(DimensionValue::constant(radix)?))?;
-            task = ryft_core::Add::add(&ryft_core::Mul::mul(&task, &factor)?, coordinate(axis)?)?;
-        }
-
-        Ok(task)
+        axis_coordinate("cyclic", coordinates, self.worker + 1, self.digits())
     }
 
     /// Returns the grid axis and radix of each digit following the round in the logical task index.
     fn digits(&self) -> impl Iterator<Item = (usize, usize)> {
         std::iter::once((self.worker, self.workers)).chain((self.chunk > 1).then_some((self.worker + 2, self.chunk)))
+    }
+}
+
+/// A parallel grid axis split by `#[kernel]` into groups of adjacent coordinates. The group stays in the original axis
+/// position and the offset follows all the declared axes.
+#[doc(hidden)]
+pub struct GroupedAxis {
+    /// Position of the group in the expanded grid.
+    outer: usize,
+
+    /// Position and extent of the offset axis, omitted for groups of one.
+    offset: Option<(usize, usize)>,
+}
+
+impl GroupedAxis {
+    /// Divides the extent at `outer` by `group` and appends a parallel offset axis for groups larger than one.
+    /// The logical index is `outer * group + offset`. A group of one leaves the grid and index unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Type`] unless the axis is static and parallel, the extent and group size fit the
+    /// dimension range, and the group size is a positive divisor of the extent.
+    pub fn split(axes: &mut Vec<GridAxis>, outer: usize, group: usize) -> Result<Self, KernelError> {
+        let axis = axes
+            .get(outer)
+            .filter(|axis| axis.execution() == GridExecution::Parallel)
+            .ok_or_else(|| TypeError::invalid("grouped grids require a parallel axis"))?;
+
+        let extent =
+            axis.extent().value().ok_or_else(|| TypeError::invalid("grouped grids require a static extent"))?;
+        if extent > MAX_DIMENSION_EXTENT || group > MAX_DIMENSION_EXTENT {
+            return Err(TypeError::invalid("grouped grid extent or group size exceeds the dimension range").into());
+        }
+
+        if group == 0 || !extent.is_multiple_of(group) {
+            return Err(TypeError::invalid(format!(
+                "grid group size {group} must be positive and evenly divide the axis extent {extent}",
+            ))
+            .into());
+        }
+
+        if group == 1 {
+            return Ok(Self { outer, offset: None });
+        }
+
+        let mut offset = GridAxis::parallel(group);
+        if let Some(name) = axis.name() {
+            offset = offset.with_name(format!("{name}.offset"))?;
+        }
+
+        axes[outer] = axis.clone().with_extent(extent / group);
+
+        let inner = axes.len();
+
+        axes.push(offset);
+
+        Ok(Self { outer, offset: Some((inner, group)) })
+    }
+
+    /// Returns the original logical index for block mappings.
+    #[inline]
+    pub fn mapping(&self) -> MappingExpression {
+        axis_mapping(self.outer, self.offset)
+    }
+
+    /// Stages the original logical index in the kernel body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] if a coordinate is missing and propagates dimension arithmetic errors.
+    #[inline]
+    pub fn coordinate<Extension: KernelExtension>(
+        &self,
+        coordinates: &[KernelTracer<Extension>],
+    ) -> Result<KernelTracer<Extension>, ProgramError> {
+        axis_coordinate("grouped", coordinates, self.outer, self.offset)
     }
 }
 
@@ -2372,6 +2428,37 @@ impl TileIndex {
     }
 }
 
+/// Reconstructs one logical grid index from the leading coordinate and the following mixed-radix digits.
+fn axis_mapping(leading: usize, digits: impl IntoIterator<Item = (usize, usize)>) -> MappingExpression {
+    let mut index = MappingExpression::GridCoordinate(leading);
+    for (axis, radix) in digits {
+        index = index * MappingExpression::Constant(radix) + MappingExpression::GridCoordinate(axis);
+    }
+    index
+}
+
+/// Stages the same dimension arithmetic as [`axis_mapping`] in the kernel body.
+fn axis_coordinate<Extension: KernelExtension>(
+    kind: &str,
+    coordinates: &[KernelTracer<Extension>],
+    leading: usize,
+    digits: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<KernelTracer<Extension>, ProgramError> {
+    let coordinate = |axis: usize| {
+        coordinates.get(axis).ok_or_else(|| {
+            TypeError::invalid(format!("{} grid axis {} is missing from {} coordinates", kind, axis, coordinates.len()))
+        })
+    };
+
+    let mut index = coordinate(leading)?.clone();
+    for (axis, radix) in digits {
+        let factor = index.context().lift(ArrayIrValue::Dimension(DimensionValue::constant(radix)?))?;
+        index = ryft_core::Add::add(&ryft_core::Mul::mul(&index, &factor)?, coordinate(axis)?)?;
+    }
+
+    Ok(index)
+}
+
 /// Validates that no static axis extent of `r#type` exceeds [`MAX_DIMENSION_EXTENT`] before constructing a tile.
 fn validate_tile_shape(r#type: &ArrayType) -> Result<(), ProgramError> {
     if r#type
@@ -3592,6 +3679,76 @@ mod tests {
         assert_eq!(
             task.coordinate::<NoKernelExtension>(&[]).err(),
             Some(ProgramError::Type(TypeError::invalid("cyclic grid axis 1 is missing from 0 coordinates"))),
+        );
+    }
+
+    #[test]
+    fn test_grouped_axis_split() {
+        let mut axes = vec![GridAxis::parallel(6).with_name("row").unwrap(), GridAxis::parallel(4)];
+        let original = axes.clone();
+        GroupedAxis::split(&mut axes, 0, 1).unwrap();
+        assert_eq!(axes, original);
+        GroupedAxis::split(&mut axes, 0, 3).unwrap();
+        assert_eq!(
+            axes,
+            vec![
+                GridAxis::parallel(2).with_name("row").unwrap(),
+                GridAxis::parallel(4),
+                GridAxis::parallel(3).with_name("row.offset").unwrap(),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_grouped_axis_split_invalid() {
+        let rows = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(6)).unwrap());
+        for (axis, group, expected) in [
+            (GridAxis::sequential(6), 3, "grouped grids require a parallel axis"),
+            (GridAxis::parallel(rows), 3, "grouped grids require a static extent"),
+            (GridAxis::parallel(0), 0, "grid group size 0 must be positive and evenly divide the axis extent 0"),
+            (GridAxis::parallel(5), 2, "grid group size 2 must be positive and evenly divide the axis extent 5"),
+            (
+                GridAxis::parallel(MAX_DIMENSION_EXTENT + 1),
+                2,
+                "grouped grid extent or group size exceeds the dimension range",
+            ),
+            (
+                GridAxis::parallel(0),
+                MAX_DIMENSION_EXTENT + 1,
+                "grouped grid extent or group size exceeds the dimension range",
+            ),
+        ] {
+            let mut axes = vec![axis.clone()];
+            assert_eq!(
+                GroupedAxis::split(&mut axes, 0, group).err(),
+                Some(KernelError::Type(TypeError::invalid(expected)))
+            );
+            assert_eq!(axes, [axis]);
+        }
+    }
+
+    #[test]
+    fn test_grouped_axis_mapping() {
+        let mut axes = vec![GridAxis::parallel(4), GridAxis::parallel(6), GridAxis::parallel(2)];
+        assert_eq!(GroupedAxis::split(&mut axes, 1, 1).unwrap().mapping(), GridCoordinate(1));
+        assert_eq!(
+            GroupedAxis::split(&mut axes, 1, 3).unwrap().mapping(),
+            GridCoordinate(1) * Constant(3) + GridCoordinate(3),
+        );
+    }
+
+    #[test]
+    fn test_grouped_axis_coordinate() {
+        let mut axes = vec![GridAxis::parallel(6), GridAxis::parallel(2)];
+        let row = GroupedAxis::split(&mut axes, 0, 3).unwrap();
+        let types = ["row", "column", "offset"]
+            .map(|name| ArrayIrType::Dimension(DimensionType::new(name, DimensionBounds::unbounded())));
+        let (_, program) = TestContext::trace(|inputs: Vec<_>| row.coordinate(&inputs), types.to_vec()).unwrap();
+        let inputs = [1, 0, 2].map(|extent| TestValue::Dimension(DimensionValue::constant(extent).unwrap()));
+        assert_eq!(program.interpret(inputs.to_vec()), Ok(TestValue::Dimension(DimensionValue::constant(5).unwrap())));
+        assert_eq!(
+            row.coordinate::<NoKernelExtension>(&[]).err(),
+            Some(ProgramError::Type(TypeError::invalid("grouped grid axis 0 is missing from 0 coordinates"))),
         );
     }
 

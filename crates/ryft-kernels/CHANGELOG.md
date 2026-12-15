@@ -2,8 +2,8 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/)
-and this project adheres to [Semantic Versioning](https://semver.org/).
+The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
+[Semantic Versioning](https://semver.org/).
 
 <!-- next-header -->
 ## [Unreleased] - Release Date
@@ -11,10 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.
-- Added `KernelCompilerConfiguration::code_generation_key` to identify code generation choices from the target,
-  options and compiler report. The query needs no kernel body or extension type.
-- Added `KernelCompilerReport::tuning_key` to combine the code generation key, effective schedule and requested
-  scratch limit into one `KernelTuningKey`. A rejected or unreported decision yields no key.
+- Added `KernelCompilerConfiguration::code_generation_key` to identify code generation choices from the target, options
+  and compiler report. The query needs no kernel body or extension type.
+- Added `KernelCompilerReport::tuning_key` to combine the code generation key, effective schedule and requested scratch
+  limit into one `KernelTuningKey`. A rejected or unreported decision yields no key.
 - Added `KernelEffects` in `contracts` to distinguish confined reference accesses, ordered assertions, unresolved
   transformation obligations and unsupported effects at a kernel boundary.
 - Added `VerifiedKernel::counted_loop` so compilers can lower a proven unit-step range directly. A one-tile pipeline
@@ -22,10 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelContract` for qualification, tuning and catalog selection. The contract includes the reference version,
   placed array types, environment, permitted updates and numerical policy.
 - Added `Serialize` for `KernelNumerics` so measurement caches can include the complete numerical policy in their keys.
-- Added `KernelExecutionKey` to identify the runtime and device capabilities shared by a contract's implementations.
-  It serializes as the original byte sequence and rejects empty sequences on deserialization.
-- Added `KernelContextExtension::tile_pipeline` to stage bounded sequences of tile copies, waits and consumers in
-  one region with at most two scratch buffers. Use `tile_pipeline_with_stages` to choose the number of buffers or
+- Added `KernelExecutionKey` to identify the runtime and device capabilities shared by a contract's implementations. It
+  serializes as the original byte sequence and rejects empty sequences on deserialization.
+- Added `KernelContextExtension::tile_pipeline` to stage bounded sequences of tile copies, waits and consumers in one
+  region with at most two scratch buffers. Use `tile_pipeline_with_stages` to choose the number of buffers or
   `tile_pipeline_loop` to carry state through bounded windows of tiles.
 - Added prepared input batches and dispatch slots. Packet admission and handoff can now run separately. Discarded
   readbacks release their destination as soon as the transfer drains.
@@ -35,30 +35,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `KernelPagePool::submit_group` reserves their pages for one invocation and `KernelPageSubmission::await_group` returns
   independent updates after completion.
 - Added partial packing and typed field recovery to `KernelInputGroup`. Vacant lanes receive explicit padding.
-- Added `KernelPagePool::reserve`, `KernelPageUpdate::bindings` and `KernelPageUpdate::commit_group` to let
-  callers bind pages directly and publish accepted requests atomically after completion.
+- Added `KernelPagePool::reserve`, `KernelPageUpdate::bindings` and `KernelPageUpdate::commit_group` to let callers bind
+  pages directly and publish accepted requests atomically after completion.
 - Added `KernelReadbackBuffers` and `KernelReadbackBuffer` to reuse a bounded number of transfer destinations.
 - Added `KernelDefinition::interpret_interleaving` to validate a single instruction order and replay it with the same
   limits and diagnostics as sampled schedules. This also accepts orders from failed runs.
 - Added support for `#[kernel]` cyclic grids with checked task indices shared by block mappings and kernel bodies.
 - Added `BlockMapping::tiling_counts` to bound the block positions along each array axis for separable and mixed-radix
-  tilings.
-- Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
-  CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
+  tilings. Grid axes that repeat a window are allowed when checking bounds. Disjointness checks still require every
+  varying coordinate to contribute.
+- Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend CPU
+  time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
 - Added `KernelSchedule::with_producer_warps` to request dedicated copy warps in a matrix pipeline. Call
   `report.require_applied("producer_warps")` to require the requested count.
+- Added `KernelSchedule::with_persistent_workers` to request an upper bound on physical workers per launch without
+  changing the logical grid.
 - Added `KernelPending::cancel` so pipelines can drain submissions without publishing results in resident storage.
-- Added `PeerKernel` and `PeerBinding` to read immutable inputs or write exclusive outputs on the other device
-  of a pair. Host interpretation returns results in receiving device order. Serialized definitions retain
-  the bindings and validate them again on load.
+- Added `PeerKernel` and `PeerBinding` to read immutable inputs or write exclusive outputs on the other device of a
+  pair. Host interpretation returns results in receiving device order. Serialized definitions retain the bindings and
+  validate them again on load.
 - Added `BlockMapping::has_complete_tiles` to prove that mapped tiles are aligned and in bounds.
-- Added `PeerBinding::StagedInput` and `PeerKernel::staging` to validate the copy and publication bounds for one peer
-  input. Programs can use an available local copy or read the immutable source directly.
+- Added `PeerBinding::StagedInput` and `PeerKernel::staged_inputs` to validate copy and publication bounds for multiple
+  peer inputs. `PeerKernel::staging` returns the first in parameter order. Programs can use local copies when every
+  staged window is ready or read the immutable sources directly. Windows can span partial rows when they tile each shard
+  exactly and each contiguous run in row-major order covers whole chunks.
 - Added `KernelContextExtension::unrolled_for_loop` to stage consecutive steps of a range in groups, with a shorter
   final group when needed. Each step preserves the types and reference identities of the loop state.
+- Added `pack_matrix_tiles` to arrange a reusable host matrix into contiguous tiles before upload.
+- Added `pack_matrix_panels` and the inline kernel helper `panel_dot` to multiply packed `BF16` tiles with `F32`
+  accumulation. Packing can transpose the right-hand side input in the same pass.
+- Added support for grouped parallel grid axes. Block mappings and kernel bodies use the same logical coordinates after
+  splitting an axis into groups.
+- Added `PeerBinding::GatheredInput`, `PeerKernel::gathered_type` and `PeerKernel::gathered_input` for reading inputs as
+  one array in rank order. Each device receives the gathered array before the declared outputs. A pair can publish
+  chunks during execution instead of copying the remote input before launch.
+- Added `PeerKernel::new_with_ranks`, `PeerKernel::gathered_type_for_ranks` and `PeerKernel::ranks` for gathers across
+  two to eight devices. Input validation and host interpretation check the group size. Serialized pairs retain their
+  original representation.
+- Added `PeerBinding::SummedInput` and `PeerKernel::summed_input` for reading an elementwise `I32` or `U32` sum across
+  two to eight devices. Addition wraps modulo 2³². Each device receives only the declared outputs.
+- Added `PeerBinding::MulticastOutput` and `PeerKernel::multicast_output` for writing one `I32` or `U32` shard per
+  device. All participants receive the combined output in rank order after every writer completes successfully.
+- Added `KernelPattern::validate_inputs` and `KernelPattern::definition` to check input types and build portable
+  candidates for `BF16` matrix products and scaled attention scores with `F32` accumulation.
 
 ### Changed
 
+- `KERNEL_ANALYSIS_SHA256` now ignores comments and whitespace between Rust tokens. Compilers that include it in their
+  configuration keys need to regenerate persisted records once.
 - `KernelOperation`, `KernelDefinition`, `VerifiedKernel` and `KernelCompiler` now require `Extension: KernelExtension`.
   The same bound applies to the destination family of `with_extension` and `map_extension`. Portable kernels continue to
   use `NoKernelExtension` by default.
@@ -66,17 +90,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   recognition is internal to `KernelOperation`. Validation requires each portable or masked swap to have exactly one
   output of the selected view's type. Use `RegionRef::reference_view_analysis` to check reference lifetimes and access
   paths in other programs.
-- Moved `Target`, `Options`, `Error` and `configuration_key` to `KernelCompilerConfiguration`. Implement this
-  supertrait once per compiler and import it to call either key method on a concrete compiler.
-  `KernelCompiler<Extension>` retains `Output`, `report`, `admit` and `compile` for each supported extension.
-- The `execution` field of `KernelEnvironment::Device` now takes a `KernelExecutionKey`. Its constructor rejects
-  empty encodings before a contract is built.
-- Removed `compiler` from `KernelEnvironment::Device`. Programs built by different compilers can now share a
-  contract and compete in the same catalog on a given mesh and runtime.
-- Catalog publication, lookup and invalidation now distinguish reference versions and output-to-input aliases.
-  Use `KernelEnvironment` to identify where the programs were qualified and `KernelContractError` for errors.
-- Renamed the shared kernel analysis digest to `KERNEL_ANALYSIS_SHA256`. It covers private scratch, counted loops,
-  block mappings and the memory, reference and initialization contracts they depend on.
+- Moved `Target`, `Options`, `Error` and `configuration_key` to `KernelCompilerConfiguration`. Implement this supertrait
+  once per compiler and import it to call either key method on a concrete compiler. `KernelCompiler<Extension>` retains
+  `Output`, `report`, `admit` and `compile` for each supported extension.
+- The `execution` field of `KernelEnvironment::Device` now takes a `KernelExecutionKey`. Its constructor rejects empty
+  encodings before a contract is built.
+- Removed `compiler` from `KernelEnvironment::Device`. Programs built by different compilers can now share a contract
+  and compete in the same catalog on a given mesh and runtime.
+- Catalog publication, lookup and invalidation now distinguish reference versions and output-to-input aliases. Use
+  `KernelEnvironment` to identify where the programs were qualified and `KernelContractError` for errors.
+- Renamed the shared kernel analysis digest to `KERNEL_ANALYSIS_SHA256`. It covers private scratch, counted loops, block
+  mappings and the memory, reference and initialization contracts they depend on.
 
 ## [0.0.1] - 2026-12-14
 
