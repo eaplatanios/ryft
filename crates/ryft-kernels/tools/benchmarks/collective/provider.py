@@ -28,7 +28,8 @@ def build(directory, peer):
     source = workspace / "crates/ryft-kernels/tools/benchmarks/collective/provider.rs"
     shutil.copy(source, tests / "provider.rs")
     if peer:
-        shutil.copy(source.with_name("peer.rs"), tests / "peer.rs")
+        for name in ("packing.rs", "peer.rs"):
+            shutil.copy(source.with_name(name), tests / name)
     run.resolve_workspace(workspace, "ryft-cuda")
     features = "cutile" if peer else "collectives"
     lines = run.command("cargo", "test", "--locked", "--release", "-p", "ryft-cuda", "--features", features,
@@ -37,7 +38,11 @@ def build(directory, peer):
     (binary,) = binaries
     # Another build using the same Cargo target directory can replace the executable between process orders.
     # Hash and run the private copy throughout the comparison.
-    return Path(shutil.copy2(binary, directory / Path(binary).name))
+    binary = Path(shutil.copy2(binary, directory / Path(binary).name))
+    if peer:
+        # Check host layouts and the inline dot in a separate process before any GPU measurements.
+        subprocess.run([binary, "packing::tests::"], stdout=sys.stderr, check=True, timeout=600)
+    return binary
 
 
 def prepare(directory, settings):

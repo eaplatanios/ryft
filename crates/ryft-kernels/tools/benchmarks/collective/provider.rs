@@ -9,6 +9,8 @@ use ryft_cuda::collectives::{CudaAllGatherMatmul, CudaCollectiveGeneration, Cuda
 use ryft_kernels::KernelPending;
 
 #[cfg(feature = "cutile")]
+mod packing;
+#[cfg(feature = "cutile")]
 mod peer;
 
 const WIDTH: usize = 4096;

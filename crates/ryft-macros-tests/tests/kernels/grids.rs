@@ -1,4 +1,4 @@
-//! Symbolic launch extents and bounded cyclic task assignments over statically shaped buffers.
+//! Symbolic launch extents, cyclic tasks and grouped grids over statically shaped buffers.
 
 use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
@@ -87,8 +87,8 @@ fn test_kernel_cyclic_grid_validation() {
         Err(KernelInitializationError::OverlappingWindows { parameter: 0 }),
     );
 
-    /// Adjacent tasks at a chunk boundary are incomparable even on a single worker. The round advances
-    /// but the offset goes back to zero, so tasks one and two cannot both write the middle element.
+    /// Adjacent tasks at a chunk boundary are incomparable even on a single worker. The round advances but the offset
+    /// goes back to zero, so tasks one and two cannot both write the middle element.
     #[kernel(crate = "kernels_alias", grid(task = cyclic(1, 2, 2)))]
     fn chunk_boundary(#[output(data_type = I32, shape = [3], block = [1], index = [(task + 1) / 2])] y: &mut Array) {
         y.store(ones::<i32>([1]));
@@ -143,8 +143,69 @@ fn test_kernel_cyclic_grid_prefetch() {
     assert_eq!(definition.interpret(vec![x], 16), Ok(vec![expected]));
 }
 
-/// Increments each selected cell once per sequential step. The row and step axes have the same extent but
-/// independent coordinates. The column axis takes a second extent.
+/// Consecutive programs select different rows of the same column and source. The input and output mappings use
+/// different orders for columns and sources.
+#[kernel(crate = "kernels_alias", grid(row = grouped(2 * ROWS, GROUP), column = 2, source = 2))]
+fn grouped_rows<const ROWS: usize, const GROUP: usize>(
+    #[input(data_type = I32, rank = 2, block = [1, 1], start = [row, source * 2 + column])] x: &Array,
+    #[output(data_type = I32, shape = [2 * ROWS, 4], block = [1, 1], index = [row, column * 2 + source])] y: &mut Array,
+) {
+    y.store(x.load() + (row as i32) * 100 + (column as i32) * 10 + (source as i32));
+}
+
+#[test]
+fn test_kernel_grouped_grid() {
+    let input = Array::matrix(6, 4, (0i32..24).collect()).unwrap();
+    let definition = grouped_rows::definition::<3, 3>(&input.r#type()).unwrap();
+    let grid = Grid::new(vec![
+        GridAxis::parallel(2).with_name("row").unwrap(),
+        GridAxis::parallel(2).with_name("column").unwrap(),
+        GridAxis::parallel(2).with_name("source").unwrap(),
+        GridAxis::parallel(3).with_name("row.offset").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(definition.operation().grid(), &grid);
+    let parameters = definition.operation().parameters();
+    for outer in 0..2 {
+        for offset in 0..3 {
+            let coordinates = [outer, 1, 0, offset].map(|extent| DimensionValue::constant(extent).unwrap());
+            let row = outer * 3 + offset;
+            assert_eq!(parameters[0].mapping().evaluate(&coordinates, &[6, 4]).unwrap().starts(), &[row, 1]);
+            assert_eq!(parameters[1].mapping().evaluate(&coordinates, &[6, 4]).unwrap().starts(), &[row, 2]);
+        }
+    }
+    definition.verify_with_limit(0).unwrap();
+    let expected = (0i32..6).flat_map(|row| [0, 3, 11, 14].map(|value| 104 * row + value)).collect();
+    let expected = Array::matrix(6, 4, expected).unwrap();
+    let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+    assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+    assert_eq!(restored.interpret(vec![input.clone()], 24), Ok(vec![expected.clone()]));
+    let plain = grouped_rows::definition::<3, 1>(&input.r#type()).unwrap();
+    assert_eq!(plain.operation().grid().static_extents(), Some(vec![6, 2, 2]));
+    assert_ne!(plain.semantic_key().unwrap(), definition.semantic_key().unwrap());
+    assert_eq!(grouped_rows::<3, 1, _>(&input), Ok(expected));
+
+    let empty = Array::matrix(0, 4, Vec::<i32>::new()).unwrap();
+    let definition = grouped_rows::definition::<0, 3>(&empty.r#type()).unwrap();
+    assert_eq!(definition.operation().grid().static_extents(), Some(vec![0, 2, 2, 3]));
+    assert_eq!(definition.interpret(vec![empty.clone()], 0), Ok(vec![empty]));
+}
+
+#[test]
+fn test_kernel_grouped_grid_composition() {
+    /// Cyclic tasks expand in place. Both group offsets follow all the other physical axes.
+    #[kernel(crate = "kernels_alias", grid(row = grouped(6, 3), task = cyclic(2, 1), col = parallel(grouped(4, 2))))]
+    fn fill(#[output(data_type = I32, shape = [6, 8], block = [1, 1], index = [row, task * 4 + col])] y: &mut Array) {
+        y.store(zeros::<i32>([1, 1]) + (row as i32) * 8 + (task as i32) * 4 + (col as i32));
+    }
+
+    let definition = fill::definition().unwrap();
+    assert_eq!(definition.operation().grid().static_extents(), Some(vec![2, 2, 1, 2, 3, 2]));
+    assert_eq!(definition.interpret(vec![], 48), Ok(vec![Array::matrix(6, 8, (0i32..48).collect()).unwrap()]));
+}
+
+/// Increments each selected cell once per sequential step. The row and step axes have the same extent but independent
+/// coordinates. The column axis takes a second extent.
 #[kernel(
     crate = "kernels_alias",
     grid(row = symbolic(rows), step = sequential(symbolic(r#rows)), column = parallel(symbolic(columns))),

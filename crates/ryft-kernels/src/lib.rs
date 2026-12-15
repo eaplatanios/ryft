@@ -115,9 +115,6 @@
 //! warmed implementation for the current occupancy, weight generation, scratch budget and replay mode. See
 //! [`contracts`] for selection, cancellation and retirement.
 //!
-//! [`KernelPattern`] provides portable candidates for ordinary matrix products and scaled attention scores. A compiler
-//! can recognize a matching computation and qualify the resulting definition alongside authored kernels.
-//!
 //! Use `#[kernel(batch(...))]` to declare read-only arguments that travel together. The binder's [`KernelInputBatch`]
 //! packs dense host arrays into one byte vector. Unpack that vector in the staged program to recover the original typed
 //! arguments. Use [`KernelPagePool`] to bind independently versioned pages before those inputs. Read shared pages
@@ -529,7 +526,6 @@ pub mod interpretation;
 pub mod mappings;
 pub mod memory;
 pub mod operations;
-pub mod outlining;
 pub mod pages;
 pub mod peers;
 pub mod pipeline;
@@ -562,10 +558,7 @@ pub use indexing::{
 pub use initialization::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError, RegionRefKernelInitializationExtension,
 };
-pub use inputs::{
-    KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs, pack_matrix_panels,
-    pack_matrix_tiles, panel_dot,
-};
+pub use inputs::{KernelInputBatch, KernelInputBuffers, KernelInputGroup, KernelPreparedInputs};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions, KernelInterpretationError, KernelTraceAccess,
     KernelTraceEntry,
@@ -582,7 +575,6 @@ pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
     KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
-pub use outlining::KernelPattern;
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use peers::{PeerBinding, PeerKernel, PeerStaging};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};

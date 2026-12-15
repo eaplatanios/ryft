@@ -149,13 +149,6 @@ output and input positions that share storage. Compare all returned arrays, incl
 of the same initial inputs. State must match bit for bit. Keep the ordinary implementation available when no candidate
 qualifies.
 
-For a `BF16` matrix product with `F32` accumulation, `KernelPattern::MatrixProduct.definition(&inputs)?` builds a
-portable candidate from the two matrix types. For attention scores, pass the query and key types followed by the type of
-a rank-0 `F32` scale to `KernelPattern::ScaledScores.definition`. The kernel transposes the keys and scales the scores
-after accumulation. Both kernels write complete 32 × 64 output tiles and accept a contraction extent of 16, 32, 64 or
-128. Call `validate_inputs` to check the types before tracing. Compare the candidate's outputs with the reference before
-selecting it.
-
 ### Selecting a Warmed Program
 
 Use a [`KernelCatalog`][contracts] to select among warmed implementations. For each program, check its results against
@@ -949,14 +942,6 @@ For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes t
 closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
 order. Return a scalar `Boolean` from the predicate and the next state from the body. Each state slot keeps its type,
 and each reference must still identify the same allocation.
-
-### Packing Matrix Tiles
-
-When many calls reuse a host matrix, `pack_matrix_tiles` can put the elements of each tile next to one another before
-upload. For example, `pack_matrix_tiles(&weights, [4096, 128])?` turns a `[4096, 4096]` matrix into 32 consecutive
-groups of 128 columns. A kernel can read one group with `block = [4096, 128], index = [column, 0]`. The elements within
-each tile stay in row-major order. Both tile extents must divide their matrix dimensions exactly. Packing makes a copy,
-so include that cost when deciding whether the layout helps.
 
 ### Accumulating Matrix Products
 

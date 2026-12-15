@@ -61,9 +61,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   exactly and each contiguous run in row-major order covers whole chunks.
 - Added `KernelContextExtension::unrolled_for_loop` to stage consecutive steps of a range in groups, with a shorter
   final group when needed. Each step preserves the types and reference identities of the loop state.
-- Added `pack_matrix_tiles` to arrange a reusable host matrix into contiguous tiles before upload.
-- Added `pack_matrix_panels` and the inline kernel helper `panel_dot` to multiply packed `BF16` tiles with `F32`
-  accumulation. Packing can transpose the right-hand side input in the same pass.
 - Added support for grouped parallel grid axes. Block mappings and kernel bodies use the same logical coordinates after
   splitting an axis into groups.
 - Added `PeerBinding::GatheredInput`, `PeerKernel::gathered_type` and `PeerKernel::gathered_input` for reading inputs as
@@ -76,8 +73,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   two to eight devices. Addition wraps modulo 2³². Each device receives only the declared outputs.
 - Added `PeerBinding::MulticastOutput` and `PeerKernel::multicast_output` for writing one `I32` or `U32` shard per
   device. All participants receive the combined output in rank order after every writer completes successfully.
-- Added `KernelPattern::validate_inputs` and `KernelPattern::definition` to check input types and build portable
-  candidates for `BF16` matrix products and scaled attention scores with `F32` accumulation.
 
 ### Changed
 

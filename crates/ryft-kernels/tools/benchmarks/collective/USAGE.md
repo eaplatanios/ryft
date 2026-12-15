@@ -113,6 +113,10 @@ schedules run the same kernel body. The default gather copies the missing half o
 submission. The chunked version copies it during execution. Both include the transfer in every timed sample, even when
 the same generation is submitted repeatedly.
 
+The [packing helpers](packing.rs) prepare the inputs for the two packed layouts. When cuTile is enabled, the runner
+checks tile order, both panel orientations and the inline dot on the host in a separate process before timing. These
+checks need no GPU or CUDA toolkit.
+
 Use `--packed` to include the `--gather` comparisons and two more kernels with contiguous matrix tiles. The gathered
 case packs each B shard into panels of 128 columns before upload. The resident case also packs the complete A into 128 ×
 128 tiles. Each process reports `pack_ns` for preparing the first generation on the host, including both B shards and,

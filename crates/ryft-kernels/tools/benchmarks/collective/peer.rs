@@ -9,11 +9,10 @@ use sha2::{Digest, Sha256};
 use ryft_core::{Array, ArrayType, DataType, Typed, bf16};
 use ryft_cuda::collectives::{CudaCollectiveGeneration, CudaCollectiveSchedule, CudaPeerKernel};
 use ryft_cuda::kernels::cutile::{CompiledPeerKernel, Compiler, Options, Target};
-use ryft_kernels::{
-    KernelPending, KernelSchedule, PeerBinding, PeerKernel, pack_matrix_panels, pack_matrix_tiles, panel_dot,
-};
+use ryft_kernels::{KernelPending, KernelSchedule, PeerBinding, PeerKernel};
 use ryft_macros::kernel;
 
+use super::packing::{pack_matrix_panels, pack_matrix_tiles, panel_dot};
 use super::{Inputs, WIDTH};
 
 const ROWS: usize = 128;
