@@ -185,6 +185,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 - Do not silently discard fallible operations (e.g., `let _ = ...` on `Result`-returning code is disallowed).
 - Use `?` for error propagation when the caller should decide what to do with the error.
 - Use explicit `match`/`if let` when mapping to domain-specific errors.
+- Construct errors inline at the failure site. Avoid named local closures like `let invalid = || ...` that only build
+  an error, even when multiple checks share it. Where practical, combine those checks into one failure path. Keep
+  formatting and backtrace capture lazy (e.g., with an inline closure in `ok_or_else` or `map_err`).
 - Use `Result<_, Error>` with the crate-specific `Error` type as the return type for functions that can return errors.
 - Colocate domain-specific error types with the module that owns the corresponding API and define those error enums
   immediately after the imports in that file. Use crate-level umbrella error types only for aggregation/wrapping.

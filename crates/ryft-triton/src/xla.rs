@@ -49,18 +49,19 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
                 message: "triton parameter types differ from the logical kernel boundary".into(),
             });
         }
-        let operation =
-            match output.artifact() {
-                Artifact::Cuda(artifact) => CudaKernelCustomCallAdapter::new(
-                    CUDA_KERNEL_CUSTOM_CALL_TARGET,
-                    (0..types.len()).collect::<Vec<_>>(),
-                )
-                .with_row_major_layouts(true)
-                .with_assertions(kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion))
-                .custom_call(kernel, artifact)?,
-                Artifact::Rocm(artifact) => RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.into())
-                    .custom_call(kernel, artifact)?,
-            };
+        let operation = match output.artifact() {
+            Artifact::Cuda(artifact) => {
+                CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, (0..types.len()).collect::<Vec<_>>())
+                    .with_row_major_layouts(true)
+                    .with_assertions(
+                        kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion),
+                    )
+                    .custom_call(kernel, artifact)?
+            }
+            Artifact::Rocm(artifact) => {
+                RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET).custom_call(kernel, artifact)?
+            }
+        };
         Ok(operation
             .with_attribute("ryft.triton.schema", i64::from(COMPILER_SCHEMA_VERSION))
             .with_attribute("ryft.triton.configuration", hex::encode(Sha256::digest(output.configuration_key()))))

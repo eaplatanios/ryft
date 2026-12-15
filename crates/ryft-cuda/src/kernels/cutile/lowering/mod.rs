@@ -2158,14 +2158,12 @@ pub(super) fn dot_precision(
 ) -> Result<(DataType, ScalarType, ScalarType, DataType), Error> {
     let operation = dot.name();
     let precision = dot.precision();
-    let unsupported_precision =
-        || unsupported(operation, &format!("precision `{precision}` has no qualified cuTile MMA conversion"));
-    Ok(match precision {
+    let conversion = match precision {
         DotPrecision::Inputs { lhs: DotInputPrecision::Default, rhs: DotInputPrecision::Default } => {
             if sources[0] != sources[1] {
                 return Err(unsupported(operation, "unsupported cuTile MMA accumulation type"));
             }
-            match (sources[0], data_type) {
+            Some(match (sources[0], data_type) {
                 (
                     input_type @ (DataType::F8E4M3FN | DataType::F8E5M2 | DataType::BF16 | DataType::F16),
                     DataType::F8E4M3FN | DataType::F8E5M2 | DataType::BF16 | DataType::F16 | DataType::F32,
@@ -2175,47 +2173,58 @@ pub(super) fn dot_precision(
                 }
                 (DataType::F64, DataType::F64) => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
                 _ => return Err(unsupported(operation, "unsupported cuTile MMA accumulation type")),
-            }
+            })
         }
-        DotPrecision::Inputs { .. } => return Err(unsupported_precision()),
-        DotPrecision::Algorithm(algorithm) => {
-            if algorithm.lhs_component_count() != 1
-                || algorithm.rhs_component_count() != 1
-                || algorithm.primitive_operation_count() != 1
-                || algorithm.allow_imprecise_accumulation()
-                || algorithm.lhs_precision_type() != algorithm.rhs_precision_type()
-            {
-                return Err(unsupported_precision());
-            }
+        DotPrecision::Inputs { .. } => None,
+        DotPrecision::Algorithm(algorithm)
+            if algorithm.lhs_component_count() == 1
+                && algorithm.rhs_component_count() == 1
+                && algorithm.primitive_operation_count() == 1
+                && !algorithm.allow_imprecise_accumulation()
+                && algorithm.lhs_precision_type() == algorithm.rhs_precision_type() =>
+        {
             match (algorithm.lhs_precision_type(), algorithm.accumulation_type()) {
                 (
                     input_type @ (DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F16),
                     accumulation_type @ (DataType::F16 | DataType::F32),
-                ) => (
+                ) => Some((
                     input_type,
                     element(operation, input_type)?,
                     element(operation, accumulation_type)?,
                     accumulation_type,
-                ),
+                )),
                 (DataType::BF16, accumulation_type @ (DataType::BF16 | DataType::F32)) => {
-                    (DataType::BF16, ScalarType::BF16, ScalarType::F32, accumulation_type)
+                    Some((DataType::BF16, ScalarType::BF16, ScalarType::F32, accumulation_type))
                 }
-                (DataType::F64, DataType::F64) => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
-                _ => return Err(unsupported_precision()),
+                (DataType::F64, DataType::F64) => {
+                    Some((DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64))
+                }
+                _ => None,
             }
         }
+        DotPrecision::Algorithm(_) => None,
         DotPrecision::Preset(preset) => match preset {
             DotAlgorithmPreset::Any_F8_Any_F8_F32 if sources[0] == sources[1] && is_fp8(sources[0]) => {
-                (sources[0], element(operation, sources[0])?, ScalarType::F32, DataType::F32)
+                Some((sources[0], element(operation, sources[0])?, ScalarType::F32, DataType::F32))
             }
-            DotAlgorithmPreset::F16_F16_F16 => (DataType::F16, ScalarType::F16, ScalarType::F16, DataType::F16),
-            DotAlgorithmPreset::F16_F16_F32 => (DataType::F16, ScalarType::F16, ScalarType::F32, DataType::F32),
-            DotAlgorithmPreset::BF16_BF16_BF16 => (DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::BF16),
-            DotAlgorithmPreset::BF16_BF16_F32 => (DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::F32),
-            DotAlgorithmPreset::TF32_TF32_F32 => (DataType::F32, ScalarType::TF32, ScalarType::F32, DataType::F32),
-            DotAlgorithmPreset::F64_F64_F64 => (DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64),
-            _ => return Err(unsupported_precision()),
+            DotAlgorithmPreset::F16_F16_F16 => Some((DataType::F16, ScalarType::F16, ScalarType::F16, DataType::F16)),
+            DotAlgorithmPreset::F16_F16_F32 => Some((DataType::F16, ScalarType::F16, ScalarType::F32, DataType::F32)),
+            DotAlgorithmPreset::BF16_BF16_BF16 => {
+                Some((DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::BF16))
+            }
+            DotAlgorithmPreset::BF16_BF16_F32 => {
+                Some((DataType::BF16, ScalarType::BF16, ScalarType::F32, DataType::F32))
+            }
+            DotAlgorithmPreset::TF32_TF32_F32 => {
+                Some((DataType::F32, ScalarType::TF32, ScalarType::F32, DataType::F32))
+            }
+            DotAlgorithmPreset::F64_F64_F64 => Some((DataType::F64, ScalarType::F64, ScalarType::F64, DataType::F64)),
+            _ => None,
         },
+    };
+    conversion.ok_or_else(|| Error::Unsupported {
+        operation,
+        reason: format!("precision `{precision}` has no qualified cuTile MMA conversion"),
     })
 }
 

@@ -3565,9 +3565,9 @@ mod triton {
             .unwrap();
         assert_eq!(call.input_output_aliases(), &[CustomCallInputOutputAlias::new(2, 0)]);
         assert!(matches!(
-            RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned()).custom_call(&verified, &rocm),
+            RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET).custom_call(&verified, &rocm),
             Err(KernelCallError::Invalid { message })
-                if message == "rocm custom call adapter requires specialized prefetch and no read-write aliases",
+                if message == "rocm custom call adapter does not support read-write aliases",
         ));
     }
 

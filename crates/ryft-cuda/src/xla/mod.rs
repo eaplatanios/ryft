@@ -946,12 +946,13 @@ impl<'o> CudaWireAttributes<'o> {
 
     /// Requires all wire fields and verifies their contents together.
     fn decode(self) -> Result<CudaCallSite, KernelCallError> {
-        let missing = |name| KernelCallError::Invalid { message: format!("missing CUDA attribute `{name}`") };
-        CudaEnvelope::decode(
-            self.metadata.ok_or_else(|| missing("ryft.cuda.metadata"))?,
-            self.image.ok_or_else(|| missing("ryft.cuda.image"))?,
-            self.digest.ok_or_else(|| missing("ryft.cuda.sha256"))?,
-        )
+        let missing = match (self.metadata, self.image, self.digest) {
+            (Some(metadata), Some(image), Some(digest)) => return CudaEnvelope::decode(metadata, image, digest),
+            (None, _, _) => "ryft.cuda.metadata",
+            (_, None, _) => "ryft.cuda.image",
+            (_, _, None) => "ryft.cuda.sha256",
+        };
+        Err(KernelCallError::Invalid { message: format!("missing CUDA attribute `{missing}`") })
     }
 }
 
@@ -1174,24 +1175,22 @@ fn validate_parameter_mapping(
     parameters: &[CudaKernelParameterBinding],
     logical_count: usize,
 ) -> Result<(), KernelCallError> {
-    let invalid = || KernelCallError::Invalid {
-        message: "CUDA pointer mapping must name every logical parameter exactly once".into(),
-    };
+    const INVALID_MAPPING: &str = "CUDA pointer mapping must name every logical parameter exactly once";
+
     let mut seen = vec![false; logical_count];
     for parameter in parameters {
         match *parameter {
             CudaKernelParameterBinding::Array(index) => {
-                let slot = seen.get_mut(index).ok_or_else(invalid)?;
-                if *slot {
-                    return Err(invalid());
+                if index >= seen.len() || seen[index] {
+                    return Err(KernelCallError::Invalid { message: INVALID_MAPPING.into() });
                 }
-                *slot = true;
+                seen[index] = true;
             }
             CudaKernelParameterBinding::Scalar(value) => value.validate()?,
         }
     }
     if seen.contains(&false) {
-        return Err(invalid());
+        return Err(KernelCallError::Invalid { message: INVALID_MAPPING.into() });
     }
     Ok(())
 }
