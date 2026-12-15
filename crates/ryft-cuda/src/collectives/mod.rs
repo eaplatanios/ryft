@@ -1,8 +1,9 @@
-//! Single-process communication between two CUDA devices.
+//! Single-process communication between CUDA devices.
 //!
-//! With the `cutile` feature, `CudaPeerKernel` runs a kernel on each device. Each kernel can read immutable inputs
-//! and write exclusive outputs on the other device over NVLink. Both ranks must finish before either can consume
-//! a result. This path uses only the CUDA driver.
+//! With the `cutile` feature, `CudaPeerKernel` gathers an immutable input on two to eight NVLink devices. With hardware
+//! multicast, the group can also sum an input or replicate disjoint output shards to every device. A pair can read
+//! inputs and write exclusive outputs on the other device. All ranks must finish before any can consume a result. This
+//! path uses only the CUDA driver.
 //!
 //! ## All-Gather and Matrix Product
 //!
@@ -163,8 +164,8 @@ impl CudaAllGatherMatmul {
         })
     }
 
-    /// Copies the gathered left operand and the product for `rank` to the host. Both matrices use row-major storage
-    /// and have shape `[2 * width, width]`.
+    /// Copies the gathered left operand and the product for `rank` to the host. Both matrices use row-major storage and
+    /// have shape `[2 * width, width]`.
     ///
     /// # Errors
     ///
@@ -174,7 +175,7 @@ impl CudaAllGatherMatmul {
         generation: CudaCollectiveGeneration,
         rank: usize,
     ) -> Result<(Vec<bf16>, Vec<f32>), Error> {
-        self.state.validate_readback(generation, rank)?;
+        self.state.validate_readback(generation, rank, 2)?;
         self.ranks.download(rank)
     }
 
@@ -197,23 +198,23 @@ impl Drop for CudaAllGatherMatmul {
     }
 }
 
-/// Borrows the provider exclusively. [`KernelPending::await`] publishes both ranks' results together. Dropping the
-/// handle or calling [`KernelPending::cancel`] drains both ranks and discards the results.
+/// Borrows the provider exclusively. [`KernelPending::await`] publishes all ranks' results together. Dropping the
+/// handle or calling [`KernelPending::cancel`] drains all ranks and discards the results.
 ///
-/// If a poll still reports outstanding work 30 seconds after enqueue, the submission fails and the provider retains
-/// both ranks until process exit.
+/// If a poll still reports outstanding work 30 seconds after enqueue, the submission fails and the provider retains all
+/// ranks until process exit.
 #[must_use = "await the submission to publish the collective outputs"]
 pub struct CudaCollectiveSubmission<'a> {
     /// Exclusive access to the provider's state prevents another upload or submission while this handle is live.
     state: &'a mut State,
 
-    /// Polls both devices because either rank can still be using the other rank's storage.
+    /// Polls every device because any rank can still be using a peer's storage.
     ranks: &'a dyn Completion,
 
     /// Input generation to restore on cancellation or associate with the results on a successful wait.
     generation: CudaCollectiveGeneration,
 
-    /// Start of the polling timeout, recorded after both ranks have enqueued their work.
+    /// Start of the polling timeout, recorded after all ranks have enqueued their work.
     started: Instant,
 
     /// Caches the first completion or error from [`KernelPending::is_ready`]. A pending poll leaves this empty.
@@ -221,7 +222,7 @@ pub struct CudaCollectiveSubmission<'a> {
 }
 
 impl CudaCollectiveSubmission<'_> {
-    /// Drains both ranks, then publishes both results together or restores access to just the uploaded inputs.
+    /// Drains all ranks, then publishes all results together or restores access to just the uploaded inputs.
     fn finish(&mut self, publish: bool) -> Result<(), Error> {
         *self.state = State::Quarantined;
         while !self.is_ready()? {
@@ -273,22 +274,22 @@ impl Drop for CudaCollectiveSubmission<'_> {
     }
 }
 
-/// Tracks inputs and results for both ranks. Only a drained session can release its native resources.
+/// Tracks inputs and results for all ranks. Only a drained session can release its native resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    /// Both ranks are initialized and waiting for their first upload.
+    /// All ranks are initialized and waiting for their first upload.
     Empty,
 
-    /// Both ranks can use these inputs, but no results are available for download.
+    /// All ranks can use these inputs, but no results are available for download.
     Uploaded(CudaCollectiveGeneration),
 
-    /// Both ranks' results are available for download until the next submission or upload begins.
+    /// All ranks' results are available for download until the next submission or upload begins.
     Published(CudaCollectiveGeneration),
 
-    /// Both ranks have enqueued work. Forgetting the submission leaves the session in this state indefinitely.
+    /// All ranks have enqueued work. Forgetting the submission leaves the session in this state indefinitely.
     InFlight,
 
-    /// Blocks reuse and release during an upload, enqueue or wait. A failure leaves both ranks in this state.
+    /// Blocks reuse and release during an upload, enqueue or wait. A failure leaves all ranks in this state.
     Quarantined,
 
     /// Shutdown has started. Even if release fails, dropping the provider must never attempt it again.
@@ -304,7 +305,7 @@ impl State {
         Ok(())
     }
 
-    /// Makes the generation available only after both ranks finish uploading. A partial transfer can leave the ranks
+    /// Makes the generation available only after all ranks finish uploading. A partial transfer can leave the ranks
     /// with inputs from different generations, so a failed transfer prevents reuse.
     fn upload(&mut self, transfer: impl FnOnce() -> Result<(), Error>) -> Result<CudaCollectiveGeneration, Error> {
         let generation = CudaCollectiveGeneration::new()?;
@@ -314,8 +315,7 @@ impl State {
         Ok(generation)
     }
 
-    /// Revokes access to the previous results before submitting either rank. A failure on the second rank can leave
-    /// work in flight on the first.
+    /// Revokes prior results before submitting any rank. A partial submission may leave work in flight.
     fn submit<'a>(
         &'a mut self,
         generation: CudaCollectiveGeneration,
@@ -339,9 +339,13 @@ impl State {
     }
 
     /// Permits readback only after a successful wait on the latest submission.
-    fn validate_readback(self, generation: CudaCollectiveGeneration, rank: usize) -> Result<(), Error> {
-        if rank >= 2 {
-            return Err(Error::invalid_argument("CUDA collective rank must be zero or one"));
+    fn validate_readback(self, generation: CudaCollectiveGeneration, rank: usize, ranks: usize) -> Result<(), Error> {
+        if rank >= ranks {
+            return Err(Error::invalid_argument(if ranks == 2 {
+                "CUDA collective rank must be zero or one".to_owned()
+            } else {
+                format!("CUDA collective rank {rank} is outside 0..{ranks}")
+            }));
         }
         if self != Self::Published(generation) {
             return Err(Error::invalid_argument("CUDA collective outputs have not been published for these inputs"));
@@ -349,7 +353,7 @@ impl State {
         Ok(())
     }
 
-    /// Marks the session closed before releasing either rank so that dropping it cannot repeat a failed shutdown.
+    /// Marks the session closed before releasing any rank so that dropping it cannot repeat a failed shutdown.
     fn close(&mut self, release: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
         let previous = std::mem::replace(self, Self::Closed);
         if previous == Self::Closed {
@@ -361,9 +365,9 @@ impl State {
     }
 }
 
-/// Completion evidence covers every access from both devices, including remote reads.
+/// Completion evidence covers every access from all devices, including remote reads.
 trait Completion {
-    /// Polls both ranks, returning an error if either rank failed.
+    /// Polls all ranks, returning an error if any rank failed.
     fn is_ready(&self) -> Result<bool, Error>;
 }
 

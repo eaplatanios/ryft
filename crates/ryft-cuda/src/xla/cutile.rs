@@ -10,7 +10,7 @@
 //! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
 //!
 //! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration and
-//! lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR bytecode matches the recorded source digest.
+//! lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR or PTX matches the recorded source digest.
 //! Before loading the native executable, [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler
 //! and adapter configuration against the [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
 
@@ -21,7 +21,7 @@ use ryft_kernels::VerifiedKernel;
 use ryft_pjrt::{VERSION, Value};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
-use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, CuTileExtension, Target};
 use crate::xla::pjrt::parse_cuda_version;
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 
@@ -32,13 +32,12 @@ use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CuTileCustomCallAdapter;
 
-impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
+impl<E: CuTileExtension> KernelCustomCallAdapter<CompiledKernel, E> for CuTileCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-        // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
-            "cuTile embedding 1; compiler schema {}; cutile_python_v2; \
-             cuda envelope 1 with {}; static i32 shapes and strides",
-            COMPILER_SCHEMA_VERSION,
+            "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cutile_python_v2; \
+             CUDA envelope {} with {}; static i32 shapes and strides",
+            CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
             CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
         )
         .into_bytes())
@@ -46,7 +45,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
 
     fn custom_call(
         &self,
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
         output: &CompiledKernel,
     ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
@@ -153,12 +152,14 @@ mod tests {
         assert_eq!(format!("{adapter:?}"), "CuTileCustomCallAdapter");
         let adapters = HashMap::from([(adapter, "cutile")]);
         assert_eq!(adapters.get(&CuTileCustomCallAdapter), Some(&"cutile"));
+
         assert_eq!(
-            String::from_utf8(adapter.configuration_key().unwrap()).unwrap(),
-            concat!(
-                "cuTile embedding 1; compiler schema 1; cutile_python_v2; ",
-                "cuda envelope 1 with binary image and effective input and output layouts; ",
-                "static i32 shapes and strides",
+            String::from_utf8(KernelCustomCallAdapter::<CompiledKernel>::configuration_key(&adapter).unwrap()).unwrap(),
+            format!(
+                "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cutile_python_v2; \
+                 CUDA envelope {} with binary image and effective input and output layouts; \
+                 static i32 shapes and strides",
+                CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
             ),
         );
     }

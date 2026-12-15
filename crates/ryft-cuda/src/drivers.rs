@@ -1634,12 +1634,14 @@ pub(super) mod tests {
         flags: u64,
         status: *mut i32,
     ) -> i32 {
-        if version != 12_000 || flags != 0 {
+        // SAFETY: The bootstrap resolver supplies a NUL-terminated name.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let expected = if name.starts_with(b"cuMulticast") { 12_030 } else { 12_000 };
+        if version != expected || flags != 0 {
             return 1;
         }
 
-        // SAFETY: The bootstrap resolver supplies a NUL-terminated name.
-        let pointer = match unsafe { CStr::from_ptr(name) }.to_bytes() {
+        let pointer = match name {
             b"cuDeviceGetAttribute" => device_get_attribute as ffi::CuDeviceGetAttribute as *mut c_void,
             b"cuCtxGetCurrent" => context_get_current as ffi::CuCtxGetCurrent as *mut c_void,
             b"cuCtxGetId" => context_get_id as ffi::CuCtxGetId as *mut c_void,
@@ -1771,6 +1773,8 @@ pub(super) mod tests {
                     ffi::DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => state.shared_memory[1],
                     #[cfg(feature = "cutile")]
                     ffi::DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED => 1,
+                    #[cfg(feature = "cutile")]
+                    ffi::DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED => i32::from(device != 3),
                     _ => -1,
                 };
             }

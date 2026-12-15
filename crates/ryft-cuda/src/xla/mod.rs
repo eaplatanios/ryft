@@ -138,6 +138,12 @@ pub struct CudaKernelCustomCallAdapter {
 }
 
 impl CudaKernelCustomCallAdapter {
+    /// Version of the adapter configuration key. It stays at 1 until the first release of this crate.
+    const CONFIGURATION_KEY_VERSION: u32 = 1;
+
+    /// Version of the serialized CUDA custom call payload. Compiler adapters include it in their configuration keys.
+    pub const ENVELOPE_VERSION: u32 = 1;
+
     /// Stable identifier of the CUDA payload schema for compiler adapters that delegate to this adapter. The current
     /// contract includes the mandatory `snapshot_inputs` flag. The label predates that field and is part of persisted
     /// bindings. XLA versioned its executable cache when the field was introduced. Change this identifier for
@@ -447,7 +453,7 @@ impl CudaKernelCustomCallAdapter {
 
         let launch = output.launch_dimensions();
         let envelope = CudaEnvelope {
-            version: 1,
+            version: Self::ENVELOPE_VERSION,
             format: output.format().to_string(),
             symbol: output.symbol().to_owned(),
             architecture: output.target_architecture().to_owned(),
@@ -492,7 +498,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CudaKernelArtifact, Ext
 {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         Ok(serde_json::to_vec(&(
-            2u32,
+            Self::CONFIGURATION_KEY_VERSION,
             Self::PAYLOAD_SCHEMA,
             &self.target_name,
             &self.parameters,
@@ -760,7 +766,7 @@ impl CudaEnvelope {
 
     /// Reconstructs the canonical driver artifact after validating the versioned metadata and buffer slots.
     fn artifact(&self, image: &[u8]) -> Result<CudaKernelArtifact, KernelCallError> {
-        if self.version != 1 {
+        if self.version != CudaKernelCustomCallAdapter::ENVELOPE_VERSION {
             return Err(KernelCallError::Invalid {
                 message: format!("unsupported CUDA custom call schema `{}`", self.version),
             });
@@ -1360,8 +1366,8 @@ mod tests {
         StagedFunction, TiledLayout,
     };
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
-        KernelParameterAccess, MappingExpression, ParameterWindow,
+        BoundaryPolicy, Grid, GridAxis, KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, KernelOperation,
+        KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_Api, XLA_FFI_ArgType_BUFFER, XLA_FFI_AttrType_STRING, XLA_FFI_Buffer, XLA_FFI_ByteSpan,
@@ -1949,6 +1955,7 @@ mod tests {
                 if message == "kernel semantic digest differs from the verified definition",
         ));
 
+        let unsupported = i64::from(KERNEL_KEY_VERSION) + 1;
         for (removed, replacement, message) in [
             ("ryft.kernel.semantic", None, "incomplete or mistyped kernel identity annotations"),
             (
@@ -1956,7 +1963,11 @@ mod tests {
                 Some(CustomCallAttribute::String("malformed".into())),
                 "invalid SHA-256 kernel identity annotation",
             ),
-            ("ryft.kernel.schema", Some(CustomCallAttribute::I64(2)), "unsupported kernel identity schema `2`"),
+            (
+                "ryft.kernel.schema",
+                Some(CustomCallAttribute::I64(unsupported)),
+                &format!("unsupported kernel identity schema `{unsupported}`"),
+            ),
         ] {
             let mut changed = raw.clone();
             for (name, value) in call.attributes().iter().filter(|(name, _)| name.starts_with("ryft.kernel.")) {
@@ -2096,8 +2107,9 @@ mod tests {
             let cuda_wire = format!(
                 r#"ryft.cuda.image = "{image}", ryft.cuda.metadata = "{metadata}", ryft.cuda.sha256 = "{digest}""#,
             );
-            let identity_wire =
-                format!(r#"ryft.kernel.configuration = "{configuration}", ryft.kernel.schema = 1 : i64, "#);
+            let identity_wire = format!(
+                r#"ryft.kernel.configuration = "{configuration}", ryft.kernel.schema = {KERNEL_KEY_VERSION} : i64, "#,
+            );
             let wire = format!(r#"{cuda_wire}, {identity_wire}ryft.kernel.semantic = "{semantic}""#);
             let abi = format!(
                 "api_version = 4 : i32, backend_config = {{{wire}}}, operand_layouts = [{permutation}, {permutation}], \
@@ -2213,9 +2225,12 @@ mod tests {
         let missing = CustomCallOperation::new(original.target_name(), original.output_types().to_vec());
         assert_eq!(rejection(&missing), "missing CUDA attribute `ryft.cuda.metadata`");
 
-        let mut version = envelope(&original);
-        version.version = 2;
-        assert_eq!(rejection(&with_envelope(&original, &version)), "unsupported CUDA custom call schema `2`");
+        let mut unsupported = envelope(&original);
+        unsupported.version = CudaKernelCustomCallAdapter::ENVELOPE_VERSION + 1;
+        assert_eq!(
+            rejection(&with_envelope(&original, &unsupported)),
+            format!("unsupported CUDA custom call schema `{}`", unsupported.version),
+        );
 
         let mut count = envelope(&original);
         count.argument_bindings.push(CudaKernelBufferBinding::Input(0));
@@ -2487,7 +2502,7 @@ mod tests {
         assert_eq!(
             base_key,
             serde_json::to_vec(&(
-                2u32,
+                CudaKernelCustomCallAdapter::CONFIGURATION_KEY_VERSION,
                 "binary image and effective input and output layouts",
                 "ryft.test.ready",
                 &[CudaKernelParameterBinding::Array(0)],
@@ -2538,7 +2553,7 @@ mod tests {
         // Keep the wire bytes and adapter identity pinned together. Revisit PAYLOAD_SCHEMA if the metadata changes.
         assert_eq!(digest, "8f7b6870b7cc8538f15ce37da6e7cfb71ac2c0700cd4c9cb02b906c5bc81c99a");
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
-        let configuration = "d276552297414cef07f1cc685586ab4690507f284b332663578d272e79639302";
+        let configuration = "3e940bb7e0269a9f6a982c4f9a79bdff29738b16cf745541ab0fb5ed119597af";
 
         let scalar = ArrayType::scalar(DataType::I32);
         let mut builder = ProgramBuilder::<Constant, XlaOperation>::new();
@@ -2553,7 +2568,9 @@ mod tests {
         let wire = format!(
             r#"ryft.cuda.image = "{image}", ryft.cuda.metadata = "{metadata}", ryft.cuda.sha256 = "{digest}""#,
         );
-        let identity = format!(r#"ryft.kernel.configuration = "{configuration}", ryft.kernel.schema = 1 : i64, "#);
+        let identity = format!(
+            r#"ryft.kernel.configuration = "{configuration}", ryft.kernel.schema = {KERNEL_KEY_VERSION} : i64, "#,
+        );
         let wire = format!(r#"{wire}, {identity}ryft.kernel.semantic = "{semantic}""#);
         assert_eq!(module, scalar_call_module("ryft.kernel.cuda", &wire));
         assert_eq!(requirements.as_ref(), &[RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)]);
@@ -2731,17 +2748,18 @@ mod tests {
 
         // SAFETY: The CPU client rejects CUDA initialization before loading a driver.
         let provider = unsafe { runtime_provider_with_cache_limits(limits) };
+        let requirement = RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET);
         assert!(matches!(
-            provider.initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)),
+            provider.initialize(client, &requirement),
             Err(XlaError::Runtime(RuntimeError::UnsupportedPlatform { identifier, platform }))
                 if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET && platform == "cpu",
         ));
 
-        let requirement = RuntimeRequirement::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
+        let unsupported = RuntimeRequirement::new(requirement.identifier(), requirement.abi_version() + 1).unwrap();
         assert!(matches!(
-            provider.initialize(client, &requirement),
-            Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET,
+            provider.initialize(client, &unsupported),
+            Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version }))
+                if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET && version == unsupported.abi_version(),
         ));
     }
 

@@ -40,9 +40,10 @@
 //!   scalar values are fixed for its lifetime. The integration retains the context, stream and original device
 //!   allocations through graph teardown.
 //!
-//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll` on
-//! 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
-//! operational entry points through `cuGetProcAddress_v2` at the CUDA 12.0 ABI.
+//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll`
+//! on 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
+//! operational entry points through `cuGetProcAddress_v2`. The optional multicast API uses the CUDA 12.3 ABI.
+//! Other driver calls use the CUDA 12.0 ABI.
 //!
 //! # Supported Launches
 //!
