@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the `cuda` feature to expose the CUDA launcher through `ryft::cuda` without requiring XLA. Enabling `xla`
+  also exposes the custom call adapter.
+- Added the `cutile` feature to expose the cuTile compiler through `ryft::cuda::kernels::cutile`.
+
+### Changed
+
+- The `cuda-12` and `cuda-13` features now enable `cuda` and include the launcher and its XLA adapter alongside
+  the corresponding PJRT plugin.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

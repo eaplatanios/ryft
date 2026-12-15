@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Fixed
+
+- Kept FFI type information alive through registration so XLA can reliably call the registered deleter when releasing
+  a compiled kernel's state.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

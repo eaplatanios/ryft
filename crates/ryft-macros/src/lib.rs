@@ -20,8 +20,8 @@ use operations::OperationCodeGenerator;
 use parameters::ParameterizedCodeGenerator;
 
 /// Computes the SHA-256 digest of an ordered sequence of source files and string literals at compile time. The result
-/// is a `&'static str` containing 64 lowercase hexadecimal digits. For example, a kernel adapter can include the digest
-/// in its compiler configuration key to invalidate cached artifacts when its lowering changes.
+/// is a `&'static str` containing 64 lowercase hexadecimal digits. A kernel compiler can include the digest in its
+/// configuration key to invalidate cached artifacts when its lowering changes.
 ///
 /// Pass files as `include_str!("path")` calls with paths relative to the file containing the invocation. The compiler
 /// tracks each file as a dependency and embeds only the digest. String literals can identify additional inputs such as
@@ -240,17 +240,24 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// borrows.
 ///
 /// To reuse a definition, call `let (definition, binder) = add::specialize(&left_type, &right_type)?;` once with the
-/// full argument types in declaration order. This traces the physical definition without sharding and checks the
-/// supplied placements. Keep the `add::Binder` alongside the definition or the executable compiled from it. For each
-/// pair of inputs, `let ((left, right), finish) = binder.bind(&left, &right)?;` checks the full types, including
-/// layout, memory and sharding, and returns the same inputs and result checker as `prepare` without retracing or
-/// dispatching. A change to the value of a prefetched scalar is allowed. Its mapping and bounds checks still apply
-/// when running the kernel. The binder checks types only. The caller must select the matching executable and validate
-/// any additional runtime requirements before submitting work.
+/// full argument types in declaration order. Supply the same type and const parameters as for `definition`. This traces
+/// the physical definition without sharding and checks the supplied placements. Keep the `add::Binder` alongside the
+/// definition or the executable compiled from it.
 ///
-/// Supply the kernel's type and const parameters to `specialize` exactly as for `definition`. The binder can be reused
-/// with any `KernelCall` value type. For a kernel with no inputs, call `binder.bind::<Array>()` to select concrete host
-/// arrays. Each call returns an independent `finish` that can outlive the binder.
+/// Use `binder.contract("add", 1, environment, numerics)?` to describe a versioned reference computation with the
+/// binder's placed signature and `inout` aliases. Use `KernelEnvironment` and `KernelNumerics` from `ryft::kernels`.
+/// The resulting `KernelContract` can check each verified candidate with `validate_kernel` and compare complete results
+/// with `validate_outputs`. Updated inputs require exact agreement. Each definition keeps its own compiler artifact.
+///
+/// For each pair of inputs, `let ((left, right), finish) = binder.bind(&left, &right)?;` checks the full types,
+/// including layout, memory and sharding, and returns the same inputs and result checker as `prepare` without retracing
+/// or dispatching. The binder accepts any `KernelCall` value type. For a kernel with no inputs, call
+/// `binder.bind::<Array>()` to select concrete host arrays. Each call returns an independent `finish` that can outlive
+/// the binder.
+///
+/// A prefetched scalar can change value between calls. Its mapping and bounds checks still apply when running the
+/// kernel. The binder checks types only. The caller must select the matching executable and validate any additional
+/// runtime requirements before submitting work.
 ///
 /// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in `ryft::composite`.
 /// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family still generates only
@@ -273,15 +280,26 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// `specialize` checks the selected argument types and computes their byte ranges once. Each must be a statically
 /// shaped integer or real floating-point array with whole-byte elements, default memory and no layout or sharding.
 /// `binder.batch()` returns the resulting `KernelInputBatch`. Use its `packed_type()` as the type of a single staged
-/// input. Pack concrete host arrays with `binder.pack`, then unpack the byte vector with `binder.unpack` on the host
-/// or in the staged program. A batch of one returns its value directly.
+/// input. To send two requests to one program, create `let group = binder.group::<2>(1)?;`. Use a larger power of
+/// two if the backend requires aligned field offsets.
 ///
-/// To reuse an exact-size byte slice, call `binder.pack_into(&mut bytes, &right, &left)?`. This checks the length
-/// and every input before writing. For transfers that retain the bytes, create a fixed number of buffers once with
+/// Use `binder.pack` to pack concrete host arrays into a new vector. To reuse an exact-size byte slice, call
+/// `binder.pack_into(&mut bytes, &right, &left)?`. This checks the length and every input before writing.
+/// For transfers that retain the bytes, create a fixed number of buffers once with
 /// `let mut buffers = ryft::kernels::KernelInputBuffers::new(binder.batch(), 2)?;`. Each call to
 /// `binder.try_pack(&mut buffers, &right, &left)?` returns an `Option<Arc<[u8]>>`. Hand the bytes to the transport
 /// and keep them alive until it finishes reading. If all buffers are in use, the call returns `None` without
 /// waiting or allocating a replacement. Retry once a buffer is free.
+///
+/// For a group, allocate `KernelInputBuffers` for `group.batch()`. Prepare each request with
+/// `binder.prepare_inputs(&right, &left)?`, then call `group.try_pack(&mut group_buffers, &[first, second])?`.
+/// In the staged program, `group.unpack(&packed)?` recovers one vector of fields per request. Stage each call in
+/// that order and keep its results associated with the request key.
+///
+/// For a single request, `binder.unpack(&packed)?` recovers the inputs on the host or in the staged program. A batch
+/// of one returns its value directly. Keep the binder with the packed vector because the vector carries no type
+/// information. Pass all arguments to `bind` in declaration order, including the unpacked ones. The ordinary callable,
+/// `definition` and `prepare` continue to work with separate arguments and impose no batch restrictions.
 ///
 /// To keep up to two independent requests in flight, use
 /// `let mut requests = ryft::kernels::KernelPipeline::new(binder.batch(), 2)?;`. Call
@@ -300,10 +318,6 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// the caller. Each worker can enqueue the next call as soon as it returns a pending submission. Callbacks may borrow
 /// resources from outside the scope and can start in any order. A callback error is reported with the accepted key at
 /// completion. Rejection drops the callback without running it.
-///
-/// Keep the binder with the packed vector because the vector carries no type information. Pass all arguments to `bind`
-/// in declaration order, including the unpacked ones. The ordinary callable, `definition` and `prepare` continue to
-/// work with separate arguments and impose no batch restrictions.
 ///
 /// # Signatures
 ///
@@ -336,8 +350,15 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 ///   - `grid(name = extent, ...)` declares the grid axes in order. An extent is shape metadata or a symbolic binding.
 ///     An axis is parallel by default, also written `parallel(extent)`. Use `sequential(extent)` for programs that run
-///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without
-///     a grid or an output tile, the kernel runs a single program.
+///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without a
+///     grid or an output tile, the kernel runs a single program.
+///   - `grid(task = cyclic(workers, rounds, chunk))` distributes independent tasks over parallel workers. Each round
+///     assigns `chunk` consecutive tasks to each worker. The default chunk size is one. The arguments are static shape
+///     expressions. Only the round count can be zero. The body and window mappings see the same `task` index,
+///     `(round * workers + worker) * chunk + offset`. The final round runs in full. Use masked windows for partial
+///     rounds and guard any other effects. For example, `cyclic(4, 3)` gives worker zero tasks 0, 4 and 8. Round and
+///     offset are separate sequential axes. A task at the start of a new round cannot rely on the last offset of the
+///     preceding round having completed.
 ///   - `requires = ...` specifies a Boolean constraint on shape metadata.
 ///   - `batch(name, ...)` selects one or more distinct `input` or `prefetch` arguments for
 ///     [packing into one byte vector](#batching-inputs).
@@ -393,6 +414,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// Before verification or compilation, call `definition.specialize_grid(&[3, 3, 2])` to supply one extent per axis,
 /// including the repeated and static axes. Specialization checks the bounds and agreements without retracing the body.
+/// Supply the expanded extents of cyclic assignments in order, including the chunk size only when it exceeds one.
+/// For example, `grid(row = symbolic(rows), task = cyclic(2, 1, 2), column = 2)` takes `[2, 2, 1, 2, 2]` for two rows.
 /// If the kernel also uses prefetched scalars, bind them with `specialize_prefetch`. The selected launch must still
 /// cover every write-only output. An `inout` parameter can retain elements outside the selected blocks. Symbolic
 /// names describe grid extents only. Array shapes, window sizes and tile sizes must remain static.
@@ -581,9 +604,34 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// arithmetic. A specialized initializer requires an `else` and an array result in each arm. Assignments to outer array
 /// locals persist. Keep scratch, views and copy tokens local to the branch or iteration that creates them.
 ///
+/// Use `#[pipeline(limit)]` to overlap copies of short sequences of fully valid tiles with their consumers. The source
+/// must be a read-only input or a static view of one. For example, to sum the rows of a matrix into a vector, use the
+/// following loop in the body of a kernel:
+///
+/// ```rust,ignore
+/// let mut sums = zeros::<f32>([matrix.shape()[1]]);
+/// #[pipeline(8)]
+/// for (_, row) in matrix {
+///     sums += row;
+/// }
+/// output.store(sums);
+/// ```
+///
+/// The leading extent of `matrix` must be at most eight. The body receives each loaded row in order. Bind `(i, row)`
+/// to use the static index `i` as well. Ryft allocates up to two scratch buffers, starts each subsequent copy before
+/// waiting for the current one and waits for every copy in the same region. The compiler determines whether copies and
+/// computation can run concurrently. Select only full tiles and use `load_or` for a masked tail.
+///
+/// For a longer sequence use `#[pipeline(4096, window = 4, stages = 2)]`. Ryft traces four tiles inside a
+/// bounded loop and a shorter final window if needed. The index is now an absolute staged `I64` scalar. For example,
+/// `weights.dynamic_index(0, i).load()` reads the corresponding weight. Accumulators carry across windows, but each
+/// window waits for all of its own copies. Only the traced tiles count toward the unrolling limit. Both options are
+/// positive static integers. Omit `window` to keep the static index, or `stages` to keep the default of two scratch
+/// buffers. Ryft uses at most one buffer per tile in a window.
+///
 /// A definition allows up to 1,024 entered iterations across all unrolled loops, including nested loops, inline
-/// helpers, and both branches of staged conditions. An unselected static branch or an empty unrolled loop uses none
-/// of this budget. Use a plain `for` loop to keep a larger computation compact.
+/// helpers, pipelines and both branches of staged conditions. An unselected static branch or an empty unrolled
+/// loop uses none of this budget. Use a plain `for` loop to keep a larger computation compact.
 ///
 /// Static code is checked even when it never runs. In a staged region, a binding used only by an unselected static
 /// branch or an empty unrolled loop adds no input to the region. For example, a scratch allocation can stay private to
@@ -639,7 +687,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// specialized branch or an unrolled loop. While the copy is outstanding, keep the source unchanged and leave the
 /// destination untouched. A staged region captures only its dependencies, including assignments and the references
 /// and indices behind any views it uses. A nearby condition or loop that uses independent data can run while the copy
-/// is outstanding or after the wait. The verifier still checks each access and each adapter determines which copies
+/// is outstanding or after the wait. The verifier still checks each access and each compiler determines which copies
 /// it can lower.
 ///
 /// To access fixed-size tiles at runtime positions, declare a tile view with `let tiles = source.tiles([4]).pad(0.0);`.
@@ -695,8 +743,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
 /// two parameters and `&V` for the array value. Each borrow preserves the selected view and its access restrictions.
-/// Use `tile_load` and `tile_store` on borrowed tile views. Shared reads can overlap. If either borrow is mutable,
-/// views of the same storage must be provably disjoint. References and copy tokens cannot be returned.
+/// Use `tile_load` and `tile_store` on borrowed tile views. References and copy tokens cannot be returned.
+///
+/// To pass a fixed number of shared borrows together, use a non-empty array literal such as
+/// `combine([&first, &second], &mut output)`. The helper takes the array by value as `[&impl KernelRead<V>; 2]`.
+/// The macro checks all borrows in the call together, including each array element. Shared reads can overlap. If
+/// either borrow is mutable, views of the same storage must be provably disjoint.
 ///
 /// Helpers execute trusted Rust code **while tracing**. Both branches of a staged `if` and the body of a staged
 /// zero-trip loop are traced. A host side effect in a helper can therefore occur even if the corresponding operations
@@ -738,20 +790,22 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// path such as `self::scale` still takes the full spelling `self::scale::<f32, 4, _, _>(values)`. The names
 /// `__KernelContext` and `__KernelExtension` are reserved for the inferred parameters.
 ///
-/// By default an inline helper works with any compatible operation family. Use `#[kernel(inline, extension = E)]`
-/// when the helper calls functions that require a particular family. Its only generated type parameter is then the
-/// context. Use `inline_helpers(extension(product))` on the caller to shorten calls to that helper or combine both
-/// kinds, as in `inline_helpers(scale, extension(product, math::typed))`. If `product` has a fixed family and one
-/// declared type parameter, its full spelling on an unlisted path is `product::<f32, _>(values)`. Use an ordinary
-/// Rust helper to run the same computation on eager arrays or to borrow a reference view.
+/// By default an inline helper infers the caller's operation family, which must implement
+/// `ryft_kernels::KernelExtension`. Use `#[kernel(inline, extension = E)]` when a helper requires a particular family
+/// `E`. Its only generated type parameter is then the context. Use `inline_helpers(extension(product))` on the caller
+/// to shorten calls to that helper or combine both kinds, as in
+/// `inline_helpers(scale, extension(product, math::typed))`. If `product` has a fixed family and one declared type
+/// parameter, its full spelling on an unlisted path is `product::<f32, _>(values)`. Use an ordinary Rust helper to run
+/// the same computation on eager arrays or to borrow a reference view.
 ///
 /// # Target-Specific Operations
 ///
-/// Use `#[kernel(extension = self::GpuOperation)]` to trace a body with an adapter's operation family. The macro
-/// generates only `name::definition`, returning `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation
-/// and `#[cfg]` attributes apply to the module. Other function attributes apply to `definition`. A helper in that
-/// trace can bind `KernelOperation::Extension` through the context of its inputs. Verify the definition and pass it to
-/// a compiler that supports the family. The portable `KernelCall` interface accepts the default family only.
+/// Use `#[kernel(extension = self::GpuOperation)]` to trace a body with a compiler's operation family. The family
+/// must implement `ryft_kernels::KernelExtension`. The macro generates only `name::definition`, which returns
+/// `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation and `#[cfg]` attributes apply to the module.
+/// Other function attributes apply to `definition`. A helper in that trace can bind `KernelOperation::Extension`
+/// through the context of its inputs. Verify the definition and pass it to a compiler that supports the family.
+/// The portable `KernelCall` interface accepts the default family only.
 ///
 /// For example, `ryft_mosaic::kernels::gpu` provides `nvfp4_matmul` and `tmem_matmul` for `GpuOperation`. Both helpers
 /// can trace inside staged conditions and loops. The compiler checks operation, region and device support separately.
@@ -802,9 +856,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// The macro reports independent signature and parameter errors together. It checks the grid against the parameters
 /// once the declarations are valid. Body bindings must be in scope. The macro checks built-in calls, and Rust resolves
-/// helper paths and checks their signatures. The supported body attributes are `#[specialize]`, `#[unroll]` and
-/// `#[bound(...)]`. Closures, computed callees, unbounded loops and macro invocations inside the body, including
-/// those inside type arguments, are unsupported. Rust resolves paths to types and constants during compilation.
+/// helper paths and checks their signatures. The supported body attributes are `#[specialize]`, `#[unroll]`,
+/// `#[pipeline(...)]` and `#[bound(...)]`. Closures, computed callees, unbounded loops and macro invocations inside
+/// the body, including those inside type arguments, are unsupported. Rust resolves paths to types and constants
+/// during compilation.
 ///
 /// Pass an array as `helper(input.load())` or borrow the reference as `helper(&input)`. Use `&mut output` to let a
 /// helper initialize an output. The macro rejects writes through a known read-only view even inside a disabled
@@ -818,7 +873,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// interpretation or compilation. Verification rejects a nested kernel call that survives in the body. Extract the
 /// shared arithmetic into a Rust or inline helper, or invoke the kernels separately in the surrounding Rust function.
 ///
-/// If an adapter rejects a particular instruction, its error can identify the original expression and enclosing
+/// If a compiler rejects a particular instruction, its error can identify the original expression and enclosing
 /// inline helper calls. Source locations help identify the failing use when an operation appears more than once.
 /// They do not contribute to the kernel's semantic key.
 ///

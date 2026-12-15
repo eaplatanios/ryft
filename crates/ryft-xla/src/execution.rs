@@ -909,7 +909,7 @@ impl Session {
         self.validate_program_owner(program)?;
 
         let invocation = program.invocation();
-        if invocation.kernel_execution_facts().is_some() {
+        if invocation.kernel_execution_key().is_some() {
             self.client().validate_kernel_participants(invocation.mesh())?;
         }
 
@@ -2886,11 +2886,8 @@ pub(crate) mod tests {
     /// Returns `program` with the validated marker that executables with native kernels on `mesh` carry, which makes
     /// the admission of its submissions validate the kernel participants without compiling any kernel.
     fn with_kernel_execution_marker(session: &Session, mesh: &DeviceMesh, program: CompiledProgram) -> CompiledProgram {
-        program.with_kernel_execution_facts(Some(
-            KernelExecutionFacts::from_target(session.target().unwrap(), mesh)
-                .unwrap()
-                .configuration_key()
-                .unwrap(),
+        program.with_kernel_execution_key(Some(
+            KernelExecutionFacts::from_target(session.target().unwrap(), mesh).unwrap().execution_key().unwrap(),
         ))
     }
 

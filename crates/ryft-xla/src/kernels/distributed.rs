@@ -349,12 +349,12 @@ impl<'o> DistributedKernel<'o> {
             ));
         }
 
-        if identity.len() > 64 * 1024 || execution.len() > 64 * 1024 {
+        if identity.len() > 64 * 1024 || execution.as_bytes().len() > 64 * 1024 {
             return Err(DistributedKernelError::invalid("kernel identity exceeds the coordination metadata budget"));
         }
 
-        let actual = KernelExecutionFacts::from_target(session.target()?, mesh)?.configuration_key()?;
-        if actual != execution {
+        let actual = KernelExecutionFacts::from_target(session.target()?, mesh)?.execution_key()?;
+        if actual != *execution {
             return Err(DistributedKernelError::invalid("loaded kernel live execution identity changed"));
         }
 
@@ -584,7 +584,7 @@ impl<'o> DistributedKernel<'o> {
             process: self.coordination.process,
             processes: self.coordination.processes,
             identity: encoded_identity.clone(),
-            execution: hex::encode(execution),
+            execution: hex::encode(execution.as_bytes()),
             sizes: self.sizes.clone(),
             sources: sources.to_vec(),
             options: self.coordination.options,

@@ -9,6 +9,7 @@ use ryft_core::{
     ArrayType, CallOperation, DeviceMesh, ExternalReferenceBinding, Memory, ProgramError, Sharding, Type as CoreType,
     TypeRefinements, Typed, TypedProgram,
 };
+use ryft_kernels::KernelExecutionKey;
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions};
 use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 
@@ -705,25 +706,24 @@ pub struct InvocationMetadata {
     /// Whether this invocation takes output assignment from the caller or names its devices explicitly.
     output_device_assignment: OutputDeviceAssignment,
 
-    /// Configuration key of the live execution facts that selected kernels were compiled against, absent for a program
-    /// without selected kernels. Lowering records it only when the module embeds a kernel (i.e., a custom call that
-    /// carries the `ryft.kernel.schema` attribute). A compiled kernel is specialized to the machine that runs it, so
-    /// the key identifies that machine by its capabilities. It is the JSON encoding that
-    /// [`KernelExecutionFacts::configuration_key`](crate::kernels::KernelExecutionFacts::configuration_key) produces
-    /// from the live PJRT client and the devices of [`Self::mesh`]. It holds a format version, the platform name and
-    /// version, the PJRT C API version, whether the plugin has the FFI extension, the attributes of the client, and
-    /// the kind and attributes of each mesh device in mesh order. Each attribute is a name paired with its variant
-    /// and value. For example, a kernel compiled for a mesh of one CUDA device could record the following, which is
-    /// shown here with spaces and with placeholders for the version and the device kind:
+    /// Execution key of the devices for which the selected kernels were compiled. Lowering records it only when the
+    /// module embeds a kernel (i.e., a custom call that carries the `ryft.kernel.schema` attribute). The key identifies
+    /// the machine by its capabilities. Its bytes are the JSON encoding that
+    /// [`KernelExecutionFacts::execution_key`](crate::kernels::KernelExecutionFacts::execution_key) produces from the
+    /// live PJRT client and the devices of [`Self::mesh`]. It holds a format version, the platform name and version,
+    /// the PJRT C API version, whether the plugin has the FFI extension, the attributes of the client, and the kind and
+    /// attributes of each mesh device in mesh order. Each attribute is a name paired with its variant and value. For
+    /// example, a kernel compiled for a mesh of one CUDA device could record the following, which is shown here with
+    /// spaces and placeholders for the version and device kind:
     ///
     /// ```text
     /// [1, "cuda", "<version>", 0, 115, true, [], [["<kind>", [["compute_capability", ["string", "12.1"]]]]]]
     /// ```
     ///
-    /// The key is part of the compilation key, a stored executable is loaded only by a session whose own key equals
-    /// it, and a replacement executable must record the same one. Its presence also makes every execution validate
-    /// the kernel participants of the mesh first, and it makes export reject the program.
-    kernel_execution_facts: Option<Vec<u8>>,
+    /// The execution key contributes to the compilation key. Loading a stored executable or replacing a live one
+    /// requires an exact match. When this key is present, each execution validates the kernel participants of the mesh
+    /// before submission and export rejects the program.
+    kernel_execution_key: Option<KernelExecutionKey>,
 }
 
 impl InvocationMetadata {
@@ -747,7 +747,7 @@ impl InvocationMetadata {
     ///   - `donation_flags`: Donation declaration of each public input.
     ///   - `executable_input_shardings`: Sharding that each executable array input must have at the call boundary.
     ///   - `output_device_assignment`: Whether this invocation takes output assignment from the caller.
-    ///   - `kernel_execution_facts`: Configuration key of the live execution facts when the module embeds kernels.
+    ///   - `kernel_execution_key`: Execution key for the mesh when the module embeds kernels.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn new(
@@ -766,7 +766,7 @@ impl InvocationMetadata {
         donation_flags: Arc<[bool]>,
         executable_input_shardings: Arc<[Sharding]>,
         output_device_assignment: OutputDeviceAssignment,
-        kernel_execution_facts: Option<Vec<u8>>,
+        kernel_execution_key: Option<KernelExecutionKey>,
     ) -> Self {
         Self {
             pjrt_compilation_options,
@@ -786,7 +786,7 @@ impl InvocationMetadata {
             automatic_output_layouts: Arc::default(),
             executable_input_shardings,
             output_device_assignment,
-            kernel_execution_facts,
+            kernel_execution_key,
         }
     }
 
@@ -956,14 +956,12 @@ impl InvocationMetadata {
         self.output_device_assignment
     }
 
-    /// Returns the configuration key of the live execution facts that selected kernels were compiled against,
-    /// or [`None`] for a program without selected kernels. The key encodes the platform, the plugin, and the
-    /// capabilities of each mesh device. Refer to
-    /// [`KernelExecutionFacts::configuration_key`](crate::kernels::KernelExecutionFacts::configuration_key)
-    /// for more information.
+    /// Returns the [`KernelExecutionKey`] recorded during lowering, or [`None`] if the program embeds no kernels.
+    /// [`KernelExecutionFacts::execution_key`](crate::kernels::KernelExecutionFacts::execution_key) identifies the
+    /// platform, plugin and capabilities of each device in [`Self::mesh`] order.
     #[inline]
-    pub fn kernel_execution_facts(&self) -> Option<&[u8]> {
-        self.kernel_execution_facts.as_deref()
+    pub fn kernel_execution_key(&self) -> Option<&KernelExecutionKey> {
+        self.kernel_execution_key.as_ref()
     }
 
     /// Returns the logical input index of each of the external `reference_states` of a program, after validating the
@@ -1147,8 +1145,8 @@ impl InvocationMetadata {
             Some("output shardings")
         } else if self.logical_committed_outputs != other.logical_committed_outputs {
             Some("committed outputs")
-        } else if self.kernel_execution_facts != other.kernel_execution_facts {
-            Some("kernel execution facts")
+        } else if self.kernel_execution_key != other.kernel_execution_key {
+            Some("kernel execution key")
         } else {
             None
         }
@@ -1350,10 +1348,9 @@ mod tests {
     }
 
     impl CompiledProgram {
-        /// Returns this program with `kernel_execution_facts` in place of its recorded kernel execution facts, for
-        /// tests of execution admission that need no kernel compiler.
-        pub(crate) fn with_kernel_execution_facts(mut self, kernel_execution_facts: Option<Vec<u8>>) -> Self {
-            self.invocation_metadata.kernel_execution_facts = kernel_execution_facts;
+        /// Replaces the recorded execution key for tests of execution admission without a kernel compiler.
+        pub(crate) fn with_kernel_execution_key(mut self, kernel_execution_key: Option<KernelExecutionKey>) -> Self {
+            self.invocation_metadata.kernel_execution_key = kernel_execution_key;
             self
         }
 
@@ -1386,7 +1383,7 @@ mod tests {
             automatic_output_layouts: [].into(),
             executable_input_shardings: [].into(),
             output_device_assignment: OutputDeviceAssignment::Fixed,
-            kernel_execution_facts: None,
+            kernel_execution_key: None,
         }
     }
 
@@ -1795,6 +1792,15 @@ mod tests {
     }
 
     #[test]
+    fn test_invocation_metadata_kernel_execution_key() {
+        let mut metadata = empty_invocation_metadata(domain_mesh(execution_client(), "x", 1));
+        assert_eq!(metadata.kernel_execution_key(), None);
+        let key = KernelExecutionKey::new(b"runtime".as_slice()).unwrap();
+        metadata.kernel_execution_key = Some(key.clone());
+        assert_eq!(metadata.kernel_execution_key(), Some(&key));
+    }
+
+    #[test]
     fn test_invocation_metadata_reference_state_input_indices() {
         let scalar = ArrayType::scalar(DataType::F32);
         let types = [scalar.clone(), scalar.clone()];
@@ -1972,10 +1978,10 @@ mod tests {
         );
         assert_eq!(
             current.incompatible_field(&InvocationMetadata {
-                kernel_execution_facts: Some(b"changed".to_vec()),
+                kernel_execution_key: Some(KernelExecutionKey::new(b"changed".as_slice()).unwrap()),
                 ..current.clone()
             }),
-            Some("kernel execution facts"),
+            Some("kernel execution key"),
         );
 
         // Whether an executable requires the runtime assertion handler is part of its boundary mapping.
@@ -2046,11 +2052,14 @@ mod tests {
         assert_eq!(current.validate_replacement(&current), Ok(()));
 
         // A replacement that disagrees on a field of the invocation contract is rejected with the name of that field.
-        let replacement = InvocationMetadata { kernel_execution_facts: Some(b"changed".to_vec()), ..current.clone() };
+        let replacement = InvocationMetadata {
+            kernel_execution_key: Some(KernelExecutionKey::new(b"changed".as_slice()).unwrap()),
+            ..current.clone()
+        };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible kernel execution facts",
+                if reason == "replacement executable has incompatible kernel execution key",
         ));
 
         // A replacement must also assign its output devices as the program that it replaces does.

@@ -5,8 +5,9 @@ code comments. Preserve the documented contract, technical rationale, and links 
 
 - Every struct, enum, trait, module, and function should have a documentation string. Enum variants should have
   documentation unless their name is self-explanatory. If an enum variant requires a documentation string, then you must
-  add documentation for all variants in that enum. Test functions are an exception. Give them descriptive names and use
-  ordinary code comments for non-obvious intent rather than adding documentation strings.
+  add documentation for all variants in that enum. Test functions and `tests` modules are exceptions. Omit `//!`
+  module docstrings from `tests` modules. Give test functions descriptive names and use ordinary code comments for
+  non-obvious intent rather than adding documentation strings.
 - Do not add documentation strings to the variants of error enums. The `#[error(...)]` message of each variant already
   describes it, so document the enum itself, and the fields of a variant when their roles are not obvious (e.g., which
   bound is inclusive). Keep an empty line between adjacent variants. Refer to `ShardingError` and `BroadcastingError` in
@@ -95,21 +96,26 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Use American spelling in documentation, comments, diagnostics, and identifiers (e.g., "analyze", "analyzes", and
   "analyzed" rather than "analyse", "analyses", and "analysed", and likewise "behavior", "color", and "initialize").
   The plural noun "analyses" (i.e., more than one analysis) is the same in both spellings and stays.
-- When editing rustdoc prose, reflow the surrounding paragraph toward the 120-column limit where the text naturally
-  allows it; avoid leaving documentation lines arbitrarily short unless they are lists, code blocks, tables, links, or
-  readability-driven sentence breaks.
+- When writing or editing docstrings and code comments, reflow the whole paragraph to use as much of the 120-column
+  width as practical, counting indentation and comment markers. If the next word fits, usually keep it on the same
+  line. Preserve paragraph boundaries, list indentation, links, code blocks, tables, and deliberate breaks that aid
+  readability. Keep each `SAFETY:` explanation distinct and directly above the operation it justifies.
 - In documentation strings, use "function" for callable APIs, including methods, rather than distinguishing methods
   from free functions in prose.
 - In documentation strings, refer to binary input roles as "left-hand side input" and "right-hand side input".
 - In prose, write array ranks with plain numerals (e.g., "rank-0" and "rank-3"), without backticks or spelled-out
   numbers.
+- In `README.md` and `USAGE.md` prose and tables, put each data type name in backticks (e.g., `F16` and `BF16`).
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).
 
 ## README Files
 
-- Give each README a short subtitle that describes its purpose. Center it below the wordmark when there is one.
+- Give each README a short subtitle that describes its purpose. Put matching Markdown rules (`---`) above and below
+  it, with a blank line on each side of each rule. Use separate centered paragraphs for the wordmark and subtitle,
+  or a bold title and italic subtitle for text-only READMEs. GitHub gives an `h1` border different spacing and
+  contrast from a Markdown rule.
 - Give readers a sense of the crate's scope before the first example. When a crate offers several distinct tools,
   briefly show what each takes and produces. Link each tool to a section with a self-contained example and an
   explanation of how it works. Group tools that solve one task together, as the
@@ -122,11 +128,15 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
   uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
   imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.
-- In published READMEs, use absolute links for destinations outside the page. Link to another package's README
-  at `https://crates.io/crates/<package>#<heading>` and to packaged source at
-  `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo archive, including
-  the trailing slash on directory URLs. For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`.
-  Each SVG handles both light and dark themes. Embed a README wordmark with one centered `<img>` and meaningful alt
-  text. For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree`
-  for directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
+- Keep references to code under `tools/` out of published READMEs. Document contributor commands and prerequisites in
+  `USAGE.md` alongside the relevant tools.
+- In published READMEs, use absolute links for destinations outside the page. Across the workspace, link to other
+  crates' READMEs at `https://github.com/eaplatanios/ryft/blob/main/crates/<directory>/README.md`. For `ryft`, use
+  `https://github.com/eaplatanios/ryft/blob/main/README.md`. Keep section anchors when linking to specific examples.
+  Link to packaged source at `https://docs.rs/crate/<package>/latest/source/<path>`. Check the path against the Cargo
+  archive, including the trailing slash on directory URLs.
+- For logos in READMEs and rustdoc, use raw GitHub URLs that track `main`. Each SVG handles both light and dark themes.
+  Embed a README wordmark with one centered `<img>` and meaningful alt text.
+- For other repository-only files, link to a verified public GitHub revision. Use `blob` for files and `tree` for
+  directories. Keep local section links as `#heading`. Prefer Markdown reference links for long or repeated URLs.
   Check the rendered links, especially when a package shares the root README.

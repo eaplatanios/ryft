@@ -61,7 +61,7 @@ pub trait CallIntrinsicOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
         self.attribute("res_attrs")
     }
 
-    /// Returns this operation's first result type.
+    /// Returns the result type or an error when the intrinsic returns void.
     fn output_type(&self) -> Result<TypeRef<'c, 't>, Error> {
         self.result_type(0)
     }
@@ -69,12 +69,12 @@ pub trait CallIntrinsicOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
 
 mlir_op!(CallIntrinsic);
 
-/// Constructs a new detached `llvm.call_intrinsic` operation.
+/// Constructs a detached `llvm.call_intrinsic` operation. Use `None` for `result_type` for a void intrinsic.
 #[allow(clippy::too_many_arguments)]
 pub fn call_intrinsic<'c, 't: 'c, L: Location<'c, 't>>(
     arguments: &[ValueRef<'c, 'c, 't>],
     op_bundle_operands: &[ValueRef<'c, 'c, 't>],
-    result_type: TypeRef<'c, 't>,
+    result_type: impl Into<Option<TypeRef<'c, 't>>>,
     intrin: AttributeRef<'c, 't>,
     fastmath_flags: Option<AttributeRef<'c, 't>>,
     op_bundle_sizes: Option<AttributeRef<'c, 't>>,
@@ -88,7 +88,9 @@ pub fn call_intrinsic<'c, 't: 'c, L: Location<'c, 't>>(
     let mut builder = OperationBuilder::new(CALL_INTRINSIC_OPERATION_NAME, location);
     builder = builder.add_operands(arguments)?;
     builder = builder.add_operands(op_bundle_operands)?;
-    builder = builder.add_result(result_type)?;
+    if let Some(result_type) = result_type.into() {
+        builder = builder.add_result(result_type)?;
+    }
     builder = builder.add_attribute("intrin", intrin)?;
     builder = builder.add_attribute(
         "operand_segment_sizes",
@@ -401,6 +403,21 @@ mod tests {
                 assert_eq!(op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
                 assert_eq!(op.results().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
                 let op = block.append_operation(op).unwrap();
+                let trap = call_intrinsic(
+                    &[],
+                    &[],
+                    None,
+                    context.string_attribute("llvm.trap").as_ref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    location,
+                )
+                .unwrap();
+                assert_eq!(trap.result_count(), 0);
+                block.append_operation(trap).unwrap();
                 block.append_operation(func::r#return(&[op.result(0).unwrap()], location).unwrap()).unwrap();
                 func::func(
                     "llvm_call_intrinsic_test",
@@ -422,6 +439,7 @@ mod tests {
                 module {
                   func.func @llvm_call_intrinsic_test(%arg0: f32) -> f32 {
                     %0 = llvm.call_intrinsic \"llvm.sqrt\"(%arg0) : (f32) -> f32
+                    llvm.call_intrinsic \"llvm.trap\"() : () -> ()
                     return %0 : f32
                   }
                 }

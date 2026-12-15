@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ryft",
     "crates/ryft-core",
+    "crates/ryft-cuda",
     "crates/ryft-kernels",
     "crates/ryft-macros",
     "crates/ryft-macros-tests",
@@ -33,6 +34,7 @@ include = [
 [workspace.dependencies]
 ryft = { path = "crates/ryft", version = "0.0.4", default-features = false }
 ryft-core = { path = "crates/ryft-core", version = "0.0.4", default-features = false }
+ryft-cuda = { path = "crates/ryft-cuda", version = "0.0.1", default-features = false }
 ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.2", default-features = false }
 ryft-macros = { path = "crates/ryft-macros", version = "0.0.4", default-features = false }
 ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.4", default-features = false }
@@ -61,6 +63,7 @@ object_store = { version = "0.14.2", default-features = false }
 paste = "1.0.15"
 pretty_assertions = "1.4.1"
 proc-macro2 = "1.0.107"
+process-wrap = { version = "11.1.0", default-features = false }
 prost = "0.14.6"
 prost-types = "0.14.6"
 quote = "1.0.47"

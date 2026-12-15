@@ -178,6 +178,11 @@ impl Api {
     ) -> Result<FfiTypeId, Error> {
         let extension = self.ffi_extension()?;
         let name = name.as_ref();
+
+        // The invocation macro builds the argument record before calling PJRT. Keep the pointee live until
+        // the plugin has copied the deleter into its type registry.
+        let mut type_info = PJRT_FFI_Type_Info { deleter: information.deleter, serialize: None, deserialize: None };
+
         invoke_pjrt_api_error_fn!(
             @extension PJRT_FFI_Extension => extension,
             PJRT_FFI_Type_Register,
@@ -185,11 +190,7 @@ impl Api {
                 type_name = name.as_ptr() as *const _,
                 type_name_size = name.len(),
                 type_id = id.into(),
-                type_info = &mut PJRT_FFI_Type_Info {
-                    deleter: information.deleter,
-                    serialize: None,
-                    deserialize: None,
-                } as *mut _,
+                type_info = &mut type_info,
             },
             { type_id },
         )
@@ -586,6 +587,42 @@ pub(crate) mod tests {
     fn test_ffi_extension() {
         assert!(test_cpu_plugin().ffi_extension().is_ok());
         assert!(test_cpu_client().ffi_extension().is_ok());
+    }
+
+    #[test]
+    fn test_api_register_ffi_type() {
+        unsafe extern "C" fn destroy(object: *mut std::ffi::c_void) {
+            // SAFETY: The test passes a writable i64 as the object to destroy.
+            unsafe { *object.cast::<i64>() = 42 };
+        }
+
+        unsafe extern "C" fn register(
+            args: *mut super::PJRT_FFI_Type_Register_Args,
+        ) -> *mut crate::errors::ffi::PJRT_Error {
+            // SAFETY: Registration supplies both records for the duration of the call. Like PJRT, copy the
+            // deleter out of the type information. Use its effect as the assigned ID so the caller can check it.
+            unsafe {
+                let args = &mut *args;
+                if let Some(deleter) = (*args.type_info).deleter {
+                    deleter((&raw mut args.type_id).cast());
+                }
+            }
+            std::ptr::null_mut()
+        }
+
+        // SAFETY: These tables contain integers, pointers and optional callbacks. Both outlive the API call.
+        let mut extension: super::PJRT_FFI_Extension = unsafe { std::mem::zeroed() };
+        extension.base.struct_size = size_of::<super::PJRT_FFI_Extension>();
+        extension.base.extension_type = crate::ffi::PJRT_Extension_Type_FFI;
+        extension.PJRT_FFI_Type_Register = Some(register);
+        let mut api: crate::ffi::PJRT_Api = unsafe { std::mem::zeroed() };
+        api.struct_size = size_of::<crate::ffi::PJRT_Api>();
+        api.extension_start = (&raw mut extension).cast();
+        let api = unsafe { crate::Api::from_c_api(&api).unwrap() };
+        assert_eq!(
+            api.register_ffi_type("ryft.test.state", FfiTypeId::UNKNOWN, FfiTypeInformation::new(Some(destroy))),
+            Ok(FfiTypeId::new(42)),
+        );
     }
 
     #[test]

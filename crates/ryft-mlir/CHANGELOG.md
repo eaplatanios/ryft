@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added support for LLVM intrinsics that return void, by allowing for `None` as the result type
+  in `llvm::call_intrinsic`.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

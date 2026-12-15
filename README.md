@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft.svg"
     alt="Ryft" width="288">
-</h1>
+</p>
+
+---
 
 <p align="center">
   A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation
 </p>
+
+---
 
 Ryft is a Rust framework for numerical computing and machine learning inspired by
 [JAX](https://docs.jax.dev/en/latest/). Write a function using array operations. Ryft can run it directly,
@@ -76,38 +80,45 @@ shape and element type on the same device can [reuse the compiled code][xla-exam
 
 ## Crates
 
-Start with `ryft` for the array operations, transformations, and XLA integration shown above. You can also use
-the individual crates directly.
+Start with `ryft` for the array operations, transformations, and XLA integration shown above. You can also use the
+individual crates directly.
 
 ### Programs and Transformations
 
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft`](#feature-flags)
-  re-exports the core APIs and macros, with XLA enabled by default.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-core`][ryft-core]
-  provides CPU arrays, tracing, automatic differentiation, and batching.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-macros`][ryft-macros]
-  generates Rust code for parameter traversal, operation dispatch, and kernels.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-kernels`][ryft-kernels]
-  verifies portable kernels and provides a reference interpreter and a compiler interface.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft`](#feature-flags) re-exports the core APIs and macros, with XLA enabled by default.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-core`][ryft-core] provides CPU arrays, tracing, automatic differentiation, and batching.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-macros`][ryft-macros] generates Rust code for parameter traversal, operation dispatch, and kernels.
 
 ### Compilation and Execution
 
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-xla`][ryft-xla]
-  compiles traced programs with XLA and manages arrays on CPUs and accelerators.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-mlir`][ryft-mlir]
-  lets you build and transform MLIR programs in dialects such as StableHLO.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-pjrt`][ryft-pjrt]
-  uses device plugins to compile programs, manage buffers, and run executables.
-- [<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
-    alt="" width="20" height="20" align="absmiddle"> `ryft-xla-sys`][ryft-xla-sys]
-  provides the native libraries and C API bindings for MLIR and PJRT.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-xla`][ryft-xla] compiles traced programs with XLA and manages arrays on CPUs and accelerators.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-mlir`][ryft-mlir] lets you build and transform MLIR programs in dialects such as StableHLO.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-pjrt.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-pjrt`][ryft-pjrt] uses device plugins to compile programs, manage buffers, and run executables.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-sys.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-xla-sys`][ryft-xla-sys] provides the native libraries and C API bindings for MLIR and PJRT.
+
+### Custom Kernels
+
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-kernels.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-kernels`][ryft-kernels] verifies portable kernels and provides a reference interpreter and a compiler
+  interface.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
 
 ## Feature Flags
 
@@ -118,9 +129,17 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
   [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
   for device access and execution.
-- **`cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding
-  device plugins. Check the [platform requirements][xla-sys-dependencies] and
-  [device selection rules][xla-accelerators].
+- **`cuda`** exposes the CUDA launcher through [`ryft::cuda`][ryft-cuda]. Disable default features to use it on
+  its own. With `xla`, the launcher also provides an XLA adapter.
+- **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
+- **`rocm-10`** enables `xla` and selects the ROCm PJRT plugin.
+- **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
+- **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
+
+To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For
+example, `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA
+launcher, XLA and CUDA 13 PJRT plugin. Check the [platform requirements][xla-sys-dependencies] and
+[device selection rules][xla-accelerators].
 
 ## Extending Ryft
 
@@ -132,15 +151,18 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **Write a kernel.** Use [`#[kernel]`][kernel-example] to describe how a program reads and writes tiles.
   Share arithmetic with a [Rust helper][kernel-helpers] or use [`#[kernel(inline)]`][kernel-inline]. You can
   [specialize the grid][kernel-grid] or use a [bounded loop][kernel-loop] when an input determines how long to run.
-  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler] adapter.
+  Run the verified kernel on the host or compile it with a [`KernelCompiler`][kernels-compiler].
 
 ## Further Examples
 
-- The [XLA example][xla-example] adds a silent sample to a recording. The energy stays the same, but the new
-  input shape requires a separate compilation.
-- The [kernel example][kernel-example] squares five samples in tiles of two and handles the last sample with a mask.
-- The [MLIR example][mlir-example] builds a StableHLO function that squares three samples. The
-  [PJRT example][pjrt-example] compiles that function and checks the result on the CPU.
+- The [multilayer perceptron][mlp] uses a generic training function and 300 steps of gradient descent. It shows how to
+  run the same computation on arrays and record it as an array program.
+- The [cuTile example][cutile-example] compares a kernel's host and GPU results.
+- The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
+- The [paged attention example][paged-decode] uses a page table to read keys and values. It compares a fixed number
+  of loop iterations with a loop that stops at the last live page.
+- The [StableHLO matrix multiplication example][stablehlo-matmul] builds a matrix product operation directly in MLIR,
+  compiles it through PJRT and checks the result on the CPU.
 
 ## Why "Ryft"?
 
@@ -149,29 +171,34 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 **`ryft`**. The short spelling also reflects the project's goal of fast, efficient execution.
 
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
-[core-example]: https://crates.io/crates/ryft-core#example
-[kernel-example]: https://crates.io/crates/ryft-kernels#example
-[kernel-grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
-[kernel-helpers]: https://crates.io/crates/ryft-macros#calling-a-rust-helper
-[kernel-inline]: https://crates.io/crates/ryft-macros#writing-an-inline-helper
-[kernel-loop]: https://crates.io/crates/ryft-macros#combining-a-generic-helper-with-a-runtime-loop
+[core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
+[kernel-grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
+[kernel-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
+[kernel-inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
+[kernel-loop]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
+[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
-[macros-parameters]: https://crates.io/crates/ryft-macros#parameters
-[mlir-example]: https://crates.io/crates/ryft-mlir#example
-[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
-[ryft-core]: https://crates.io/crates/ryft-core
-[ryft-kernels]: https://crates.io/crates/ryft-kernels
-[ryft-macros]: https://crates.io/crates/ryft-macros
-[ryft-mlir]: https://crates.io/crates/ryft-mlir
-[ryft-pjrt]: https://crates.io/crates/ryft-pjrt
-[ryft-xla]: https://crates.io/crates/ryft-xla
-[ryft-xla-sys]: https://crates.io/crates/ryft-xla-sys
-[xla-accelerators]: https://crates.io/crates/ryft-xla#running-on-an-accelerator
-[xla-example]: https://crates.io/crates/ryft-xla#example
+[macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
+[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
+[ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md
+[ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[ryft-macros]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
+[ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
+[ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+[ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
+[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
+[xla-accelerators]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#running-on-an-accelerator
+[xla-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#example
 [xla-lowering-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/rules.rs
-[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

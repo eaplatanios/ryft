@@ -1,0 +1,2118 @@
+//! Verified portable kernels lowered to Tile IR and compiled with the `tileiras` assembler of the CUDA toolkit.
+//!
+//! [`Compiler`] implements [`KernelCompiler`](ryft_kernels::KernelCompiler) for CUDA. The [lowering] writes Tile IR
+//! bytecode directly from a [`VerifiedKernel`], so compilation needs neither Python nor the cuTile Python distribution.
+//! Physical arguments use `cutile_python_v2`, the calling convention of the kernels that the cuTile Python frontend
+//! exports, with a device pointer followed by signed `i32` shape extents and element strides encoded through
+//! [`CudaKernelParameterBinding`]. Static constraints do not remove shape or stride arguments. Writable references bind
+//! to the execution integration's result buffers, and repeated read-only arguments may alias. The lowering can split a
+//! whole-array map across blocks even with no logical grid axes. The launcher and graph capture use the information in
+//! [`CompiledKernel::artifact`] to preserve overlapping inputs automatically.
+//!
+//! [`Compiler`] invokes `tileiras` from a CUDA toolkit meeting [`MINIMUM_CUDA_TOOLKIT_VERSION`] to produce a
+//! [`CompiledKernel`] for the selected [`Target`] and [`Options`]. Compilation owns no CUDA runtime resources.
+//! [`CudaKernelArtifact`] and [`CudaKernelLauncher`](crate::CudaKernelLauncher) retain responsibility for artifact
+//! loading and execution.
+//!
+//! Every manifest records the SHA-256 digest of the Tile IR bytecode from which its cubin was compiled. Restoration via
+//! [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code generation
+//! [`Options`], and [`KernelSchedule`] recorded in the manifest and accepts the artifact only when that lowering
+//! succeeds and emits bytecode with the recorded digest. An artifact therefore stays eligible only while the current
+//! lowering would produce it.
+//!
+//! XLA ahead-of-time bundles include the portable kernel definition and verify it on deserialization. Loading the
+//! stored executable checks the compiler binding and execution environment without emitting Tile IR again. Both binding
+//! validation and tuning lookup use the compiler configuration key, which includes the lowering digest, the SHA-256
+//! digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code generation options. It
+//! excludes host paths.
+//!
+//! [Restoring a configuration](Compiler::from_configuration) requires an exact match with [`lowering_sha256`]. A change
+//! to any hashed input invalidates earlier configurations, manifests, and tuning records.
+//!
+//! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
+//! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma). This
+//! rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction needs the
+//! product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow NVIDIA GPU
+//! memory controller semantics and may flush subnormal inputs and results to zero.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use ryft_core::{
+    ArrayType, DataType, InstructionId, Memory, MeshAxisType, ProgramError, Provenance, ShardingDimension, TypeError,
+    Typed,
+};
+use ryft_kernels::{
+    KERNEL_ANALYSIS_SHA256, KERNEL_CALL_OPERATION_NAME, KernelInstructionLocation, KernelSchedule, NoKernelExtension,
+    VerifiedKernel,
+};
+use ryft_macros::sources_sha256;
+
+use crate::kernels::CUTILE_BLOCK_ELEMENTS;
+use crate::{
+    CudaArtifactFormat, CudaComputeCapability, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
+    CudaKernelParameterBinding,
+};
+
+pub mod compiler;
+pub mod lowering;
+pub mod tiles;
+
+pub use compiler::Compiler;
+
+/// Compiler configuration, capability, subprocess, and artifact failures.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("{source} at {location}")]
+    Instruction {
+        location: KernelInstructionLocation,
+
+        #[source]
+        source: Box<Self>,
+    },
+
+    #[error("invalid cuTile configuration: {message}")]
+    Invalid { message: String },
+
+    #[error("cuTile cannot lower `{operation}`: {reason}")]
+    Unsupported { operation: &'static str, reason: String },
+
+    #[error("cuTile compiler {reason}\nstdout:\n{stdout}\nstderr:\n{stderr}")]
+    Tool { reason: String, stdout: String, stderr: String },
+
+    #[error("cuTile tool `{path}` is unavailable: {source}")]
+    Unavailable { path: PathBuf, source: std::io::Error },
+
+    #[error("cuTile compiler dependency is unavailable: {message}")]
+    MissingDependency { message: String },
+
+    #[error("incompatible cuTile compiler: {message}")]
+    Incompatible { message: String },
+
+    #[error("invalid cuTile artifact: {message}")]
+    Artifact { message: String },
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+
+    #[error(transparent)]
+    Program(#[from] ProgramError),
+
+    #[error(transparent)]
+    Type(#[from] TypeError),
+
+    #[error(transparent)]
+    Cuda(#[from] crate::Error),
+}
+
+impl Error {
+    /// Extracts the original compiler error once its location has been recorded separately.
+    fn into_cause(self) -> Self {
+        match self {
+            Self::Instruction { source, .. } => *source,
+            error => error,
+        }
+    }
+
+    /// Preserves the innermost failing instruction when an enclosing control-flow operation propagates its error.
+    fn at_instruction(self, instruction: InstructionId, provenance: &Provenance) -> Self {
+        match self {
+            Self::Instruction { .. } => self,
+            source => Self::Instruction {
+                location: KernelInstructionLocation::new(instruction, provenance.clone()),
+                source: Box::new(source),
+            },
+        }
+    }
+}
+
+/// Minimum CUDA toolkit `(major, minor)` release whose `tileiras` and `ptxas` tools are compatible with this lowering.
+pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
+
+/// Version of the lowering, manifest, and validated output contract.
+pub const COMPILER_SCHEMA_VERSION: u32 = 1;
+
+/// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract, the
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256), and the number of elements per block of a subdivided map.
+#[inline]
+pub fn lowering_sha256() -> String {
+    let local = sources_sha256!(
+        include_str!("mod.rs"),
+        include_str!("lowering/mod.rs"),
+        include_str!("lowering/memory.rs"),
+        include_str!("lowering/reductions.rs"),
+        include_str!("tiles.rs"),
+        include_str!("compiler.rs"),
+        "cutile-ir=0.5.1;schema=1",
+    );
+    hex::encode(
+        Sha256::new()
+            .chain_update(local)
+            .chain_update(KERNEL_ANALYSIS_SHA256)
+            .chain_update((CUTILE_BLOCK_ELEMENTS as u64).to_le_bytes())
+            .finalize(),
+    )
+}
+
+/// Exact CUDA target architecture, independent of any runtime device or CUDA context.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "TargetRecord", into = "TargetRecord")]
+pub struct Target {
+    /// CUDA architecture revision (e.g., `12.1`).
+    compute_capability: CudaComputeCapability,
+}
+
+impl Target {
+    /// Constructs a CUDA target architecture admitted by Tile IR `13.3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `(major, minor)` is not a supported Tile IR architecture.
+    pub fn new(major: u32, minor: u32) -> Result<Self, Error> {
+        if !matches!(
+            (major, minor),
+            (8, 0) | (8, 6) | (8, 7) | (8, 8) | (8, 9) | (9, 0) | (10, 0) | (10, 3) | (11, 0) | (12, 0) | (12, 1),
+        ) {
+            return Err(Error::Invalid { message: format!("unsupported compute capability `{major}.{minor}`") });
+        }
+        Ok(Self { compute_capability: CudaComputeCapability::new(major, minor).unwrap() })
+    }
+
+    /// Returns the exact CUDA `(major, minor)` compute capability.
+    pub const fn compute_capability(self) -> (u32, u32) {
+        (self.compute_capability.major(), self.compute_capability.minor())
+    }
+
+    /// Returns the `sm_<N>` target spelling consumed by `tileiras`.
+    pub fn architecture(self) -> String {
+        self.compute_capability.architecture()
+    }
+}
+
+/// Code generation controls, bounded Tile IR construction limits, and subprocess supervision deadlines.
+///
+/// [`Self::optimization_level`], [`Self::line_info`], [`Self::worker_warps`], and [`Self::occupancy`] affect generated
+/// Tile IR or cubin output and participate in the relocatable compiler configuration key. Construction budgets,
+/// timeouts, and byte limits govern host admission and subprocess execution only.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Options {
+    /// `tileiras` optimization level in `0..=3`.
+    optimization_level: u8,
+
+    /// Whether `tileiras` emits source line information (i.e., `--lineinfo`).
+    line_info: bool,
+
+    /// Optional worker warps per CTA hint (i.e., `num_worker_warps_per_cta`).
+    worker_warps: Option<u32>,
+
+    /// Optional CTA occupancy hint (i.e., `occupancy`).
+    occupancy: Option<u32>,
+
+    /// Maximum admitted canonical instruction and literal element work.
+    maximum_instructions: usize,
+
+    /// Deadline of the `tileiras` invocation, shorter than the outer process deadline.
+    compiler_timeout: Duration,
+
+    /// Total wall-clock deadline of one admission or compilation, including toolchain probes.
+    process_timeout: Duration,
+
+    /// Maximum bytes retained from each child output stream.
+    maximum_diagnostic_bytes: usize,
+
+    /// Maximum accepted cubin size, checked before reading it.
+    maximum_artifact_bytes: usize,
+}
+
+impl Options {
+    /// Creates compilation options with default optimization settings, instruction budget, deadlines, and size limits.
+    pub fn new() -> Self {
+        Self {
+            optimization_level: 3,
+            line_info: false,
+            worker_warps: None,
+            occupancy: None,
+            maximum_instructions: 16_384,
+            compiler_timeout: Duration::from_secs(120),
+            process_timeout: Duration::from_secs(150),
+            maximum_diagnostic_bytes: MAXIMUM_DIAGNOSTIC_BYTES,
+            maximum_artifact_bytes: MAXIMUM_ARTIFACT_BYTES,
+        }
+    }
+
+    /// Sets the `tileiras` optimization level (i.e., `-O0` through `-O3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `level` exceeds `3`.
+    pub fn with_optimization_level(mut self, level: u8) -> Result<Self, Error> {
+        if level > 3 {
+            return Err(Error::Invalid { message: "optimization level must be between 0 and 3".into() });
+        }
+        self.optimization_level = level;
+        Ok(self)
+    }
+
+    /// Controls whether `tileiras` emits source line information via `--lineinfo`.
+    pub fn with_line_info(mut self, enabled: bool) -> Self {
+        self.line_info = enabled;
+        self
+    }
+
+    /// Sets the optional `num_worker_warps_per_cta` Tile IR optimization hint, or `None` to leave warp selection to
+    /// `tileiras`.
+    ///
+    /// Admitted toolkits support different effective ranges for this hint. CUDA 13.3 clamps requested values to `4` or
+    /// `8`, CUDA 13.4 accepts `4` and `8` in its hint definition, and CUDA 13.5 accepts all six powers of two from `1`
+    /// to `32`. The compiler configuration key records the exact requested hint so tuning results distinguish requested
+    /// values across toolkits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `warps` is `Some` and not one of `1`, `2`, `4`, `8`, `16`, or `32`.
+    pub fn with_worker_warps(mut self, warps: Option<u32>) -> Result<Self, Error> {
+        if warps.is_some_and(|warps| !matches!(warps, 1 | 2 | 4 | 8 | 16 | 32)) {
+            return Err(Error::Invalid { message: "worker warps must be 1, 2, 4, 8, 16, or 32".into() });
+        }
+        self.worker_warps = warps;
+        Ok(self)
+    }
+
+    /// Sets the optional `occupancy` Tile IR optimization hint in CTAs per SM, or `None` to leave occupancy selection
+    /// to `tileiras`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `occupancy` is `Some` and outside `1..=32`.
+    pub fn with_occupancy(mut self, occupancy: Option<u32>) -> Result<Self, Error> {
+        if occupancy.is_some_and(|occupancy| !(1..=32).contains(&occupancy)) {
+            return Err(Error::Invalid { message: "occupancy must be between 1 and 32".into() });
+        }
+        self.occupancy = occupancy;
+        Ok(self)
+    }
+
+    /// Bounds admitted instructions and literal expansion between `1` and `1_000_000`. A generated uniform zero or one
+    /// tile stores a single element regardless of the number of lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `maximum` is zero or exceeds `1_000_000`.
+    pub fn with_maximum_instructions(mut self, maximum: usize) -> Result<Self, Error> {
+        if !(1..=MAXIMUM_INSTRUCTIONS).contains(&maximum) {
+            return Err(Error::Invalid { message: "instruction budget must be between 1 and 1000000".into() });
+        }
+        self.maximum_instructions = maximum;
+        Ok(self)
+    }
+
+    /// Sets the deadline of the `tileiras` invocation and the total deadline of one admission or compilation, including
+    /// toolchain probes and artifact validation. The total deadline must exceed the positive compiler deadline and be
+    /// at most 86,400 seconds. A blocking system call, lowering, or process cleanup can delay timeout reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when the deadlines do not satisfy these bounds.
+    pub fn with_timeouts(mut self, compiler: Duration, process: Duration) -> Result<Self, Error> {
+        if compiler.is_zero() || process <= compiler || process > MAXIMUM_PROCESS_TIMEOUT {
+            return Err(Error::Invalid {
+                message: "process timeout must exceed the positive compiler timeout and be at most 86400 seconds"
+                    .into(),
+            });
+        }
+        self.compiler_timeout = compiler;
+        self.process_timeout = process;
+        Ok(self)
+    }
+
+    /// Limits stdout and stderr separately for each tool invocation, including version probes. The supervisor stops the
+    /// process group if either stream exceeds `maximum` bytes. Exceeding the limit during capture or after replacing
+    /// invalid UTF-8 sequences returns [`Error::Tool`] with each diagnostic clipped at a character boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the limit is zero or greater than 1 MiB.
+    pub fn with_maximum_diagnostic_bytes(mut self, maximum: usize) -> Result<Self, Error> {
+        if !(1..=MAXIMUM_DIAGNOSTIC_BYTES).contains(&maximum) {
+            return Err(Error::Invalid { message: "diagnostic limit must be between 1 byte and 1 MiB".into() });
+        }
+        self.maximum_diagnostic_bytes = maximum;
+        Ok(self)
+    }
+
+    /// Sets the maximum number of cubin bytes accepted from the compiler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the limit is zero or greater than the restoration ceiling of 64 MiB.
+    pub fn with_maximum_artifact_bytes(mut self, maximum: usize) -> Result<Self, Error> {
+        if !(1..=MAXIMUM_ARTIFACT_BYTES).contains(&maximum) {
+            return Err(Error::Invalid { message: "artifact limit must be between 1 byte and 64 MiB".into() });
+        }
+        self.maximum_artifact_bytes = maximum;
+        Ok(self)
+    }
+
+    /// Returns the `tileiras` optimization level in `0..=3`.
+    pub fn optimization_level(&self) -> u8 {
+        self.optimization_level
+    }
+
+    /// Returns whether `tileiras` emits source line information (i.e., `--lineinfo`).
+    pub fn line_info(&self) -> bool {
+        self.line_info
+    }
+
+    /// Returns the optional worker warps per CTA optimization hint.
+    pub fn worker_warps(&self) -> Option<u32> {
+        self.worker_warps
+    }
+
+    /// Returns the optional CTA occupancy optimization hint.
+    pub fn occupancy(&self) -> Option<u32> {
+        self.occupancy
+    }
+
+    /// Returns the Tile IR construction budget.
+    pub fn maximum_instructions(&self) -> usize {
+        self.maximum_instructions
+    }
+
+    /// Returns the native `tileiras` invocation timeout.
+    pub fn compiler_timeout(&self) -> Duration {
+        self.compiler_timeout
+    }
+
+    /// Returns the total timeout for one admission or compilation, including toolchain probes.
+    pub fn process_timeout(&self) -> Duration {
+        self.process_timeout
+    }
+
+    /// Returns the maximum retained bytes per output stream.
+    pub fn maximum_diagnostic_bytes(&self) -> usize {
+        self.maximum_diagnostic_bytes
+    }
+
+    /// Returns the maximum accepted cubin size.
+    pub fn maximum_artifact_bytes(&self) -> usize {
+        self.maximum_artifact_bytes
+    }
+}
+
+impl Default for Options {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Immutable compiler output whose construction keeps physical argument bindings paired with the validated
+/// [`CudaKernelArtifact`] ABI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledKernel {
+    /// Canonical CUDA binary and launch contract.
+    artifact: CudaKernelArtifact,
+
+    /// Validated physical argument sequence.
+    arguments: Vec<CudaKernelParameterBinding>,
+
+    /// Canonical full array types in logical parameter order.
+    parameter_types: Vec<ArrayType>,
+
+    /// Relocatable producer compatibility key.
+    configuration_key: Vec<u8>,
+
+    /// Exact body identity checked during artifact reconstruction.
+    semantic_key: String,
+
+    /// Ryft manifest retained for reload without invoking `tileiras`.
+    manifest: Vec<u8>,
+}
+
+impl CompiledKernel {
+    /// Reconstructs an artifact from a Ryft manifest and cubin without invoking any external tool.
+    ///
+    /// The caller supplies the verified body whose ABI and exact semantic identity must agree with the manifest.
+    /// Restoration lowers that body again with the [`Target`], code generation [`Options`], and [`KernelSchedule`]
+    /// recorded in the manifest, so it applies the current admission policy and requires the emitted bytecode to match
+    /// the recorded digest. Restoration uses the absolute [instruction budget](Options::with_maximum_instructions) of
+    /// `1_000_000` because the producer's per-invocation limit is excluded from compiler identity. These checks
+    /// establish structural integrity while the caller remains responsible for the provenance of native
+    /// executable code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] for a malformed manifest (e.g., one without a source digest) and [`Error::Artifact`]
+    /// when the current lowering emits different bytecode or the manifest or cubin fails validation. Propagates
+    /// lowering errors, including [`Error::Instruction`] with the location and cause of a rejected instruction.
+    pub fn from_manifest(
+        kernel: &VerifiedKernel<'_, NoKernelExtension>,
+        manifest: &[u8],
+        cubin: Vec<u8>,
+    ) -> Result<Self, Error> {
+        Self::validate_size(manifest.len(), cubin.len())?;
+        let parsed: Manifest = serde_json::from_slice(manifest)?;
+        let configuration: Configuration = serde_json::from_slice(&parsed.configuration_key)?;
+        let expected_configuration_key = serde_json::to_vec(&configuration)?;
+
+        if parsed.schema != COMPILER_SCHEMA_VERSION
+            || !parsed.versions.is_compatible()
+            || parsed.versions.nvvm_sha256 != configuration.toolchain.nvvm_sha256
+            || parsed.symbol != "ryft_cutile_kernel"
+            || parsed.calling_convention != "cutile_python_v2"
+            || parsed.block != [1, 1, 1]
+            || parsed.shared_memory_bytes != 0
+            || parsed.size_bytes != cubin.len()
+            || parsed.target != configuration.target.architecture()
+            || configuration.validate().is_err()
+            || parsed.configuration_key != expected_configuration_key
+            || parsed.sha256 != hex::encode(Sha256::digest(&cubin))
+        {
+            return Err(Error::Artifact {
+                message: "manifest does not match the kernel, ABI, toolchain, or bytes".into(),
+            });
+        }
+
+        let semantic_key = kernel.definition().semantic_key()?;
+        if parsed.semantic_digest != hex::encode(Sha256::digest(&semantic_key)) {
+            return Err(Error::Artifact { message: "manifest does not match the canonical kernel identity".into() });
+        }
+
+        let source = lowering::lower(
+            kernel,
+            configuration.target,
+            &configuration.lowering_options(),
+            &configuration.schedule(),
+        )?;
+
+        if parsed.source_sha256 != hex::encode(Sha256::digest(source.bytecode())) {
+            return Err(Error::Artifact {
+                message: "manifest source digest does not match the current cuTile lowering".into(),
+            });
+        }
+
+        if parsed.parameters != source.parameters() || parsed.grid != source.grid() {
+            return Err(Error::Artifact { message: "manifest does not match the lowered parameters or grid".into() });
+        }
+
+        Self::new(kernel, parsed, manifest.to_vec(), cubin, semantic_key)
+    }
+
+    /// Serializes the manifest once while the compiler still owns the validated lowering and its digests.
+    fn from_compilation(
+        kernel: &VerifiedKernel<'_>,
+        manifest: Manifest,
+        cubin: Vec<u8>,
+        semantic_key: String,
+    ) -> Result<Self, Error> {
+        let encoded = serde_json::to_vec(&manifest)?;
+        Self::validate_size(encoded.len(), cubin.len())?;
+        Self::new(kernel, manifest, encoded, cubin, semantic_key)
+    }
+
+    /// Builds the physical argument mapping and checks the cubin and launch contract for both fresh and restored
+    /// kernels. The compiler supplies the lowered parameters directly and restoration verifies them by lowering again.
+    fn new(
+        kernel: &VerifiedKernel<'_>,
+        parsed: Manifest,
+        manifest: Vec<u8>,
+        cubin: Vec<u8>,
+        semantic_key: String,
+    ) -> Result<Self, Error> {
+        let mut arguments = Vec::new();
+        for (index, parameter) in parsed.parameters.into_iter().enumerate() {
+            arguments.push(CudaKernelParameterBinding::Array(index));
+            arguments
+                .extend(parameter.shape.into_iter().chain(parameter.strides).map(CudaKernelParameterBinding::from));
+        }
+
+        let abi = arguments.iter().copied().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>();
+        let parameter_types = kernel
+            .definition()
+            .operation()
+            .parameters()
+            .iter()
+            .map(|parameter| parameter.r#type().into_owned())
+            .collect();
+
+        let artifact = CudaKernelArtifact::new(
+            CudaArtifactFormat::Cubin,
+            cubin,
+            parsed.symbol,
+            parsed.target,
+            CudaKernelLaunchDimensions::new(parsed.grid, [1, 1, 1], 0)
+                .map_err(|error| Error::Artifact { message: error.to_string() })?,
+            CudaKernelAbi::new("cutile_python_v2", 2, abi)
+                .map_err(|error| Error::Artifact { message: error.to_string() })?,
+        )
+        .map_err(|error| Error::Artifact { message: error.to_string() })?;
+
+        // Only automatic subdivision turns a single logical invocation into multiple physical blocks. Both compilation
+        // and manifest restoration have verified the grid and the body before reaching this point.
+        let artifact = if parsed.grid[0] > 1 && kernel.definition().operation().grid().rank() == 0 {
+            artifact
+                .with_input_snapshots(kernel, &arguments)
+                .map_err(|error| Error::Artifact { message: error.to_string() })?
+        } else {
+            artifact
+        };
+
+        Ok(Self {
+            artifact,
+            arguments,
+            parameter_types,
+            configuration_key: parsed.configuration_key,
+            semantic_key,
+            manifest,
+        })
+    }
+
+    /// Returns the shared runtime's validated [`CudaKernelArtifact`].
+    ///
+    /// For whole-array maps split automatically across blocks, [`CudaKernelLauncher`](crate::CudaKernelLauncher) and
+    /// [`CudaKernelGraph`](crate::CudaKernelGraph) snapshot an input if another block could overwrite it. Disjoint
+    /// buffers and exact in-place updates need no copy. The check compares device address ranges and assumes that
+    /// overlapping storage uses the same virtual mapping.
+    ///
+    /// Keep this artifact or restore it with [`Self::from_manifest`]. Constructing a new [`CudaKernelArtifact`] from
+    /// the image and flattened ABI alone loses the array spans needed for these checks. An explicit grid retains its
+    /// original partition and the caller remains responsible for ordering accesses across blocks.
+    pub fn artifact(&self) -> &CudaKernelArtifact {
+        &self.artifact
+    }
+
+    /// Returns the physical argument mapping into canonical parameter order.
+    pub fn arguments(&self) -> &[CudaKernelParameterBinding] {
+        &self.arguments
+    }
+
+    /// Returns the full canonical parameter types used to construct the signature.
+    pub fn parameter_types(&self) -> &[ArrayType] {
+        &self.parameter_types
+    }
+
+    /// Returns the relocatable producer configuration identity.
+    pub fn configuration_key(&self) -> &[u8] {
+        &self.configuration_key
+    }
+
+    /// Returns the exact checked portable body identity.
+    pub fn semantic_key(&self) -> &str {
+        &self.semantic_key
+    }
+
+    /// Returns the Ryft manifest for artifact reload without invoking `tileiras`.
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+
+    /// Enforces the same size bounds before decoding a persisted manifest and before publishing a fresh artifact.
+    fn validate_size(manifest_bytes: usize, cubin_bytes: usize) -> Result<(), Error> {
+        if manifest_bytes > MAXIMUM_MANIFEST_BYTES || cubin_bytes > MAXIMUM_ARTIFACT_BYTES {
+            return Err(Error::Artifact { message: "manifest or cubin exceeds the artifact size limit".into() });
+        }
+        Ok(())
+    }
+}
+
+/// Maximum admitted instruction and literal element budget.
+const MAXIMUM_INSTRUCTIONS: usize = 1_000_000;
+
+/// Maximum outer process supervision timeout (i.e., 24 hours).
+const MAXIMUM_PROCESS_TIMEOUT: Duration = Duration::from_secs(86_400);
+
+/// Maximum serialized manifest or configuration size.
+const MAXIMUM_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of bytes retained per subprocess stream.
+const MAXIMUM_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
+
+/// Absolute ceiling on a produced or restored cubin.
+const MAXIMUM_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Serialized architecture record shared across compiler configuration keys.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetRecord {
+    /// CUDA architecture revision (e.g., `(12, 1)`).
+    compute_capability: (u32, u32),
+}
+
+impl TryFrom<TargetRecord> for Target {
+    type Error = Error;
+
+    fn try_from(value: TargetRecord) -> Result<Self, Error> {
+        Self::new(value.compute_capability.0, value.compute_capability.1)
+    }
+}
+
+impl From<Target> for TargetRecord {
+    fn from(value: Target) -> Self {
+        Self { compute_capability: value.compute_capability() }
+    }
+}
+
+/// Relocatable SHA-256 digests of the native compiler binaries and companion library, computed without launching
+/// compiler subprocesses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Toolchain {
+    /// Lowercase hexadecimal SHA-256 digest of the `tileiras` executable.
+    tileiras_sha256: String,
+
+    /// Lowercase hexadecimal SHA-256 digest of the companion `ptxas` executable.
+    ptxas_sha256: String,
+
+    /// Lowercase hexadecimal SHA-256 digest of the companion `libnvvm` library.
+    nvvm_sha256: String,
+}
+
+impl Toolchain {
+    /// Returns whether all three component digests are lowercase 64-character hexadecimal SHA-256 strings.
+    fn is_valid(&self) -> bool {
+        [&self.tileiras_sha256, &self.ptxas_sha256, &self.nvvm_sha256]
+            .into_iter()
+            .all(|digest| digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+    }
+}
+
+/// Relocatable producer identity serialized independently of host paths, process controls, and invocation values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Configuration {
+    /// Lowering and contract schema.
+    schema: u32,
+
+    /// Digest of the producer's lowering, computed by [`lowering_sha256`].
+    lowering_sha256: String,
+
+    /// SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files without host paths.
+    toolchain: Toolchain,
+
+    /// Exact compiler target.
+    target: Target,
+
+    /// `tileiras` optimization level in `0..=3`.
+    optimization_level: u8,
+
+    /// Whether `tileiras` emits source line information (i.e., `--lineinfo`).
+    line_info: bool,
+
+    /// Optional worker warps per CTA hint (i.e., `num_worker_warps_per_cta`).
+    worker_warps: Option<u32>,
+
+    /// Optional CTA occupancy hint (i.e., `occupancy`).
+    occupancy: Option<u32>,
+
+    /// Explicit scratch resource bound from the canonical schedule.
+    maximum_scratch_bytes: Option<usize>,
+}
+
+impl Configuration {
+    /// Creates the relocatable producer identity from the toolchain digests, target, code generation options, and
+    /// canonical schedule.
+    fn new(toolchain: Toolchain, target: Target, options: &Options, schedule: &KernelSchedule) -> Self {
+        Self {
+            schema: COMPILER_SCHEMA_VERSION,
+            lowering_sha256: lowering_sha256(),
+            toolchain,
+            target,
+            optimization_level: options.optimization_level(),
+            line_info: options.line_info(),
+            worker_warps: options.worker_warps(),
+            occupancy: options.occupancy(),
+            maximum_scratch_bytes: schedule.maximum_scratch_bytes(),
+        }
+    }
+
+    /// Returns whether this recorded configuration matches the requested `target`, `options`, and `schedule` without
+    /// requiring a live `tileiras` installation.
+    fn matches(&self, target: Target, options: &Options, schedule: &KernelSchedule) -> bool {
+        self.target == target
+            && self.optimization_level == options.optimization_level()
+            && self.line_info == options.line_info()
+            && self.worker_warps == options.worker_warps()
+            && self.occupancy == options.occupancy()
+            && self.maximum_scratch_bytes == schedule.maximum_scratch_bytes()
+    }
+
+    /// Validates a deserialized producer configuration against the current compiler schema, lowering digest, toolchain
+    /// digests, and option bounds.
+    fn validate(&self) -> Result<(), Error> {
+        if self.schema != COMPILER_SCHEMA_VERSION {
+            return Err(Error::Invalid {
+                message: format!(
+                    "unsupported compiler configuration schema `{}` (expected `{COMPILER_SCHEMA_VERSION}`)",
+                    self.schema,
+                ),
+            });
+        }
+        if self.lowering_sha256 != lowering_sha256() {
+            return Err(Error::Invalid {
+                message: "recorded compiler configuration belongs to a different cuTile lowering".into(),
+            });
+        }
+
+        if !self.toolchain.is_valid() {
+            return Err(Error::Invalid { message: "invalid recorded compiler toolchain".into() });
+        }
+
+        if self.optimization_level > 3
+            || self.worker_warps.is_some_and(|warps| !matches!(warps, 1 | 2 | 4 | 8 | 16 | 32))
+            || self.occupancy.is_some_and(|occupancy| !(1..=32).contains(&occupancy))
+        {
+            return Err(Error::Invalid { message: "invalid recorded compiler options".into() });
+        }
+        Ok(())
+    }
+
+    /// Reconstructs the recorded code generation [`Options`] with the largest instruction budget a producer can use.
+    fn lowering_options(&self) -> Options {
+        Options {
+            optimization_level: self.optimization_level,
+            line_info: self.line_info,
+            worker_warps: self.worker_warps,
+            occupancy: self.occupancy,
+            maximum_instructions: MAXIMUM_INSTRUCTIONS,
+            ..Options::new()
+        }
+    }
+
+    /// Reconstructs the compilation [`KernelSchedule`] recorded in this configuration.
+    fn schedule(&self) -> KernelSchedule {
+        let mut schedule = KernelSchedule::default();
+        if let Some(bytes) = self.maximum_scratch_bytes {
+            schedule = schedule.with_maximum_scratch_bytes(bytes);
+        }
+        schedule
+    }
+}
+
+/// Explicit array constraints shared by the lowering and runtime artifact reconstruction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Parameter {
+    /// Name of the public cuTile data type.
+    #[serde(rename = "dtype")]
+    data_type: String,
+
+    /// Static shape in signed `i32` ABI units.
+    shape: Vec<i32>,
+
+    /// Dense element strides in signed `i32` ABI units.
+    strides: Vec<i32>,
+}
+
+impl Parameter {
+    /// Builds pointer-free array constraints from canonical static array metadata.
+    fn from_type(array_type: &ArrayType) -> Result<Self, Error> {
+        if array_type.memory() != Memory::Device || !array_type.has_contiguous_row_major_layout() {
+            return Err(Error::Unsupported {
+                operation: "parameter",
+                reason: "requires dense row-major device arrays".into(),
+            });
+        }
+
+        validate_local_sharding(array_type)?;
+        let data_type = data_type_name(array_type.data_type())
+            .ok_or_else(|| Error::Unsupported {
+                operation: "parameter",
+                reason: format!("unsupported data type `{}`", array_type.data_type()),
+            })?
+            .to_owned();
+
+        let shape = array_type.static_shape().ok_or_else(|| Error::Unsupported {
+            operation: "parameter",
+            reason: "requires static array shapes".into(),
+        })?;
+        if shape.dimensions().contains(&0) {
+            return Err(Error::Unsupported {
+                operation: "parameter",
+                reason: "zero-sized external arrays have no admitted CUDA pointer contract".into(),
+            });
+        }
+
+        if shape.dimensions().iter().any(|&extent| extent > i32::MAX as usize) {
+            return Err(Error::Unsupported {
+                operation: "parameter",
+                reason: "array shape exceeds the signed `i32` ABI".into(),
+            });
+        }
+
+        if !matches!(shape.element_count(), Ok(count) if count <= i32::MAX as usize) {
+            return Err(Error::Unsupported {
+                operation: "parameter",
+                reason: "array size exceeds the signed `i32` ABI".into(),
+            });
+        }
+
+        // A rank-0 logical array has one physical element in the public ahead-of-time partition view contract.
+        if shape.dimensions().is_empty() {
+            return Ok(Self { data_type, shape: vec![1], strides: vec![1] });
+        }
+
+        let strides = shape.row_major_strides().into_iter().map(|stride| stride as i32).collect();
+        let shape = shape.dimensions().iter().map(|&extent| extent as i32).collect();
+
+        Ok(Self { data_type, shape, strides })
+    }
+}
+
+/// Installed toolchain, probed by the compiler before compilation and checked on restoration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Versions {
+    /// Version that the selected `tileiras` reports.
+    tileiras: String,
+
+    /// Version that the `ptxas` beside the selected `tileiras` reports.
+    ptxas: String,
+
+    /// SHA-256 digest of the `libnvvm` that the selected `tileiras` loads, which reports no version.
+    nvvm_sha256: String,
+}
+
+impl Versions {
+    /// Checks whether the recorded `tileiras`, `ptxas`, and `libnvvm` satisfy [`MINIMUM_CUDA_TOOLKIT_VERSION`].
+    fn is_compatible(&self) -> bool {
+        for version in [&self.tileiras, &self.ptxas] {
+            let mut components = version.split('.');
+            let (Some(major), Some(minor), Some(patch), None) =
+                (components.next(), components.next(), components.next(), components.next())
+            else {
+                return false;
+            };
+
+            if ![major, minor, patch]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            {
+                return false;
+            }
+
+            let (Ok(major), Ok(minor), Ok(_)) = (major.parse::<u32>(), minor.parse::<u32>(), patch.parse::<u32>())
+            else {
+                return false;
+            };
+            if (major, minor) < MINIMUM_CUDA_TOOLKIT_VERSION {
+                return false;
+            }
+        }
+
+        self.nvvm_sha256.len() == 64 && self.nvvm_sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+/// Ryft manifest, distinct from upstream compiler output formats.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    /// Ryft manifest schema version.
+    schema: u32,
+
+    /// Installed toolchain that compiled the cubin.
+    versions: Versions,
+
+    /// SHA-256 digest of the canonical body identity.
+    semantic_digest: String,
+
+    /// Relocatable producer and target identity.
+    configuration_key: Vec<u8>,
+
+    /// Requested native GPU architecture.
+    target: String,
+
+    /// Exported entry symbol.
+    symbol: String,
+
+    /// Versioned public argument convention.
+    calling_convention: String,
+
+    /// Explicit array constraints in canonical parameter order.
+    parameters: Vec<Parameter>,
+
+    /// Physical tile grid.
+    grid: [u32; 3],
+
+    /// Required CUDA Tile launch block dimensions.
+    block: [u32; 3],
+
+    /// Dynamic shared memory launch size.
+    shared_memory_bytes: u32,
+
+    /// Expected cubin byte count.
+    size_bytes: usize,
+
+    /// Expected cubin digest.
+    sha256: String,
+
+    /// Digest of the Tile IR bytecode from which the cubin was compiled.
+    source_sha256: String,
+}
+
+/// Checks whether all sharding placement is local to the manually partitioned program.
+fn validate_local_sharding(array_type: &ArrayType) -> Result<(), Error> {
+    if let Some(sharding) = array_type.sharding() {
+        let mesh = sharding.mesh();
+        let dimensions_local = sharding.dimensions().iter().all(|dimension| match dimension {
+            ShardingDimension::Replicated => true,
+            ShardingDimension::Sharded(names) => {
+                names.iter().all(|name| mesh.axis_type(name) == Some(MeshAxisType::Manual))
+            }
+            ShardingDimension::Unconstrained => false,
+        });
+
+        let axes_local = sharding
+            .varying_manual_axes()
+            .iter()
+            .chain(sharding.unreduced_axes())
+            .chain(sharding.reduced_axes())
+            .all(|name| mesh.axis_type(name) == Some(MeshAxisType::Manual));
+
+        if !dimensions_local || !axes_local {
+            return Err(Error::Unsupported {
+                operation: "parameter",
+                reason: "requires local manual-only sharding".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns the manifest data type name of `data_type`, or [`None`] when cuTile parameters do not admit it.
+fn data_type_name(data_type: DataType) -> Option<&'static str> {
+    match data_type {
+        DataType::Boolean => Some("bool_"),
+        DataType::I8 => Some("int8"),
+        DataType::I16 => Some("int16"),
+        DataType::I32 => Some("int32"),
+        DataType::I64 => Some("int64"),
+        DataType::U8 => Some("uint8"),
+        DataType::U16 => Some("uint16"),
+        DataType::U32 => Some("uint32"),
+        DataType::U64 => Some("uint64"),
+        DataType::F8E4M3FN => Some("float8_e4m3fn"),
+        DataType::F8E5M2 => Some("float8_e5m2"),
+        DataType::BF16 => Some("bfloat16"),
+        DataType::F16 => Some("float16"),
+        DataType::F32 => Some("float32"),
+        DataType::F64 => Some("float64"),
+        _ => None,
+    }
+}
+
+/// Flattens the logical parallel axes into a launch grid. Lowering can further subdivide a whole-array map when the
+/// logical grid has no axes.
+fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3], Error> {
+    let count = kernel.definition().operation().grid().parallel_count().ok_or_else(|| Error::Unsupported {
+        operation: KERNEL_CALL_OPERATION_NAME,
+        reason: "requires a statically specialized grid".into(),
+    })?;
+    if count > i32::MAX as usize {
+        return Err(Error::Unsupported {
+            operation: KERNEL_CALL_OPERATION_NAME,
+            reason: "parallel grid exceeds the signed `i32` launch range".into(),
+        });
+    }
+
+    Ok([count.max(1) as u32, 1, 1])
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::HashSet;
+
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{
+        ArrayIrOperation, ArrayOperation, Context, Dimension, DimensionBounds, DimensionVariable, DotAlgorithmPreset,
+        DotOperation, Layout, LogicalMesh, MeshAxis, ReferenceRead, ReferenceWrite, Shape, Sharding, TiledLayout,
+    };
+    use ryft_kernels::{
+        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+        KernelParameterAccess,
+    };
+    use ryft_macros::kernel;
+
+    use crate::{CudaKernelParameterType, CudaScalarType};
+
+    use super::*;
+
+    /// Restores a structurally valid cuTile output for artifact and adapter tests.
+    pub(crate) fn fixture_output() -> (KernelDefinition, CompiledKernel) {
+        let definition = definition(false);
+        let verified = definition.verify().unwrap();
+        let output = fixture_output_for(&verified);
+        (definition, output)
+    }
+
+    /// Restores a structurally valid cuTile output for `verified`.
+    pub(crate) fn fixture_output_for(verified: &VerifiedKernel<'_>) -> CompiledKernel {
+        let bytes = cubin();
+        let manifest = serde_json::to_vec(&manifest(verified, &bytes)).unwrap();
+        CompiledKernel::from_manifest(verified, &manifest, bytes).unwrap()
+    }
+
+    /// A whole-array copy with separate input and output pointers and automatic subdivision.
+    pub(crate) fn split_copy(elements: usize) -> KernelDefinition {
+        let vector = ArrayType::new_static(DataType::I64, [elements]);
+        let input = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap()
+    }
+
+    /// The tiled product with partial rows, columns and contraction tiles from the experimental kernel suite.
+    pub(crate) fn partial_matmul() -> KernelDefinition {
+        #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
+        fn matmul(
+            #[input(data_type = F32, rank = 2)] left: &ryft_core::Array,
+            #[input(data_type = F32, rank = 2)] right: &ryft_core::Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], tile = [32, 32], boundary = masked)]
+            output: &mut ryft_core::Array,
+        ) {
+            let [row, column] = output.tile_index();
+            let left_tiles = left.tiles([32, 32]).pad(0.0);
+            let right_tiles = right.tiles([32, 32]).pad(0.0);
+            let mut accumulator = zeros::<f32>([32, 32]);
+
+            for depth in 0..left.shape()[1].div_ceil(32) {
+                let left_tile = left_tiles.load([row, depth]);
+                let right_tile = right_tiles.load([depth, column]);
+                accumulator += left_tile.dot(right_tile);
+            }
+            output.store(accumulator);
+        }
+
+        let left = ArrayType::new_static(DataType::F32, [33, 35]);
+        let right = ArrayType::new_static(DataType::F32, [35, 34]);
+        matmul::definition(&left, &right).unwrap()
+    }
+
+    /// Two clipped four-element tiles update only the selected six-element cache row.
+    pub(crate) fn cache_update() -> KernelDefinition {
+        #[kernel(crate = "ryft_kernels")]
+        fn update_cache(
+            #[input(data_type = I32, rank = 0)] row: &ryft_core::Array,
+            #[input(data_type = I32, rank = 1)] values: &ryft_core::Array,
+            #[inout(data_type = I32, rank = 2)] cache: &mut ryft_core::Array,
+        ) {
+            let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+            let source = values.tiles([4]).pad(0);
+            destination.store([0i32], source.load([0i32]));
+            destination.store([1i32], source.load([1i32]));
+        }
+
+        update_cache::definition(
+            &ArrayType::scalar(DataType::I32),
+            &ArrayType::new_static(DataType::I32, [6]),
+            &ArrayType::new_static(DataType::I32, [3, 6]),
+        )
+        .unwrap()
+    }
+
+    /// Creates a verified mutable tile with identical ABI and two distinguishable effectful bodies.
+    pub(super) fn definition(twice: bool) -> KernelDefinition {
+        let operation = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::I32, [2, 3]),
+                    KernelParameterAccess::ReadWrite,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(operation, |(references, _)| {
+            let value = references[0].read()?;
+            references[0].write(&value)?;
+            if twice {
+                references[0].write(&value)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Minimal CUDA ELF metadata used for structural validation.
+    pub(super) fn cubin() -> Vec<u8> {
+        crate::tests::test_cubin(121, &[])
+    }
+
+    /// Builds compiler metadata independently of the compiler subprocess.
+    fn manifest(kernel: &VerifiedKernel<'_>, bytes: &[u8]) -> Manifest {
+        manifest_with_options(kernel, bytes, &Options::default())
+    }
+
+    /// Returns the shared test toolchain digests.
+    pub(super) fn test_toolchain() -> Toolchain {
+        Toolchain {
+            tileiras_sha256: hex::encode(Sha256::digest("tileiras")),
+            ptxas_sha256: hex::encode(Sha256::digest("ptxas")),
+            nvvm_sha256: hex::encode(Sha256::digest("nvvm")),
+        }
+    }
+
+    /// Returns the shared test toolchain versions.
+    fn test_versions() -> Versions {
+        Versions {
+            tileiras: "13.3.36".into(),
+            ptxas: "13.3.73".into(),
+            nvvm_sha256: hex::encode(Sha256::digest("nvvm")),
+        }
+    }
+
+    /// Builds compiler metadata with explicit code generation `options`.
+    fn manifest_with_options(kernel: &VerifiedKernel<'_>, bytes: &[u8], options: &Options) -> Manifest {
+        let target = Target::new(12, 1).unwrap();
+        let schedule = KernelSchedule::default();
+        let versions = test_versions();
+        let configuration = Configuration::new(test_toolchain(), target, options, &schedule);
+
+        let lowered = lowering::lower(kernel, target, options, &schedule).unwrap();
+        Manifest {
+            schema: COMPILER_SCHEMA_VERSION,
+            versions,
+            semantic_digest: hex::encode(Sha256::digest(kernel.definition().semantic_key().unwrap())),
+            configuration_key: serde_json::to_vec(&configuration).unwrap(),
+            target: target.architecture(),
+            symbol: "ryft_cutile_kernel".into(),
+            calling_convention: "cutile_python_v2".into(),
+            parameters: lowered.parameters().to_vec(),
+            grid: lowered.grid(),
+            block: [1, 1, 1],
+            shared_memory_bytes: 0,
+            size_bytes: bytes.len(),
+            sha256: hex::encode(Sha256::digest(bytes)),
+            source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
+        }
+    }
+
+    /// Copies 67 elements through a private slot, publishing the snapshot at the corresponding wait.
+    pub(super) fn private_copy() -> KernelDefinition {
+        let vector = ArrayType::new_static(DataType::F32, [67]);
+        let call = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+
+            let slot = context.scratch::<f32>([67], 16)?;
+            let token = context.async_copy(&references[0], &slot)?;
+            context.wait(&token)?;
+            references[1].write(&slot.read()?)
+        })
+        .unwrap()
+    }
+
+    /// Creates an unsharded product of two 32×32 F32 inputs that applies `operation`.
+    pub(super) fn dot_definition(operation: DotOperation) -> KernelDefinition {
+        let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let inputs = [references[0].read()?, references[1].read()?];
+
+            let operation = ArrayIrOperation::from(ArrayOperation::Dot(operation));
+            references[2].write(&inputs[0].context().bind(operation, vec![], &inputs)?.remove(0))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_error_display() {
+        assert_eq!(
+            Error::Invalid { message: "bad option".into() }.to_string(),
+            "invalid cuTile configuration: bad option",
+        );
+        assert_eq!(
+            Error::Unsupported { operation: "dot", reason: "unsupported precision".into() }.to_string(),
+            "cuTile cannot lower `dot`: unsupported precision",
+        );
+        assert_eq!(
+            Error::Tool { reason: "timed out".into(), stdout: "out".into(), stderr: "err".into() }.to_string(),
+            indoc! {"
+                cuTile compiler timed out
+                stdout:
+                out
+                stderr:
+                err"},
+        );
+        assert_eq!(
+            Error::Unavailable {
+                path: PathBuf::from("/missing/tileiras"),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+            }
+            .to_string(),
+            "cuTile tool `/missing/tileiras` is unavailable: missing",
+        );
+        assert_eq!(
+            Error::MissingDependency { message: "missing `libnvvm`".into() }.to_string(),
+            "cuTile compiler dependency is unavailable: missing `libnvvm`",
+        );
+        assert_eq!(
+            Error::Incompatible { message: "too old".into() }.to_string(),
+            "incompatible cuTile compiler: too old",
+        );
+        assert_eq!(
+            Error::Artifact { message: "corrupt cubin".into() }.to_string(),
+            "invalid cuTile artifact: corrupt cubin",
+        );
+
+        let io_error = Error::from(std::io::Error::other("disk failure"));
+        assert!(matches!(io_error, Error::Io(_)));
+        assert_eq!(io_error.to_string(), "disk failure");
+
+        let raw_json_error = serde_json::from_slice::<Manifest>(b"{").unwrap_err();
+        let expected_json = raw_json_error.to_string();
+        let json_error = Error::from(raw_json_error);
+        assert!(matches!(json_error, Error::Json(_)));
+        assert_eq!(json_error.to_string(), expected_json);
+
+        let program_error = Error::from(ProgramError::InvalidArgument { message: "bad program".into() });
+        assert!(matches!(program_error, Error::Program(_)));
+        assert_eq!(program_error.to_string(), "bad program");
+
+        let type_error = Error::from(TypeError::invalid("bad type"));
+        assert!(matches!(type_error, Error::Type(_)));
+        assert_eq!(type_error.to_string(), "bad type");
+
+        let cuda_error = Error::from(crate::Error::invalid_argument("bad launch"));
+        assert!(matches!(cuda_error, Error::Cuda(_)));
+        assert_eq!(cuda_error.to_string(), "bad launch");
+    }
+
+    #[test]
+    fn test_lowering_sha256() {
+        let mut expected = Sha256::new();
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("lowering/mod.rs"),
+            include_str!("lowering/memory.rs"),
+            include_str!("lowering/reductions.rs"),
+            include_str!("tiles.rs"),
+            include_str!("compiler.rs"),
+            "cutile-ir=0.5.1;schema=1",
+        ] {
+            let normalized = source.replace("\r\n", "\n");
+            let production = match normalized.find("\n#[cfg(test)]\n") {
+                Some(index) => &normalized[..index + 1],
+                None => normalized.as_str(),
+            };
+            expected.update((production.len() as u64).to_le_bytes());
+            expected.update(production.as_bytes());
+        }
+
+        let local = hex::encode(expected.finalize());
+        let mut combined = [local.as_str(), KERNEL_ANALYSIS_SHA256].concat().into_bytes();
+        combined.extend(1024u64.to_le_bytes());
+        assert_eq!(lowering_sha256(), hex::encode(Sha256::digest(combined)));
+    }
+
+    #[test]
+    fn test_target_new() {
+        for (major, minor) in
+            [(8, 0), (8, 6), (8, 7), (8, 8), (8, 9), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0), (12, 1)]
+        {
+            let compute_capability = CudaComputeCapability::new(major, minor).unwrap();
+            assert_eq!(Target::new(major, minor).unwrap(), Target { compute_capability });
+        }
+
+        for (major, minor) in [(7, 5), (8, 5), (9, 9), (12, 2)] {
+            assert!(matches!(
+                Target::new(major, minor),
+                Err(Error::Invalid { message })
+                    if message == format!("unsupported compute capability `{major}.{minor}`"),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_target_compute_capability() {
+        let target = Target::new(10, 0).unwrap();
+        assert_eq!(target.compute_capability(), (10, 0));
+    }
+
+    #[test]
+    fn test_target_architecture() {
+        for (major, minor, architecture) in [
+            (8, 0, "sm_80"),
+            (8, 6, "sm_86"),
+            (8, 7, "sm_87"),
+            (8, 8, "sm_88"),
+            (8, 9, "sm_89"),
+            (9, 0, "sm_90"),
+            (10, 0, "sm_100"),
+            (10, 3, "sm_103"),
+            (11, 0, "sm_110"),
+            (12, 0, "sm_120"),
+            (12, 1, "sm_121"),
+        ] {
+            assert_eq!(Target::new(major, minor).unwrap().architecture(), architecture);
+        }
+    }
+
+    #[test]
+    fn test_target_serialization_and_identity() {
+        let target = Target::new(12, 1).unwrap();
+        let copied = target;
+        assert_eq!(copied, target);
+
+        let record = r#"{"compute_capability":[12,1]}"#;
+        assert_eq!(serde_json::to_string(&target).unwrap(), record);
+        let restored: Target = serde_json::from_str(record).unwrap();
+        assert_eq!(restored, target);
+
+        let set = HashSet::from([target]);
+        assert!(set.contains(&restored));
+        assert!(!set.contains(&Target::new(12, 0).unwrap()));
+        assert_eq!(
+            serde_json::from_str::<Target>(r#"{"compute_capability":[9,9]}"#).unwrap_err().to_string(),
+            "invalid cuTile configuration: unsupported compute capability `9.9`",
+        );
+    }
+
+    #[test]
+    fn test_options_new() {
+        let options = Options::new();
+        assert_eq!(options, Options::default());
+        let set = HashSet::from([options]);
+        assert!(set.contains(&Options::default()));
+        assert!(!set.contains(&Options::default().with_line_info(true)));
+    }
+
+    #[test]
+    fn test_options_with_optimization_level() {
+        for level in 0..=3 {
+            assert_eq!(Options::default().with_optimization_level(level).unwrap().optimization_level(), level);
+        }
+        assert!(matches!(
+            Options::default().with_optimization_level(4),
+            Err(Error::Invalid { message }) if message == "optimization level must be between 0 and 3",
+        ));
+    }
+
+    #[test]
+    fn test_options_with_line_info() {
+        assert!(Options::default().with_line_info(true).line_info());
+        assert!(!Options::default().with_line_info(true).with_line_info(false).line_info());
+    }
+
+    #[test]
+    fn test_options_with_worker_warps() {
+        assert_eq!(Options::default().with_worker_warps(None).unwrap().worker_warps(), None);
+        for warps in [1, 2, 4, 8, 16, 32] {
+            assert_eq!(Options::default().with_worker_warps(Some(warps)).unwrap().worker_warps(), Some(warps));
+        }
+        for invalid in [0, 3, 6, 64] {
+            assert!(matches!(
+                Options::default().with_worker_warps(Some(invalid)),
+                Err(Error::Invalid { message }) if message == "worker warps must be 1, 2, 4, 8, 16, or 32",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_options_with_occupancy() {
+        assert_eq!(Options::default().with_occupancy(None).unwrap().occupancy(), None);
+        for occupancy in [1, 2, 16, 32] {
+            assert_eq!(Options::default().with_occupancy(Some(occupancy)).unwrap().occupancy(), Some(occupancy));
+        }
+        for invalid in [0, 33] {
+            assert!(matches!(
+                Options::default().with_occupancy(Some(invalid)),
+                Err(Error::Invalid { message }) if message == "occupancy must be between 1 and 32",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_options_with_maximum_instructions() {
+        assert_eq!(Options::default().with_maximum_instructions(1).unwrap().maximum_instructions(), 1);
+        assert_eq!(
+            Options::default().with_maximum_instructions(MAXIMUM_INSTRUCTIONS).unwrap().maximum_instructions(),
+            MAXIMUM_INSTRUCTIONS,
+        );
+
+        for invalid in [0, MAXIMUM_INSTRUCTIONS + 1] {
+            assert!(matches!(
+                Options::default().with_maximum_instructions(invalid),
+                Err(Error::Invalid { message }) if message == "instruction budget must be between 1 and 1000000",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_options_with_timeouts() {
+        let options = Options::default().with_timeouts(Duration::from_millis(1), Duration::from_millis(2)).unwrap();
+        assert_eq!(options.compiler_timeout(), Duration::from_millis(1));
+        assert_eq!(options.process_timeout(), Duration::from_millis(2));
+        let maximum = Options::default().with_timeouts(Duration::from_secs(1), MAXIMUM_PROCESS_TIMEOUT).unwrap();
+        assert_eq!(maximum.process_timeout(), MAXIMUM_PROCESS_TIMEOUT);
+
+        for (inner, outer) in [(0, 1), (1, 1), (2, 1), (1, 86_401)] {
+            assert!(matches!(
+                Options::default().with_timeouts(Duration::from_secs(inner), Duration::from_secs(outer)),
+                Err(Error::Invalid { message })
+                    if message
+                        == "process timeout must exceed the positive compiler timeout and be at most 86400 seconds",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_options_with_maximum_diagnostic_bytes() {
+        assert_eq!(Options::default().with_maximum_diagnostic_bytes(32).unwrap().maximum_diagnostic_bytes(), 32);
+        let maximum = Options::default().with_maximum_diagnostic_bytes(MAXIMUM_DIAGNOSTIC_BYTES).unwrap();
+        assert_eq!(maximum.maximum_diagnostic_bytes(), MAXIMUM_DIAGNOSTIC_BYTES);
+        for invalid in [0, MAXIMUM_DIAGNOSTIC_BYTES + 1] {
+            assert!(matches!(
+                Options::default().with_maximum_diagnostic_bytes(invalid),
+                Err(Error::Invalid { message }) if message == "diagnostic limit must be between 1 byte and 1 MiB",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_options_with_maximum_artifact_bytes() {
+        assert_eq!(Options::default().with_maximum_artifact_bytes(32).unwrap().maximum_artifact_bytes(), 32);
+        let maximum = Options::default().with_maximum_artifact_bytes(MAXIMUM_ARTIFACT_BYTES).unwrap();
+        assert_eq!(maximum.maximum_artifact_bytes(), MAXIMUM_ARTIFACT_BYTES);
+        for invalid in [0, MAXIMUM_ARTIFACT_BYTES + 1] {
+            assert!(matches!(
+                Options::default().with_maximum_artifact_bytes(invalid),
+                Err(Error::Invalid { message }) if message == "artifact limit must be between 1 byte and 64 MiB",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_options_optimization_level() {
+        assert_eq!(Options::default().optimization_level(), 3);
+    }
+
+    #[test]
+    fn test_options_line_info() {
+        assert!(!Options::default().line_info());
+    }
+
+    #[test]
+    fn test_options_worker_warps() {
+        assert_eq!(Options::default().worker_warps(), None);
+    }
+
+    #[test]
+    fn test_options_occupancy() {
+        assert_eq!(Options::default().occupancy(), None);
+    }
+
+    #[test]
+    fn test_options_maximum_instructions() {
+        assert_eq!(Options::default().maximum_instructions(), 16_384);
+    }
+
+    #[test]
+    fn test_options_compiler_timeout() {
+        assert_eq!(Options::default().compiler_timeout(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn test_options_process_timeout() {
+        assert_eq!(Options::default().process_timeout(), Duration::from_secs(150));
+    }
+
+    #[test]
+    fn test_options_maximum_diagnostic_bytes() {
+        assert_eq!(Options::default().maximum_diagnostic_bytes(), MAXIMUM_DIAGNOSTIC_BYTES);
+    }
+
+    #[test]
+    fn test_options_maximum_artifact_bytes() {
+        assert_eq!(Options::default().maximum_artifact_bytes(), MAXIMUM_ARTIFACT_BYTES);
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest() {
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let encoded = serde_json::to_vec(&manifest(&kernel, &bytes)).unwrap();
+        let output = CompiledKernel::from_manifest(&kernel, &encoded, bytes.clone()).unwrap();
+        let reloaded =
+            CompiledKernel::from_manifest(&kernel, output.manifest(), output.artifact().bytes().to_vec()).unwrap();
+        assert_eq!(reloaded, output);
+        assert_eq!(reloaded.manifest(), encoded);
+        assert_eq!(reloaded.artifact().bytes(), bytes);
+        assert_eq!(reloaded.configuration_key(), output.configuration_key());
+
+        // Code generation hints recorded in the configuration are replayed during manifest restoration.
+        let hinted = Options::default()
+            .with_optimization_level(2)
+            .unwrap()
+            .with_line_info(true)
+            .with_worker_warps(Some(8))
+            .unwrap()
+            .with_occupancy(Some(2))
+            .unwrap();
+        let hinted_manifest = serde_json::to_vec(&manifest_with_options(&kernel, &bytes, &hinted)).unwrap();
+        let hinted_output = CompiledKernel::from_manifest(&kernel, &hinted_manifest, bytes).unwrap();
+        assert_ne!(hinted_output, output);
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_scalar_abi() {
+        let operation = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let mut metadata = manifest(&kernel, &bytes);
+        metadata.parameters = vec![Parameter { data_type: "int32".into(), shape: vec![1], strides: vec![1] }];
+        let output = CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes).unwrap();
+
+        assert_eq!(output.parameter_types(), &[ArrayType::scalar(DataType::I32)]);
+        assert_eq!(
+            output.arguments(),
+            &[
+                CudaKernelParameterBinding::Array(0),
+                CudaKernelParameterBinding::from(1i32),
+                CudaKernelParameterBinding::from(1i32),
+            ],
+        );
+
+        assert_eq!(
+            output.artifact().abi().parameters(),
+            &[
+                CudaKernelParameterType::DevicePointer,
+                CudaKernelParameterType::Scalar(CudaScalarType::I32),
+                CudaKernelParameterType::Scalar(CudaScalarType::I32),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_rejects_mismatch() {
+        let base = definition(false);
+        let kernel = base.verify().unwrap();
+        let bytes = cubin();
+        let original = manifest(&kernel, &bytes);
+        let valid_manifest = serde_json::to_vec(&original).unwrap();
+        let fields = serde_json::to_value(&original).unwrap();
+
+        for (field, replacement, expected) in [
+            (
+                "schema",
+                serde_json::json!(COMPILER_SCHEMA_VERSION + 1),
+                "manifest does not match the kernel, ABI, toolchain, or bytes",
+            ),
+            (
+                "versions",
+                serde_json::json!({
+                    "tileiras": "13.2.99",
+                    "ptxas": "13.3.73",
+                    "nvvm_sha256": hex::encode(Sha256::digest("nvvm")),
+                }),
+                "manifest does not match the kernel, ABI, toolchain, or bytes",
+            ),
+            (
+                "versions",
+                serde_json::json!({
+                    "tileiras": "13.4.0",
+                    "ptxas": "13.4.0",
+                    "nvvm_sha256": hex::encode(Sha256::digest("other-nvvm")),
+                }),
+                "manifest does not match the kernel, ABI, toolchain, or bytes",
+            ),
+            ("semantic_digest", serde_json::json!("changed"), "manifest does not match the canonical kernel identity"),
+            ("target", serde_json::json!("changed"), "manifest does not match the kernel, ABI, toolchain, or bytes"),
+            ("symbol", serde_json::json!("changed"), "manifest does not match the kernel, ABI, toolchain, or bytes"),
+            (
+                "calling_convention",
+                serde_json::json!("changed"),
+                "manifest does not match the kernel, ABI, toolchain, or bytes",
+            ),
+            ("parameters", serde_json::json!([]), "manifest does not match the lowered parameters or grid"),
+            ("grid", serde_json::json!([2, 1, 1]), "manifest does not match the lowered parameters or grid"),
+            ("block", serde_json::json!([2, 1, 1]), "manifest does not match the kernel, ABI, toolchain, or bytes"),
+            (
+                "shared_memory_bytes",
+                serde_json::json!(4),
+                "manifest does not match the kernel, ABI, toolchain, or bytes",
+            ),
+            (
+                "size_bytes",
+                serde_json::json!(bytes.len() + 1),
+                "manifest does not match the kernel, ABI, toolchain, or bytes",
+            ),
+            ("sha256", serde_json::json!("changed"), "manifest does not match the kernel, ABI, toolchain, or bytes"),
+        ] {
+            let mut value = fields.clone();
+            value[field] = replacement;
+            assert!(
+                matches!(
+                    CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&value).unwrap(), bytes.clone()),
+                    Err(Error::Artifact { message }) if message == expected,
+                ),
+                "{field}",
+            );
+        }
+
+        // Non-canonical `configuration_key` JSON (e.g., with trailing whitespace) deserializes to the same
+        // `Configuration` but fails canonical key comparison.
+        let mut non_canonical = original;
+        non_canonical.configuration_key.push(b' ');
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&non_canonical).unwrap(), bytes.clone()),
+            Err(Error::Artifact { message })
+                if message == "manifest does not match the kernel, ABI, toolchain, or bytes",
+        ));
+
+        // Corrupt cubin bytes whose size and SHA-256 agree with the manifest still fail artifact validation with
+        // `Error::Artifact`.
+        let corrupt = b"not a valid CUDA ELF64 cubin".to_vec();
+        let corrupt_manifest = serde_json::to_vec(&manifest(&kernel, &corrupt)).unwrap();
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &corrupt_manifest, corrupt),
+            Err(Error::Artifact { message })
+                if message == "CUDA cubin bytes do not start with a little-endian ELF64 header",
+        ));
+
+        let different = definition(true);
+        let different = different.verify().unwrap();
+        assert!(matches!(
+            CompiledKernel::from_manifest(&different, &valid_manifest, bytes),
+            Err(Error::Artifact { message }) if message == "manifest does not match the canonical kernel identity",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_size_limit() {
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let mut encoded = serde_json::to_vec(&manifest(&kernel, &bytes)).unwrap();
+        encoded.resize(MAXIMUM_MANIFEST_BYTES, b' ');
+        let restored = CompiledKernel::from_manifest(&kernel, &encoded, bytes).unwrap();
+        assert_eq!(restored.manifest(), encoded);
+
+        // Reject an oversized manifest even before decoding its invalid JSON.
+        encoded.push(b'!');
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &encoded, Vec::new()),
+            Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_rejects_inadmissible_kernel() {
+        // Multi-pass emulated dot presets are rejected by admission, and restoration must enforce the same check.
+        let default = dot_definition(DotOperation::matmul());
+        let default = default.verify().unwrap();
+        let definition = dot_definition(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32_X3));
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let mut metadata = manifest(&default, &bytes);
+        metadata.semantic_digest = hex::encode(Sha256::digest(definition.semantic_key().unwrap()));
+        metadata.parameters =
+            vec![Parameter { data_type: "float32".into(), shape: vec![32, 32], strides: vec![32, 1] }; 3];
+
+        let result = CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes);
+        let Err(Error::Instruction { location, source }) = result else {
+            panic!("expected restoration to reject the dot instruction");
+        };
+        assert_eq!(location.instruction(), InstructionId::new(definition.body().entry_region_ref().id(), 2));
+        assert!(matches!(
+            *source,
+            Error::Unsupported { operation: "dot", reason }
+                if reason == "precision `bf16_bf16_f32_x3` has no qualified cuTile MMA conversion",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_rejects_source_mismatch() {
+        // The current lowering admits this kernel, but the manifest records bytecode that it does not emit (e.g., the
+        // bytecode of an earlier lowering).
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let mut metadata = manifest(&kernel, &bytes);
+        metadata.source_sha256 = hex::encode(Sha256::digest("TileIR"));
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes.clone()),
+            Err(Error::Artifact { message })
+                if message == "manifest source digest does not match the current cuTile lowering",
+        ));
+
+        // A manifest without a source digest is malformed.
+        let mut value = serde_json::to_value(manifest(&kernel, &bytes)).unwrap();
+        value.as_object_mut().unwrap().remove("source_sha256");
+        let value = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &value, bytes),
+            Err(Error::Json(error))
+                if error.to_string() == format!("missing field `source_sha256` at line 1 column {}", value.len()),
+        ));
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_rejects_missing_or_incompatible_lowering_digest() {
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let mut metadata = manifest(&kernel, &bytes);
+
+        let mut configuration = serde_json::from_slice::<serde_json::Value>(&metadata.configuration_key).unwrap();
+        configuration.as_object_mut().unwrap().remove("lowering_sha256");
+        metadata.configuration_key = serde_json::to_vec(&configuration).unwrap();
+        let column = metadata.configuration_key.len();
+
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes.clone()),
+            Err(Error::Json(error))
+                if error.to_string() == format!("missing field `lowering_sha256` at line 1 column {column}"),
+        ));
+
+        let mut stale = manifest(&kernel, &bytes);
+        let mut stale_configuration = serde_json::from_slice::<Configuration>(&stale.configuration_key).unwrap();
+        stale_configuration.lowering_sha256 = "0".repeat(64);
+        stale.configuration_key = serde_json::to_vec(&stale_configuration).unwrap();
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&stale).unwrap(), bytes),
+            Err(Error::Artifact { message })
+                if message == "manifest does not match the kernel, ABI, toolchain, or bytes",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_kernel_artifact() {
+        let (_, output) = fixture_output();
+        assert_eq!(output.artifact().bytes(), cubin());
+        assert_eq!(
+            output.artifact().abi().parameters(),
+            &[
+                CudaKernelParameterType::DevicePointer,
+                CudaKernelParameterType::Scalar(CudaScalarType::I32),
+                CudaKernelParameterType::Scalar(CudaScalarType::I32),
+                CudaKernelParameterType::Scalar(CudaScalarType::I32),
+                CudaKernelParameterType::Scalar(CudaScalarType::I32),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_compiled_kernel_arguments() {
+        let (_, output) = fixture_output();
+        assert_eq!(
+            output.arguments(),
+            &[
+                CudaKernelParameterBinding::Array(0),
+                CudaKernelParameterBinding::from(2i32),
+                CudaKernelParameterBinding::from(3i32),
+                CudaKernelParameterBinding::from(3i32),
+                CudaKernelParameterBinding::from(1i32),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_compiled_kernel_parameter_types() {
+        let (_, output) = fixture_output();
+        assert_eq!(output.parameter_types(), &[ArrayType::new_static(DataType::I32, [2, 3])]);
+    }
+
+    #[test]
+    fn test_compiled_kernel_configuration_key() {
+        let (_, output) = fixture_output();
+        let target = Target::new(12, 1).unwrap();
+        let expected = Configuration::new(test_toolchain(), target, &Options::default(), &KernelSchedule::default());
+        assert_eq!(output.configuration_key(), serde_json::to_vec(&expected).unwrap());
+    }
+
+    #[test]
+    fn test_compiled_kernel_semantic_key() {
+        let (definition, output) = fixture_output();
+        assert_eq!(output.semantic_key(), definition.semantic_key().unwrap());
+    }
+
+    #[test]
+    fn test_compiled_kernel_manifest() {
+        let (definition, output) = fixture_output();
+        let kernel = definition.verify().unwrap();
+        let expected = serde_json::to_vec(&manifest(&kernel, &cubin())).unwrap();
+        assert_eq!(output.manifest(), expected);
+    }
+
+    #[test]
+    fn test_compiled_kernel_validate_size() {
+        // Exercise the shared publication and restoration check without allocating a 64 MiB cubin.
+        CompiledKernel::validate_size(MAXIMUM_MANIFEST_BYTES, MAXIMUM_ARTIFACT_BYTES).unwrap();
+        assert!(matches!(
+            CompiledKernel::validate_size(MAXIMUM_MANIFEST_BYTES, MAXIMUM_ARTIFACT_BYTES + 1),
+            Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
+        ));
+    }
+
+    #[test]
+    fn test_configuration_matches() {
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default()
+            .with_optimization_level(2)
+            .unwrap()
+            .with_line_info(true)
+            .with_worker_warps(Some(8))
+            .unwrap()
+            .with_occupancy(Some(4))
+            .unwrap();
+        let schedule = KernelSchedule::default().with_maximum_scratch_bytes(2048);
+
+        let configuration = Configuration::new(test_toolchain(), target, &options, &schedule);
+        assert!(configuration.matches(target, &options, &schedule));
+        assert!(!configuration.matches(Target::new(10, 0).unwrap(), &options, &schedule));
+        assert!(!configuration.matches(target, &Options::default(), &schedule));
+        assert!(!configuration.matches(target, &options, &KernelSchedule::default()));
+    }
+
+    #[test]
+    fn test_configuration_validate() {
+        let valid = Configuration::new(
+            test_toolchain(),
+            Target::new(12, 1).unwrap(),
+            &Options::default(),
+            &KernelSchedule::default(),
+        );
+        valid.validate().unwrap();
+
+        let wrong_schema = Configuration { schema: 99, ..valid.clone() };
+        assert!(matches!(
+            wrong_schema.validate(),
+            Err(Error::Invalid { message })
+                if message == "unsupported compiler configuration schema `99` (expected `1`)",
+        ));
+
+        let wrong_digest = Configuration { lowering_sha256: "0".repeat(64), ..valid.clone() };
+        assert!(matches!(
+            wrong_digest.validate(),
+            Err(Error::Invalid { message })
+                if message == "recorded compiler configuration belongs to a different cuTile lowering",
+        ));
+
+        let wrong_toolchain = Configuration {
+            toolchain: Toolchain { tileiras_sha256: "invalid".into(), ..test_toolchain() },
+            ..valid.clone()
+        };
+        assert!(matches!(
+            wrong_toolchain.validate(),
+            Err(Error::Invalid { message }) if message == "invalid recorded compiler toolchain",
+        ));
+
+        for invalid in [
+            Configuration { optimization_level: 4, ..valid.clone() },
+            Configuration { worker_warps: Some(3), ..valid.clone() },
+            Configuration { occupancy: Some(0), ..valid.clone() },
+            Configuration { occupancy: Some(33), ..valid },
+        ] {
+            assert!(matches!(
+                invalid.validate(),
+                Err(Error::Invalid { message }) if message == "invalid recorded compiler options",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_configuration_lowering_options() {
+        let options = Options::default().with_maximum_instructions(1).unwrap().with_line_info(true);
+        let configuration =
+            Configuration::new(test_toolchain(), Target::new(12, 1).unwrap(), &options, &KernelSchedule::default());
+        assert_eq!(configuration.lowering_options(), options.with_maximum_instructions(MAXIMUM_INSTRUCTIONS).unwrap());
+    }
+
+    #[test]
+    fn test_parameter_from_type() {
+        assert_eq!(
+            Parameter::from_type(&ArrayType::new_static(DataType::F32, [2, 3])).unwrap(),
+            Parameter { data_type: "float32".into(), shape: vec![2, 3], strides: vec![3, 1] },
+        );
+        assert_eq!(
+            Parameter::from_type(&ArrayType::scalar(DataType::I64)).unwrap(),
+            Parameter { data_type: "int64".into(), shape: vec![1], strides: vec![1] },
+        );
+
+        assert!(matches!(
+            Parameter::from_type(
+                &ArrayType::new_static(DataType::F32, [2, 3]).with_memory(Memory::Host { pinned: false }),
+            ),
+            Err(Error::Unsupported { operation: "parameter", reason })
+                if reason == "requires dense row-major device arrays",
+        ));
+
+        let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
+        assert!(matches!(
+            Parameter::from_type(&ArrayType::new_static(DataType::F32, [2, 3]).with_layout(column_major)),
+            Err(Error::Unsupported { operation: "parameter", reason })
+                if reason == "requires dense row-major device arrays",
+        ));
+        assert!(matches!(
+            Parameter::from_type(&ArrayType::new_static(DataType::C64, [2, 3])),
+            Err(Error::Unsupported { operation: "parameter", reason }) if reason == "unsupported data type `c64`",
+        ));
+
+        let dynamic = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::unbounded()));
+        assert!(matches!(
+            Parameter::from_type(&ArrayType::new(DataType::F32, Shape::new(vec![dynamic]))),
+            Err(Error::Unsupported { operation: "parameter", reason }) if reason == "requires static array shapes",
+        ));
+
+        assert!(matches!(
+            Parameter::from_type(&ArrayType::new_static(DataType::I32, [i32::MAX as usize + 1])),
+            Err(Error::Unsupported { operation: "parameter", reason })
+                if reason == "array shape exceeds the signed `i32` ABI",
+        ));
+        assert!(matches!(
+            Parameter::from_type(&ArrayType::new_static(DataType::I32, [i32::MAX as usize, 2])),
+            Err(Error::Unsupported { operation: "parameter", reason })
+                if reason == "array size exceeds the signed `i32` ABI",
+        ));
+    }
+
+    #[test]
+    fn test_parameter_from_type_empty() {
+        assert!(matches!(
+            Parameter::from_type(&ArrayType::new_static(DataType::F32, [2, 0])),
+            Err(Error::Unsupported { operation: "parameter", reason })
+                if reason == "zero-sized external arrays have no admitted CUDA pointer contract",
+        ));
+    }
+
+    #[test]
+    fn test_versions_is_compatible() {
+        let nvvm_sha256 = hex::encode(Sha256::digest("nvvm"));
+        for (tileiras, ptxas) in
+            [("13.3.0", "13.3.0"), ("13.3.36", "13.3.73"), ("13.4.0", "13.4.12"), ("14.0.0", "14.1.0")]
+        {
+            let versions =
+                Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: nvvm_sha256.clone() };
+            assert!(versions.is_compatible(), "{tileiras} / {ptxas}");
+        }
+
+        for (tileiras, ptxas, digest) in [
+            ("13.2.99", "13.3.73", nvvm_sha256.as_str()),
+            ("13.3.36", "12.9.0", nvvm_sha256.as_str()),
+            ("+13.3.36", "13.3.73", nvvm_sha256.as_str()),
+            ("13.3", "13.3.73", nvvm_sha256.as_str()),
+            ("13.3.36.1", "13.3.73", nvvm_sha256.as_str()),
+            ("13.3.36", "13.3.73", "short"),
+            ("13.3.36", "13.3.73", &"A".repeat(64)),
+        ] {
+            let versions = Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: digest.into() };
+            assert!(!versions.is_compatible(), "{tileiras} / {ptxas} / {digest}");
+        }
+    }
+
+    #[test]
+    fn test_validate_local_sharding() {
+        let base = ArrayType::new_static(DataType::F32, [4]);
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+
+        for local_sharding in [
+            Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
+            Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["x"]).unwrap(),
+            Sharding::replicated(manual_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap(),
+            Sharding::replicated(manual_mesh.clone(), 1).with_reduced_axes(["x"]).unwrap(),
+        ] {
+            validate_local_sharding(&base.clone().with_sharding(local_sharding).unwrap()).unwrap();
+        }
+
+        for non_local_sharding in [
+            Sharding::new(explicit_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
+            Sharding::new(manual_mesh, vec![ShardingDimension::Unconstrained]).unwrap(),
+            Sharding::replicated(explicit_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap(),
+            Sharding::replicated(explicit_mesh, 1).with_reduced_axes(["x"]).unwrap(),
+        ] {
+            assert!(matches!(
+                validate_local_sharding(&base.clone().with_sharding(non_local_sharding).unwrap()),
+                Err(Error::Unsupported { operation: "parameter", reason })
+                    if reason == "requires local manual-only sharding",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_data_type_name() {
+        for (data_type, expected) in [
+            (DataType::Boolean, Some("bool_")),
+            (DataType::I8, Some("int8")),
+            (DataType::I16, Some("int16")),
+            (DataType::I32, Some("int32")),
+            (DataType::I64, Some("int64")),
+            (DataType::U8, Some("uint8")),
+            (DataType::U16, Some("uint16")),
+            (DataType::U32, Some("uint32")),
+            (DataType::U64, Some("uint64")),
+            (DataType::F8E4M3FN, Some("float8_e4m3fn")),
+            (DataType::F8E5M2, Some("float8_e5m2")),
+            (DataType::BF16, Some("bfloat16")),
+            (DataType::F16, Some("float16")),
+            (DataType::F32, Some("float32")),
+            (DataType::F64, Some("float64")),
+            (DataType::I4, None),
+            (DataType::F8E4M3, None),
+            (DataType::C64, None),
+        ] {
+            assert_eq!(data_type_name(data_type), expected, "{data_type}");
+        }
+    }
+
+    #[test]
+    fn test_launch_grid() {
+        for zero in [GridAxis::parallel(0usize), GridAxis::sequential(0usize)] {
+            let grid = Grid::new(vec![GridAxis::parallel(65_536usize), GridAxis::parallel(65_536usize), zero]).unwrap();
+            let operation = KernelCallOperation::new(grid, vec![]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
+            let kernel = definition.verify().unwrap();
+            assert_eq!(launch_grid(&kernel).unwrap(), [1, 1, 1]);
+        }
+
+        let oversized = Grid::new(vec![GridAxis::parallel(65_536usize), GridAxis::parallel(32_768usize)]).unwrap();
+        let operation = KernelCallOperation::new(oversized, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
+        let kernel = definition.verify().unwrap();
+        assert!(matches!(
+            launch_grid(&kernel),
+            Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason })
+                if reason == "parallel grid exceeds the signed `i32` launch range",
+        ));
+    }
+}

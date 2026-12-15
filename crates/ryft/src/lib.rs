@@ -5,8 +5,14 @@
 
 //! Facade crate for Ryft, providing tracing, automatic differentiation, portable kernels, and compiler and runtime
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
-//! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces. The `xla` Cargo feature
-//! additionally exposes the `ryft::xla`, `ryft::mlir`, and `ryft::pjrt` namespaces.
+//! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
+//!
+//! The `cuda` feature exposes the CUDA launcher through `ryft::cuda`. Disable default features to use the launcher
+//! without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir`, and `ryft::pjrt` and adds the XLA adapter
+//! when `cuda` is enabled.
+//!
+//! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
+//! The `cutile` feature enables `cuda` and `xla` and adds the cuTile compiler.
 
 pub use ryft_core as core;
 pub use ryft_kernels as kernels;
@@ -23,3 +29,6 @@ pub use ryft_pjrt as pjrt;
 
 #[cfg(feature = "xla")]
 pub use ryft_xla as xla;
+
+#[cfg(feature = "cuda")]
+pub use ryft_cuda as cuda;

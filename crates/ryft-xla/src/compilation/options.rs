@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-use ryft_core::{Device, DeviceMesh, Parameterized, Sharding};
+use ryft_core::{Device, DeviceMesh, DotInputPrecision, Parameterized, Sharding};
 use ryft_pjrt::extensions::profiler::FeedbackDirectedProfile as PjrtFeedbackDirectedProfile;
 use ryft_pjrt::protos::{
     AutoTuneReferenceKey, AutoTuneResultKey, CompilationOptions as PjrtCompilationOptions, ComputationDeviceAssignment,
@@ -337,14 +337,16 @@ pub struct SessionCompilationOptions {
     /// Explicit compiler and custom call adapter used to select retained portable kernel calls.
     kernel_compiler_binding: Option<KernelCompilerBinding>,
 
+    /// Default operand precision for ordinary F32 dots, or `None` to inherit the session setting.
+    default_f32_dot_precision: Option<DotInputPrecision>,
+
     /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
     /// defaults to [`RaggedDotLoweringStrategy::Decomposition`]).
     ragged_dot_lowering_strategy: Option<RaggedDotLoweringStrategy>,
 }
 
 impl SessionCompilationOptions {
-    /// Creates empty [`SessionCompilationOptions`] with no PJRT compilation options template, no PJRT compilation
-    /// option overrides, no kernel compiler binding, and no explicit ragged dot lowering strategy.
+    /// Creates empty [`SessionCompilationOptions`] with no compiler or lowering overrides.
     #[inline]
     pub fn new() -> Self {
         Self::default()
@@ -375,6 +377,7 @@ impl SessionCompilationOptions {
             pjrt_compilation_options: None,
             pjrt_compilation_option_overrides: self.pjrt_compilation_option_overrides.clone(),
             kernel_compiler_binding: self.kernel_compiler_binding.clone(),
+            default_f32_dot_precision: self.default_f32_dot_precision,
             ragged_dot_lowering_strategy: self.ragged_dot_lowering_strategy,
         }
     }
@@ -394,6 +397,20 @@ impl SessionCompilationOptions {
     #[inline]
     pub fn with_kernel_compiler_binding(mut self, binding: KernelCompilerBinding) -> Self {
         self.kernel_compiler_binding = Some(binding);
+        self
+    }
+
+    /// Requests `precision` for both operands of ordinary [dots](ryft_core::DotOperation) with two F32 inputs and
+    /// default precision. An explicit algorithm or a non-default precision on either operand takes precedence.
+    /// A session without this setting uses [`DotInputPrecision::Default`]. Ragged dots keep their own lowering
+    /// behavior, including when decomposed into dense dots.
+    ///
+    /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires
+    /// full F32 products. A separately compiled kernel keeps its own `dot` precision. Matching operand precision
+    /// alone does not fix the order in which a backend sums products.
+    #[inline]
+    pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
+        self.default_f32_dot_precision = Some(precision);
         self
     }
 
@@ -439,6 +456,12 @@ impl SessionCompilationOptions {
         self.kernel_compiler_binding.as_ref()
     }
 
+    /// Returns the requested default precision of F32 dots, or [`None`] when unset.
+    #[inline]
+    pub fn default_f32_dot_precision(&self) -> Option<DotInputPrecision> {
+        self.default_f32_dot_precision
+    }
+
     /// Returns the explicit backend representation used to lower ragged dots, or [`None`] when unset.
     #[inline]
     pub fn ragged_dot_lowering_strategy(&self) -> Option<RaggedDotLoweringStrategy> {
@@ -449,9 +472,9 @@ impl SessionCompilationOptions {
     /// [`Self::pjrt_compilation_options`], it replaces both `self`'s PJRT compilation options template and `self`'s
     /// PJRT compilation option overrides, and only `overrides`'s own overrides apply on top of it. Otherwise, `self`'s
     /// PJRT compilation options template is kept and `overrides`'s PJRT compilation option overrides are layered onto
-    /// `self`'s, winning on name collisions. [`Self::kernel_compiler_binding`] and
-    /// [`Self::ragged_dot_lowering_strategy`] take the value from `overrides` when
-    /// present and fall back to `self` otherwise.
+    /// `self`'s, winning on name collisions. [`Self::kernel_compiler_binding`], [`Self::default_f32_dot_precision`] and
+    /// [`Self::ragged_dot_lowering_strategy`] take the value from `overrides` when present and fall back to `self`
+    /// otherwise.
     pub fn merge(&self, overrides: &Self) -> Self {
         let (pjrt_compilation_options, pjrt_compilation_option_overrides) = match &overrides.pjrt_compilation_options {
             Some(compilation_options) => {
@@ -470,6 +493,7 @@ impl SessionCompilationOptions {
                 .kernel_compiler_binding
                 .clone()
                 .or_else(|| self.kernel_compiler_binding.clone()),
+            default_f32_dot_precision: overrides.default_f32_dot_precision.or(self.default_f32_dot_precision),
             ragged_dot_lowering_strategy: overrides.ragged_dot_lowering_strategy.or(self.ragged_dot_lowering_strategy),
         }
     }
@@ -750,6 +774,14 @@ impl CompilationOptions {
         self
     }
 
+    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for ordinary F32
+    /// dots in this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
+    #[inline]
+    pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
+        self.session_options = self.session_options.with_default_f32_dot_precision(precision);
+        self
+    }
+
     /// Selects the backend representation used to lower ragged dots in this compilation, overriding any strategy
     /// configured on the session.
     #[inline]
@@ -868,6 +900,12 @@ impl CompilationOptions {
     #[inline]
     pub fn kernel_compiler_binding(&self) -> Option<&KernelCompilerBinding> {
         self.session_options.kernel_compiler_binding()
+    }
+
+    /// Returns the requested default precision of F32 dots, or [`None`] to inherit the session setting.
+    #[inline]
+    pub fn default_f32_dot_precision(&self) -> Option<DotInputPrecision> {
+        self.session_options.default_f32_dot_precision()
     }
 
     /// Returns the explicit backend representation used to lower ragged dots, or [`None`] to inherit the session's
@@ -1689,6 +1727,16 @@ mod tests {
     }
 
     #[test]
+    fn test_session_compilation_options_with_default_f32_dot_precision() {
+        let defaults = SessionCompilationOptions::new();
+        let options = defaults.clone().with_default_f32_dot_precision(DotInputPrecision::Highest);
+        assert_eq!(defaults.default_f32_dot_precision(), None);
+        assert_eq!(options.default_f32_dot_precision(), Some(DotInputPrecision::Highest));
+        assert_ne!(hash_of(&defaults), hash_of(&options));
+        assert_eq!(options.without_pjrt_compilation_options(), options);
+    }
+
+    #[test]
     fn test_session_compilation_options_with_ragged_dot_lowering_strategy() {
         let options =
             SessionCompilationOptions::new().with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
@@ -1761,6 +1809,7 @@ mod tests {
             .with_pjrt_compilation_option_override("shared", OptionValue::IntField(2))
             .with_pjrt_compilation_option_override("from_session", OptionValue::BoolField(true))
             .with_kernel_compiler_binding(session_binding.clone())
+            .with_default_f32_dot_precision(DotInputPrecision::Highest)
             .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
 
         // Unset overrides inherit session settings, while explicit overrides win (including reverting to defaults).
@@ -1770,14 +1819,17 @@ mod tests {
 
         let inherited = session.merge(&SessionCompilationOptions::new());
         assert_eq!(inherited.kernel_compiler_binding(), Some(&session_binding));
+        assert_eq!(inherited.default_f32_dot_precision(), Some(DotInputPrecision::Highest));
         assert_eq!(inherited.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
 
         let overridden = session.merge(
             &SessionCompilationOptions::new()
                 .with_kernel_compiler_binding(override_binding.clone())
+                .with_default_f32_dot_precision(DotInputPrecision::Default)
                 .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
         );
         assert_eq!(overridden.kernel_compiler_binding(), Some(&override_binding));
+        assert_eq!(overridden.default_f32_dot_precision(), Some(DotInputPrecision::Default));
         assert_eq!(overridden.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Decomposition));
 
         // Option overrides without a PJRT template layer on top of session options.
@@ -2023,6 +2075,15 @@ mod tests {
         let compiler_binding = binding(1);
         let options = CompilationOptions::new(device_mesh_2x2()).with_kernel_compiler_binding(compiler_binding.clone());
         assert_eq!(options.kernel_compiler_binding(), Some(&compiler_binding));
+    }
+
+    #[test]
+    fn test_compilation_options_with_default_f32_dot_precision() {
+        let options = CompilationOptions::new(device_mesh_2x2());
+        let precise = options.clone().with_default_f32_dot_precision(DotInputPrecision::Highest);
+        assert_eq!(options.default_f32_dot_precision(), None);
+        assert_eq!(precise.default_f32_dot_precision(), Some(DotInputPrecision::Highest));
+        assert_ne!(hash_of(&options), hash_of(&precise));
     }
 
     #[test]

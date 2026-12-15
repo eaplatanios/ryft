@@ -2605,7 +2605,7 @@ pub(super) fn combined_digest<I: IntoIterator<Item = Option<[u32; DIGEST_WORDS]>
 }
 
 /// Returns the dense row-major bytes of `host`, borrowing its storage when it already has that layout.
-pub(super) fn dense_host_value_bytes(host: &CoreArray) -> Result<Cow<'_, [u8]>, Error> {
+pub(crate) fn dense_host_value_bytes(host: &CoreArray) -> Result<Cow<'_, [u8]>, Error> {
     let r#type = host.r#type();
     Ok(match r#type.layout() {
         Some(_) => Cow::Owned(decode_logical_bytes(r#type.as_ref(), host.storage_bytes())?),

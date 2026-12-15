@@ -168,7 +168,31 @@ impl KernelCodeGenerator {
                 continue;
             }
 
-            if matches!(unparen(argument), syn::Expr::Array(_)) {
+            if let syn::Expr::Array(array) = unparen(argument) {
+                // A literal with a borrow groups handles for the helper. Keep every handle in the call's alias check.
+                if array.elems.iter().any(|element| matches!(unparen(element), syn::Expr::Reference(_))) {
+                    let start = references.len();
+                    for (position, element) in array.elems.iter().enumerate() {
+                        let reference = match unparen(element) {
+                            syn::Expr::Reference(reference) if reference.mutability.is_none() => reference,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    element,
+                                    "kernel helper reference arrays require shared borrows such as `&input`",
+                                ));
+                            }
+                        };
+                        let name = format_ident!("__kernel_input_{index}_{position}", span = element.span());
+                        let handle = self.generate_borrow(reference, scope)?;
+                        inputs.extend(quote!(let #name = #handle;));
+                        references.push(name);
+                    }
+
+                    let elements = &references[start..];
+                    arguments.push(quote_spanned!(argument.span()=> [#(&#elements),*]));
+                    continue;
+                }
+
                 if let Some(segment) = bare {
                     let name = &segment.ident;
                     return Err(syn::Error::new_spanned(name, format!("unknown kernel constructor `{name}`")));
@@ -410,6 +434,11 @@ mod tests {
             error(parse_quote!(helper(pending))),
             "a copy token is not a kernel helper argument, complete the copy with `pending.wait()`",
         );
+
+        let shared = "kernel helper reference arrays require shared borrows such as `&input`";
+        assert_eq!(error(parse_quote!(helper([&mut output]))), shared);
+        assert_eq!(error(parse_quote!(helper([left.load(), &left]))), shared);
+        assert_eq!(error(parse_quote!(self::helper([]))), "kernel functions require staged values as arguments");
     }
 
     #[test]

@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, EagerContext, EffectClass,
-    EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation, Instruction, Layout,
-    LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program, ProgramError,
-    Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement,
+    ArrayType, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, DotInputPrecision,
+    EagerContext, EffectClass, EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation,
+    Instruction, Layout, LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program,
+    ProgramError, Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement,
     SCAN_OPERATION_NAME, ScanOperation, Shape, Sharding, ShardingDimension, StopGradientOperation, TagOperation,
     TransferToMemoryOperation, Type as CoreType, Typed, TypedProgram, UnreducedKind, Value,
 };
@@ -1040,6 +1040,7 @@ where
     // nested bodies. The entry function binds bufferless placeholders after its hidden inputs for the session constants
     // that only occur as unread instruction inputs.
     let module_context = ProgramLoweringContext::new()
+        .with_default_f32_dot_precision(options.default_f32_dot_precision())
         .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy())
         .with_lowering_rules(options.lowering_rules.clone());
 
@@ -1355,6 +1356,9 @@ pub struct LoweringOptions {
     /// Whether the entry function exports the runtime ordered I/O token chain as an extra input and output.
     export_effects: bool,
 
+    /// Operand precision of ordinary F32 dots that leave both operands at the default.
+    default_f32_dot_precision: DotInputPrecision,
+
     /// Representation of ragged dots.
     ragged_dot_lowering_strategy: RaggedDotLoweringStrategy,
 
@@ -1386,6 +1390,7 @@ impl LoweringOptions {
             donated_inputs: Vec::new(),
             unread_inputs: Vec::new(),
             export_effects: false,
+            default_f32_dot_precision: DotInputPrecision::Default,
             ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
             lowering_rules: LoweringRules::default(),
             open_outputs: None,
@@ -1566,6 +1571,14 @@ impl LoweringOptions {
         self
     }
 
+    /// Requests `precision` for ordinary dots with two F32 inputs and default precision. This has the same
+    /// semantics as the [session setting](crate::SessionCompilationOptions::with_default_f32_dot_precision).
+    #[inline]
+    pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
+        self.default_f32_dot_precision = precision;
+        self
+    }
+
     /// Returns these options with `strategy` as the representation of ragged dots.
     #[inline]
     pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
@@ -1712,6 +1725,12 @@ impl LoweringOptions {
     #[inline]
     pub(crate) fn exports_effects(&self) -> bool {
         self.export_effects
+    }
+
+    /// Returns the default operand precision of ordinary F32 dots.
+    #[inline]
+    pub fn default_f32_dot_precision(&self) -> DotInputPrecision {
+        self.default_f32_dot_precision
     }
 
     /// Returns the representation of ragged dots.
@@ -4620,13 +4639,13 @@ mod tests {
         DotDimensionNumbers, EffectClass, FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max,
         MaxOperation, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike,
         PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder, Placement, PlacementRequest, Print, PrintOperation,
-        ProgramBuilder, Provenance, ProvenanceScope, ReferenceFreezeOperation, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWriteOperation, ReshapeOperation, Reshard,
-        SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation, Shape, ShardMapOptions, Sharding, ShardingDimension,
-        Sin, StopGradient, StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose, TypeError, Typed,
-        ValueProjection, ZeroLike, differentiate_in_parent_at, shard_map,
+        ProgramBuilder, Provenance, ProvenanceScope, ReferenceAccessMode, ReferenceFreezeOperation,
+        ReferenceNewOperation, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
+        ReferenceWriteOperation, ReshapeOperation, Reshard, SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation,
+        Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout,
+        TransferToMemory, Transpose, TypeError, Typed, ValueProjection, ZeroLike, differentiate_in_parent_at,
+        shard_map,
     };
-    use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, RegionRefKernelValidationExtension};
     use ryft_pjrt::{
         BufferType, Client, ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput,
         Program as PjrtProgram, load_cpu_plugin,
@@ -5278,10 +5297,11 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![snapshot], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        // The program is a valid kernel body with a read-only reference input, which ordinary XLA lowering still
-        // rejects.
-        let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadOnly)]);
-        program.entry_region_ref().validate_kernel_body(&contract).unwrap();
+
+        // The reference is valid and only read, but ordinary XLA lowering requires it to be discharged first.
+        let analysis = program.entry_region_ref().reference_view_analysis(0).unwrap();
+        let root = ReferenceRoot::RegionInput { region: program.entry(), input_index: 0 };
+        assert_eq!(analysis.analysis().access_modes_for(root).collect::<Vec<_>>(), vec![ReferenceAccessMode::Read]);
         assert_eq!(
             program
                 .to_mlir(
@@ -7659,6 +7679,14 @@ mod tests {
         assert!(options.exports_effects());
         let options = LoweringOptions::new().with_reference_bindings(Vec::new(), Vec::new(), Vec::new());
         assert!(options.exports_effects());
+    }
+
+    #[test]
+    fn test_lowering_options_with_default_f32_dot_precision() {
+        let options = LoweringOptions::new();
+        assert_eq!(options.default_f32_dot_precision(), DotInputPrecision::Default);
+        let options = options.with_default_f32_dot_precision(DotInputPrecision::High);
+        assert_eq!(options.default_f32_dot_precision(), DotInputPrecision::High);
     }
 
     #[test]

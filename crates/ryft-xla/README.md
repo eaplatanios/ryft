@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-xla-wordmark.svg"
     alt="ryft-xla" width="338">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Device Arrays and Just-In-Time Compilation with XLA
 </p>
+
+---
 
 `ryft-xla` runs [Ryft array operations][ryft-core] on CPUs and accelerators through [XLA](https://openxla.org/xla).
 A session manages the devices and the arrays placed on them. You can run operations one at a time or give XLA
@@ -170,15 +174,14 @@ synchronization later fails. Without that entry point the callback reports `Unav
 
 ### Native Kernels
 
-The session starts without a platform kernel runtime. If a custom kernel needs one, supply a
-[`RuntimeProvider`][runtimes] for the runtime contract required by its custom call. Add the provider with
-`RuntimeExtensions::new().with_provider(provider)?` and pass the result to `Session::builder().runtime_extensions(...)`.
-The session initializes the runtime when a program first needs it.
+The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] launcher. The session starts without
+a platform kernel runtime. For a custom CUDA kernel, add `ryft::cuda::xla::runtime_provider()` through
+[`RuntimeExtensions::with_provider`][runtimes].
 
-For a provider that launches native code, check each kernel's calling convention, buffer bounds, alignment, aliasing,
-and ordering. These checks also apply to restored executables and programs submitted through session clones. Keep
-resources alive until the device finishes. If the provider requires exclusive control of graph capture, enforce that
-requirement during launch and module cleanup, including session teardown.
+Installing the provider is unsafe. The caller must control every program submitted through the provider, including
+restored executables and programs submitted through session clones. Check each kernel's calling convention, buffer
+bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes. Exclude graph capture in
+shared contexts during launch and module cleanup, including session teardown.
 
 ## Kernel Rules
 
@@ -186,44 +189,23 @@ Calling a [portable kernel][kernel-example] with XLA tracers stages its native c
 the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
 The ordinary forward pass still runs the kernel.
 
-For a scalar kernel that computes `x²`, the directional derivative in direction `dx` is `2 × x × dx`. This example
-checks the value and the derivative on the host, then traces the same rule with XLA. Use the default `xla` feature
-of [`ryft`][ryft]. You can run it without a GPU.
+In the [kernel rules example][example], `square` is a scalar kernel. The directional derivative of `x²` in direction
+`dx` is `2 × x × dx`. A Jacobian-vector product (JVP) computes both the value and the directional derivative.
 
 ```rust
-use std::ops::{Add, Mul};
-
 use ryft::xla::{ArrayTracer, trace_with_context};
-use ryft::{Array, ArrayType, DataType, composite, kernel};
+use ryft::{ArrayType, DataType, composite};
 
-#[kernel]
-fn square(
-    #[input(data_type = F32, rank = 0)] input: &Array,
-    #[output(data_type = F32, shape = [])] output: &mut Array,
-) {
-    let x = input.load();
-    output.store(x * x);
-}
+let function = composite(|x: ArrayTracer| square(&x))
+    .with_jvp(|x, dx| Ok((x.clone() * x.clone(), (x.clone() + x) * dx)));
+let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
 
-fn square_jvp<A: Clone + Add<Output = A> + Mul<Output = A>>(x: A, dx: A) -> (A, A) {
-    (x.clone() * x.clone(), (x.clone() + x) * dx)
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let x = Array::scalar(3.0f32)?;
-    let (value, tangent) = square_jvp(x.clone(), Array::scalar(2.0f32)?);
-    assert_eq!(value, square(&x)?);
-    assert_eq!(tangent, Array::scalar(12.0f32)?);
-
-    let function = composite(|x: ArrayTracer| square(&x)).with_jvp(|x, dx| Ok(square_jvp(x, dx)));
-    let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(DataType::F32))?;
-    println!("{}", program.into_flat_program().jvp()?);
-    Ok(())
-}
+println!("{}", program.into_flat_program().jvp()?);
 ```
 
-At `x = 3` and `dx = 2`, the value is 9 and the Jacobian-vector product (JVP) is 12. The printed program shows
-how Ryft computes both outputs for arbitrary scalar inputs. Try changing `dx` to 1. Only the tangent changes, to 6.
+Run `cargo run -p ryft --example kernel_rules` from a Ryft checkout. It needs the default `xla` feature and
+[native libraries][xla-sys-example]. The example checks the value 9 and tangent 12 for `x = 3` and `dx = 2` on the host
+and prints the differentiated program. It needs no GPU.
 
 ### Choosing a Rule
 
@@ -283,7 +265,7 @@ lifted rule source. Retain the registration to reuse cached specializations.
 
 For a [definition without a callable][kernel-definition], import [`ryft::kernels::KernelCallContext`][kernel-calls]
 and call `context.call_kernel(&definition, &inputs)`. For projected arrays, use `context.call_projected_kernel`. Both
-methods accept portable kernels and adapter-specific definitions. A kernel with no inputs needs an explicit context,
+methods accept portable kernels and compiler-specific definitions. A kernel with no inputs needs an explicit context,
 as in `context.call_projected_kernel(&one::definition()?, &[])`. To construct constants for a rule with no inputs,
 use the fresh context supplied by `context.trace_projected` and attach the program explicitly.
 
@@ -299,48 +281,155 @@ Verify that the selected compiler supports the kernel, including any operations 
 operation can identify the failing instruction and its source, including enclosing inline calls. Target or schedule
 checks can fail before the compiler has selected an instruction. During compilation or tuning,
 `KernelCallError::Compiler` keeps the [compiler error][diagnostics] as its source. You can downcast the
-source to the adapter's concrete `KernelCompilationError` to inspect the request and missing capability.
+source to the compiler's concrete `KernelCompilationError` to inspect the request and missing capability.
+
+XLA uses the portable `KernelEffects` classification to decide when a custom call needs an ordering token.
+Confined reference accesses need no token. An ordered assertion in the body or a window mapping requires one.
+The CUDA adapter's assertion setting must match the kernel.
+
+`KernelCompilerBinding::report` returns a `KernelCompilerReport` describing which settings the compiler will apply.
+`KernelCompilerBinding::admit` checks the live target and compiler without emitting a custom call. After standalone
+compilation, `compiled.report().compiler_report()` retains the decisions for inspection after reload.
+
+To compare candidates for one definition, obtain a report with `binding.report(&definition)?` and pass it to
+`binding.code_generation_key(&report)?`. The binding checks the requested schedule and the compiler and custom
+call adapter configurations without verifying the kernel again. Pass the returned key to `report.tuning_key(key)`
+to obtain the complete `KernelTuningKey` when available. Use `KernelCompilerBinding::configuration` for artifact
+compatibility checks. It retains the full compiler and custom call adapter configurations.
+
+During region selection, the binding verifies each portable call once and reuses the same report for diagnostics
+and code generation. `KernelCandidateReport::compiler_reports` retains the decisions in call order, including the
+report for a call that fails admission. Compilation verifies the staged body again.
+
+Both tuners can skip a trial when two requests for the same kernel have equal tuning keys. In a region this must
+hold for every corresponding call. Different scratch limits produce distinct keys. A rejected or unreported
+setting yields no key, so the tuner checks each such request independently. Measuring overlap or instruction
+throughput requires a device trace.
+
+`KernelExecutionFacts::execution_key` identifies the runtime, plugin and device capabilities in mesh order.
+When a program embeds kernels, `program.invocation().kernel_execution_key()` returns a reference to the
+`KernelExecutionKey` recorded during lowering. It returns `None` for ordinary programs. Loading a stored
+executable and replacing a running program's executable both require a matching execution key.
 
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
-`KernelTuningBudget` limits the candidates, warmups, samples and elapsed time. Use `with_seed_inputs` to replace the
-default zeros with representative data. Give that workload its own identity so a cached measurement for different inputs
-cannot win. Compare the median execution times for the candidate [schedules][schedules] separately from the time
-spent transferring inputs and reading back results.
+The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and
+elapsed time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its
+own identity so a cached measurement for different inputs cannot win. Measure execution separately from transfers and readback.
+
+### Selecting an Implementation
+
+The [CPU example][selection-example] uses `binder.contract(...)` to give two kernel definitions and an ordinary
+implementation one `KernelContract`. Run it from the workspace with `cargo run -p ryft --example kernel_selection`.
+It shows the reason each native kernel was excluded on a session without a compiler binding. Both subsequent
+submissions use the warmed ordinary executable.
+
+For a device search, pass `session.kernel_environment(&mesh)?` to `binder.contract(...)`. The ordinary
+computation and all alternatives share this `KernelEnvironment`. It pairs the supplied mesh with a
+`KernelExecutionKey` that identifies the runtime and device capabilities in mesh order. The tuner checks
+both against the session before qualification. Each native kernel's compiler target implements `KernelTarget`
+to check whether the devices and plugin support it.
+
+Create a [`KernelRegion`][selection] for the ordinary computation and one for each alternative.
+Supply each kernel's verified compiler configuration through its `CompilationOptions`. A region can call several
+kernels and expose only the final results. Declare every public state change as an output-to-input pair. Supply
+concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes.
+Use `KernelSelectionOptions::with_expected` for an independent check of the reference. The tuner checks updated
+state bit for bit and compares other results using the contract's numerical policy. It rejects custom policies
+before measurement. Passing this finite check is evidence for the supplied cases only.
+
+Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host.
+Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
+includes a fresh upload of every mutable input. One cooperative deadline covers admission, preparation and timing.
+Set the combined compilation and artifact budgets, the per-executable scratch and tail limits, and the intended
+call count for short deployments. The report records all measured samples and the reason for each exclusion.
+It distinguishes reuse of measurements from executable reuse through the session compilation cache.
+
+Share one tuner per device. The `environment` argument to `KernelSelectionOptions::new` supplements the execution
+key. Use it to identify the workload and any driver or runtime settings the session cannot infer. The tuning key
+includes the ordered lowerings, compiler configurations and reports, so changing a binding can require new
+measurements under the same contract. The key also covers seed contents, reference version, execution environment,
+aliases, precision, bounds and timing policy. Reuse still stages and admits the candidates and rechecks the
+ordinary and selected results.
+Use `with_refresh(true)` to measure again. Store artifacts only in a trusted cache.
+
+The coordinator supports one device and uncaptured, fixed-membership execution. Successful preparation replaces
+the catalog with a new generation for that contract. Use `catalog.select(&contract, request)?` to select a warmed
+program without compilation or tuning. An outstanding submission keeps its executable until dependent work finishes.
+An execution error ends the search without retrying a write. A numerical mismatch excludes that alternative.
+
+### Uploading Inputs for a Prepared Kernel
+
+For a request with fresh host arrays, pass `PreparedKernel::submit_host` to the selection. These snippets use the
+catalog, contract, input and expected output from the [CPU example][selection-example].
+
+```rust
+let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
+let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?.r#await()?;
+assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
+```
+
+XLA queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
+starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the
+first error in argument order.
+
+If several calls use the same read-only inputs, upload them once. Keep the selection and submit the device arrays
+directly to its program. Cloning these handles reuses the buffers without another host transfer.
+
+```rust
+let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
+let program = selected.program();
+let resident = program.upload(&[input])?;
+for _ in 0..2 {
+    let outputs = program.submit(resident.clone()).r#await()?;
+    assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
+}
+```
+
+The uploaded arrays carry the program's device placement. Passing them back through `selected.submit` can fail its type
+check when the contract describes unplaced host inputs.
 
 ## Further Examples
 
 - The [compilation guide][compilation] explains when to use `stage` to compose functions or `compile` to prepare one
   known signature in advance. The [dispatcher tests][dispatcher] show how to report the reason for a miss.
-- The [runtime provider example][runtimes] registers a provider with a session and declares the runtime a custom
-  call requires.
+- The [multilayer perceptron][mlp] runs the same training loop with built-in and XLA arrays.
+- The [cuTile example][cutile-example] stages a kernel for a CUDA device, installs its runtime and checks the result
+  against the host interpreter.
 
 [arrays]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/mod.rs
 [cache-keys]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/keys.rs
 [compilation]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/mod.rs
-[core-example]: https://crates.io/crates/ryft-core#example
+[core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [core-programs]: https://docs.rs/crate/ryft-core/latest/source/src/programs/mod.rs
+[cuda-xla]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mod.rs
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [devices]: https://docs.rs/crate/ryft-xla/latest/source/src/devices.rs
-[diagnostics]: https://crates.io/crates/ryft-kernels#diagnosing-a-compiler-rejection
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [dispatcher]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/functions.rs
+[example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
-[kernel-definition]: https://crates.io/crates/ryft-macros#choosing-what-to-specialize
-[kernel-example]: https://crates.io/crates/ryft-kernels#example
+[kernel-definition]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#choosing-what-to-specialize
+[kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/projections.rs
 [kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
-[mlir-example]: https://crates.io/crates/ryft-mlir#example
-[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
+[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [placement]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/placement.rs
 [platforms]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/platforms.rs
 [runtimes]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/runtimes.rs
-[ryft]: https://crates.io/crates/ryft
-[ryft-core]: https://crates.io/crates/ryft-core
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
-[schedules]: https://crates.io/crates/ryft-kernels#choosing-a-schedule
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
+[selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
+[selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_selection.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
-[xla-sys-dependencies]: https://crates.io/crates/ryft-xla-sys#dependencies
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

@@ -5,45 +5,48 @@
 //! therefore use the same operation payloads and evaluation rules.
 //!
 //!   - [`KernelCall`] invokes portable kernels on arrays. [`KernelCallContext`] binds a [`KernelDefinition`] in an
-//!     explicit context for each extension family its operations support. [`KernelCallOperationFamily`] validates
-//!     the definition with [`KernelDefinition::validate_for_staging`] and stages the call and its body together.
+//!     explicit context for each extension family its operations support. [`KernelCallOperationFamily`] validates the
+//!     definition with [`KernelDefinition::validate_for_staging`] and stages the call and its body together.
 //!   - [`KernelCallOperation::from_windows`] constructs a call from a [`Grid`], one [`ParameterWindow`] per parameter,
 //!     and the types of its scalar prefetch values. A window is the whole array or a block whose starts are
-//!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor
-//!     lowers each window into a [`BlockMapping`].
-//!   - [`KernelCallOperation::from_tiled_output`] derives a parallel grid from the output shape and tile shape.
-//!     Each grid point writes a disjoint output tile and can read every input in full.
-//!   - [`KernelParameter::whole_array`] creates a parameter that covers the entire array for calls without grid axes
-//!     or scalar prefetch values.
+//!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions. The constructor lowers each
+//!     window into a [`BlockMapping`].
+//!   - [`KernelCallOperation::from_tiled_output`] derives a parallel grid from the output shape and tile shape. Each
+//!     grid point writes a disjoint output tile and can read every input in full.
+//!   - [`KernelParameter::whole_array`] creates a parameter that covers the entire array for calls without grid axes or
+//!     scalar prefetch values.
 //!   - [`KernelReferenceTarget`] lets tile and memory operations accept both root references and [`ReferenceView`]s.
 //!     [`KernelReferenceTarget::slice_ranges`] selects a static subwindow of either. [`KernelFill`] supplies fill
 //!     values for masked loads and swaps.
-//!   - [`KernelRead`] and [`KernelWrite`] let Rust functions borrow references and views from a kernel body.
-//!     The caller selects the view and its access. The function stages operations through the borrowed handle.
+//!   - [`KernelRead`] and [`KernelWrite`] let Rust functions borrow references and views from a kernel body. The caller
+//!     selects the view and its access. The function stages operations through the borrowed handle.
 //!   - [`KernelContextExtension`] stages operations in a kernel body. [`KernelContextExtension::zeros`],
 //!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`] build
 //!     tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
-//!     [`WhileOperation`]s with a range or an explicit predicate.
+//!     [`WhileOperation`]s with a range or an explicit predicate. [`KernelContextExtension::tile_pipeline`] unrolls a
+//!     bounded sequence of tile copies and consumers within the current region.
+//!     [`KernelContextExtension::tile_pipeline_with_stages`] selects the number of scratch buffers.
+//!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
 //!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
 //!     [`KernelContextExtension::tile_store`] access tiles at dynamic offsets. [`KernelContextExtension::async_copy`]
 //!     starts a copy between references and [`KernelContextExtension::wait`] completes it.
 //!   - [`KernelContextExtension::masked_load`], [`KernelContextExtension::masked_load_or`],
 //!     [`KernelContextExtension::masked_store`], [`KernelContextExtension::masked_swap`], and
 //!     [`KernelContextExtension::masked_atomic_accumulate`] stage the masked accesses of [`memory`](crate::memory).
-//!     [`KernelContextExtension::window_mask`] identifies valid elements. [`KernelContextExtension::accumulate`]
-//!     adds into the window with a [`ReferenceAddUpdateOperation`] or a masked load, addition, and masked store.
+//!     [`KernelContextExtension::window_mask`] identifies valid elements. [`KernelContextExtension::accumulate`] adds
+//!     into the window with a [`ReferenceAddUpdateOperation`] or a masked load, addition, and masked store.
 //!
-//! Operations that `ryft-core` already offers as capabilities of kernel body values are not
-//! repeated here. Bodies read and write references with [`ReferenceRead`](ryft_core::ReferenceRead) and
-//! [`ReferenceWrite`](ryft_core::ReferenceWrite), compare and select with [`Compare`](ryft_core::Compare)
-//! and [`Select`](ryft_core::Select), contract arrays with [`Dot`](ryft_core::Dot), accumulate atomically with
+//! Operations that `ryft-core` already offers as capabilities of kernel body values are not repeated here. Bodies read
+//! and write references with [`ReferenceRead`](ryft_core::ReferenceRead) and
+//! [`ReferenceWrite`](ryft_core::ReferenceWrite), compare and select with [`Compare`](ryft_core::Compare) and
+//! [`Select`](ryft_core::Select), contract arrays with [`Dot`](ryft_core::Dot), accumulate atomically with
 //! [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate), convert element types with
-//! [`ConvertElementType`](ryft_core::ConvertElementType), and branch with [`Condition`](ryft_core::Condition).
-//! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with
-//! the full output shape.
+//! [`ConvertElementType`](ryft_core::ConvertElementType), and branch with [`Condition`](ryft_core::Condition). Inside a
+//! kernel call, writing a complete tile to a mapped output window publishes only its intersection with the full
+//! output shape.
 //!
 //! The macro generates checked shape expressions directly. It preserves the spelling of unsuffixed scalar literals
 //! until staging determines their element data type.
@@ -62,12 +65,13 @@ use ryft_core::{
     DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType,
     DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, OneOperation, Operation,
     ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
-    ReferenceAddUpdateOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation, SelectOperation, Sharding,
-    ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
-    WhileOperation, ZeroOperation, infer_reference_view_type,
+    ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation,
+    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch,
+    ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
-use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
+use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
+use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::initialization::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelInitializationError};
@@ -93,8 +97,8 @@ where
     Constant: Value<Type = ArrayIrType>,
 {
     /// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts it into this operation
-    /// family's kernel call operation and attached body program. The effects of a staged [`KernelCallOperation`]
-    /// rely on this validation.
+    /// family's kernel call operation and attached body program. The effects of a staged [`KernelCallOperation`] rely
+    /// on this validation.
     ///
     /// # Errors
     ///
@@ -105,9 +109,7 @@ where
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> KernelCallOperationFamily<ArrayIrValue<Array>>
-    for KernelOperation<Extension>
-{
+impl<Extension: KernelExtension> KernelCallOperationFamily<ArrayIrValue<Array>> for KernelOperation<Extension> {
     #[inline]
     fn stage_kernel_call(
         definition: &KernelDefinition,
@@ -154,8 +156,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
 /// Array IR [`Context`] that can bind or execute a [`KernelDefinition`]. Every context over [`ArrayIrType`] implements
 /// this trait for each `Extension` that its operation family supports through [`KernelCallOperationFamily`]. The
-/// default [`NoKernelExtension`] covers portable calls in eager interpretation, kernel tracing, program transforms
-/// and backend domains. For a kernel with adapter-specific operations, the definition determines the extension family.
+/// default [`NoKernelExtension`] covers portable calls in eager interpretation, kernel tracing, program transforms and
+/// backend domains. For a kernel with compiler-specific operations, the definition determines the extension family.
 /// Both ordinary and projected calls use the same validation and binding path.
 pub trait KernelCallContext<Extension: KernelExtension = NoKernelExtension>: Context<Type = ArrayIrType> {
     /// Binds or executes `definition` on `inputs` in this context, staging it through
@@ -186,6 +188,7 @@ pub trait KernelCallContext<Extension: KernelExtension = NoKernelExtension>: Con
         let inputs = inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>();
         let outputs = self.call_kernel(definition, &inputs)?;
         check_count!("output", outputs, definition.operation().parameter_output_types().count(), ProgramError);
+
         outputs
             .into_iter()
             .map(|value| {
@@ -217,7 +220,7 @@ where
 /// Functional kernel invocation capability for array values. Concrete host arrays use the qualified reference
 /// interpreter, and projected symbolic arrays bind the [`KernelCallOperation`] of the definition with its immutable
 /// body into their [`KernelCallContext`]. Backend array families may implement this capability through their own
-/// compilation domain and selected adapter. A definition remains independently inspectable and compilable through
+/// compilation domain and selected compiler. A definition remains independently inspectable and compilable through
 /// [`KernelDefinition`].
 ///
 /// Host arrays are interpreted through [`KernelDefinition::interpret`] with
@@ -256,14 +259,107 @@ where
     }
 }
 
+/// Physical axes of a bounded cyclic task assignment generated by `#[kernel]`. A worker owns `chunk` consecutive tasks
+/// on each round. Its task index is `(round * workers + worker) * chunk + offset`.
+#[doc(hidden)]
+pub struct CyclicAxis {
+    /// Index of the parallel worker axis in the expanded grid. The round axis immediately follows it.
+    worker: usize,
+
+    /// Number of parallel workers that share each round.
+    workers: usize,
+
+    /// Number of consecutive tasks assigned to each worker per round. A chunk of one omits the offset axis.
+    chunk: usize,
+}
+
+impl CyclicAxis {
+    /// Appends a parallel worker axis followed by sequential rounds and, for chunks larger than one, offsets. Zero
+    /// rounds give an empty launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Type`] for zero workers, zero chunk size or a task count outside the dimension range, and
+    /// [`KernelError::Grid`] for an invalid axis name.
+    pub fn append(
+        axes: &mut Vec<GridAxis>,
+        name: &str,
+        workers: usize,
+        rounds: usize,
+        chunk: usize,
+    ) -> Result<Self, KernelError> {
+        if workers == 0 || chunk == 0 {
+            return Err(TypeError::invalid("cyclic grids require positive worker counts and chunk sizes").into());
+        }
+
+        workers
+            .checked_mul(chunk)
+            .and_then(|stride| stride.checked_mul(rounds.max(1)))
+            .filter(|&tasks| tasks <= MAX_DIMENSION_EXTENT)
+            .ok_or_else(|| TypeError::invalid("cyclic grid stride or task count exceeds the dimension range"))?;
+
+        let worker = axes.len();
+        axes.push(GridAxis::parallel(workers).with_name(name)?);
+        axes.push(GridAxis::sequential(rounds).with_name(format!("{name}.round"))?);
+        if chunk > 1 {
+            axes.push(GridAxis::sequential(chunk).with_name(format!("{name}.offset"))?);
+        }
+
+        Ok(Self { worker, workers, chunk })
+    }
+
+    /// Returns the task index for block mappings.
+    pub fn mapping(&self) -> MappingExpression {
+        let mut task = MappingExpression::GridCoordinate(self.worker + 1);
+        for (axis, radix) in self.digits() {
+            task = task * MappingExpression::Constant(radix) + MappingExpression::GridCoordinate(axis);
+        }
+        task
+    }
+
+    /// Stages the same task index in a kernel body traced over the expanded grid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] if any required coordinate is missing. Propagates errors from staging the
+    /// dimension arithmetic.
+    pub fn coordinate<Extension: KernelExtension>(
+        &self,
+        coordinates: &[KernelTracer<Extension>],
+    ) -> Result<KernelTracer<Extension>, ProgramError> {
+        let coordinate = |axis: usize| {
+            coordinates.get(axis).ok_or_else(|| {
+                TypeError::invalid(format!(
+                    "cyclic grid axis {} is missing from {} coordinates",
+                    axis,
+                    coordinates.len()
+                ))
+            })
+        };
+
+        let mut task = coordinate(self.worker + 1)?.clone();
+        for (axis, radix) in self.digits() {
+            let factor = task.context().lift(ArrayIrValue::Dimension(DimensionValue::constant(radix)?))?;
+            task = ryft_core::Add::add(&ryft_core::Mul::mul(&task, &factor)?, coordinate(axis)?)?;
+        }
+
+        Ok(task)
+    }
+
+    /// Returns the grid axis and radix of each digit following the round in the logical task index.
+    fn digits(&self) -> impl Iterator<Item = (usize, usize)> {
+        std::iter::once((self.worker, self.workers)).chain((self.chunk > 1).then_some((self.worker + 2, self.chunk)))
+    }
+}
+
 /// Dimension arithmetic over the grid coordinates and the scalar prefetched dimensions of a kernel call.
-/// [`KernelCallOperation::from_windows`] lowers these expressions into the [`BlockMapping`] of each parameter.
-/// Every operation lowers to the checked dimension operation of `ryft-core` with the same name (e.g.,
-/// [`DimensionAddOperation`] for [`MappingExpression::Add`]), so evaluating a mapping reports overflow, underflow
-/// of a plain subtraction, and division by zero as errors instead of wrapping.
+/// [`KernelCallOperation::from_windows`] lowers these expressions into the [`BlockMapping`] of each parameter. Every
+/// operation lowers to the checked dimension operation of `ryft-core` with the same name (e.g.,
+/// [`DimensionAddOperation`] for [`MappingExpression::Add`]), so evaluating a mapping reports overflow, underflow of a
+/// plain subtraction, and division by zero as errors instead of wrapping.
 ///
-/// Expressions combine with the `+`, `-`, `*`, `/`, and `%` operators and with [`Self::min`], [`Self::max`],
-/// and [`Self::saturating_sub`], so a start such as `i * 32 + offset` is written as
+/// Expressions combine with the `+`, `-`, `*`, `/`, and `%` operators and with [`Self::min`], [`Self::max`], and
+/// [`Self::saturating_sub`], so a start such as `i * 32 + offset` is written as
 /// `MappingExpression::GridCoordinate(0) * MappingExpression::Constant(32) + MappingExpression::Prefetch(0)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MappingExpression {
@@ -321,8 +417,8 @@ impl MappingExpression {
         Self::Max(Box::new(self), Box::new(right))
     }
 
-    /// Lowers this expression into a mapping program with the given grid coordinates and scalar prefetch inputs.
-    /// Emit one instruction per operation without folding it so [`BlockMapping::tiling_axes`] can recognize tilings.
+    /// Lowers this expression into a mapping program with the given grid coordinates and scalar prefetch inputs. Emit
+    /// one instruction per operation without folding it so [`BlockMapping::tiling_axes`] can recognize tilings.
     fn lower(
         &self,
         builder: &mut ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
@@ -364,11 +460,13 @@ impl MappingExpression {
             | Self::Min(left, right)
             | Self::Max(left, right) => (left, right),
         };
+
         let left = left.lower(builder, coordinates, prefetches)?;
         let right = right.lower(builder, coordinates, prefetches)?;
         let left_type = builder.atoms()[left.index()].r#type();
         let right_type = builder.atoms()[right.index()].r#type();
         let (left_type, right_type) = (left_type.as_dimension_type()?, right_type.as_dimension_type()?);
+
         let operation = match self {
             Self::Add(..) => DimensionAddOperation::new(left_type, right_type).map(ArrayIrOperation::from),
             Self::Sub(..) => DimensionSubOperation::new(left_type, right_type).map(ArrayIrOperation::from),
@@ -383,6 +481,7 @@ impl MappingExpression {
             }
         }
         .map_err(ProgramError::from)?;
+
         Ok(builder.add_instruction(operation, vec![], vec![left, right], None)?[0])
     }
 }
@@ -432,12 +531,12 @@ impl std::ops::Rem for MappingExpression {
     }
 }
 
-/// Window of one kernel parameter. [`KernelCallOperation::from_windows`] lowers this declaration into the
-/// parameter's [`BlockMapping`].
+/// Window of one kernel parameter. [`KernelCallOperation::from_windows`] lowers this declaration into the parameter's
+/// [`BlockMapping`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ParameterWindow {
-    /// Whole array at every grid point, which requires a static array shape. Every element start is a constant zero
-    /// and the boundary policy is [`BoundaryPolicy::InBounds`].
+    /// Whole array at every grid point, which requires a static array shape. Every element start is a constant zero and
+    /// the boundary policy is [`BoundaryPolicy::InBounds`].
     WholeArray,
 
     /// Block whose element start along each axis is a block index times the block extent of that axis. A constant index
@@ -455,9 +554,9 @@ pub enum ParameterWindow {
         indices: Vec<MappingExpression>,
     },
 
-    /// Block whose element start along each axis is an arbitrary expression. [`BlockMapping::tiling_axes`] recognizes
-    /// a constant zero start or a mapping input scaled by a positive block extent. A unit extent admits the input
-    /// directly.
+    /// Block whose element start along each axis is an arbitrary expression. [`BlockMapping::tiling_axes`] recognizes a
+    /// constant zero start or a mapping input scaled by a positive block extent. A unit extent admits the
+    /// input directly.
     ElementStarts {
         /// Static extents of the block, including any elements that a masked window must exclude.
         block_shape: Vec<usize>,
@@ -488,11 +587,11 @@ impl KernelCallOperation {
     /// Returns [`KernelError::Type`] when a whole array window has a type without a static shape, when an expression
     /// references a grid axis or prefetch value that does not exist, or when a constant block index times its block
     /// extent overflows [`MAX_DIMENSION_EXTENT`]. [`KernelError::Mapping`] carries [`BlockMappingError::RankMismatch`]
-    /// when the block and array ranks differ, [`BlockMappingError::OutputCountMismatch`] when the number of indices
-    /// or starts differs from the block rank, or [`BlockMappingError::InvalidBlockExtent`] when a block extent
-    /// exceeds [`MAX_DIMENSION_EXTENT`]. An unrepresentable dimension constant or a dimension operation that
-    /// rejects its inputs returns [`KernelError::Program`]. Propagates the errors of [`BlockMapping::new`],
-    /// [`KernelParameter::new`], and [`Self::new_with_prefetch`].
+    /// when the block and array ranks differ, [`BlockMappingError::OutputCountMismatch`] when the number of indices or
+    /// starts differs from the block rank, or [`BlockMappingError::InvalidBlockExtent`] when a block extent exceeds
+    /// [`MAX_DIMENSION_EXTENT`]. An unrepresentable dimension constant or a dimension operation that rejects its inputs
+    /// returns [`KernelError::Program`]. Propagates the errors of [`BlockMapping::new`], [`KernelParameter::new`], and
+    /// [`Self::new_with_prefetch`].
     pub fn from_windows(
         grid: Grid,
         parameters: Vec<(ArrayType, KernelParameterAccess, ParameterWindow)>,
@@ -503,8 +602,8 @@ impl KernelCallOperation {
                 .iter()
                 .enumerate()
                 .map(|(index, axis)| {
-                    // The largest possible extent is the exclusive upper bound on coordinates. A dynamic extent's
-                    // own upper bound is exclusive too. Even an empty axis needs a nonempty type to trace the body.
+                    // The largest possible extent is the exclusive upper bound on coordinates. A dynamic extent's own
+                    // upper bound is exclusive too. Even an empty axis needs a nonempty type to trace the body.
                     let maximum =
                         match axis.extent() {
                             Dimension::Static(extent) => *extent,
@@ -514,10 +613,12 @@ impl KernelCallOperation {
                                 })? - 1
                             }
                         };
+
                     let name = axis.name().map_or_else(|| format!("grid_axis_{index}"), str::to_string);
                     Ok(DimensionType::new(name, DimensionBounds::non_negative(Some(maximum.max(1)))?))
                 })
                 .collect::<Result<Vec<_>, ProgramError>>()?;
+
         input_types.extend(
             (0..prefetch_types.len())
                 .map(|index| DimensionType::new(format!("prefetch_{index}"), DimensionBounds::unbounded())),
@@ -595,6 +696,7 @@ impl KernelCallOperation {
                                     DimensionMulOperation::new(index_type.as_dimension_type()?, &scale.r#type())
                                         .map_err(ProgramError::from)?;
                                 let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
+
                                 Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
                             })
                             .collect::<Result<Vec<_>, KernelError>>()?;
@@ -628,15 +730,15 @@ impl KernelCallOperation {
     ///
     ///   - `input_types`: Ordered [`ArrayType`]s of the read-only inputs, each with a static shape.
     ///   - `output_type`: [`ArrayType`] of the write-only output, with a static shape.
-    ///   - `output_index`: Position of the output in the parameter list. The inputs retain their relative order.
-    ///     An index of `input_types.len()` places the output last.
+    ///   - `output_index`: Position of the output in the parameter list. The inputs retain their relative order. An
+    ///     index of `input_types.len()` places the output last.
     ///   - `block_shape`: One positive tile extent per output axis.
     ///   - `boundary`: [`BoundaryPolicy`] for tiles that extend beyond the output shape.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Type`] when `output_index` exceeds `input_types.len()`, when an input or the output has
-    /// a dynamic shape, or when `block_shape` has the wrong rank or contains a zero extent. Propagates the errors of
+    /// Returns [`KernelError::Type`] when `output_index` exceeds `input_types.len()`, when an input or the output has a
+    /// dynamic shape, or when `block_shape` has the wrong rank or contains a zero extent. Propagates the errors of
     /// [`Grid::new`] and [`Self::from_windows`].
     pub fn from_tiled_output(
         input_types: &[ArrayType],
@@ -672,6 +774,7 @@ impl KernelCallOperation {
             .iter()
             .map(|r#type| (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray))
             .collect::<Vec<_>>();
+
         let indices = (0..grid.rank()).map(MappingExpression::GridCoordinate).collect();
         let window = ParameterWindow::BlockIndices { block_shape, boundary, indices };
         parameters.insert(output_index, (output_type, KernelParameterAccess::WriteOnly, window));
@@ -697,13 +800,13 @@ pub trait KernelReferenceTarget<V: Value<Type = ArrayIrType>> {
     ///
     /// Constructing the view stages nothing. Accesses through [`ReferenceRead`](ryft_core::ReferenceRead),
     /// [`ReferenceWrite`](ryft_core::ReferenceWrite), [`ReferenceSwap`](ryft_core::ReferenceSwap),
-    /// [`ReferenceAddUpdate`](ryft_core::ReferenceAddUpdate), and the tile and masked memory functions
-    /// of [`KernelContextExtension`] apply the combined transform path to the root reference.
+    /// [`ReferenceAddUpdate`](ryft_core::ReferenceAddUpdate), and the tile and masked memory functions of
+    /// [`KernelContextExtension`] apply the combined transform path to the root reference.
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] when the target is not a reference with a static referent shape, when the
-    /// number of ranges differs from the referent rank, or when a range is decreasing or exceeds its axis.
+    /// Returns [`ProgramError::Type`] when the target is not a reference with a static referent shape, when the number
+    /// of ranges differs from the referent rank, or when a range is decreasing or exceeds its axis.
     fn slice_ranges(
         &self,
         ranges: &[Option<Range<usize>>],
@@ -779,11 +882,11 @@ impl<V: Value<Type = ArrayIrType>, R: Typed + KernelReferenceTarget<V>> KernelRe
     }
 }
 
-/// Fill value for the masked loads and swaps of [`KernelContextExtension`]. The access converts the fill to the
-/// element data type of its referent. Every [`ArrayElement`] is a fill value.
+/// Fill value for the masked loads and swaps of [`KernelContextExtension`]. The access converts the fill to the element
+/// data type of its referent. Every [`ArrayElement`] is a fill value.
 pub trait KernelFill {
-    /// Returns this fill value as a rank-0 host array. The access checks the rank and converts the result to
-    /// the referent element type `data_type`. A one-element vector is not a scalar.
+    /// Returns this fill value as a rank-0 host array. The access checks the rank and converts the result to the
+    /// referent element type `data_type`. A one-element vector is not a scalar.
     ///
     /// # Errors
     ///
@@ -801,8 +904,8 @@ impl<T: ArrayElement> KernelFill for T {
 }
 
 /// Unsuffixed scalar literal of an annotated kernel body. Its decimal spelling is preserved until staging determines
-/// the element data type. Casts and fills supply that type to [`KernelFill::into_scalar`] directly. For a literal
-/// next to another input, [`Self::into_scalar_for_type`] infers the type from that input.
+/// the element data type. Casts and fills supply that type to [`KernelFill::into_scalar`] directly. For a literal next
+/// to another input, [`Self::into_scalar_for_type`] infers the type from that input.
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarLiteral<'o> {
@@ -824,8 +927,8 @@ impl ScalarLiteral<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] when the array supplying the element data type has unreduced axes.
-    /// Propagates errors from [`KernelFill::into_scalar`] and the construction of the placed scalar.
+    /// Returns [`ProgramError::Type`] when the array supplying the element data type has unreduced axes. Propagates
+    /// errors from [`KernelFill::into_scalar`] and the construction of the placed scalar.
     pub fn into_scalar_for_type(self, r#type: &ArrayIrType) -> Result<Array, ProgramError> {
         let array_type = match (self, r#type) {
             (Self::Integer(_), ArrayIrType::Array(r#type)) if r#type.data_type().is_numeric() => r#type,
@@ -854,8 +957,8 @@ impl KernelFill for ScalarLiteral<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] when an integer literal is out of range for the integer `data_type` (e.g.,
-    /// `256` for `u8`) or when the spelling is not a decimal literal of its kind.
+    /// Returns [`ProgramError::Type`] when an integer literal is out of range for the integer `data_type` (e.g., `256`
+    /// for `u8`) or when the spelling is not a decimal literal of its kind.
     fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
         let spelling = match self {
             Self::Integer(spelling) => {
@@ -920,8 +1023,8 @@ impl KernelFill for ScalarLiteral<'_> {
                 return Some((i128::MIN, String::new()));
             }
 
-            // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`,
-            // and the sum below cannot overflow an `i128`.
+            // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`, and
+            // the sum below cannot overflow an `i128`.
             let exponent = i128::from(exponent.parse::<i64>().unwrap_or(i64::MAX));
             let exponent = if is_exponent_negative { -exponent } else { exponent };
             Some((exponent + integer.len() as i128 - leading_zeros as i128, significant.to_string()))
@@ -955,10 +1058,10 @@ impl KernelFill for ScalarLiteral<'_> {
     }
 }
 
-/// Operations for authoring a kernel body in an array IR [`Context`]. Each function requires only the operations
-/// it binds. For example, [`Self::scratch`] requires [`ScratchOperation`], while [`Self::for_loop`] requires a
-/// [`StagingContext`] that can trace the loop condition and body. Use [`KernelCallContext`] to invoke a kernel
-/// definition.
+/// Operations for authoring a kernel body in an array IR [`Context`]. Each function requires only the operations it
+/// binds. For example, [`Self::scratch`] requires [`ScratchOperation`], while [`Self::for_loop`] requires a
+/// [`StagingContext`] that can trace the loop condition and body. Use [`KernelCallContext`] to invoke a
+/// kernel definition.
 ///
 /// ```rust
 /// # use ryft_core::{Array, ArrayIrValue, EagerContext};
@@ -1030,8 +1133,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] if `T` is not numeric or `value` exceeds the range of an integer type.
-    /// Propagates errors from constructing and lifting the array.
+    /// Returns [`ProgramError::Type`] if `T` is not numeric or `value` exceeds the range of an integer type. Propagates
+    /// errors from constructing and lifting the array.
     fn scalar<T: ArrayElement>(&self, value: usize) -> Result<Self::Value, ProgramError>
     where
         Self: Context<Constant = ArrayIrValue<Array>>,
@@ -1043,6 +1146,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             ))
             .into());
         }
+
         let scalar = ScalarLiteral::Integer(&value.to_string()).into_scalar(data_type)?;
         self.lift(ArrayIrValue::Array(scalar))
     }
@@ -1152,6 +1256,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             |mut state: Vec<_>| {
                 let index = state.remove(0);
                 let values = function(index.clone(), state)?;
+
                 let context = index.context();
                 let one = context.lift(ArrayIrValue::Array(Array::scalar(1i64)?))?;
                 let mut next =
@@ -1166,8 +1271,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         let operation = WhileOperation::new().with_iteration_bound(range.end.saturating_sub(range.start).max(1))?;
         let mut outputs = control_flow::bind_loop(self, operation, state, condition, body)?;
 
-        // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index
-        // so `for_loop` returns only the caller's carried values.
+        // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index so
+        // `for_loop` returns only the caller's carried values.
         outputs.remove(0);
 
         Ok(outputs)
@@ -1188,8 +1293,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] for an invalid bound or predicate type. Propagates errors from tracing
-    /// either region, validating the loop state and binding the [`WhileOperation`].
+    /// Returns [`ProgramError::Type`] for an invalid bound or predicate type. Propagates errors from tracing either
+    /// region, validating the loop state and binding the [`WhileOperation`].
     fn while_loop<P, F>(
         &self,
         bound: usize,
@@ -1212,8 +1317,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         let operation = WhileOperation::new().with_iteration_bound(bound)?;
         let mut types = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
 
-        // Nested tracing supplies its context through the input tracers. For empty state, use a temporary
-        // parameter solely to recover that context. Neither closure sees it, and it never enters the outer trace.
+        // Nested tracing supplies its context through the input tracers. For empty state, use a temporary parameter
+        // solely to recover that context. Neither closure sees it, and it never enters the outer trace.
         let empty = inputs.is_empty();
         if empty {
             types.push(ArrayIrType::Array(ArrayType::scalar(DataType::Boolean)));
@@ -1274,6 +1379,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// Returns [`ProgramError::Type`] when an extent exceeds [`MAX_DIMENSION_EXTENT`] and [`ProgramError::Custom`]
     /// holding [`KernelMemoryError::InvalidAlignment`] when `alignment` is not a positive power of two. Propagates
     /// other errors of constructing or binding the operation.
+    #[inline]
     fn scratch<T: ArrayElement>(
         &self,
         shape: impl Into<Vec<usize>>,
@@ -1282,16 +1388,111 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     where
         Self::Operation: From<ScratchOperation>,
     {
-        let referent = ArrayType::new_static(T::data_type(), shape);
-        validate_tile_shape(&referent)?;
-        let operation = match ScratchOperation::new(referent, alignment) {
-            Ok(operation) => operation,
-            Err(KernelMemoryError::Program(error)) => return Err(error),
-            Err(error) => return Err(ProgramError::custom(error)),
-        };
-        let mut outputs = self.bind(operation, vec![], &[])?;
-        check_count!("output", outputs, 1, ProgramError);
-        Ok(outputs.remove(0))
+        bind_scratch(self, ArrayType::new_static(T::data_type(), shape), alignment)
+    }
+
+    /// Stages one tile per leading position of a reference in the current kernel region. The first copy starts before
+    /// the loop. Each step starts the next copy, waits for the current copy and calls `consume` with the current index
+    /// and an immutable snapshot. Up to two private scratch buffers alternate, each aligned to 16 bytes. The generated
+    /// operations permit overlap on supported targets. The interpreter runs them in order.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: A statically shaped input reference or static view of shape `[count, ...]`. Every selected element
+    ///     must be valid. Handle a partially valid final tile separately with a masked load.
+    ///   - `maximum_tiles`: Upper bound on `count`. The definition's shared unrolling budget also applies.
+    ///   - `consume`: Called while tracing in ascending index order with the leading axis removed. It may update
+    ///     captured accumulators. An empty leading axis allocates no scratch and never calls `consume`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an invalid source, a missing leading axis, a dynamic view or an exceeded bound.
+    /// Propagates errors staging the scratch, copies, waits, reads and consumer. As with [`Self::async_copy`],
+    /// [`KernelDefinition::verify`] checks initialization and interference between pending accesses.
+    #[inline]
+    fn tile_pipeline(
+        &self,
+        source: &impl KernelReferenceTarget<Self::Value>,
+        maximum_tiles: usize,
+        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        self.tile_pipeline_with_stages(source, maximum_tiles, 2, consume)
+    }
+
+    /// Like [`Self::tile_pipeline`], with a caller-selected number of private scratch buffers. A single stage erializes
+    /// each copy with its consumer. With more stages, Ryft issues up to `min(stages, count)` copies before the first
+    /// wait and reuses a slot only after its previous consumer has returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for zero stages or any error of [`Self::tile_pipeline`].
+    #[inline]
+    fn tile_pipeline_with_stages(
+        &self,
+        source: &impl KernelReferenceTarget<Self::Value>,
+        maximum_tiles: usize,
+        stages: usize,
+        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        control_flow::tile_pipeline(self, source, maximum_tiles, stages, consume)
+    }
+
+    /// Stages a bounded [`WhileOperation`] over fixed windows of tiles. The body is traced once for a full window and
+    /// once more for a shorter final window if necessary. Only these traced tiles count against the unrolling budget.
+    /// Each window drains its copies before the next begins. No copy token escapes.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: A static read-only reference or view of shape `[count, ...]` with fully valid tiles.
+    ///   - `maximum_tiles`: Upper bound on the entire leading extent, including the last window.
+    ///   - `window`: Positive number of tiles per loop iteration.
+    ///   - `stages`: Positive maximum number of scratch slots rotating within each window.
+    ///   - `inputs`: Initial loop state. An empty source returns these values unchanged.
+    ///   - `consume`: Receives the absolute scalar `I64` tile index, the loaded tile and the current state. Return the
+    ///     next state with the same types and reference identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for a zero window or stage count, invalid source, exceeded bound or incompatible
+    /// state. Propagates errors from staging the loop, copies, waits and consumer.
+    #[inline]
+    fn tile_pipeline_loop<F>(
+        &self,
+        source: &impl KernelReferenceTarget<Self::Value>,
+        maximum_tiles: usize,
+        window: usize,
+        stages: usize,
+        inputs: Vec<Self::Value>,
+        consume: F,
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Self: StagingContext<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>>
+            + From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+        F: FnMut(
+            Tracer<NestedTracingContext<Self>>,
+            Tracer<NestedTracingContext<Self>>,
+            Vec<Tracer<NestedTracingContext<Self>>>,
+        ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
+    {
+        control_flow::tile_pipeline_loop(self, source, maximum_tiles, window, stages, inputs, consume)
     }
 
     /// Stages a [`TileLoadOperation`] that loads one masked tile of the reference `source`, translating tile indices
@@ -1453,6 +1654,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         let mut inputs = vec![source.root().clone(), destination.root().clone()];
         inputs.extend(source.bindings());
         inputs.extend(destination.bindings());
+
         let mut outputs = self.bind(operation, vec![], &inputs)?;
         check_count!("output", outputs, 1, ProgramError);
         Ok(outputs.remove(0))
@@ -1562,6 +1764,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         let operation = MaskedStoreOperation::new().with_transforms(reference.transforms());
         let mut inputs = vec![reference.root().clone(), value.clone(), mask.clone()];
         inputs.extend(reference.bindings());
+
         let outputs = self.bind(operation, vec![], &inputs)?;
         check_count!("output", outputs, 0, ProgramError);
         Ok(())
@@ -1601,9 +1804,11 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         validate_tile_shape(&referent)?;
         let other = scalar_for_type(other, &referent)?;
         let other = broadcast_scalar(self, other, referent)?;
+
         let operation = MaskedSwapOperation::new().with_transforms(transforms);
         let mut inputs = vec![root.clone(), value.clone(), mask.clone(), other];
         inputs.extend(bindings);
+
         let mut outputs = self.bind(operation, vec![], &inputs)?;
         check_count!("output", outputs, 1, ProgramError);
         Ok(outputs.remove(0))
@@ -1634,6 +1839,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(reference.transforms());
         let mut inputs = vec![reference.root().clone(), value.clone(), mask.clone()];
         inputs.extend(reference.bindings());
+
         let outputs = self.bind(operation, vec![], &inputs)?;
         check_count!("output", outputs, 0, ProgramError);
         Ok(())
@@ -1696,6 +1902,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             let value = if let ArrayIrType::Reference(root_reference) = reference.root().r#type().as_ref() {
                 let binding_types = bindings.iter().map(Typed::r#type).collect::<Vec<_>>();
                 let binding_type_refs = binding_types.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+
                 match infer_reference_view_type(
                     root_reference.referent(),
                     &transforms,
@@ -1758,8 +1965,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
 
 impl<C: Context<Type = ArrayIrType>> KernelContextExtension for C {}
 
-/// The result of a Rust helper called as a statement in a [`kernel`](ryft_macros::kernel). A helper may return unit
-/// or an array independently of how it receives its inputs. A tuple requires an explicit destructuring pattern.
+/// The result of a Rust helper called as a statement in a [`kernel`](ryft_macros::kernel). A helper may return unit or
+/// an array independently of how it receives its inputs. A tuple requires an explicit destructuring pattern.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "a kernel helper statement must return unit or one staged array inside `Result`",
@@ -1805,6 +2012,9 @@ pub struct KernelSignature {
 
     /// Result types in declaration order, shared by all outstanding calls.
     outputs: Arc<[ArrayIrType]>,
+
+    /// Output and input positions of each read-write argument in call order.
+    aliases: Vec<(usize, usize)>,
 }
 
 impl KernelSignature {
@@ -1816,7 +2026,37 @@ impl KernelSignature {
     pub fn new(definition: &KernelDefinition, inputs: &[&ArrayType]) -> Result<Self, ProgramError> {
         let inputs = inputs.iter().map(|input| ArrayIrType::Array((*input).clone())).collect::<Arc<[_]>>();
         let outputs = definition.operation().output_types_for(&inputs)?.into();
-        Ok(Self { inputs, outputs })
+        Ok(Self { inputs, outputs, aliases: definition.operation().aliases() })
+    }
+
+    /// Describes a versioned reference computation with this placed signature and its read-write arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`KernelContract::new`] or a type error for a non-array input or output.
+    pub fn contract(
+        &self,
+        name: impl Into<String>,
+        version: u64,
+        environment: KernelEnvironment,
+        numerics: KernelNumerics,
+    ) -> Result<KernelContract, KernelContractError> {
+        let arrays = |types: &[ArrayIrType]| {
+            types
+                .iter()
+                .map(<&ArrayType>::try_from)
+                .map(|r#type| r#type.cloned())
+                .collect::<Result<Vec<_>, _>>()
+        };
+        KernelContract::new(
+            name,
+            version,
+            environment,
+            numerics,
+            arrays(&self.inputs)?,
+            arrays(&self.outputs)?,
+            self.aliases.clone(),
+        )
     }
 
     /// Validates the named inputs of one call and returns an independent function that checks and packs the results.
@@ -1831,6 +2071,7 @@ impl KernelSignature {
         pack: fn([V; N]) -> Output,
     ) -> Result<impl FnOnce(Vec<V>) -> Result<Output, ProgramError> + use<V, N, Output>, ProgramError> {
         check_count!("input", inputs, self.inputs.len(), ProgramError);
+
         for ((name, input), expected) in inputs.iter().zip(self.inputs.iter()) {
             let actual = input.r#type();
             if actual.as_ref() != <&ArrayType>::try_from(expected)? {
@@ -1892,16 +2133,21 @@ pub fn kernel_output<C: StagingContext<Type = ArrayIrType>>(
 const MAXIMUM_UNROLLED_ITERATIONS: usize = 1024;
 
 thread_local! {
-    /// Tracing runs synchronously on the thread building the definition. Every nested region and inline function
-    /// shares that definition's budget, even when called through an ordinary Rust function.
+    /// Tracing runs synchronously on the thread building the definition. Every nested region and inline function shares
+    /// that definition's budget, even when called through an ordinary Rust function.
     static UNROLL_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Charges a single iteration of a loop marked with `#[unroll]`, before entering its body.
 #[doc(hidden)]
 pub fn kernel_unroll_iteration() -> Result<(), ProgramError> {
+    charge_unrolled_iterations(1)
+}
+
+/// Reserve an entire finite pipeline before issuing a copy, or one ordinary unrolled iteration before entering it.
+fn charge_unrolled_iterations(count: usize) -> Result<(), ProgramError> {
     let remaining = UNROLL_BUDGET.get().ok_or_else(|| TypeError::invalid("unrolling requires a kernel definition"))?;
-    let remaining = remaining.checked_sub(1).ok_or_else(|| {
+    let remaining = remaining.checked_sub(count).ok_or_else(|| {
         TypeError::invalid(format!(
             "kernel definition exceeds the limit of `{MAXIMUM_UNROLLED_ITERATIONS}` unrolled iterations",
         ))
@@ -1960,6 +2206,7 @@ impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
                 TypeError::invalid(format!("kernel memory access requires a reference but got `{root_type}`")).into()
             );
         };
+
         let transforms = reference.transforms();
         let bindings = reference.bindings();
         let binding_types = bindings.iter().map(Typed::r#type).collect::<Vec<_>>();
@@ -1968,6 +2215,7 @@ impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
         let dimensions = referent.static_dimensions().ok_or_else(|| {
             TypeError::invalid(format!("kernel memory access requires a static referent shape but got `{referent}`"))
         })?;
+
         Ok(Self { root, transforms, bindings, referent, dimensions })
     }
 
@@ -1975,6 +2223,7 @@ impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
     fn into_view(self) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
         let mut view = ReferenceView::new(self.root.clone())?;
         let mut bindings = self.bindings.into_iter();
+
         for transform in self.transforms {
             let binding_count = transform.binding_count();
             let transform_bindings = bindings.by_ref().take(binding_count).collect::<Vec<_>>();
@@ -2007,6 +2256,7 @@ impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
         let operation = MaskedLoadOperation::new().with_transforms(self.transforms);
         let mut inputs = vec![self.root.clone(), mask, other];
         inputs.extend(self.bindings);
+
         let mut outputs = context.bind(operation, vec![], &inputs)?;
         check_count!("output", outputs, 1, ProgramError);
         Ok(outputs.remove(0))
@@ -2047,6 +2297,7 @@ impl TileIndex {
                 context.bind(ArrayIrOperation::from(compare), vec![], &[index.clone(), scalar.clone()])?;
             check_count!("output", outputs, 1, ProgramError);
             let below = outputs.remove(0);
+
             let select = ArrayIrOperation::from(ArrayOperation::Select(SelectOperation::new()));
             let mut outputs = context.bind(select, vec![], &[below, dimension, scalar])?;
             check_count!("output", outputs, 1, ProgramError);
@@ -2167,8 +2418,30 @@ fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     input_types.extend(std::iter::repeat_n(start, rank));
     input_types.push(value);
     input_types.extend(bindings.iter().map(|binding| binding.r#type().into_owned()));
+
     operation.infer_output_types(&input_types, &[])?;
     Ok(())
+}
+
+/// Allocates scratch with either an explicit element type or the element type inferred from a pipeline input.
+fn bind_scratch<C: Context<Type = ArrayIrType>>(
+    context: &C,
+    referent: ArrayType,
+    alignment: usize,
+) -> Result<C::Value, ProgramError>
+where
+    C::Operation: From<ScratchOperation>,
+{
+    validate_tile_shape(&referent)?;
+    let operation = match ScratchOperation::new(referent, alignment) {
+        Ok(operation) => operation,
+        Err(KernelMemoryError::Program(error)) => return Err(error),
+        Err(error) => return Err(ProgramError::custom(error)),
+    };
+
+    let mut outputs = context.bind(operation, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Converts the rank-0 scalar `value` to the element data type, memory placement, and rank-0 sharding metadata of
@@ -2203,6 +2476,7 @@ where
     let constant = ArrayIrOperation::<Array>::from(ArrayOperation::Constant(ConstantOperation::new(value)));
     let inputs = context.bind(constant, vec![], &[])?;
     check_count!("output", inputs, 1, ProgramError);
+
     let operation = ArrayOperation::Broadcast(BroadcastOperation::new(r#type, Vec::new()));
     let operation = ArrayIrOperation::<Array>::from(operation);
     let mut outputs = context.bind(operation, vec![], &inputs)?;
@@ -2225,6 +2499,7 @@ where
         .with_memory(referent.memory())
         .with_sharding(sharding)
         .map_err(TypeError::from)?;
+
     let value = Array::scalar(true)?;
     validate_tile_shape(&mask_type)?;
     let value = scalar_for_type(value, &mask_type)?;
@@ -2352,12 +2627,13 @@ mod tests {
     use crate::grids::GridError;
     use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME};
     use crate::memory::WAIT_OPERATION_NAME;
+    use crate::operations::tests::TestExtension;
 
     use super::MappingExpression::{Constant, GridCoordinate, Prefetch};
     use super::*;
 
-    /// The first window has over four billion elements. The second has more than `usize::MAX`. Both must trace
-    /// without materializing the mask or the fill.
+    /// The first window has over four billion elements. The second has more than `usize::MAX`. Both must trace without
+    /// materializing the mask or the fill.
     const LARGE_WINDOW_SHAPES: [[usize; 2]; 2] = [[1 << 16; 2], [MAX_DIMENSION_EXTENT, 4]];
 
     /// Values carried by portable kernel calls and their bodies.
@@ -2413,8 +2689,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Reverses the window order so qualification must enumerate the grid. When `programs` exceeds the staging
-    /// budget, the consumer must still check the missing write.
+    /// Reverses the window order so qualification must enumerate the grid. When `programs` exceeds the staging budget,
+    /// the consumer must still check the missing write.
     fn reversed_output_definition(programs: usize) -> KernelDefinition {
         let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
@@ -2477,13 +2753,14 @@ mod tests {
                 in (%1)"
             },
         );
+
         let input = TestValue::Array(Array::vector(vec![4i32, 9]).unwrap());
         assert_eq!(program.interpret(vec![input.clone()]), Ok(vec![input]));
     }
 
-    /// Builds a tiled matrix product with [`KernelCallOperation::from_windows`] over a grid `(i, j, k)` where only
-    /// `k` is sequential. The body zeroes its write-only output tile at `k == 0` and then accumulates one tile product
-    /// into it at every `k`. Masked tiles are loaded with a zero fill and accumulated through masked accesses.
+    /// Builds a tiled matrix product with [`KernelCallOperation::from_windows`] over a grid `(i, j, k)` where only `k`
+    /// is sequential. The body zeroes its write-only output tile at `k == 0` and then accumulates one tile product into
+    /// it at every `k`. Masked tiles are loaded with a zero fill and accumulated through masked accesses.
     fn carried_matmul_definition(shape: [usize; 3], block: usize, boundary: BoundaryPolicy) -> KernelDefinition {
         let [rows, depth, columns] = shape;
         let window = |axes: [usize; 2]| ParameterWindow::BlockIndices {
@@ -2491,12 +2768,14 @@ mod tests {
             boundary,
             indices: axes.map(GridCoordinate).to_vec(),
         };
+
         let grid = Grid::new(vec![
             GridAxis::parallel(rows.div_ceil(block)).with_name("i").unwrap(),
             GridAxis::parallel(columns.div_ceil(block)).with_name("j").unwrap(),
             GridAxis::sequential(depth.div_ceil(block)).with_name("k").unwrap(),
         ])
         .unwrap();
+
         let operation = KernelCallOperation::from_windows(
             grid,
             vec![
@@ -2517,6 +2796,7 @@ mod tests {
         .unwrap();
         KernelDefinition::trace(operation, |(references, coordinates)| {
             let context = references[0].context();
+
             let first = context.compare_dimension(&coordinates[2], ComparisonDirection::Equal, 0)?;
             first.condition(
                 |values: Vec<Tracer<NestedTracingContext<TestContext>>>| {
@@ -2526,6 +2806,7 @@ mod tests {
                 |_| Ok(Vec::new()),
                 vec![references[2].clone()],
             )?;
+
             let tiles = references[..2]
                 .iter()
                 .map(|reference| match boundary {
@@ -2539,8 +2820,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Applies one window to a four-element input on a two-point grid. This isolates window validation from
-    /// output initialization and scalar prefetch handling.
+    /// Applies one window to a four-element input on a two-point grid. This isolates window validation from output
+    /// initialization and scalar prefetch handling.
     fn vector_input_call(window: ParameterWindow) -> Result<KernelCallOperation, KernelError> {
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         let input = ArrayType::new_static(DataType::I32, [4]);
@@ -2765,11 +3046,12 @@ mod tests {
                 () = reference_write %0 %1
             in ()"};
         let (operation, body) = KernelOperation::<NoKernelExtension>::stage_kernel_call(&definition).unwrap();
+
         assert_eq!(operation, KernelOperation::Call(definition.operation().clone()));
         assert_eq!(body.to_string(), expected);
 
         // Converting the portable body to another operation family preserves its full signature and writes.
-        let (operation, body) = KernelOperation::<ArrayIrOperation<Array>>::stage_kernel_call(&definition).unwrap();
+        let (operation, body) = KernelOperation::<TestExtension>::stage_kernel_call(&definition).unwrap();
         assert_eq!(operation, KernelOperation::Call(definition.operation().clone()));
         assert_eq!(body.to_string(), expected);
     }
@@ -2790,6 +3072,7 @@ mod tests {
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
         let dynamic = filled_output_definition(dynamic_output_call());
         let (operation, body) = KernelOperation::<NoKernelExtension>::stage_kernel_call(&dynamic).unwrap();
+
         assert_eq!(operation, KernelOperation::Call(dynamic.operation().clone()));
         assert_eq!(operation.effects().as_ref(), &assertion);
         assert_eq!(
@@ -2804,6 +3087,7 @@ mod tests {
         let programs = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS + 1;
         let enumerated = reversed_output_definition(programs);
         let (operation, body) = KernelOperation::<NoKernelExtension>::stage_kernel_call(&enumerated).unwrap();
+
         assert_eq!(operation, KernelOperation::Call(enumerated.operation().clone()));
         assert_eq!(operation.effects().as_ref(), &assertion);
         assert_eq!(
@@ -2851,6 +3135,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         let prefetched = filled_output_definition(call);
         assert_eq!(
             prefetched.operation().effects().as_ref(),
@@ -2884,6 +3169,7 @@ mod tests {
                 references[0].write(&outputs[1])
             })
             .unwrap();
+
         assert_eq!(
             unbounded.operation().effects().as_ref(),
             &Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)),
@@ -2970,6 +3256,7 @@ mod tests {
         let input = Array::vector(vec![3i32, 7]).unwrap();
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let projected = ProjectedValue::new(TestValue::Array(input), vector);
+
         assert_eq!(
             eager.call_projected_kernel(&copy_definition(), std::slice::from_ref(&projected)),
             Ok(vec![projected]),
@@ -2993,12 +3280,14 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition = KernelDefinition::trace(operation, |(references, _)| {
             references[1].write(&references[1].context().ones::<f32>([])?)
         })
         .unwrap();
         let input = ProjectedValue::new(TestValue::Array(Array::vector(vec![3i32, 7]).unwrap()), vector);
         let output = ProjectedValue::new(TestValue::Array(Array::scalar(1f32).unwrap()), scalar);
+
         assert_eq!(
             TestEagerContext::new().call_projected_kernel(&definition, std::slice::from_ref(&input)),
             Ok(vec![input, output]),
@@ -3023,6 +3312,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3068,6 +3358,7 @@ mod tests {
                 in (%1, %2)"
             },
         );
+
         let input = TestValue::Array(Array::vector(vec![4i32, 9]).unwrap());
         let ones = TestValue::Array(Array::vector(vec![1i32, 1]).unwrap());
         assert_eq!(program.interpret(input.clone()), Ok(vec![ones, input]));
@@ -3183,6 +3474,7 @@ mod tests {
             definition.operation().input_types(),
         )
         .unwrap();
+
         assert_copy_program(&program);
     }
 
@@ -3203,12 +3495,77 @@ mod tests {
     }
 
     #[test]
+    fn test_cyclic_axis_append() {
+        let mut axes = vec![GridAxis::parallel(5)];
+        CyclicAxis::append(&mut axes, "task", 3, 0, 1).unwrap();
+        assert_eq!(
+            axes,
+            vec![
+                GridAxis::parallel(5),
+                GridAxis::parallel(3).with_name("task").unwrap(),
+                GridAxis::sequential(0).with_name("task.round").unwrap(),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_cyclic_axis_append_invalid_extents() {
+        let mut axes = vec![GridAxis::parallel(5)];
+        for (workers, rounds, chunk) in [(0, 3, 1), (2, 1, 0)] {
+            assert_eq!(
+                CyclicAxis::append(&mut axes, "task", workers, rounds, chunk).err(),
+                Some(KernelError::Type(TypeError::invalid(
+                    "cyclic grids require positive worker counts and chunk sizes",
+                ))),
+            );
+        }
+
+        for (workers, rounds, chunk) in [(MAX_DIMENSION_EXTENT, 2, 1), (2, 0, MAX_DIMENSION_EXTENT), (usize::MAX, 1, 2)]
+        {
+            assert_eq!(
+                CyclicAxis::append(&mut axes, "task", workers, rounds, chunk).err(),
+                Some(KernelError::Type(TypeError::invalid(
+                    "cyclic grid stride or task count exceeds the dimension range",
+                ))),
+            );
+        }
+
+        assert_eq!(axes, vec![GridAxis::parallel(5)]);
+    }
+
+    #[test]
+    fn test_cyclic_axis_mapping() {
+        let mut axes = vec![GridAxis::parallel(5)];
+        let task = CyclicAxis::append(&mut axes, "task", 3, 4, 2).unwrap();
+        assert_eq!(
+            task.mapping(),
+            (GridCoordinate(2) * Constant(3) + GridCoordinate(1)) * Constant(2) + GridCoordinate(3),
+        );
+    }
+
+    #[test]
+    fn test_cyclic_axis_coordinate() {
+        let task = CyclicAxis::append(&mut Vec::new(), "task", 3, 4, 2).unwrap();
+        let types = ["worker", "round", "offset"]
+            .map(|name| ArrayIrType::Dimension(DimensionType::new(name, DimensionBounds::unbounded())));
+        let (_, program) = TestContext::trace(|inputs: Vec<_>| task.coordinate(&inputs), types.to_vec()).unwrap();
+        let inputs = [2, 1, 1].map(|extent| TestValue::Dimension(DimensionValue::constant(extent).unwrap()));
+
+        assert_eq!(program.interpret(inputs.to_vec()), Ok(TestValue::Dimension(DimensionValue::constant(11).unwrap())));
+        assert_eq!(
+            task.coordinate::<NoKernelExtension>(&[]).err(),
+            Some(ProgramError::Type(TypeError::invalid("cyclic grid axis 1 is missing from 0 coordinates"))),
+        );
+    }
+
+    #[test]
     fn test_mapping_expression() {
         let expression = GridCoordinate(0) * Constant(2) + Prefetch(0);
         let other = GridCoordinate(1) * Constant(2) + Prefetch(0);
         assert_eq!(expression.clone(), expression);
         assert_ne!(expression, other);
         assert_eq!(format!("{:?}", Constant(2)), "Constant(2)");
+
         let map = HashMap::from([(expression.clone(), 42usize)]);
         assert_eq!(map.get(&expression), Some(&42));
         assert_eq!(map.get(&other), None);
@@ -3291,12 +3648,14 @@ mod tests {
             boundary: BoundaryPolicy::Masked,
             starts: vec![GridCoordinate(0), Prefetch(0)],
         };
+
         assert_eq!(whole.clone(), whole);
         assert_eq!(blocks.clone(), blocks);
         assert_eq!(starts.clone(), starts);
         assert_ne!(whole, blocks);
         assert_ne!(blocks, starts);
         assert_eq!(format!("{whole:?}"), "WholeArray");
+
         let map = HashMap::from([(whole.clone(), 1usize), (blocks.clone(), 2), (starts.clone(), 3)]);
         assert_eq!(map.get(&whole), Some(&1));
         assert_eq!(map.get(&blocks), Some(&2));
@@ -3345,9 +3704,11 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         assert_eq!(operation.grid().axis_index_by_name("i"), Some(0));
         assert_eq!(operation.coordinate_types().len(), 2);
         assert_eq!(operation.prefetch_types(), &[ArrayType::scalar(DataType::I32)]);
+
         let mappings = operation.parameters().iter().map(KernelParameter::mapping).collect::<Vec<_>>();
         assert_eq!(
             mappings.iter().map(|mapping| mapping.block_shape().to_vec()).collect::<Vec<_>>(),
@@ -3372,6 +3733,7 @@ mod tests {
                 in (%4, %6)"
             },
         );
+
         let inputs = [2, 1, 5].map(|extent| DimensionValue::constant(extent).unwrap());
         assert_eq!(mappings[0].evaluate(&inputs, &[2, 3]).unwrap().starts(), &[0, 0]);
         assert_eq!(mappings[1].evaluate(&inputs, &[6, 8]).unwrap().starts(), &[4, 4]);
@@ -3439,6 +3801,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(
             dynamic_operation.parameters()[0].mapping().program().input_types(),
             dynamic_operation.parameters()[1].mapping().program().input_types(),
@@ -3467,6 +3830,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(
             zero_operation.parameters()[0].mapping().program().to_string(),
             indoc! {"
@@ -3489,6 +3853,7 @@ mod tests {
             vec![80f32, 70., 60., 50., 240., 214., 188., 162., 400., 358., 316., 274., 560., 502., 444., 386.],
         )
         .unwrap();
+
         assert_eq!(definition.interpret(vec![left, right], 8), Ok(vec![expected]));
     }
 
@@ -3528,6 +3893,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(operation.parameters()[0].mapping().tiling_axes(), None);
         let definition: KernelDefinition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
@@ -3559,6 +3925,7 @@ mod tests {
                 GridCoordinate(0).max(Prefetch(0)),
             ],
         };
+
         let shape = [8; 8];
         let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(4)]).unwrap(),
@@ -3568,6 +3935,7 @@ mod tests {
         .unwrap();
         let mapping = operation.parameters()[0].mapping();
         let inputs = [3, 2].map(|extent| DimensionValue::constant(extent).unwrap());
+
         assert_eq!(mapping.evaluate(&inputs, &shape).unwrap().starts(), &[5, 4, 1, 6, 6, 2, 2, 3]);
 
         // A smaller grid coordinate saturates subtraction and becomes the minimum.
@@ -3583,6 +3951,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             starts: vec![Constant(4) / GridCoordinate(0)],
         };
+
         let operation = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(ArrayType::new_static(DataType::I32, [8]), KernelParameterAccess::ReadOnly, window)],
@@ -3590,6 +3959,7 @@ mod tests {
         )
         .unwrap();
         let mapping = operation.parameters()[0].mapping();
+
         assert_eq!(mapping.evaluate(&[DimensionValue::constant(1).unwrap()], &[8]).unwrap().starts(), &[4]);
         assert_eq!(
             mapping.evaluate(&[DimensionValue::constant(0).unwrap()], &[8]),
@@ -3623,8 +3993,10 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         // Input 0 is the grid coordinate. The only block axis uses input 1, the prefetched value.
         assert_eq!(operation.parameters()[0].mapping().tiling_axes(), Some(vec![Some(1)]));
+
         let definition: KernelDefinition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
         let input = Array::vector((0..8i32).collect::<Vec<_>>()).unwrap();
@@ -3632,6 +4004,7 @@ mod tests {
             definition.interpret(vec![input.clone(), Array::scalar(1i32).unwrap()], 1),
             Ok(vec![Array::vector(vec![2i32, 3]).unwrap()]),
         );
+
         let specialized = definition.specialize_prefetch(&[Array::scalar(3i32).unwrap()]).unwrap();
         assert_eq!(specialized.operation().prefetch_types(), &[]);
         assert_eq!(specialized.interpret(vec![input], 1), Ok(vec![Array::vector(vec![6i32, 7]).unwrap()]));
@@ -3651,6 +4024,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition = KernelDefinition::<NoKernelExtension>::trace(operation, |(references, _)| {
             let context = references[0].context();
             let input = references[0].read()?;
@@ -3661,6 +4035,7 @@ mod tests {
             references[2].write(&mask.select(&input, &zero)?)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1.5f32, 2.0, 3.5, 4.0]).unwrap()], 2),
             Ok(vec![Array::vector(vec![1i32, 2, 3, 4]).unwrap(), Array::vector(vec![0f32, 0.0, 3.5, 4.0]).unwrap()]),
@@ -3683,6 +4058,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(operation.aliases(), vec![(0, 0), (1, 1)]);
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
@@ -3690,6 +4066,7 @@ mod tests {
             references[1].atomic_add_update(&context.ones::<i32>([])?)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3]).unwrap(), Array::scalar(10i32).unwrap()], 3),
             Ok(vec![Array::vector(vec![2i32, 3, 4]).unwrap(), Array::scalar(13i32).unwrap()]),
@@ -3729,6 +4106,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![Prefetch(usize::MAX)],
         };
+
         assert_eq!(
             KernelCallOperation::from_windows(
                 grid,
@@ -3808,6 +4186,7 @@ mod tests {
             DataType::I32,
             Shape::new(vec![DimensionVariable::new("extent", DimensionBounds::non_negative(Some(4)).unwrap()).into()]),
         );
+
         assert_eq!(
             KernelCallOperation::from_windows(
                 Grid::empty(),
@@ -3840,6 +4219,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_from_windows_rejects_oversized_block_extent() {
         let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) else { return };
+
         // The declared extent must be diagnosed before it is used to scale the grid coordinate.
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         let window = ParameterWindow::BlockIndices {
@@ -3847,6 +4227,7 @@ mod tests {
             boundary: BoundaryPolicy::Masked,
             indices: vec![Constant(0), GridCoordinate(0)],
         };
+
         assert_eq!(
             KernelCallOperation::from_windows(
                 grid,
@@ -3868,6 +4249,7 @@ mod tests {
             KernelCallOperation::from_tiled_output(&[input], output, 1, vec![2, 4], BoundaryPolicy::Masked).unwrap();
         assert_eq!(call.grid().axes(), &[GridAxis::parallel(2), GridAxis::parallel(3)]);
         assert_eq!(call.coordinate_types().len(), 2);
+
         let input = call.parameters()[0].mapping();
         let output = call.parameters()[1].mapping();
         assert_eq!(input.boundary_policy(), BoundaryPolicy::InBounds);
@@ -3898,6 +4280,7 @@ mod tests {
         let first = (KernelParameterAccess::ReadOnly, [3, 5].as_slice());
         let second = (KernelParameterAccess::ReadOnly, [4].as_slice());
         let tile = (KernelParameterAccess::WriteOnly, [2, 4].as_slice());
+
         for (index, expected) in [(0, [tile, first, second]), (1, [first, tile, second]), (2, [first, second, tile])] {
             let call = KernelCallOperation::from_tiled_output(
                 &inputs,
@@ -3907,6 +4290,7 @@ mod tests {
                 BoundaryPolicy::Masked,
             )
             .unwrap();
+
             assert_eq!(
                 call.parameters()
                     .iter()
@@ -3928,6 +4312,7 @@ mod tests {
             BoundaryPolicy::InBounds,
         )
         .unwrap();
+
         assert_eq!(call.grid(), &Grid::empty());
         assert!(call.coordinate_types().is_empty());
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
@@ -3944,6 +4329,7 @@ mod tests {
         let output = ArrayType::new_static(DataType::I32, [0, 5]);
         let call = KernelCallOperation::from_tiled_output(&[], output, 0, vec![2, 4], BoundaryPolicy::Masked).unwrap();
         assert_eq!(call.grid().axes(), &[GridAxis::parallel(0), GridAxis::parallel(2)]);
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let value = references[0].context().full::<i32>([2, 4], 7)?;
             references[0].write(&value)
@@ -3964,6 +4350,7 @@ mod tests {
             BoundaryPolicy::Masked,
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
             let tile = context.tile_load(&references[0], [2], &coordinates, -1i32)?;
@@ -3972,6 +4359,7 @@ mod tests {
             references[1].write(&value)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![7i32, 8, 9]).unwrap()], 2),
             Ok(vec![Array::vector(vec![17i32, 18, 19]).unwrap()]),
@@ -3984,6 +4372,7 @@ mod tests {
             DataType::F32,
             Shape::new(vec![DimensionVariable::new("n", DimensionBounds::unbounded()).into()]),
         );
+
         assert_eq!(
             KernelCallOperation::from_tiled_output(&[], dynamic, 0, vec![2], BoundaryPolicy::Masked),
             Err(KernelError::Type(TypeError::invalid("kernel output tiling requires a static shape"))),
@@ -3998,6 +4387,7 @@ mod tests {
             ),
             Err(KernelError::Type(TypeError::invalid("kernel output tile rank must equal its array rank"))),
         );
+
         let output = ArrayType::new_static(DataType::F32, [3, 7]);
         assert_eq!(
             KernelCallOperation::from_tiled_output(&[], output.clone(), 0, vec![2, 0], BoundaryPolicy::Masked),
@@ -4041,6 +4431,7 @@ mod tests {
         let (root, nested) = nested_reference();
         let row = TestValue::Array(Array::scalar(1i32).unwrap());
         let column = TestValue::Array(Array::scalar(2i32).unwrap());
+
         assert_eq!(root.bindings(), vec![]);
         assert_eq!(nested.root().bindings(), vec![row.clone()]);
         assert_eq!(nested.bindings(), vec![row, column]);
@@ -4053,7 +4444,7 @@ mod tests {
     #[test]
     fn test_kernel_reference_target_bindings_extended_family() {
         // Stage accesses through a nested view in a family that also admits extension operations.
-        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation<ArrayIrOperation<Array>>>::trace(
+        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
                 let dynamic_row = ReferenceView::new(inputs[0].clone())?.dynamic_index(0, &inputs[1])?;
@@ -4076,6 +4467,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -4133,12 +4525,14 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let view = references[0].slice_ranges(&[None, Some(1..3)])?;
             let value: Tracer<_> = view.read()?;
             references[1].write(&value)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4170,6 +4564,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         assert_eq!(
             composed.to_string(),
             indoc! {"
@@ -4179,6 +4574,7 @@ mod tests {
                 in (%2, %3)"
             },
         );
+
         let matrix = ArrayReference::new(Array::matrix(2, 4, vec![1i32, 2, 3, 4, 5, 6, 7, 8]).unwrap());
         assert_eq!(
             composed.interpret(vec![TestValue::Reference(matrix), TestValue::Array(Array::scalar(0i32).unwrap())]),
@@ -4244,6 +4640,7 @@ mod tests {
         assert_ne!(float, ScalarLiteral::FloatingPoint("3.50"));
         assert_eq!(format!("{integer:?}"), "Integer(\"42\")");
         assert_eq!(format!("{float:?}"), "FloatingPoint(\"3.5\")");
+
         let map = HashMap::from([(integer, 1usize), (float, 2)]);
         assert_eq!(map.get(&integer), Some(&1));
         assert_eq!(map.get(&float), Some(&2));
@@ -4258,6 +4655,7 @@ mod tests {
         assert_eq!(integer.into_scalar_for_type(&vector(DataType::U8)), Ok(Array::scalar(2u8).unwrap()));
         assert_eq!(integer.into_scalar_for_type(&vector(DataType::F32)), Ok(Array::scalar(2f32).unwrap()));
         assert_eq!(float.into_scalar_for_type(&vector(DataType::F32)), Ok(Array::scalar(2f32).unwrap()));
+
         let complex = Array::scalar(Complex::new(2f32, 0.0)).unwrap();
         assert_eq!(integer.into_scalar_for_type(&vector(DataType::C64)), Ok(complex.clone()));
         assert_eq!(float.into_scalar_for_type(&vector(DataType::C64)), Ok(complex));
@@ -4438,8 +4836,8 @@ mod tests {
 
     #[test]
     fn test_scalar_literal_into_scalar_extreme_exponents() {
-        // Zero stays exact at any exponent. A non-zero magnitude can underflow or overflow even when its
-        // exponent exceeds the range of the integer used to compare decimal magnitudes.
+        // Zero stays exact at any exponent. A non-zero magnitude can underflow or overflow even when its exponent
+        // exceeds the range of the integer used to compare decimal magnitudes.
         assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0e9223372036854775807"), 0f32);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0e9223372036854775807"), 0f64);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("0e-99999999999999999999"), 0f32);
@@ -4468,6 +4866,7 @@ mod tests {
             references[0].write(&references[0].context().zeros::<f32>([2, 3])?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4492,6 +4891,7 @@ mod tests {
             references[0].write(&references[0].context().ones::<f32>([2, 3])?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4516,6 +4916,7 @@ mod tests {
             references[0].write(&references[0].context().full::<i32>([2, 3], 7)?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4538,6 +4939,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             formatdoc! {"
@@ -4566,6 +4968,7 @@ mod tests {
         let (_, program) =
             TestContext::trace_with_context_and_named_axes(|context, ()| context.scalar::<u32>(16), (), Vec::new())
                 .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -4588,8 +4991,8 @@ mod tests {
             Ok(TestValue::Array(Array::scalar(Complex::new(3f32, 0f32)).unwrap())),
         );
 
-        // The midpoint rounds to even. One above a larger midpoint must still round up when the nearest
-        // `f64` is the midpoint itself.
+        // The midpoint rounds to even. One above a larger midpoint must still round up when the nearest `f64` is the
+        // midpoint itself.
         assert_eq!(context.scalar::<f32>(16_777_217), Ok(TestValue::Array(Array::scalar(16_777_216f32).unwrap())));
         if let Ok(value) = usize::try_from((1u64 << 60) + (1u64 << 36) + 1) {
             let rounded = ((1u64 << 60) + (1u64 << 37)) as f32;
@@ -4621,6 +5024,7 @@ mod tests {
             references[0].write(&references[0].context().iota::<i32>([2, 3], 1)?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4687,6 +5091,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
             references[0].write(&references[0].context().compare_dimension(
                 &coordinates[0],
@@ -4695,6 +5100,7 @@ mod tests {
             )?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4750,6 +5156,7 @@ mod tests {
             vec![ArrayIrType::Array(ArrayType::scalar(DataType::I64))],
         )
         .unwrap();
+
         assert_eq!(calls.get(), 1);
         assert_eq!(
             program.to_string(),
@@ -4794,6 +5201,7 @@ mod tests {
             vec![ArrayIrType::Array(ArrayType::scalar(DataType::I64))],
         )
         .unwrap();
+
         assert_eq!(calls.get(), 1);
         assert_eq!(
             program.to_string(),
@@ -4866,6 +5274,7 @@ mod tests {
             vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))],
         )
         .unwrap();
+
         assert_eq!((predicates.get(), bodies.get()), (1, 1));
         assert_eq!(
             program.to_string(),
@@ -4888,6 +5297,7 @@ mod tests {
                 in (%1)"
             },
         );
+
         for (initial, expected) in [(0i32, 3i32), (4, 5), (5, 5)] {
             assert_eq!(
                 program.interpret(vec![TestValue::Array(Array::scalar(initial).unwrap())]),
@@ -4916,6 +5326,7 @@ mod tests {
             )
             .unwrap();
         assert!(outputs.is_empty());
+
         let builder = context.builder().borrow();
         assert!(builder.atoms().is_empty());
         assert!(builder.instructions()[0].inputs().is_empty());
@@ -4929,6 +5340,7 @@ mod tests {
                 |body, _| Ok(vec![body.zeros::<i32>([])?]),
             )
             .unwrap_err();
+
         assert_eq!(error, ProgramError::InvalidOutputCount { expected: 0, actual: 1 });
     }
 
@@ -4944,6 +5356,7 @@ mod tests {
                 |body, _| Ok(vec![body.zeros::<f32>([])?]),
             )
             .unwrap_err();
+
         assert_eq!(
             error,
             ProgramError::Type(TypeError::invalid(format!(
@@ -4966,6 +5379,7 @@ mod tests {
                 },
             )
             .unwrap_err();
+
         assert_eq!(
             error,
             ProgramError::Type(TypeError::invalid(format!(
@@ -4984,6 +5398,7 @@ mod tests {
             references[1].write(&storage.read()?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -4996,6 +5411,7 @@ mod tests {
                 in ()"
             },
         );
+
         let input = Array::scalar(23i32).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
@@ -5027,6 +5443,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [3, 5])))],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5044,6 +5461,7 @@ mod tests {
                     %11:i32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %1 %9 %10
                 in (%11)"},
         );
+
         let source = ArrayReference::new(Array::matrix(3, 5, (0..15i32).collect()).unwrap());
         assert_eq!(
             program.interpret(vec![TestValue::Reference(source)]),
@@ -5068,6 +5486,7 @@ mod tests {
                             tile_load [block_shape=[2], boundary=Masked, transforms=[slice(axes=[1:4])]] %0 %2 %3
                     in (%4)"},
             );
+
             let reference = ArrayReference::new(source.clone());
             assert_eq!(program.interpret(vec![TestValue::Reference(reference)]), Ok(vec![expected.clone()]));
         }
@@ -5087,6 +5506,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(source))],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5118,6 +5538,7 @@ mod tests {
                     %9:i32[2] = tile_load [block_shape=[2], boundary=Masked] %0 %7 %8
                 in (%9)"},
         );
+
         let padded = Ok(vec![TestValue::Array(Array::vector(vec![-1i32, -1]).unwrap())]);
         assert_eq!(load_indexed_tile(&program, vec![3, 5], Array::scalar(1i64).unwrap()), padded);
         assert_eq!(load_indexed_tile(&program, vec![3, 5], Array::scalar(i64::MAX).unwrap()), padded);
@@ -5158,6 +5579,7 @@ mod tests {
         // The full `u32` range fits a dimension. Clamp after conversion to give the element start a tight bound.
         let program = indexed_tile_load(3, ArrayType::scalar(DataType::U32));
         assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+
         let upper = if usize::BITS == 32 { "∞" } else { "4294967296" };
         assert_eq!(
             program.to_string(),
@@ -5185,12 +5607,13 @@ mod tests {
 
     #[test]
     fn test_kernel_context_extension_tile_load_unsigned_index_at_limit() {
-        // The last `u8` index is just outside a source with 255 tiles and inside one with 256 tiles. Larger
-        // sources still cannot put the start past element 510, so neither multiplication nor loading can overflow.
+        // The last `u8` index is just outside a source with 255 tiles and inside one with 256 tiles. Larger sources
+        // still cannot put the start past element 510, so neither multiplication nor loading can overflow.
         let index_type = ArrayType::scalar(DataType::U8);
         let outside = indexed_tile_load(510, index_type.clone());
         let inside = indexed_tile_load(512, index_type.clone());
         let widest = indexed_tile_load(MAX_DIMENSION_EXTENT, index_type);
+
         for (extent, program) in [(510, &outside), (512, &inside), (MAX_DIMENSION_EXTENT, &widest)] {
             assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
             assert_eq!(
@@ -5258,6 +5681,7 @@ mod tests {
                     %5:i32[2] = tile_load [block_shape=[2], boundary=Masked] %0 %3 %4
                 in (%5)"},
         );
+
         let padded = Ok(vec![TestValue::Array(Array::vector(vec![-1i32, -1]).unwrap())]);
         assert_eq!(load_indexed_tile(&program, vec![3, 5], DimensionValue::constant(1).unwrap()), padded);
 
@@ -5299,6 +5723,7 @@ mod tests {
                     %7:i32[2] = tile_load [block_shape=[2], boundary=Masked] %0 %5 %6
                 in (%7)"},
         );
+
         let padded = Ok(vec![TestValue::Array(Array::vector(vec![-1i32, -1]).unwrap())]);
         assert_eq!(load_indexed_tile(&program, vec![3, 5], DimensionValue::constant(1).unwrap()), padded);
         assert_eq!(
@@ -5323,6 +5748,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [2])))],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5354,6 +5780,7 @@ mod tests {
                     ]
                 in (%6)"},
         );
+
         let source = ArrayReference::new(Array::vector(vec![3i32, 5]).unwrap());
         assert_eq!(
             program.interpret(vec![TestValue::Reference(source)]),
@@ -5363,8 +5790,8 @@ mod tests {
 
     #[test]
     fn test_kernel_context_extension_tile_load_empty_source() {
-        // A source with no columns gives a fully padded tile. The row index must also clamp to zero before
-        // scaling, even though the row extent reaches the widest dimension.
+        // A source with no columns gives a fully padded tile. The row index must also clamp to zero before scaling,
+        // even though the row extent reaches the widest dimension.
         let maximum = MAX_DIMENSION_EXTENT;
         let program = widest_tile_load(0);
         assert_eq!(
@@ -5382,6 +5809,7 @@ mod tests {
                     %10:i32[2, 1] = tile_load [block_shape=[2, 1], boundary=Masked] %0 %6 %2 %9
                 in (%10)"},
         );
+
         let source = ArrayReference::new(Array::matrix(maximum, 0, Vec::<i32>::new()).unwrap());
         let row = TestValue::Array(Array::scalar(i64::MAX).unwrap());
         assert_eq!(
@@ -5392,13 +5820,14 @@ mod tests {
 
     #[test]
     fn test_kernel_context_extension_tile_load_widest_source() {
-        // The first tile beyond this source starts past the canonical dimension limit. Both multiplication and
-        // loading need runtime checks. The source is too large to materialize, so only trace the program.
+        // The first tile beyond this source starts past the canonical dimension limit. Both multiplication and loading
+        // need runtime checks. The source is too large to materialize, so only trace the program.
         let program = widest_tile_load(1);
         let maximum = MAX_DIMENSION_EXTENT;
         let limit = maximum.div_ceil(2);
         let upper = limit + 1;
         let product_upper = maximum.checked_add(1).map_or_else(|| "∞".to_owned(), |value| value.to_string());
+
         assert_eq!(
             program.to_string(),
             formatdoc! {"
@@ -5434,6 +5863,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [1, 1])))],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             formatdoc! {"
@@ -5489,6 +5919,7 @@ mod tests {
                     %9:i32[2] = tile_load [block_shape=[2], boundary=Masked] %0 %7 %8
                 in (%9)"},
         );
+
         let index = Array::from_elements(index_type, &[1i64]).unwrap();
         assert_eq!(
             load_indexed_tile(&program, vec![3, 5, 7], index),
@@ -5509,6 +5940,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(source_type.clone()))],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5519,6 +5951,7 @@ mod tests {
                     %4:i32[4]@Host[Pinned] = tile_load [block_shape=[4], boundary=Masked] %0 %1 %3
                 in (%4)"},
         );
+
         let source = Array::from_elements(source_type, &[3i32, 5, 7]).unwrap();
         let tile_type = ArrayType::new_static(DataType::I32, [4]).with_memory(Memory::Host { pinned: true });
         assert_eq!(
@@ -5530,12 +5963,14 @@ mod tests {
     #[test]
     fn test_kernel_context_extension_tile_load_rejects_unreduced_referent() {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+
         // A constant fill cannot represent a partial sum over the mesh.
         let unreduced = Sharding::replicated(mesh, 1).with_unreduced_axes(["m"]).unwrap();
         let source = ArrayType::new_static(DataType::F32, [3]).with_sharding(unreduced).unwrap();
         let context = TestContext::new();
         let reference = context.input(ReferenceType::new(source.clone()).into());
         let index = context.input(DimensionType::from(Dimension::Static(0)).into());
+
         assert_eq!(
             context.tile_load(&reference, [2], &[index], 0.0f32).unwrap_err(),
             ProgramError::Type(TypeError::invalid(format!(
@@ -5549,6 +5984,7 @@ mod tests {
         let context = TestContext::new();
         let vector = ArrayType::new_static(DataType::I32, [3]);
         let source = context.input(ReferenceType::new(vector).into());
+
         // Reject the fill before converting the runtime index to an element start.
         let index = context.input(ArrayType::scalar(DataType::I64).into());
         let fill = ScalarLiteral::Integer("3000000000");
@@ -5588,6 +6024,7 @@ mod tests {
         let index = context.input(DimensionType::from(Dimension::Static(0)).into());
         let expected =
             ProgramError::Type(TypeError::invalid("kernel tile indices and block shape must match the source rank"));
+
         assert_eq!(context.tile_load(&source, [2, 2], std::slice::from_ref(&index), -1i32).unwrap_err(), expected);
         assert_eq!(context.tile_load(&source, [2], &[index], -1i32).unwrap_err(), expected);
         assert!(context.builder().borrow().instructions().is_empty());
@@ -5602,6 +6039,7 @@ mod tests {
         let indices = context.input(ArrayType::new_static(DataType::I32, [1]).into());
         let expected =
             ProgramError::Type(TypeError::invalid("kernel tile index must be a dimension or integer scalar array"));
+
         assert_eq!(context.tile_load(&source, [2], &[float], -1i32).unwrap_err(), expected);
         assert_eq!(context.tile_load(&source, [2], &[indices], -1i32).unwrap_err(), expected);
     }
@@ -5613,6 +6051,7 @@ mod tests {
         let dynamic = ArrayType::new(DataType::I32, Shape::new(vec![extent.into()]));
         let source = context.input(ReferenceType::new(dynamic.clone()).into());
         let index = context.input(DimensionType::from(Dimension::Static(0)).into());
+
         assert_eq!(
             context.tile_load(&source, [2], &[index], -1i32).unwrap_err(),
             ProgramError::Type(TypeError::invalid(format!(
@@ -5631,6 +6070,7 @@ mod tests {
         let source =
             context.input(ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [4, 4]))));
         let indices = [context.input(index.into()), context.input(varying.into())];
+
         let error = context.tile_load(&source, [2, 2], &indices, -1i32).unwrap_err();
         let ProgramError::Type(error) = error else { panic!("expected a type error") };
         assert!(matches!(error.downcast_custom::<DimensionError>(), Some(DimensionError::VaryingScalar { .. })));
@@ -5650,6 +6090,7 @@ mod tests {
         let context = TestContext::new();
         let source = context.input(ReferenceType::new(vector).into());
         let index = context.input(ArrayType::scalar(DataType::I32).into());
+
         assert_eq!(
             context.tile_load(&source, [2], &[index], -1i32).unwrap_err(),
             ProgramError::Type(TypeError::invalid(format!(
@@ -5676,6 +6117,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5697,9 +6139,11 @@ mod tests {
         let second = TestValue::Array(Array::vector(vec![90i32, 99]).unwrap());
         let zero = TestValue::Array(Array::scalar(0i64).unwrap());
         let one = TestValue::Array(Array::scalar(1i64).unwrap());
+
         assert_eq!(program.interpret(vec![reference.clone(), zero, first]), Ok(vec![]));
         assert_eq!(target.read(), Ok(Array::vector(vec![10i32, 77, 88, 40, 50]).unwrap()));
         assert_eq!(program.interpret(vec![reference.clone(), one, second]), Ok(vec![]));
+
         let expected = Ok(Array::vector(vec![10i32, 77, 88, 90, 50]).unwrap());
         assert_eq!(target.read(), expected);
 
@@ -5708,6 +6152,7 @@ mod tests {
         let beyond = TestValue::Array(Array::scalar(i64::MAX).unwrap());
         assert_eq!(program.interpret(vec![reference.clone(), beyond, ignored.clone()]), Ok(vec![]));
         assert_eq!(target.read(), expected);
+
         let negative = TestValue::Array(Array::scalar(-1i64).unwrap());
         assert_eq!(
             program.interpret(vec![reference, negative, ignored]),
@@ -5728,6 +6173,7 @@ mod tests {
         let destination = context.input(ReferenceType::new(vector).into());
         let scalar = context.input(ArrayType::scalar(DataType::I32).into());
         let tile = context.input(ArrayType::new_static(DataType::I32, [2]).into());
+
         let expected = Err(ProgramError::Type(TypeError::invalid(
             "kernel tile indices and block shape must match the destination rank",
         )));
@@ -5743,6 +6189,7 @@ mod tests {
             context.input(ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [4]))));
         let index = context.input(ArrayType::scalar(DataType::I32).into());
         let tile = context.input(ArrayType::new_static(DataType::I32, [3]).into());
+
         assert_eq!(
             context.tile_store(&target, [2], &[index], &tile),
             Err(ProgramError::Type(TypeError::invalid(format!(
@@ -5761,6 +6208,7 @@ mod tests {
             context.wait(&token)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -5770,6 +6218,7 @@ mod tests {
                 in ()"
             },
         );
+
         let input = Array::vector(vec![17i32, 29]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
@@ -5787,6 +6236,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let one = context.lift(TestValue::Array(Array::scalar(1i32)?))?;
@@ -5797,6 +6247,7 @@ mod tests {
             context.wait(&token)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -5811,6 +6262,7 @@ mod tests {
                 in ()"
             },
         );
+
         let source = Array::matrix(2, 2, vec![1i32, 2, 3, 4]).unwrap();
         let destination = Array::matrix(2, 2, vec![5i32, 6, 7, 8]).unwrap();
         let expected = Array::matrix(2, 2, vec![3i32, 4, 7, 8]).unwrap();
@@ -5829,6 +6281,7 @@ mod tests {
             references[1].write(&scratch.read()?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -5841,6 +6294,7 @@ mod tests {
                 in ()"
             },
         );
+
         let input = Array::scalar(23i32).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
@@ -5869,6 +6323,7 @@ mod tests {
         // Both a narrower array element and an unsuffixed literal convert to the referent element type.
         let narrow = masked_load_definition(7i8).unwrap();
         assert_eq!(narrow.interpret(vec![input.clone()], 1), Ok(vec![expected.clone()]));
+
         let literal = masked_load_definition(ScalarLiteral::Integer("7")).unwrap();
         assert_eq!(literal.interpret(vec![input], 1), Ok(vec![expected]));
     }
@@ -5890,6 +6345,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(r#type.clone()))],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -5902,6 +6358,7 @@ mod tests {
                 in (%4)"
             },
         );
+
         let source = Array::from_elements(r#type.clone(), &[1f32, 2.0, 3.0]).unwrap();
         let outputs = program.interpret(vec![TestValue::Reference(ArrayReference::new(source))]).unwrap();
         let [TestValue::Array(output)] = outputs.as_slice() else { panic!("expected one array output") };
@@ -5917,6 +6374,7 @@ mod tests {
         let program = trace_masked_load([0, 3]);
         let empty = Array::matrix(0, 3, Vec::<i32>::new()).unwrap();
         let empty_mask = Array::matrix(0, 3, Vec::<bool>::new()).unwrap();
+
         assert_eq!(
             program.interpret(vec![
                 TestValue::Reference(ArrayReference::new(empty.clone())),
@@ -5976,6 +6434,7 @@ mod tests {
             references[1].write(&references[0].context().masked_load_or(&references[0], -1i32)?)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3]).unwrap()], 2),
             Ok(vec![Array::vector(vec![1i32, 2, 3, -1]).unwrap()]),
@@ -5993,6 +6452,7 @@ mod tests {
             vec![ArrayIrType::Reference(ReferenceType::new(referent))],
         )
         .unwrap();
+
         let sharded = "[sharding={mesh<['m'=2:manual]>, [{}], varying_manual={'m'}}]";
         let scalar = "[sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}]";
         assert_eq!(
@@ -6057,6 +6517,7 @@ mod tests {
         let referent = ArrayType::new_static(DataType::F32, [3]).with_sharding(sharding).unwrap();
         let context = TestContext::new();
         let reference = context.input(ReferenceType::new(referent.clone()).into());
+
         assert_eq!(
             context.masked_load_or(&reference, 0f32).unwrap_err(),
             ProgramError::Type(TypeError::invalid(format!(
@@ -6078,6 +6539,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(TestValue::Array(Array::vector(vec![5i32, 7])?))?;
@@ -6120,6 +6582,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let mask = context.lift(TestValue::Array(Array::vector(vec![true, false, true, true])?))?;
@@ -6128,6 +6591,7 @@ mod tests {
             references[1].write(&old)
         })
         .unwrap();
+
         let input = Array::vector(vec![1i32, 2, 3, 4, 5]).unwrap();
         let updated = Array::vector(vec![9i32, 2, 11, 12, 9]).unwrap();
         let previous = Array::vector(vec![1i32, -1, 3, 4, 5, -1, -1, -1]).unwrap();
@@ -6150,6 +6614,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let sharded = "[sharding={mesh<['m'=2:manual]>, [{}], varying_manual={'m'}}]";
         let scalar = "[sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}]";
         assert_eq!(
@@ -6172,6 +6637,7 @@ mod tests {
         let program = trace_masked_swap([0, 3]);
         let empty = Array::matrix(0, 3, Vec::<i32>::new()).unwrap();
         let empty_mask = Array::matrix(0, 3, Vec::<bool>::new()).unwrap();
+
         assert_eq!(
             program.interpret(vec![
                 TestValue::Reference(ArrayReference::new(empty.clone())),
@@ -6215,6 +6681,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6223,6 +6690,7 @@ mod tests {
                 in ()"
             },
         );
+
         let target = ArrayReference::new(Array::vector(vec![1i32, 2, 3, 4, 5]).unwrap());
         assert_eq!(
             program.interpret(vec![
@@ -6259,6 +6727,7 @@ mod tests {
             references[1].write(&references[0].context().window_mask(&references[0])?)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3]).unwrap()], 2),
             Ok(vec![Array::vector(vec![true, true, true, false]).unwrap()]),
@@ -6277,11 +6746,13 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             context.accumulate(&references[0], &context.full::<i32>([1], 10)?, BoundaryPolicy::InBounds)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -6311,11 +6782,13 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             context.accumulate(&references[0], &context.full::<i32>([2], 10)?, BoundaryPolicy::Masked)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -6371,8 +6844,8 @@ mod tests {
 
     #[test]
     fn test_kernel_context_extension_accumulate_manual_variation() {
-        // Both accumulation paths use `parallel_vary` to match the referent's manual variation. An unplaced
-        // value must first be broadcast onto the mesh.
+        // Both accumulation paths use `parallel_vary` to match the referent's manual variation. An unplaced value must
+        // first be broadcast onto the mesh.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let varying = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["m"]).unwrap();
         let invariant = Sharding::replicated(mesh, 1);
@@ -6394,6 +6867,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let varying = "f32[3][sharding={mesh<['m'=2:manual]>, [{}], varying_manual={'m'}}]";
         let invariant = "f32[3][sharding={mesh<['m'=2:manual]>, [{}]}]";
         assert_eq!(
@@ -6439,11 +6913,12 @@ mod tests {
 
     #[test]
     fn test_kernel_context_extension_accumulate_dynamic_view() {
-        // A negative index selects the final row. The following slice must keep that binding for both the masked
-        // load and store, and for the in-bounds update.
+        // A negative index selects the final row. The following slice must keep that binding for both the masked load
+        // and store, and for the in-bounds update.
         let context = TestEagerContext::new();
         let row = TestValue::Array(Array::scalar(-1i32).unwrap());
         let value = TestValue::Array(Array::scalar(10i8).unwrap());
+
         for boundary in [BoundaryPolicy::InBounds, BoundaryPolicy::Masked] {
             let target = ArrayReference::new(Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap());
             let matrix = ReferenceView::new(TestValue::Reference(target.clone())).unwrap();
@@ -6501,6 +6976,7 @@ mod tests {
             forged.discard(&context),
             Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged array"))),
         );
+
         let invalid = Tracer::new(context.clone(), TracerState::Poison, ArrayIrType::Array(array.clone()));
         assert_eq!(ProjectedValue::new(invalid, array).discard(&context), Err(ProgramError::PoisonedValue));
     }
@@ -6519,11 +6995,28 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_signature_contract() {
+        let input = ArrayType::new_static(DataType::I32, [2]);
+        let definition = copy_definition();
+        let signature = KernelSignature::new(&definition, &[&input]).unwrap();
+        let contract = signature.contract("copy", 2, KernelEnvironment::Interpreter, KernelNumerics::Exact).unwrap();
+
+        assert_eq!(contract.input_types(), std::slice::from_ref(&input));
+        assert_eq!(contract.output_types(), &[input]);
+        assert_eq!(contract.validate_kernel(&definition.verify().unwrap()), Ok(()));
+        assert_eq!(
+            signature.contract("", 2, KernelEnvironment::Interpreter, KernelNumerics::Exact),
+            Err(KernelContractError::Invalid { message: "empty computation name" }),
+        );
+    }
+
+    #[test]
     fn test_kernel_signature_bind() {
         let input = Array::vector(vec![3i32, 7]).unwrap();
         let signature = KernelSignature::new(&copy_definition(), &[&input.r#type()]).unwrap();
         let inputs = [("x", &input)];
         let check = signature.bind(&inputs, |[output]| output).unwrap();
+
         assert_eq!(check(vec![input.clone()]), Ok(input.clone()));
         assert_eq!(
             signature.bind::<Array, 1, _>(&[], |[output]| output).map(|_| ()),
@@ -6539,8 +7032,10 @@ mod tests {
             signature.bind(&inputs, |[]| ()).map(|_| ()),
             Err(ProgramError::InvalidOutputCount { expected: 0, actual: 1 })
         );
+
         let check = signature.bind(&inputs, |[output]| output).unwrap();
         assert_eq!(check(vec![]), Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }));
+
         let check = signature.bind(&inputs, |[output]| output).unwrap();
         drop(signature);
         assert_eq!(
@@ -6558,6 +7053,7 @@ mod tests {
         let value = context.input(ArrayIrType::Array(array.clone()));
         assert_eq!(kernel_input(&context, value.clone()), Ok(ProjectedValue::new(value.clone(), array)));
         assert_eq!(kernel_input(&TestContext::new(), value), Err(ProgramError::MismatchedProgramBuilders));
+
         let dimension = context.input(ArrayIrType::Dimension(DimensionType::new("i", DimensionBounds::unbounded())));
         assert_eq!(
             kernel_input(&context, dimension),
@@ -6572,6 +7068,7 @@ mod tests {
         let value = context.input(ArrayIrType::Array(array.clone()));
         let projected = kernel_input(&context, value.clone()).unwrap();
         assert_eq!(kernel_output(&context, projected), Ok(value.clone()));
+
         let forged = ProjectedValue::new(value, ArrayType::scalar(DataType::F32));
         assert_eq!(
             kernel_output(&context, forged),
@@ -6583,6 +7080,7 @@ mod tests {
     fn test_kernel_unroll_iteration() {
         let outside = Err(ProgramError::Type(TypeError::invalid("unrolling requires a kernel definition")));
         assert_eq!(kernel_unroll_iteration(), outside);
+
         with_kernel_unroll_budget(|| {
             for _ in 0..1024 {
                 kernel_unroll_iteration().unwrap();
@@ -6590,6 +7088,7 @@ mod tests {
             let exhausted = Err(ProgramError::Type(TypeError::invalid(
                 "kernel definition exceeds the limit of `1024` unrolled iterations",
             )));
+
             assert_eq!(kernel_unroll_iteration(), exhausted);
             assert_eq!(with_kernel_unroll_budget(kernel_unroll_iteration), Ok(()));
             assert_eq!(kernel_unroll_iteration(), exhausted);
@@ -6616,6 +7115,7 @@ mod tests {
             validate_kernel_tracer(&context, &value)
         };
         let id = AtomId::new(123);
+
         assert_eq!(check(TracerState::Poison), Err(ProgramError::PoisonedValue));
         assert_eq!(check(TracerState::Live(id)), Err(ProgramError::UnboundAtomId { id }));
         assert_eq!(

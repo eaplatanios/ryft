@@ -1,0 +1,64 @@
+[package]
+name = "ryft-cuda"
+version = "0.0.1"
+readme = "README.md"
+description = "CUDA kernel loading, compilation, and execution support for Ryft."
+keywords = ["ryft", "cuda", "gpu", "kernel", "driver"]
+
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+categories.workspace = true
+license.workspace = true
+include.workspace = true
+
+[package.metadata.release]
+pre-release-replacements = [
+    { file = "CHANGELOG.md", search = "Unreleased", replace = "{{version}}", min = 1 },
+    { file = "CHANGELOG.md", search = "Release Date", replace = "{{date}}", min = 1 },
+    { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n## [Unreleased] - Release Date\n", exactly = 1 },
+]
+
+[features]
+default = []
+cutile = [
+    "dep:ryft-core",
+    "dep:ryft-kernels",
+    "dep:ryft-macros",
+    "dep:cutile-ir",
+    "dep:hex",
+    "dep:libc",
+    "dep:process-wrap",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tempfile",
+]
+xla = ["dep:ryft-core", "dep:ryft-kernels", "dep:ryft-pjrt", "dep:ryft-xla", "dep:hex", "dep:serde", "dep:serde_json"]
+cuda-12 = ["xla", "ryft-xla/cuda-12"]
+cuda-13 = ["xla", "ryft-xla/cuda-13"]
+
+[dependencies]
+ryft-core = { workspace = true, optional = true }
+ryft-kernels = { workspace = true, optional = true }
+ryft-macros = { workspace = true, optional = true }
+ryft-pjrt = { workspace = true, optional = true }
+ryft-xla = { workspace = true, optional = true }
+cutile-ir = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+libloading.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2.workspace = true
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { workspace = true, optional = true, features = ["std", "job-object"] }
+
+[dev-dependencies]
+indoc.workspace = true
+pretty_assertions.workspace = true
+tempfile.workspace = true

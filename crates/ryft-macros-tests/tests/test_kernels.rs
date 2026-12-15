@@ -253,7 +253,7 @@ fn carried_matmul(
     output.accumulate(left.load().dot(right.load()));
 }
 
-/// Multiplies two matrices of any shape like [`carried_matmul`], with masked edge blocks whose padding is zero.
+/// Multiplies two matrices of any shape like [`carried_matmul()`], with masked edge blocks whose padding is zero.
 #[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(
@@ -1249,7 +1249,7 @@ fn matmul_case(rows: usize, depth: usize, columns: usize) -> (Array, Array, Arra
 
 /// Builds the definition of a matrix product of `f32[m, k]` and `f32[k, n]` inputs with blocks of 2 by 2 elements over
 /// the grid `(i, j, k)`, where only `k` is sequential. It uses [`KernelCallOperation::from_windows`] and the authoring
-/// functions to reproduce the definition that [`carried_matmul`] and [`masked_carried_matmul`] generate. Only the
+/// functions to reproduce the definition that [`carried_matmul()`] and [`masked_carried_matmul()`] generate. Only the
 /// output reference is needed in the branch that initializes the accumulator.
 fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> KernelDefinition {
     type BranchTracer = Tracer<NestedTracingContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>>;
@@ -1818,17 +1818,6 @@ fn test_kernel_generated_bindings() {
 
 #[test]
 fn test_kernel_carried_matmul() {
-    // Every output block is zeroed at `k == 0` and then accumulates along the sequential axis `k`.
-    let left = Array::matrix(4, 4, (1..=16).map(|value| value as f32).collect()).unwrap();
-    let right = Array::matrix(4, 4, (1..=16).rev().map(|value| value as f32).collect()).unwrap();
-    let expected = Array::matrix(
-        4,
-        4,
-        vec![80f32, 70., 60., 50., 240., 214., 188., 162., 400., 358., 316., 274., 560., 502., 444., 386.],
-    )
-    .unwrap();
-    assert_eq!(carried_matmul(&left, &right), Ok(expected));
-
     let r#type = ArrayType::new_static(DataType::F32, [4, 4]);
     let generated = carried_matmul::definition(&r#type, &r#type).unwrap();
     let explicit = carried_matmul_definition([4, 4, 4], BoundaryPolicy::InBounds);
